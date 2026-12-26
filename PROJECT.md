@@ -95,12 +95,12 @@ folio-mac/
 
 | # | Name | Scope | Dependencies | Status |
 |---|------|-------|-------------|--------|
-| M0 | Phase 0: Repo, Core Safety/DB, Shell & CI | Features #1–#7 | none | PLANNED |
-| M1 | Phase 1: ServiceHub, MinerU 4.5.3, OCR & Scheduler | Features #8–#11 | M0 | PLANNED |
-| M2 | Phase 2: Native/Fallback PDF Reader, Reflow & EPUB | Features #12–#15 | M1 | PLANNED |
-| M3 | Phase 3: LlmGateway, Hybrid RAG & Companion | Features #16–#18 | M1, M2 | PLANNED |
-| M4 | Phase 4: Translation, Excerpts/TOC & `.mdx` Dict | Features #19–#21 | M2, M3 | PLANNED |
-| M5 | Final Verification, Audit & CI Green | Full E2E/unit/copy/scope check + Forensic Audit + push & CI status | M0–M4 | PLANNED |
+| M0 | Phase 0: Repo, Core Safety/DB, Shell & CI | Features #1–#7 | none | DONE (`280ec1c`, CI `51930283965` green) |
+| M1 | Phase 1: ServiceHub, MinerU 4.5.3, OCR & Scheduler | Features #8–#11 | M0 | DONE (`7a09fbd`, CI `51935006874` green) |
+| M2 | Phase 2: Native/Fallback PDF Reader, Reflow & EPUB | Features #12–#15 | M1 | DONE |
+| M3 | Phase 3: LlmGateway, Hybrid RAG & Companion | Features #16–#18 | M1, M2 | DONE |
+| M4 | Phase 4: Translation, Excerpts/TOC & `.mdx` Dict | Features #19–#21 | M2, M3 | DONE |
+| M5 | Final Verification, Audit & CI Green | Full E2E/unit/copy/scope check + Forensic Audit + push & CI status | M0–M4 | IN_PROGRESS |
 
 ## Interface Contracts
 

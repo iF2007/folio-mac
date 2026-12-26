@@ -18,6 +18,7 @@ export type ParseMode = 'auto' | 'txt' | 'ocr'
 export type FallbackPolicy = 'never_escalate_to_cloud' | 'ask_before_cloud'
 export type RouteTargetKind = 'local' | 'cloud' | 'follow_chat' | 'disabled'
 export type MemoryPressureLevel = 'normal' | 'warning' | 'critical'
+export type ViewMode = 'split' | 'reflow' | 'original' | 'pip'
 
 export interface CapabilityRoute {
   capability: CapabilityId
@@ -275,4 +276,290 @@ export const ipc = {
     assertTauri()
     return invoke<MinerUHealthStatus>('check_mineru_health')
   },
+  async getNativePdfAvailable(): Promise<boolean> {
+    assertTauri()
+    return invoke<boolean>('get_native_pdf_available')
+  },
+  async listBooks(): Promise<BookRecord[]> {
+    assertTauri()
+    return invoke<BookRecord[]>('list_books')
+  },
+  async importBook(filePath: string): Promise<BookRecord> {
+    assertTauri()
+    return invoke<BookRecord>('import_book', { filePath })
+  },
+  async deleteBook(bookId: string): Promise<boolean> {
+    assertTauri()
+    return invoke<boolean>('delete_book', { bookId })
+  },
+  async updateBookProgress(bookId: string, lastPageIdx: number): Promise<void> {
+    assertTauri()
+    return invoke<void>('update_book_progress', { bookId, lastPageIdx })
+  },
+  async getBookBlocks(bookId: string, pageIdx?: number | null): Promise<ParsedBlockRow[]> {
+    assertTauri()
+    return invoke<ParsedBlockRow[]>('get_book_blocks', { bookId, pageIdx: pageIdx ?? null })
+  },
+  async listPageSnapshots(bookId: string, pageIdx: number): Promise<SnapshotMeta[]> {
+    assertTauri()
+    return invoke<SnapshotMeta[]>('list_page_snapshots', { bookId, pageIdx })
+  },
+  async getSnapshotPayload(
+    bookId: string,
+    pageIdx: number,
+    tier: string,
+    engineId: string,
+  ): Promise<string | null> {
+    assertTauri()
+    return invoke<string | null>('get_snapshot_payload', { bookId, pageIdx, tier, engineId })
+  },
+  async getPdfPageInfo(bookId: string, pageIdx: number): Promise<PdfPageInfo> {
+    assertTauri()
+    return invoke<PdfPageInfo>('get_pdf_page_info', { bookId, pageIdx })
+  },
+  async getBookToc(bookId: string): Promise<PdfTocEntry[]> {
+    assertTauri()
+    return invoke<PdfTocEntry[]>('get_book_toc', { bookId })
+  },
+  async indexPageBlocks(bookId: string, pageIdx: number, blocks: ParsedBlockRow[]): Promise<number> {
+    assertTauri()
+    return invoke<number>('index_page_blocks', { bookId, pageIdx, blocks })
+  },
+  async testProviderConnection(providerId: string): Promise<string[]> {
+    assertTauri()
+    return invoke<string[]>('test_provider_connection', { providerId })
+  },
+  async listConversations(bookId?: string | null): Promise<ConversationRecord[]> {
+    assertTauri()
+    return invoke<ConversationRecord[]>('list_conversations', { bookId: bookId ?? null })
+  },
+  async listMessages(conversationId: string): Promise<MessageRecord[]> {
+    assertTauri()
+    return invoke<MessageRecord[]>('list_messages', { conversationId })
+  },
+  async deleteConversation(conversationId: string): Promise<boolean> {
+    assertTauri()
+    return invoke<boolean>('delete_conversation', { conversationId })
+  },
+  async listEmbeddingSpaces(): Promise<EmbeddingSpaceSummary[]> {
+    assertTauri()
+    return invoke<EmbeddingSpaceSummary[]>('list_embedding_spaces')
+  },
+  async askCompanion(args: AskCompanionArgs): Promise<CompanionReply> {
+    assertTauri()
+    return invoke<CompanionReply>('ask_companion', { args })
+  },
+  async translateBlocks(
+    bookId: string | null,
+    blocks: TranslateBlockInput[],
+    sourceLang: string,
+    targetLang: string,
+    glossaryHash?: string | null,
+  ): Promise<TranslateBlockResult[]> {
+    assertTauri()
+    return invoke<TranslateBlockResult[]>('translate_blocks', {
+      bookId,
+      blocks,
+      sourceLang,
+      targetLang,
+      glossaryHash: glossaryHash ?? null,
+    })
+  },
+  async listExcerpts(bookId?: string | null): Promise<ExcerptRecord[]> {
+    assertTauri()
+    return invoke<ExcerptRecord[]>('list_excerpts', { bookId: bookId ?? null })
+  },
+  async saveExcerpt(excerpt: ExcerptRecord): Promise<ExcerptRecord> {
+    assertTauri()
+    return invoke<ExcerptRecord>('save_excerpt', { excerpt })
+  },
+  async deleteExcerpt(excerptId: string): Promise<boolean> {
+    assertTauri()
+    return invoke<boolean>('delete_excerpt', { excerptId })
+  },
+  async exportExcerptsMarkdown(bookId?: string | null): Promise<string> {
+    assertTauri()
+    return invoke<string>('export_excerpts_markdown', { bookId: bookId ?? null })
+  },
+  async listDictionaries(): Promise<DictionaryRecord[]> {
+    assertTauri()
+    return invoke<DictionaryRecord[]>('list_dictionaries')
+  },
+  async addDictionary(filePath: string): Promise<DictionaryRecord> {
+    assertTauri()
+    return invoke<DictionaryRecord>('add_dictionary', { filePath })
+  },
+  async removeDictionary(dictId: string): Promise<boolean> {
+    assertTauri()
+    return invoke<boolean>('remove_dictionary', { dictId })
+  },
+  async lookupWord(word: string): Promise<DictLookupHit | null> {
+    assertTauri()
+    return invoke<DictLookupHit | null>('lookup_word', { word })
+  },
+}
+
+export interface NormalizedRect {
+  x0: number
+  y0: number
+  x1: number
+  y1: number
+}
+
+export interface BookRecord {
+  id: string
+  title: string
+  authors_json: string
+  file_path: string
+  file_sha256: string
+  file_format: string
+  page_count: number
+  last_page_idx: number
+  parse_tier: string
+  parse_mode: string
+  engine_id?: string | null
+  added_at: number
+  updated_at: number
+}
+
+export interface ParsedBlockRow {
+  id: string
+  book_id: string
+  page_idx: number
+  block_index: number
+  block_type: string
+  bbox_json: string
+  text: string
+  tokenized_text: string
+  content_html?: string | null
+  latex?: string | null
+  image_path?: string | null
+}
+
+export interface SnapshotMeta {
+  book_id: string
+  page_idx: number
+  tier: string
+  engine_id: string
+  schema_version: string
+  updated_at: number
+}
+
+export interface PdfPageInfo {
+  page_idx: number
+  width_pt: number
+  height_pt: number
+  rotation_deg: number
+}
+
+export interface PdfTocEntry {
+  title: string
+  page_idx?: number | null
+  level: number
+  children?: PdfTocEntry[]
+}
+
+export interface CitationCandidate {
+  ref_id: number
+  block_id: string
+  book_id: string
+  page_idx: number
+  snippet: string
+  bbox_json: string
+  score: number
+}
+
+export interface CompanionReply {
+  conversation_id: string
+  message_id: string
+  content: string
+  reasoning_content?: string | null
+  citations: CitationCandidate[]
+  valid_refs: number[]
+  invalid_refs: number[]
+  model: string
+}
+
+export interface AskCompanionArgs {
+  book_id?: string | null
+  conversation_id?: string | null
+  question: string
+  selected_text?: string | null
+  image_base64?: string | null
+  image_media_type?: string | null
+  provider_id?: string | null
+  model_id?: string | null
+  thinking_mode?: 'default' | 'enabled' | 'disabled'
+}
+
+export interface ConversationRecord {
+  id: string
+  book_id?: string | null
+  title: string
+  provider_id?: string | null
+  model_id?: string | null
+  created_at: number
+  updated_at: number
+}
+
+export interface MessageRecord {
+  id: string
+  conversation_id: string
+  role: string
+  content: string
+  reasoning_content?: string | null
+  citations_json: string
+  created_at: number
+}
+
+export interface TranslateBlockInput {
+  block_id: string
+  page_idx: number
+  text: string
+}
+
+export interface TranslateBlockResult {
+  block_id: string
+  source_text: string
+  translated_text: string
+  from_cache: boolean
+  shield_fallback: boolean
+}
+
+export interface ExcerptRecord {
+  id: string
+  book_id: string
+  page_idx: number
+  block_id?: string | null
+  bbox_json: string
+  quote_text: string
+  note_text: string
+  color: string
+  created_at: number
+  updated_at: number
+}
+
+export interface DictionaryRecord {
+  id: string
+  name: string
+  file_path: string
+  format_version: string
+  entry_count: number
+  enabled: boolean
+  priority: number
+  added_at: number
+}
+
+export interface DictLookupHit {
+  word: string
+  resolved_word: string
+  dict_name: string
+  html: string
+}
+
+export interface EmbeddingSpaceSummary {
+  model_id: string
+  dim: number
+  space_version: number
+  count: number
 }

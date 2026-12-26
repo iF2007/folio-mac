@@ -3,17 +3,25 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use folio_core::{
-    guess_mime_type, plan_protocol_response, resolve_safe_path, ProtocolUtilError,
-    RangeResponsePlan, MAX_PROTOCOL_CHUNK_BYTES,
+    guess_mime_type, parse_tile_query, plan_protocol_response, resolve_safe_path,
+    NativePdfBackend, PdfNativeError, ProtocolUtilError, RangeResponsePlan, TileCache,
+    MAX_PROTOCOL_CHUNK_BYTES,
 };
 use tauri::http::{header, Method, Request, Response, StatusCode};
 
-/// Serve local library/asset files over `folio://` with bounded Range
-/// (`206 Partial Content`) support, `HEAD` handling, RFC 9110 malformed-Range
-/// fallback, and strict directory traversal / symlink-escape protection.
-///
-/// Supported URL form: `folio://localhost/<relative-path>` (or `folio://asset/<relative-path>`).
-pub fn handle_folio_protocol(asset_root: &Path, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
+/// Serve local library/asset files and native PDF tiles over `folio://`:
+/// - `folio://tile/<doc_id>/<page_idx>?x=0&y=0&w=1&h=1&scale=1.5&dark=1`
+/// - `folio://localhost/<relative-path>` (bounded Range `206` + symlink/traversal guard)
+pub fn handle_folio_protocol(
+    asset_root: &Path,
+    pdf_backend: &dyn NativePdfBackend,
+    tile_cache: &TileCache,
+    request: Request<Vec<u8>>,
+) -> Response<Vec<u8>> {
+    if request.uri().host() == Some("tile") {
+        return handle_tile_request(pdf_backend, tile_cache, &request);
+    }
+
     let is_head = request.method() == Method::HEAD;
     let raw_path = request.uri().path();
     let decoded = percent_decode(raw_path);
@@ -99,6 +107,61 @@ pub fn handle_folio_protocol(asset_root: &Path, request: Request<Vec<u8>>) -> Re
                 .unwrap_or_else(|_| plain_response(StatusCode::INTERNAL_SERVER_ERROR, "响应构建失败。"))
         }
     }
+}
+
+fn handle_tile_request(
+    pdf_backend: &dyn NativePdfBackend,
+    tile_cache: &TileCache,
+    request: &Request<Vec<u8>>,
+) -> Response<Vec<u8>> {
+    if !pdf_backend.is_available() {
+        return plain_response(StatusCode::NOT_IMPLEMENTED, "当前平台未启用原生 PDF 桥接。");
+    }
+    let path = request.uri().path().trim_matches('/');
+    let mut parts = path.split('/');
+    let Some(doc_id) = parts.next() else {
+        return plain_response(StatusCode::BAD_REQUEST, "缺少文档标识。");
+    };
+    let Some(page_str) = parts.next() else {
+        return plain_response(StatusCode::BAD_REQUEST, "缺少页码。");
+    };
+    if parts.next().is_some() {
+        return plain_response(StatusCode::BAD_REQUEST, "瓦片路径格式无效。");
+    }
+    let Ok(page_idx) = page_str.parse::<u32>() else {
+        return plain_response(StatusCode::BAD_REQUEST, "页码格式无效。");
+    };
+    let req = match parse_tile_query(doc_id, page_idx, request.uri().query()) {
+        Ok(r) => r,
+        Err(err) => return plain_response(StatusCode::BAD_REQUEST, &err.to_string()),
+    };
+    let key = req.cache_key();
+    let tile = if let Some(hit) = tile_cache.get(&key) {
+        hit
+    } else {
+        match pdf_backend.render_tile(&req) {
+            Ok(rendered) => {
+                tile_cache.insert(key, rendered.clone());
+                rendered
+            }
+            Err(PdfNativeError::UnsupportedPlatform) => {
+                return plain_response(StatusCode::NOT_IMPLEMENTED, "当前平台未启用原生 PDF 桥接。");
+            }
+            Err(PdfNativeError::DocumentNotOpen(_)) => {
+                return plain_response(StatusCode::NOT_FOUND, "文档未打开。");
+            }
+            Err(err) => return plain_response(StatusCode::INTERNAL_SERVER_ERROR, &err.to_string()),
+        }
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/png")
+        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .header("X-Content-Type-Options", "nosniff")
+        .header(header::CONTENT_LENGTH, tile.png_bytes.len().to_string())
+        .body(tile.png_bytes)
+        .unwrap_or_else(|_| plain_response(StatusCode::INTERNAL_SERVER_ERROR, "响应构建失败。"))
 }
 
 fn plain_response(status: StatusCode, msg: &str) -> Response<Vec<u8>> {

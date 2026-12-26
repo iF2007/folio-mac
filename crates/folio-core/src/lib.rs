@@ -3,8 +3,10 @@ pub mod engine;
 pub mod providers;
 
 pub use core::db::{
-    DbError, DbHandle, DbPragmaStatus, EmbeddingRecord, ParseSnapshotRecord, ParsedBlockRow,
-    SchemaMigration, CURRENT_SCHEMA_VERSION, MAX_SNAPSHOT_BYTES,
+    unix_now_ms, BookRecord, ConversationRecord, DbError, DbHandle, DbPragmaStatus,
+    DictionaryRecord, EmbeddingRecord, ExcerptRecord, MessageRecord, ParseSnapshotRecord,
+    ParsedBlockRow, SchemaMigration, SearchHit, SnapshotMeta, TranslationCacheRecord,
+    CURRENT_SCHEMA_VERSION, MAX_SNAPSHOT_BYTES,
 };
 pub use core::http::{
     check_outbound_allowed, is_loopback_or_unix_url, HttpClient, HttpError, HttpRequest,
@@ -29,16 +31,39 @@ pub use core::types::{
     ProviderRegion, ReaderTypography, RectError, RouteTargetKind, ServiceHubConfig, ThemeMode,
     ViewMode,
 };
+pub use engine::dict::{adler32, DictEntry, DictError, MdxDictionary, MAX_LINK_DEPTH};
 pub use engine::memory_guard::{
     classify_pressure, parse_vm_stat, sample_system_pressure, ActivationPlan, EvictionAction,
     LoadedModel, MemoryBudgetReport, MemoryGuard, MemoryPressureLevel, ModelRole, VmStatSnapshot,
     DEFAULT_APP_SAFE_LIMIT_MB, DEFAULT_TOTAL_UNIFIED_MEMORY_MB, DEFAULT_TRANSLATOR_IDLE_UNLOAD_SECS,
     DEFAULT_VLM_IDLE_UNLOAD_SECS,
 };
+pub use engine::pdf_native::{
+    dark_filter_preserve_images, encode_png_rgba, normalize_pdf_rect_to_top_left, parse_tile_query,
+    validate_doc_id, FallbackPdfBackend, NativePdfBackend, PdfNativeError, PdfPageInfo,
+    PdfTocEntry, TileCache, TileCacheKey, TileCacheStats, TileRequest, TileResult,
+    DEFAULT_TILE_CACHE_BYTES, MAX_TILE_BYTES, MAX_TILE_EDGE_PX,
+};
+pub use engine::rag::{
+    binary_hamming_distance, cosine_f32_f16, encode_vector_f16_and_binary, f16_bits_to_f32,
+    f32_to_f16_bits, hybrid_retrieve, reciprocal_rank_fusion, search_vectors_two_stage,
+    tokenize_for_fts, validate_citations, CitationCandidate, CitationValidationResult,
+    EmbeddingSpace, RagError,
+};
 pub use engine::scheduler::{
     enqueue_flash_then_refine, persist_parsed_document, JobHandle, JobKind, JobLease, JobPriority,
     JobSnapshot, JobSpec, JobStatus, PriorityScheduler, DEFAULT_MAX_CONCURRENT_JOBS,
     DOC_SNAPSHOT_PAGE_IDX,
+};
+pub use engine::translate::{
+    restore_latex, shield_latex, translate_blocks_cached, translation_cache_key, ShieldError,
+    TranslateBlockInput, TranslateBlockResult, TranslateError,
+};
+pub use providers::llm::{
+    build_llm_gateway, build_openai_chat_payload, is_glm_rejecting_thinking_disabled,
+    parse_openai_chat_response, parse_rerank_response, AnthropicDriver, ChatMessage, ChatRequest,
+    ChatResponse, ChatRole, ContentPart, LlmError, LlmGateway, OpenAiCompatDriver, RerankItem,
+    StreamEvent, ThinkingMode, VisionLlmOcrDriver,
 };
 pub use providers::mineru::{
     build_llama_vlm_args, build_mineru_api_args, build_mineru_env, BlueGreenEnvManager, EnvSlot,
@@ -58,3 +83,12 @@ pub use providers::ocr::{
     DocumentParser, ExtractedMinerUZip, MinerUV1Driver, NativeLineRect, OcrError, OcrRequest,
     StructuredDocApiDriver, StructuredOcrKind,
 };
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
+pub fn new_uuid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}

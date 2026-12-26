@@ -1,13 +1,15 @@
 pub mod commands;
+pub mod pdf_bridge;
 pub mod protocol;
 
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use commands::AppState;
 use folio_core::{
     default_app_settings, AppSettings, DbHandle, FileDekStore, HttpClient, MemoryGuard,
-    MinerULaunchConfig, MinerUManager, PriorityScheduler, SecretVault,
+    MinerULaunchConfig, MinerUManager, PriorityScheduler, SecretVault, TileCache,
 };
 use tauri::Manager;
 
@@ -24,7 +26,12 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .register_uri_scheme_protocol("folio", |ctx, request| {
             let state = ctx.app_handle().state::<AppState>();
-            protocol::handle_folio_protocol(&state.asset_root, request)
+            protocol::handle_folio_protocol(
+                &state.asset_root,
+                state.pdf_backend.as_ref(),
+                &state.tile_cache,
+                request,
+            )
         })
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
@@ -54,6 +61,8 @@ pub fn run() {
 
             let mineru_home = data_dir.join("mineru");
             let mineru_cfg = MinerULaunchConfig::default_m1_pro_16gb(mineru_home, String::new());
+            let pdf_backend: Arc<dyn folio_core::NativePdfBackend> =
+                Arc::from(pdf_bridge::create_platform_pdf_backend());
 
             app.manage(AppState {
                 db,
@@ -63,6 +72,9 @@ pub fn run() {
                 memory_guard: Arc::new(Mutex::new(MemoryGuard::new_m1_pro_16gb())),
                 scheduler: PriorityScheduler::default(),
                 mineru: Arc::new(tokio::sync::Mutex::new(MinerUManager::new(mineru_cfg))),
+                pdf_backend,
+                tile_cache: Arc::new(TileCache::default()),
+                dict_cache: Arc::new(Mutex::new(HashMap::new())),
             });
             Ok(())
         })
@@ -84,6 +96,32 @@ pub fn run() {
             commands::cancel_parse_job,
             commands::update_viewport_priority,
             commands::check_mineru_health,
+            commands::workspace::get_native_pdf_available,
+            commands::workspace::list_books,
+            commands::workspace::import_book,
+            commands::workspace::delete_book,
+            commands::workspace::update_book_progress,
+            commands::workspace::get_book_blocks,
+            commands::workspace::list_page_snapshots,
+            commands::workspace::get_snapshot_payload,
+            commands::workspace::get_pdf_page_info,
+            commands::workspace::get_book_toc,
+            commands::workspace::index_page_blocks,
+            commands::workspace::test_provider_connection,
+            commands::workspace::list_conversations,
+            commands::workspace::list_messages,
+            commands::workspace::delete_conversation,
+            commands::workspace::list_embedding_spaces,
+            commands::workspace::ask_companion,
+            commands::workspace::translate_blocks,
+            commands::workspace::list_excerpts,
+            commands::workspace::save_excerpt,
+            commands::workspace::delete_excerpt,
+            commands::workspace::export_excerpts_markdown,
+            commands::workspace::list_dictionaries,
+            commands::workspace::add_dictionary,
+            commands::workspace::remove_dictionary,
+            commands::workspace::lookup_word,
         ])
         .run(tauri::generate_context!())
         .expect("Folio 启动失败");

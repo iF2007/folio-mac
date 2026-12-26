@@ -540,9 +540,9 @@ pub fn list_model_catalog_status(model_dir: &Path, source: ModelSource) -> Vec<M
 
 /// Atomically download a single file via `HttpClient` (strictly honoring offline lock):
 /// 1. Refuses `ModelSource::Local`.
-/// 2. Streams into `<target>.part` while computing streaming `SHA-256` and exact byte size.
-/// 3. Deletes `.part` on any checksum/size mismatch, HTTP error, or cancellation.
-/// 4. Fsyncs and atomically renames `<target>.part` -> `<target>` on success.
+/// 2. Streams into a unique `<file>.<pid>.<seq>.<nonce>.part` temp file while computing streaming `SHA-256` and exact byte size.
+/// 3. Deletes the unique `.part` temp file on any checksum/size mismatch, HTTP error, or cancellation.
+/// 4. Fsyncs and atomically renames the unique `.part` temp file -> `<target>` on success.
 pub async fn download_verified_file(
     http: &HttpClient,
     source: ModelSource,
@@ -778,10 +778,21 @@ mod tests {
         let body = b"folio-verified-model-weights-v1";
         let expected_sha = hex::encode(Sha256::digest(body));
 
+        let assert_no_part_files = |folder: &Path| {
+            let leftover: Vec<_> = std::fs::read_dir(folder)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+                .collect();
+            assert!(
+                leftover.is_empty(),
+                "expected zero leftover .part files, found: {leftover:?}"
+            );
+        };
+
         // 1. Valid checksum & size -> atomic rename succeeds
         let url_ok = serve_bytes_once(body).await;
         let target_ok = dir.join("ok.gguf");
-        let part_ok = dir.join("ok.gguf.part");
         let out = download_verified_file(
             &http,
             ModelSource::Huggingface,
@@ -796,12 +807,11 @@ mod tests {
         assert_eq!(out.bytes_written, body.len() as u64);
         assert_eq!(out.sha256, expected_sha);
         assert!(target_ok.is_file());
-        assert!(!part_ok.exists());
+        assert_no_part_files(&dir);
 
         // 2. Corrupted SHA-256 -> error & .part deleted
         let url_bad_sha = serve_bytes_once(body).await;
         let target_bad = dir.join("bad_sha.gguf");
-        let part_bad = dir.join("bad_sha.gguf.part");
         let err = download_verified_file(
             &http,
             ModelSource::Huggingface,
@@ -815,7 +825,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, ModelHubError::ChecksumMismatch { .. }));
         assert!(!target_bad.exists());
-        assert!(!part_bad.exists());
+        assert_no_part_files(&dir);
 
         // 3. Size mismatch -> error & .part deleted
         let url_bad_sz = serve_bytes_once(body).await;
@@ -833,6 +843,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, ModelHubError::SizeMismatch { .. }));
         assert!(!target_sz.exists());
+        assert_no_part_files(&dir);
 
         // 4. Local mode refuses remote download even with loopback server
         let err = download_verified_file(

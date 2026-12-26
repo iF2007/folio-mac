@@ -1,3 +1,7 @@
+pub mod workspace;
+pub use workspace::*;
+
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -5,9 +9,10 @@ use folio_core::{
     active_cloud_count, default_app_settings, download_verified_file, find_model_entry,
     list_model_catalog_status, provider_presets, resolve_download_url, resolve_model_target_path,
     sample_system_pressure, scene_preset_config, validate_model_filename, AppSettings, DbHandle,
-    DownloadOutcome, HttpClient, JobSnapshot, KeyStatus, MemoryBudgetReport, MemoryGuard,
-    MinerUHealthStatus, MinerUManager, ModelCatalogStatus, ModelSource, PresetId,
-    PriorityScheduler, ProviderProfile, SecretVault, ServiceHubConfig,
+    DownloadOutcome, HttpClient, JobSnapshot, KeyStatus, MdxDictionary, MemoryBudgetReport,
+    MemoryGuard, MinerUHealthStatus, MinerUManager, ModelCatalogStatus, ModelSource,
+    NativePdfBackend, PresetId, PriorityScheduler, ProviderProfile, SecretVault, ServiceHubConfig,
+    TileCache,
 };
 use serde::Serialize;
 use tauri::State;
@@ -23,6 +28,9 @@ pub struct AppState {
     pub memory_guard: Arc<Mutex<MemoryGuard>>,
     pub scheduler: PriorityScheduler,
     pub mineru: Arc<tokio::sync::Mutex<MinerUManager>>,
+    pub pdf_backend: Arc<dyn NativePdfBackend>,
+    pub tile_cache: Arc<TileCache>,
+    pub dict_cache: Arc<Mutex<HashMap<String, Arc<MdxDictionary>>>>,
 }
 
 #[derive(Debug, Clone, Serialize)]

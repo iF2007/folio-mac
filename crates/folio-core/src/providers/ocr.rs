@@ -2176,7 +2176,10 @@ impl BboxAligner {
                 if !has_strong_continuation {
                     break;
                 }
-                if let Some(next_block_tokens) = block_tokens_list.get(block_idx + 1) {
+                if let Some(next_block_tokens) = block_tokens_list[block_idx + 1..]
+                    .iter()
+                    .find(|tokens| !tokens.is_empty())
+                {
                     let next_block_score = token_overlap_score(next_block_tokens, next_line);
                     if next_block_score >= 0.35 && next_block_score > line_coverage {
                         break;
@@ -2832,5 +2835,47 @@ mod tests {
         assert!(validate_mistral_ocr_model("   ").is_err());
         assert!(validate_mistral_ocr_model("MISTRAL-OCR-4").is_err());
         assert!(validate_mistral_ocr_model("mistral-ocr-4-1").is_ok());
+    }
+
+    #[test]
+    fn bbox_aligner_skips_empty_separator_block_in_lookahead() {
+        let native = vec![
+            NativeLineRect {
+                text: "第一章 绪论".to_string(),
+                bbox: NormalizedRect::new(0.1, 0.1, 0.5, 0.15).unwrap(),
+            },
+            NativeLineRect {
+                text: "实验结果表明 精度显著提升 并保持稳定".to_string(),
+                bbox: NormalizedRect::new(0.1, 0.2, 0.9, 0.26).unwrap(),
+            },
+        ];
+        // Empty block sits between block 0 and block 2; block 0 shares weak token "精度" or "结果"?
+        // Use overlapping tokens so block 0 would swallow line 1 without skipping empty block 1.
+        let texts = ["第一章 绪论 精度", "   ", "实验结果表明 精度显著提升 并保持稳定"];
+        let aligned = BboxAligner::align_texts(&texts, &native);
+        assert!(aligned[0].is_some());
+        assert!(aligned[1].is_none());
+        assert!(aligned[2].is_some());
+        assert!(
+            aligned[0].unwrap().y1 <= 0.16,
+            "block 0 must not swallow line 1 past empty separator: {:?}",
+            aligned[0]
+        );
+        assert!((aligned[2].unwrap().y0 - 0.2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn extract_mineru_zip_strips_at_most_one_leading_dot_slash() {
+        use std::io::Write;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut cursor);
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("././middle_json.json", opts).unwrap();
+            writer.write_all(br#"{"pages":[]}"#).unwrap();
+            writer.finish().unwrap();
+        }
+        let err = extract_mineru_zip(&cursor.into_inner()).unwrap_err();
+        assert!(matches!(err, OcrError::Zip(_)));
     }
 }

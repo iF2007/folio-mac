@@ -23,6 +23,12 @@ zip = { version = "9.10.1", default-features = false, features = [
   "deflate-flate2-zlib-rs",
   "zstd-rs",
 ] }
+flate2 = "1.1.11"
+crc32fast = "1.5.6"
+memmap2 = "0.9.12"
+jieba-rs = "0.12.1"
+ripemd = "0.2.0"
+uuid = { version = "1.30.0", features = ["v4", "serde"] }
 futures-util = "0.3.34"
 async-trait = "0.1.92"
 # NOTE: reqwest 0.13 uses `rustls`, NOT `rustls-tls`
@@ -65,7 +71,6 @@ tracing = "0.1.45"
 keyring-core = "1.1.1"
 
 [dev-dependencies]
-uuid = { version = "1.30.0", features = ["v4", "serde"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Use `keychain` (NOT `protected`) so ad-hoc/dev builds do not hit -34018 entitlement errors

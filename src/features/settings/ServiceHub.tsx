@@ -182,6 +182,11 @@ export function ServiceHub({
           setNotice(opts.successNotice)
         }
       } catch (err: unknown) {
+        const rollback = appSettingsRef.current?.service_hub
+        if (rollback) {
+          configRef.current = rollback
+          setConfig(rollback)
+        }
         setNotice(err instanceof Error ? err.message : '保存配置失败。')
       }
     })
@@ -267,6 +272,11 @@ export function ServiceHub({
         const catalog = await ipc.listModelCatalog()
         setModels(catalog)
       } catch (err: unknown) {
+        const rollback = appSettingsRef.current?.service_hub
+        if (rollback) {
+          configRef.current = rollback
+          setConfig(rollback)
+        }
         setNotice(err instanceof Error ? err.message : '切换下载源失败。')
       }
     })
@@ -672,6 +682,13 @@ export function ServiceHub({
           onModelDirBlur={(dir) => {
             const trimmed = dir.trim()
             if (!trimmed) return
+            const persistedDir = appSettingsRef.current?.service_hub.model_dir.trim()
+            if (persistedDir !== undefined && trimmed === persistedDir) {
+              return
+            }
+            if (!desktopConnected && trimmed === configRef.current.model_dir.trim()) {
+              return
+            }
             void persistConfig(
               { ...configRef.current, model_dir: trimmed },
               { successNotice: '已保存模型目录。' },
