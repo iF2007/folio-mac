@@ -2098,6 +2098,11 @@ fn union_rect(a: NormalizedRect, b: NormalizedRect) -> NormalizedRect {
     }
 }
 
+fn is_strong_token(token: &str) -> bool {
+    let mut chars = token.chars();
+    matches!((chars.next(), chars.next()), (Some(_), Some(_)))
+}
+
 /// Aligns blocks without accurate coordinates against native PDF text-line rectangles
 /// using sequential monotonic token overlap.
 pub struct BboxAligner;
@@ -2109,11 +2114,14 @@ impl BboxAligner {
             .iter()
             .map(|l| tokenize_normalized(&l.text))
             .collect();
+        let block_tokens_list: Vec<HashSet<String>> = texts
+            .iter()
+            .map(|t| tokenize_normalized(t))
+            .collect();
         let mut cursor = 0_usize;
         let mut results = Vec::with_capacity(texts.len());
 
-        for text in texts {
-            let block_tokens = tokenize_normalized(text);
+        for (block_idx, block_tokens) in block_tokens_list.iter().enumerate() {
             if block_tokens.is_empty() || cursor >= native_lines.len() {
                 results.push(None);
                 continue;
@@ -2122,7 +2130,7 @@ impl BboxAligner {
             let mut best_start: Option<usize> = None;
             let mut best_score = 0.0_f32;
             for i in cursor..native_lines.len() {
-                let score = token_overlap_score(&block_tokens, &line_tokens[i]);
+                let score = token_overlap_score(block_tokens, &line_tokens[i]);
                 if score > best_score {
                     best_score = score;
                     best_start = Some(i);
@@ -2139,22 +2147,44 @@ impl BboxAligner {
 
             let mut merged = native_lines[start].bbox;
             let mut covered: HashSet<String> = line_tokens[start]
-                .intersection(&block_tokens)
+                .intersection(block_tokens)
                 .cloned()
                 .collect();
             let mut end = start;
 
             while end + 1 < native_lines.len() && covered.len() < block_tokens.len() {
-                let next_hits: usize = line_tokens[end + 1]
-                    .iter()
-                    .filter(|t| block_tokens.contains(*t) && !covered.contains(*t))
-                    .count();
+                let next_line = &line_tokens[end + 1];
+                if next_line.is_empty() {
+                    break;
+                }
+                let mut next_hits = 0_usize;
+                let mut strong_hits = 0_usize;
+                for t in next_line {
+                    if block_tokens.contains(t) && !covered.contains(t) {
+                        next_hits += 1;
+                        if is_strong_token(t) {
+                            strong_hits += 1;
+                        }
+                    }
+                }
                 if next_hits == 0 {
                     break;
                 }
+                let line_coverage = next_hits as f32 / next_line.len() as f32;
+                let has_strong_continuation = (strong_hits >= 1 && line_coverage >= 0.30)
+                    || (next_hits >= 2 && line_coverage >= 0.50);
+                if !has_strong_continuation {
+                    break;
+                }
+                if let Some(next_block_tokens) = block_tokens_list.get(block_idx + 1) {
+                    let next_block_score = token_overlap_score(next_block_tokens, next_line);
+                    if next_block_score >= 0.35 && next_block_score > line_coverage {
+                        break;
+                    }
+                }
                 end += 1;
                 merged = union_rect(merged, native_lines[end].bbox);
-                for t in line_tokens[end].intersection(&block_tokens) {
+                for t in next_line.intersection(block_tokens) {
                     covered.insert(t.clone());
                 }
             }
@@ -2510,6 +2540,52 @@ mod tests {
         // 4. Unrelated CJK line must stay None
         let unrelated = BboxAligner::align_texts(&["天体物理学观测报告"], &lines);
         assert_eq!(unrelated[0], None);
+    }
+
+    #[test]
+    fn bbox_aligner_does_not_swallow_unrelated_cjk_paragraph_sharing_de() {
+        let lines = vec![
+            NativeLineRect {
+                text: "量子计算正在改变密码学".into(),
+                bbox: NormalizedRect::new(0.1, 0.40, 0.9, 0.44).unwrap(),
+            },
+            NativeLineRect {
+                text: "农业灌溉依赖稳定的季节性降水".into(),
+                bbox: NormalizedRect::new(0.1, 0.50, 0.9, 0.54).unwrap(),
+            },
+        ];
+
+        // Exact challenger_m1_2 reproducer: block 0 has uncovered "的未来",
+        // block 1 shares only the single common unigram '的'.
+        let aligned = BboxAligner::align_texts(
+            &["量子计算正在改变密码学的未来", "农业灌溉依赖稳定的季节性降水"],
+            &lines,
+        );
+        assert_eq!(aligned[0], Some(lines[0].bbox));
+        assert_eq!(aligned[1], Some(lines[1].bbox));
+
+        // Even with no second block, weak single-unigram '的' hit must not swallow line 1.
+        let single = BboxAligner::align_texts(&["量子计算正在改变密码学的未来"], &lines);
+        assert_eq!(single[0], Some(lines[0].bbox));
+
+        // When next line genuinely matches the next block better (even sharing bigram "未来"),
+        // block 0 must stop and let block 1 claim its own line.
+        let lines_shared_bigram = vec![
+            NativeLineRect {
+                text: "量子计算正在改变密码学".into(),
+                bbox: NormalizedRect::new(0.1, 0.40, 0.9, 0.44).unwrap(),
+            },
+            NativeLineRect {
+                text: "新的未来方向正在展开".into(),
+                bbox: NormalizedRect::new(0.1, 0.50, 0.9, 0.54).unwrap(),
+            },
+        ];
+        let split = BboxAligner::align_texts(
+            &["量子计算正在改变密码学的未来", "新的未来方向正在展开"],
+            &lines_shared_bigram,
+        );
+        assert_eq!(split[0], Some(lines_shared_bigram[0].bbox));
+        assert_eq!(split[1], Some(lines_shared_bigram[1].bbox));
     }
 
     #[test]

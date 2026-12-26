@@ -349,8 +349,43 @@ pub fn safe_model_dir_name(model_id: &str) -> Result<String, ModelHubError> {
     }
 }
 
+fn reject_if_symlink(path: &Path, label: &str) -> Result<(), ModelHubError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(ModelHubError::PathEscape(label.to_string()))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn legacy_part_path_for(target_path: &Path) -> PathBuf {
+    target_path.with_extension(match target_path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("{ext}.part"),
+        _ => "part".to_string(),
+    })
+}
+
+fn unique_part_path(target_path: &Path) -> PathBuf {
+    use rand::RngExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static PART_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut nonce = [0u8; 8];
+    rand::rng().fill(&mut nonce);
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download");
+    target_path.with_file_name(format!("{file_name}.{pid}.{seq}.{}.part", hex::encode(nonce)))
+}
+
 /// Safely resolve `<model_dir>/<safe_model_dir_name>/<validated_filename>`, verifying
-/// lexical and (when ancestors exist) canonical containment strictly inside `<model_dir>/<dir>`.
+/// lexical containment, rejecting symlink components (including dangling symlinks and
+/// `<target>.part` symlinks), and confirming canonical containment inside `<model_dir>`.
 pub fn resolve_model_target_path(
     model_dir: &Path,
     model_id: &str,
@@ -365,39 +400,30 @@ pub fn resolve_model_target_path(
         return Err(ModelHubError::PathEscape(filename.to_string()));
     }
 
-    // If any prefix exists on disk, ensure symlinks cannot escape `model_dir`.
+    // Reject any symlink component below `model_dir` (including dangling symlinks,
+    // which `Path::exists()` misses) as well as any symlink at `<target>.part`.
+    let mut cur = model_root.clone();
+    reject_if_symlink(&cur, model_id)?;
+    for comp in rel_file.components() {
+        cur.push(comp.as_os_str());
+        reject_if_symlink(&cur, filename)?;
+    }
+    let part_path = legacy_part_path_for(&candidate);
+    reject_if_symlink(&part_path, &format!("{filename}.part"))?;
+
+    // Secondary canonical containment check when `model_dir` exists on disk.
     if let Ok(canonical_dir) = std::fs::canonicalize(model_dir) {
-        let mut probe = model_root.as_path();
-        while !probe.exists() {
+        let mut probe = candidate.as_path();
+        while probe != model_dir && std::fs::symlink_metadata(probe).is_err() {
             let Some(parent) = probe.parent() else {
                 break;
             };
             probe = parent;
         }
-        if probe.exists() {
+        if std::fs::symlink_metadata(probe).is_ok() {
             let canonical_probe = std::fs::canonicalize(probe)?;
             if !canonical_probe.starts_with(&canonical_dir) {
-                return Err(ModelHubError::PathEscape(model_id.to_string()));
-            }
-        }
-        if candidate.exists() {
-            let canonical_candidate = std::fs::canonicalize(&candidate)?;
-            if !canonical_candidate.starts_with(&canonical_dir) {
                 return Err(ModelHubError::PathEscape(filename.to_string()));
-            }
-        } else if let Some(parent) = candidate.parent() {
-            let mut p = parent;
-            while !p.exists() {
-                let Some(next) = p.parent() else {
-                    break;
-                };
-                p = next;
-            }
-            if p.exists() {
-                let canonical_parent = std::fs::canonicalize(p)?;
-                if !canonical_parent.starts_with(&canonical_dir) {
-                    return Err(ModelHubError::PathEscape(filename.to_string()));
-                }
             }
         }
     }
@@ -545,16 +571,18 @@ pub async fn download_verified_file(
     // Strict offline lock check via single HTTP gateway before opening any file.
     http.parse_and_check(url)?;
 
+    // Refuse pre-existing symlinks (live or dangling) at target or legacy `<target>.part`.
+    let target_label = target_path.display().to_string();
+    reject_if_symlink(target_path, &target_label)?;
+    let legacy_part = legacy_part_path_for(target_path);
+    let legacy_part_label = legacy_part.display().to_string();
+    reject_if_symlink(&legacy_part, &legacy_part_label)?;
+
     if let Some(parent) = target_path.parent() {
         if !parent.as_os_str().is_empty() {
             tokio::fs::create_dir_all(parent).await?;
         }
     }
-
-    let part_path = target_path.with_extension(match target_path.extension().and_then(|e| e.to_str()) {
-        Some(ext) if !ext.is_empty() => format!("{ext}.part"),
-        _ => "part".to_string(),
-    });
 
     let resp = http.get(url).await?;
     let status = resp.status();
@@ -565,9 +593,16 @@ pub async fn download_verified_file(
         });
     }
 
+    let part_path = unique_part_path(target_path);
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)
+        .await?;
+
     let result = stream_to_part_and_verify(
         resp,
-        &part_path,
+        file,
         expected_size,
         expected_sha256,
         cancel,
@@ -576,6 +611,10 @@ pub async fn download_verified_file(
 
     match result {
         Ok((bytes_written, sha256)) => {
+            if let Err(err) = reject_if_symlink(target_path, &target_label) {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(err);
+            }
             if let Err(err) = tokio::fs::rename(&part_path, target_path).await {
                 let _ = tokio::fs::remove_file(&part_path).await;
                 return Err(err.into());
@@ -595,12 +634,11 @@ pub async fn download_verified_file(
 
 async fn stream_to_part_and_verify(
     resp: reqwest::Response,
-    part_path: &Path,
+    mut file: tokio::fs::File,
     expected_size: Option<u64>,
     expected_sha256: Option<&str>,
     cancel: CancellationToken,
 ) -> Result<(u64, String), ModelHubError> {
-    let mut file = tokio::fs::File::create(part_path).await?;
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
     let mut stream = resp.bytes_stream();
@@ -899,6 +937,127 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dangling_and_part_symlinks_are_rejected_without_following() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("model_hub_symlink_{}", uuid::Uuid::new_v4()));
+        let root = base.join("models");
+        let outside = base.join("outside");
+        let entry_dir = root.join("google--embeddinggemma-2");
+        std::fs::create_dir_all(&entry_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // 1. Dangling target symlink pointing outside `model_dir`
+        let dangling_target = entry_dir.join("dangling.gguf");
+        let outside_missing = outside.join("missing.gguf");
+        std::os::unix::fs::symlink(&outside_missing, &dangling_target).unwrap();
+        assert!(
+            matches!(
+                resolve_model_target_path(&root, "google/embeddinggemma-2", "dangling.gguf"),
+                Err(ModelHubError::PathEscape(_))
+            ),
+            "dangling symlink target must be rejected with PathEscape"
+        );
+
+        // 2. Dangling intermediate directory symlink pointing outside `model_dir`
+        let dangling_sub = entry_dir.join("sub");
+        std::os::unix::fs::symlink(outside.join("missing_dir"), &dangling_sub).unwrap();
+        assert!(
+            matches!(
+                resolve_model_target_path(&root, "google/embeddinggemma-2", "sub/model.gguf"),
+                Err(ModelHubError::PathEscape(_))
+            ),
+            "dangling intermediate symlink must be rejected with PathEscape"
+        );
+
+        // 3. Pre-existing `<target>.part` symlink pointing outside `model_dir`
+        let target_ok = entry_dir.join("ok.gguf");
+        let part_link = entry_dir.join("ok.gguf.part");
+        let outside_victim = outside.join("victim.txt");
+        std::os::unix::fs::symlink(&outside_victim, &part_link).unwrap();
+        assert!(
+            matches!(
+                resolve_model_target_path(&root, "google/embeddinggemma-2", "ok.gguf"),
+                Err(ModelHubError::PathEscape(_))
+            ),
+            "pre-existing .part symlink must be rejected by resolve_model_target_path"
+        );
+
+        let http = HttpClient::new(Arc::new(AtomicBool::new(false))).unwrap();
+        let err = download_verified_file(
+            &http,
+            ModelSource::Huggingface,
+            "http://127.0.0.1:9/model.bin",
+            &target_ok,
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ModelHubError::PathEscape(_)),
+            "download_verified_file must reject pre-existing .part symlink, got {err:?}"
+        );
+        assert!(!outside_victim.exists(), "outside victim must never be created");
+        assert!(
+            std::fs::symlink_metadata(&target_ok).is_err(),
+            "target must not be created or replaced with symlink"
+        );
+
+        // 4. Pre-existing dangling symlink at `target_path` refused by download_verified_file
+        let err = download_verified_file(
+            &http,
+            ModelSource::Huggingface,
+            "http://127.0.0.1:9/model.bin",
+            &dangling_target,
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ModelHubError::PathEscape(_)),
+            "download_verified_file must reject dangling target symlink, got {err:?}"
+        );
+        assert!(!outside_missing.exists(), "dangling target destination must not be created");
+
+        // 5. Clean download succeeds and leaves no `.part` files behind
+        let clean_target = entry_dir.join("clean.gguf");
+        let payload = b"HELLO_MODEL_PAYLOAD";
+        let url = serve_bytes_once(payload).await;
+        let out = download_verified_file(
+            &http,
+            ModelSource::Huggingface,
+            &url,
+            &clean_target,
+            Some(payload.len() as u64),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.bytes_written, payload.len() as u64);
+        assert!(!std::fs::symlink_metadata(&clean_target)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let stray_parts: Vec<_> = std::fs::read_dir(&entry_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name != "ok.gguf.part" && name.ends_with(".part")
+            })
+            .collect();
+        assert!(stray_parts.is_empty(), "temp .part files must be cleaned up: {stray_parts:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
