@@ -57,6 +57,12 @@ export interface MemoryBudgetReport {
   summary: string
 }
 
+export interface ProviderOverride {
+  base_url?: string
+  clear_thinking_enabled?: boolean
+  provider_pin?: string
+}
+
 export interface ServiceHubConfig {
   preset: PresetId
   offline_lock: boolean
@@ -70,6 +76,7 @@ export interface ServiceHubConfig {
   fallback_policy: FallbackPolicy
   memory_budget: MemoryBudget
   routes: CapabilityRoute[]
+  provider_overrides?: Record<string, ProviderOverride>
 }
 
 export interface ReaderTypography {

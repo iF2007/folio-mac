@@ -3,11 +3,11 @@ use std::sync::{Arc, Mutex};
 
 use folio_core::{
     active_cloud_count, default_app_settings, download_verified_file, find_model_entry,
-    list_model_catalog_status, provider_presets, resolve_download_url, sample_system_pressure,
-    scene_preset_config, AppSettings, DbHandle, DownloadOutcome, HttpClient, JobSnapshot,
-    KeyStatus, MemoryBudgetReport, MemoryGuard, MinerUHealthStatus, MinerUManager,
-    ModelCatalogStatus, ModelSource, PresetId, PriorityScheduler, ProviderProfile, SecretVault,
-    ServiceHubConfig,
+    list_model_catalog_status, provider_presets, resolve_download_url, resolve_model_target_path,
+    sample_system_pressure, scene_preset_config, validate_model_filename, AppSettings, DbHandle,
+    DownloadOutcome, HttpClient, JobSnapshot, KeyStatus, MemoryBudgetReport, MemoryGuard,
+    MinerUHealthStatus, MinerUManager, ModelCatalogStatus, ModelSource, PresetId,
+    PriorityScheduler, ProviderProfile, SecretVault, ServiceHubConfig,
 };
 use serde::Serialize;
 use tauri::State;
@@ -223,6 +223,7 @@ pub async fn download_model(
     model_id: String,
     filename: String,
 ) -> Result<DownloadOutcome, String> {
+    let _validated = validate_model_filename(&filename).map_err(|e| e.to_string())?;
     let settings = get_settings(state.clone()).await?;
     let entry = find_model_entry(&model_id)
         .ok_or_else(|| format!("未知模型标识：{model_id}。"))?;
@@ -233,9 +234,9 @@ pub async fn download_model(
         .default_files
         .iter()
         .find(|f| f.filename == filename);
-    let target = expand_model_dir(&settings.service_hub.model_dir)
-        .join(entry.id.replace('/', "--"))
-        .join(&filename);
+    let model_dir = expand_model_dir(&settings.service_hub.model_dir);
+    let target = resolve_model_target_path(&model_dir, &entry.id, &filename)
+        .map_err(|e| e.to_string())?;
 
     download_verified_file(
         &state.http,

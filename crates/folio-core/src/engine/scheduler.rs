@@ -12,6 +12,10 @@ use crate::core::types::{ParseTier, ParsedDocument};
 /// Default concurrency cap matching `MINERU_MAX_CONCURRENT_WINDOWS = 1` on 16GB M1 Pro.
 pub const DEFAULT_MAX_CONCURRENT_JOBS: usize = 1;
 
+/// Sentinel `page_idx` used when persisting a single document-level `middle_json`
+/// snapshot for a multi-page document (avoids O(N^2) duplication per page).
+pub const DOC_SNAPSHOT_PAGE_IDX: u32 = u32::MAX;
+
 /// Priority tiers from most urgent (`P0Interactive`) to background (`P3BackgroundIndex`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,6 +81,41 @@ pub struct JobHandle {
     pub cancel_token: CancellationToken,
 }
 
+/// RAII lease holding a scheduler concurrency slot until the worker truly finishes
+/// winding down (even after `cancel()` or `cancel_book()` fires).
+pub struct JobLease {
+    scheduler: PriorityScheduler,
+    pub snapshot: JobSnapshot,
+    pub cancel_token: CancellationToken,
+    released: bool,
+}
+
+impl JobLease {
+    pub fn mark_completed(mut self) -> bool {
+        self.released = true;
+        self.scheduler.mark_completed(&self.snapshot.id)
+    }
+
+    pub fn mark_failed(mut self, error: impl Into<String>) -> bool {
+        self.released = true;
+        self.scheduler.mark_failed(&self.snapshot.id, error)
+    }
+
+    pub fn release(mut self) -> bool {
+        self.released = true;
+        self.scheduler.release_slot(&self.snapshot.id)
+    }
+}
+
+impl Drop for JobLease {
+    fn drop(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.scheduler.release_slot(&self.snapshot.id);
+        }
+    }
+}
+
 struct JobEntry {
     snapshot: JobSnapshot,
     cancel_token: CancellationToken,
@@ -89,6 +128,11 @@ struct SchedulerInner {
     preload_radius: u32,
     active_book_id: Option<String>,
     visible_pages: HashSet<u32>,
+    /// Jobs currently holding a worker concurrency slot.
+    /// Entries stay here after `cancel()` / `cancel_book()` until the winding-down
+    /// worker releases its slot via `mark_completed`, `mark_failed`, `release_slot`,
+    /// or dropping its `JobLease`.
+    in_flight: HashSet<String>,
     jobs: HashMap<String, JobEntry>,
 }
 
@@ -116,6 +160,7 @@ impl PriorityScheduler {
                 preload_radius: 2,
                 active_book_id: None,
                 visible_pages: HashSet::new(),
+                in_flight: HashSet::new(),
                 jobs: HashMap::new(),
             })),
             notify: Arc::new(Notify::new()),
@@ -143,14 +188,9 @@ impl PriorityScheduler {
         self.inner.lock().unwrap().paused
     }
 
+    /// Number of active worker concurrency slots (including canceled jobs still winding down).
     pub fn running_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap()
-            .jobs
-            .values()
-            .filter(|e| e.snapshot.status == JobStatus::Running)
-            .count()
+        self.inner.lock().unwrap().in_flight.len()
     }
 
     pub fn submit(&self, spec: JobSpec) -> JobHandle {
@@ -251,12 +291,7 @@ impl PriorityScheduler {
         if inner.paused {
             return None;
         }
-        let running = inner
-            .jobs
-            .values()
-            .filter(|e| e.snapshot.status == JobStatus::Running)
-            .count();
-        if running >= inner.max_concurrent {
+        if inner.in_flight.len() >= inner.max_concurrent {
             return None;
         }
 
@@ -277,16 +312,34 @@ impl PriorityScheduler {
             })
             .map(|e| e.snapshot.id.clone())?;
 
+        inner.in_flight.insert(best_id.clone());
         let entry = inner.jobs.get_mut(&best_id)?;
         entry.snapshot.status = JobStatus::Running;
         entry.snapshot.updated_at_ms = unix_now_ms();
         Some((entry.snapshot.clone(), entry.cancel_token.clone()))
     }
 
+    /// Claim the highest-priority job wrapped in an RAII [`JobLease`] that guarantees
+    /// slot release even if the worker panics or returns early after cancellation.
+    pub fn try_claim_next_leased(&self) -> Option<JobLease> {
+        let (snapshot, cancel_token) = self.try_claim_next()?;
+        Some(JobLease {
+            scheduler: self.clone(),
+            snapshot,
+            cancel_token,
+            released: false,
+        })
+    }
+
     /// Wait until a job becomes claimable or a cancellation wakes the scheduler.
+    ///
+    /// Pins and enables `notify.notified()` before calling `try_claim_next()` so
+    /// concurrent `notify_waiters()` calls cannot be lost between unlock and await.
     pub async fn claim_next(&self) -> (JobSnapshot, CancellationToken) {
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(job) = self.try_claim_next() {
                 return job;
             }
@@ -294,12 +347,43 @@ impl PriorityScheduler {
         }
     }
 
+    /// Wait until a job becomes claimable and return it wrapped in a [`JobLease`].
+    pub async fn claim_next_leased(&self) -> JobLease {
+        let (snapshot, cancel_token) = self.claim_next().await;
+        JobLease {
+            scheduler: self.clone(),
+            snapshot,
+            cancel_token,
+            released: false,
+        }
+    }
+
+    /// Explicitly release a worker's concurrency slot (e.g., after a canceled job finishes unwinding).
+    pub fn release_slot(&self, job_id: &str) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let removed = inner.in_flight.remove(job_id);
+        drop(inner);
+        if removed {
+            self.notify.notify_waiters();
+        }
+        removed
+    }
+
     pub fn mark_completed(&self, job_id: &str) -> bool {
         let mut inner = self.inner.lock().unwrap();
+        let released = inner.in_flight.remove(job_id);
         let Some(entry) = inner.jobs.get_mut(job_id) else {
+            drop(inner);
+            if released {
+                self.notify.notify_waiters();
+            }
             return false;
         };
         if entry.snapshot.status == JobStatus::Canceled {
+            drop(inner);
+            if released {
+                self.notify.notify_waiters();
+            }
             return false;
         }
         entry.snapshot.status = JobStatus::Completed;
@@ -311,10 +395,19 @@ impl PriorityScheduler {
 
     pub fn mark_failed(&self, job_id: &str, error: impl Into<String>) -> bool {
         let mut inner = self.inner.lock().unwrap();
+        let released = inner.in_flight.remove(job_id);
         let Some(entry) = inner.jobs.get_mut(job_id) else {
+            drop(inner);
+            if released {
+                self.notify.notify_waiters();
+            }
             return false;
         };
         if entry.snapshot.status == JobStatus::Canceled {
+            drop(inner);
+            if released {
+                self.notify.notify_waiters();
+            }
             return false;
         }
         entry.snapshot.status = JobStatus::Failed;
@@ -339,6 +432,7 @@ impl PriorityScheduler {
         entry.snapshot.status = JobStatus::Canceled;
         entry.snapshot.updated_at_ms = unix_now_ms();
         entry.cancel_token.cancel();
+        // Keep `in_flight` slot occupied until the winding-down worker explicitly releases it.
         drop(inner);
         self.notify.notify_waiters();
         true
@@ -358,6 +452,7 @@ impl PriorityScheduler {
                 count += 1;
             }
         }
+        // Keep any `in_flight` slots occupied until winding-down workers finish.
         drop(inner);
         if count > 0 {
             self.notify.notify_waiters();
@@ -393,8 +488,10 @@ impl PriorityScheduler {
     pub fn clear_finished(&self) -> usize {
         let mut inner = self.inner.lock().unwrap();
         let before = inner.jobs.len();
-        inner.jobs.retain(|_, e| {
-            matches!(e.snapshot.status, JobStatus::Queued | JobStatus::Running)
+        let in_flight = inner.in_flight.clone();
+        inner.jobs.retain(|id, e| {
+            in_flight.contains(id)
+                || matches!(e.snapshot.status, JobStatus::Queued | JobStatus::Running)
         });
         before - inner.jobs.len()
     }
@@ -480,10 +577,15 @@ pub async fn persist_parsed_document(
     let now = unix_now_ms();
     let mut stored_blocks = 0_usize;
 
-    for page in &doc.pages {
+    if !doc.pages.is_empty() && !raw_middle_json.is_empty() {
+        let snapshot_page_idx = if doc.pages.len() == 1 {
+            doc.pages[0].page_idx
+        } else {
+            DOC_SNAPSHOT_PAGE_IDX
+        };
         db.put_parse_snapshot(ParseSnapshotRecord {
             book_id: doc.doc_id.clone(),
-            page_idx: page.page_idx,
+            page_idx: snapshot_page_idx,
             tier: tier_str.to_string(),
             engine_id: doc.engine_id.clone(),
             schema_version: doc.schema_version.clone(),
@@ -491,6 +593,9 @@ pub async fn persist_parsed_document(
             updated_at: now,
         })
         .await?;
+    }
+
+    for page in &doc.pages {
 
         let book_id = doc.doc_id.clone();
         let page_idx = page.page_idx;
@@ -731,5 +836,184 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fts_hits, 1);
+    }
+
+    #[test]
+    fn cancel_retains_slot_until_winding_down_worker_releases() {
+        let sched = PriorityScheduler::new(1);
+        let _j1 = sched.submit(JobSpec {
+            book_id: "b1".into(),
+            page_idx: Some(0),
+            priority: JobPriority::P1VisiblePage,
+            kind: JobKind::StandardRefine,
+            tier: Some(ParseTier::Standard),
+            engine_id: "mineru_local".into(),
+            label: "p0".into(),
+        });
+        let _j2 = sched.submit(JobSpec {
+            book_id: "b2".into(),
+            page_idx: Some(0),
+            priority: JobPriority::P1VisiblePage,
+            kind: JobKind::StandardRefine,
+            tier: Some(ParseTier::Standard),
+            engine_id: "mineru_local".into(),
+            label: "p0".into(),
+        });
+
+        let lease1 = sched.try_claim_next_leased().expect("job-1 claimed");
+        assert_eq!(sched.running_count(), 1);
+        assert!(sched.cancel(&lease1.snapshot.id));
+        assert!(lease1.cancel_token.is_cancelled());
+        assert_eq!(sched.running_count(), 1, "slot must remain occupied while winding down");
+        assert!(
+            sched.try_claim_next_leased().is_none(),
+            "job-2 must NOT start while canceled job-1 still holds slot"
+        );
+        // clear_finished must not evict an in-flight canceled job snapshot.
+        assert_eq!(sched.clear_finished(), 0);
+
+        // Once the worker unwinds and drops its lease, slot frees and job-2 runs.
+        drop(lease1);
+        assert_eq!(sched.running_count(), 0);
+        let lease2 = sched.try_claim_next_leased().expect("job-2 claimed after release");
+        assert_eq!(lease2.snapshot.book_id, "b2");
+        assert!(lease2.mark_completed());
+        assert_eq!(sched.running_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn concurrent_cancel_book_and_submit_never_exceeds_max_concurrent_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sched = PriorityScheduler::new(1);
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicUsize::new(0));
+
+        let mut workers = Vec::new();
+        for _ in 0..4 {
+            let s = sched.clone();
+            let a = active.clone();
+            let m = max_seen.clone();
+            let d = done.clone();
+            workers.push(tokio::spawn(async move {
+                loop {
+                    let Some(lease) = s.try_claim_next_leased() else {
+                        if d.load(Ordering::SeqCst) >= 24 {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        continue;
+                    };
+                    let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                    m.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    a.fetch_sub(1, Ordering::SeqCst);
+                    let _ = lease.mark_completed();
+                    d.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+
+        for i in 0..24_u32 {
+            let book = if i % 2 == 0 { "b-a" } else { "b-b" };
+            sched.submit(JobSpec {
+                book_id: book.into(),
+                page_idx: Some(i),
+                priority: JobPriority::P1VisiblePage,
+                kind: JobKind::StandardRefine,
+                tier: Some(ParseTier::Standard),
+                engine_id: "mineru_local".into(),
+                label: format!("p{i}"),
+            });
+            if i % 3 == 0 {
+                let canceled = sched.cancel_book("b-a");
+                done.fetch_add(canceled, Ordering::SeqCst);
+            }
+            tokio::task::yield_now().await;
+        }
+        // Finish cleanly by bumping done so idle workers exit.
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        done.store(100, Ordering::SeqCst);
+        for w in workers {
+            w.await.unwrap();
+        }
+        assert!(
+            max_seen.load(Ordering::SeqCst) <= 1,
+            "max_observed_concurrent exceeded 1: {}",
+            max_seen.load(Ordering::SeqCst)
+        );
+    }
+
+    #[tokio::test]
+    async fn persist_parsed_document_stores_snapshot_once_for_multipage_doc() {
+        let db = DbHandle::open_in_memory().unwrap();
+        db.call(|conn| {
+            conn.execute(
+                "INSERT INTO books (id, title, file_path, file_sha256, added_at, updated_at)
+                 VALUES ('book-mp', 'Multi', '/tmp/m.pdf', 'xyz', 0, 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let make_page = |p: u32| ParsedPage {
+            page_idx: p,
+            width_pt: Some(612.0),
+            height_pt: Some(792.0),
+            blocks: vec![DocumentBlock {
+                id: format!("book-mp-p{p}-b0"),
+                page_idx: p,
+                index: 0,
+                block_type: BlockType::Text,
+                bbox: NormalizedRect::new(0.1, 0.1, 0.9, 0.2).unwrap(),
+                content_html: None,
+                text: format!("Page {p} content"),
+                latex: None,
+                image_path: None,
+                level: None,
+                rotation_deg: 0.0,
+                spans: Vec::new(),
+            }],
+        };
+
+        let doc = ParsedDocument {
+            schema_version: "docvortex.middle 2.0".into(),
+            doc_id: "book-mp".into(),
+            tier: ParseTier::Standard,
+            parse_mode: crate::core::types::ParseMode::Auto,
+            engine_id: "mineru_local".into(),
+            pages: vec![make_page(0), make_page(1), make_page(2)],
+        };
+
+        let raw = br#"{"schema":"docvortex.middle","pages":[0,1,2]}"#;
+        let stored = persist_parsed_document(&db, &doc, raw).await.unwrap();
+        assert_eq!(stored, 3);
+
+        let snap_count: i64 = db
+            .call(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM parse_snapshots WHERE book_id = 'book-mp'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(snap_count, 1, "must store raw_middle_json once per document, not per page");
+
+        let snap = db
+            .get_parse_snapshot(
+                "book-mp".into(),
+                DOC_SNAPSHOT_PAGE_IDX,
+                "standard".into(),
+                "mineru_local".into(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.payload_json, raw);
     }
 }

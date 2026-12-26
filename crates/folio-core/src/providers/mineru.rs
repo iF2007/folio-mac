@@ -280,11 +280,20 @@ impl BlueGreenEnvManager {
 
     #[cfg(unix)]
     fn atomic_point_current_to(&self, slot: EnvSlot) -> Result<(), MinerUError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SWAP_SEQ: AtomicU64 = AtomicU64::new(0);
         std::fs::create_dir_all(&self.root_dir)?;
-        let tmp_link = self.root_dir.join(".current.swap.tmp");
-        let _ = std::fs::remove_file(&tmp_link);
-        std::os::unix::fs::symlink(slot.dir_name(), &tmp_link)?;
-        std::fs::rename(&tmp_link, self.current_link())?;
+        let seq = SWAP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_link = self
+            .root_dir
+            .join(format!(".current.swap.{pid}.{seq}.tmp"));
+        let res = std::os::unix::fs::symlink(slot.dir_name(), &tmp_link)
+            .and_then(|()| std::fs::rename(&tmp_link, self.current_link()));
+        if let Err(err) = res {
+            let _ = std::fs::remove_file(&tmp_link);
+            return Err(err.into());
+        }
         Ok(())
     }
 

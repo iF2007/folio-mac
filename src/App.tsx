@@ -218,6 +218,7 @@ export function App() {
               <ServiceHub
                 offlineLock={offlineLock}
                 onOfflineLockChange={handleToggleOfflineLock}
+                onOfflineLockSync={setOfflineLock}
                 onActiveCloudCountChange={setActiveCloudCount}
               />
             ) : (

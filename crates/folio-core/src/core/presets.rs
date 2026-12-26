@@ -31,7 +31,7 @@ pub fn default_memory_budget_m1_pro_16gb() -> MemoryBudget {
         device_profile: "M1 Pro 16GB".to_string(),
         total_unified_memory_mb: 16_384,
         app_safe_limit_mb: 8_704, // ~8.5 GB ceiling
-        estimated_active_mb: 4_096,
+        estimated_active_mb: 4_180,
         vlm_idle_unload_secs: 90,
         processing_window_size: 16,
         max_concurrent_windows: 1,
@@ -60,7 +60,7 @@ pub fn scene_preset_config(preset: PresetId) -> ServiceHubConfig {
                 route(CapabilityId::Dictionary, true, RouteTargetKind::Local, Some("mdx_local"), None),
                 route(CapabilityId::Postprocess, false, RouteTargetKind::Disabled, None, None),
             ];
-            cfg.memory_budget.estimated_active_mb = 4_250;
+            cfg.memory_budget.estimated_active_mb = 6_080;
         }
         PresetId::HybridFast => {
             cfg.offline_lock = false;
@@ -78,7 +78,7 @@ pub fn scene_preset_config(preset: PresetId) -> ServiceHubConfig {
                 route(CapabilityId::Dictionary, true, RouteTargetKind::Local, Some("mdx_local"), None),
                 route(CapabilityId::Postprocess, false, RouteTargetKind::Disabled, None, None),
             ];
-            cfg.memory_budget.estimated_active_mb = 4_096;
+            cfg.memory_budget.estimated_active_mb = 4_180;
         }
         PresetId::CloudLite => {
             cfg.offline_lock = false;
@@ -93,7 +93,7 @@ pub fn scene_preset_config(preset: PresetId) -> ServiceHubConfig {
                 route(CapabilityId::Dictionary, true, RouteTargetKind::Local, Some("mdx_local"), None),
                 route(CapabilityId::Postprocess, false, RouteTargetKind::Disabled, None, None),
             ];
-            cfg.memory_budget.estimated_active_mb = 280;
+            cfg.memory_budget.estimated_active_mb = 24;
         }
         PresetId::Custom => {}
     }
@@ -141,6 +141,7 @@ pub fn default_service_hub_config() -> ServiceHubConfig {
             route(CapabilityId::Dictionary, true, RouteTargetKind::Local, Some("mdx_local"), None),
             route(CapabilityId::Postprocess, false, RouteTargetKind::Disabled, None, None),
         ],
+        provider_overrides: std::collections::BTreeMap::new(),
     }
 }
 

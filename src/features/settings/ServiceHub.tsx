@@ -1,10 +1,11 @@
 import { Cpu, Lock, LockOpen, ShieldCheck } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import {
   CAPABILITY_META,
+  MODEL_SOURCE_META,
   PRESET_META,
   SERVICE_HUB_COPY,
   STATUS_COPY,
@@ -20,6 +21,7 @@ import {
   type ModelSource,
   type PresetBundle,
   type PresetId,
+  type ProviderOverride,
   type ProviderProfile,
   type RouteTargetKind,
   type ServiceHubConfig,
@@ -37,12 +39,19 @@ import { ProviderEditor } from './ProviderEditor'
 export interface ServiceHubProps {
   offlineLock: boolean
   onOfflineLockChange: (locked: boolean) => void | Promise<void>
+  /** Pure React state sync setter (does NOT invoke IPC write). */
+  onOfflineLockSync?: (locked: boolean) => void
   onActiveCloudCountChange: (count: number) => void
+}
+
+export function modelSourceHost(source: ModelSource): string {
+  return MODEL_SOURCE_META.find((s) => s.id === source)?.endpoint ?? 'huggingface.co'
 }
 
 export function ServiceHub({
   offlineLock,
   onOfflineLockChange,
+  onOfflineLockSync,
   onActiveCloudCountChange,
 }: ServiceHubProps) {
   const desktopConnected = isTauriRuntime()
@@ -58,6 +67,12 @@ export function ServiceHub({
   const [memoryReport, setMemoryReport] = useState<MemoryBudgetReport | null>(null)
   const [selectedProviderId, setSelectedProviderId] = useState<string>('mineru_local')
   const [notice, setNotice] = useState<string | null>(null)
+
+  const configRef = useRef(config)
+  configRef.current = config
+  const appSettingsRef = useRef(appSettings)
+  appSettingsRef.current = appSettings
+  const persistQueueRef = useRef<Promise<void>>(Promise.resolve())
 
   useEffect(() => {
     setConfig((prev) =>
@@ -83,13 +98,16 @@ export function ServiceHub({
     ])
       .then(async ([settings, presetBundle, providerList, catalog, budget]) => {
         if (cancelled) return
+        appSettingsRef.current = settings
+        configRef.current = settings.service_hub
         setAppSettings(settings)
         setConfig(settings.service_hub)
         setPresets(presetBundle)
         setProviders(providerList)
         setModels(catalog)
         setMemoryReport(budget)
-        void onOfflineLockChange(settings.service_hub.offline_lock)
+        // Read-only React sync; never trigger an IPC write merely from opening Settings.
+        onOfflineLockSync?.(settings.service_hub.offline_lock)
 
         const keyIds = providerList
           .map((p) => p.secret_key_id)
@@ -113,51 +131,86 @@ export function ServiceHub({
     }
   }, [desktopConnected])
 
-  async function persistConfig(nextConfig: ServiceHubConfig) {
+  function enqueuePersist(task: () => Promise<void>): Promise<void> {
+    const next = persistQueueRef.current.then(task, task)
+    persistQueueRef.current = next.catch(() => {})
+    return next
+  }
+
+  function persistConfig(
+    nextConfig: ServiceHubConfig,
+    opts?: { successNotice?: string; syncOfflineLock?: boolean },
+  ): Promise<void> {
+    configRef.current = nextConfig
     setConfig(nextConfig)
-    setNotice(null)
-    if (!desktopConnected || !appSettings) {
-      return
+    setNotice(opts?.successNotice ?? null)
+
+    if (!desktopConnected) {
+      if (opts?.syncOfflineLock) {
+        void onOfflineLockChange(nextConfig.offline_lock)
+      }
+      return Promise.resolve()
     }
-    try {
-      const saved = await ipc.saveSettings({
-        ...appSettings,
-        service_hub: nextConfig,
-      })
-      setAppSettings(saved)
-      setConfig(saved.service_hub)
-      const budget = await ipc.getMemoryBudget()
-      setMemoryReport(budget)
-    } catch (err: unknown) {
-      setNotice(err instanceof Error ? err.message : '保存配置失败。')
-    }
+
+    return enqueuePersist(async () => {
+      const latestSettings = appSettingsRef.current
+      if (!latestSettings) {
+        if (opts?.syncOfflineLock) {
+          await onOfflineLockChange(nextConfig.offline_lock)
+        }
+        return
+      }
+      try {
+        const saved = await ipc.saveSettings({
+          ...latestSettings,
+          service_hub: nextConfig,
+        })
+        appSettingsRef.current = saved
+        configRef.current = saved.service_hub
+        setAppSettings(saved)
+        setConfig(saved.service_hub)
+        if (opts?.syncOfflineLock) {
+          if (onOfflineLockSync) {
+            onOfflineLockSync(saved.service_hub.offline_lock)
+          } else {
+            await onOfflineLockChange(saved.service_hub.offline_lock)
+          }
+        }
+        const budget = await ipc.getMemoryBudget()
+        setMemoryReport(budget)
+        if (opts?.successNotice) {
+          setNotice(opts.successNotice)
+        }
+      } catch (err: unknown) {
+        setNotice(err instanceof Error ? err.message : '保存配置失败。')
+      }
+    })
   }
 
   async function handleSelectPreset(presetId: PresetId) {
+    const current = configRef.current
     if (presetId === 'custom') {
-      const nextConfig: ServiceHubConfig = { ...config, preset: 'custom' }
-      setConfig(nextConfig)
-      await persistConfig(nextConfig)
+      await persistConfig({ ...current, preset: 'custom' })
       return
     }
     const template = presets[presetId]
     const nextConfig: ServiceHubConfig = {
       ...template,
-      model_dir: config.model_dir,
-      model_source: config.model_source,
+      model_dir: current.model_dir,
+      model_source: current.model_source,
+      provider_overrides: current.provider_overrides,
       preset: presetId,
     }
-    setConfig(nextConfig)
-    await persistConfig(nextConfig)
-    await onOfflineLockChange(nextConfig.offline_lock)
+    await persistConfig(nextConfig, { syncOfflineLock: true })
   }
 
   function handleUpdateRoute(capability: CapabilityId, patch: Partial<CapabilityRoute>) {
-    const nextRoutes = config.routes.map((r) =>
+    const current = configRef.current
+    const nextRoutes = current.routes.map((r) =>
       r.capability === capability ? { ...r, ...patch } : r,
     )
     void persistConfig({
-      ...config,
+      ...current,
       preset: 'custom',
       routes: nextRoutes,
     })
@@ -194,20 +247,29 @@ export function ServiceHub({
   }
 
   async function handleModelSourceChange(source: ModelSource) {
-    const nextConfig = { ...config, model_source: source }
+    const nextConfig = { ...configRef.current, model_source: source }
+    configRef.current = nextConfig
     setConfig(nextConfig)
     setNotice(null)
     if (!desktopConnected) {
       return
     }
-    try {
-      const updated = await ipc.setModelSource(source)
-      setConfig(updated)
-      const catalog = await ipc.listModelCatalog()
-      setModels(catalog)
-    } catch (err: unknown) {
-      setNotice(err instanceof Error ? err.message : '切换下载源失败。')
-    }
+    await enqueuePersist(async () => {
+      try {
+        const updated = await ipc.setModelSource(source)
+        configRef.current = updated
+        setConfig(updated)
+        if (appSettingsRef.current) {
+          const nextSettings = { ...appSettingsRef.current, service_hub: updated }
+          appSettingsRef.current = nextSettings
+          setAppSettings(nextSettings)
+        }
+        const catalog = await ipc.listModelCatalog()
+        setModels(catalog)
+      } catch (err: unknown) {
+        setNotice(err instanceof Error ? err.message : '切换下载源失败。')
+      }
+    })
   }
 
   async function handleSaveKey(keyId: string, value: string) {
@@ -241,12 +303,16 @@ export function ServiceHub({
   }
 
   async function handleDownloadModel(modelId: string, filename: string) {
+    if (!filename.trim()) {
+      setNotice('暂无预置文件清单，请在本地目录放置权重。')
+      return
+    }
     if (config.model_source === 'local') {
       setNotice(SERVICE_HUB_COPY.localModeNoRemote)
       return
     }
     if (offlineLock) {
-      setNotice(STATUS_COPY.offlineBlocked('huggingface.co'))
+      setNotice(STATUS_COPY.offlineBlocked(modelSourceHost(config.model_source)))
       return
     }
     if (!desktopConnected) {
@@ -278,31 +344,45 @@ export function ServiceHub({
       return
     }
     const profile = providers.find((p) => p.id === providerId)
+    const effectiveBaseUrl =
+      configRef.current.provider_overrides?.[providerId]?.base_url ?? profile?.base_url ?? providerId
     if (profile && profile.kind === 'cloud' && offlineLock) {
       try {
-        const host = new URL(profile.base_url).host
+        const host = new URL(effectiveBaseUrl).host
         setNotice(STATUS_COPY.offlineBlocked(host))
       } catch {
-        setNotice(STATUS_COPY.offlineBlocked(profile.base_url))
+        setNotice(STATUS_COPY.offlineBlocked(effectiveBaseUrl))
       }
       return
     }
-    setNotice(`连接参数已就绪：${profile?.base_url ?? providerId}。`)
+    setNotice(`连接参数已就绪：${effectiveBaseUrl}。`)
   }
 
-  function handleSaveProviderConfig(
+  async function handleSaveProviderConfig(
     providerId: string,
     baseUrl: string,
     flags: { clearThinking: boolean; providerPin: string },
   ) {
-    setProviders((prev) =>
-      prev.map((p) =>
-        p.id === providerId
-          ? { ...p, base_url: baseUrl, supports_clear_thinking: flags.clearThinking || p.supports_clear_thinking }
-          : p,
-      ),
+    const current = configRef.current
+    const profile = providers.find((p) => p.id === providerId)
+    const trimmedUrl = baseUrl.trim()
+    const trimmedPin = flags.providerPin.trim()
+    const nextOverride: ProviderOverride = {
+      base_url: trimmedUrl || undefined,
+      clear_thinking_enabled: profile?.supports_clear_thinking ? flags.clearThinking : undefined,
+      provider_pin: profile?.supports_provider_pin && trimmedPin ? trimmedPin : undefined,
+    }
+    const nextOverrides: Record<string, ProviderOverride> = {
+      ...(current.provider_overrides ?? {}),
+      [providerId]: nextOverride,
+    }
+    await persistConfig(
+      {
+        ...current,
+        provider_overrides: nextOverrides,
+      },
+      { successNotice: `已保存配置：${providerId}。` },
     )
-    setNotice(`已保存配置：${providerId}。`)
   }
 
   // Dynamic memory calculation (prefers live backend report, computes accurately in preview mode)
@@ -390,8 +470,10 @@ export function ServiceHub({
               aria-label={SERVICE_HUB_COPY.enableOfflineLock}
               checked={offlineLock}
               onCheckedChange={(checked) => {
-                void onOfflineLockChange(checked)
-                void persistConfig({ ...config, offline_lock: checked })
+                void persistConfig(
+                  { ...configRef.current, offline_lock: checked },
+                  { syncOfflineLock: true },
+                )
               }}
               data-testid="hub-offline-lock"
             />
@@ -574,6 +656,7 @@ export function ServiceHub({
         <ProviderEditor
           key={selectedProvider.id}
           provider={selectedProvider}
+          override={config.provider_overrides?.[selectedProvider.id]}
           keyConfigured={Boolean(
             selectedProvider.secret_key_id && keyStatusMap[selectedProvider.secret_key_id],
           )}
@@ -581,7 +664,19 @@ export function ServiceHub({
           modelSource={config.model_source}
           models={selectedProvider.kind === 'local' ? models : []}
           offlineLock={offlineLock}
-          onModelDirChange={(dir) => setConfig((prev) => ({ ...prev, model_dir: dir }))}
+          onModelDirChange={(dir) => {
+            const next = { ...configRef.current, model_dir: dir }
+            configRef.current = next
+            setConfig(next)
+          }}
+          onModelDirBlur={(dir) => {
+            const trimmed = dir.trim()
+            if (!trimmed) return
+            void persistConfig(
+              { ...configRef.current, model_dir: trimmed },
+              { successNotice: '已保存模型目录。' },
+            )
+          }}
           onModelSourceChange={(src) => void handleModelSourceChange(src)}
           onSaveKey={handleSaveKey}
           onDeleteKey={handleDeleteKey}

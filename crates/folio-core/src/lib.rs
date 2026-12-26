@@ -25,8 +25,9 @@ pub use core::secrets::KeychainDekStore;
 pub use core::types::{
     AppSettings, BlockType, CapabilityId, CapabilityRoute, DocumentBlock, FallbackPolicy,
     InlineSpan, MemoryBudget, ModelSource, NormalizedRect, ParseMode, ParseTier, ParsedDocument,
-    ParsedPage, PresetId, ProviderKind, ProviderProfile, ProviderProtocol, ProviderRegion,
-    ReaderTypography, RectError, RouteTargetKind, ServiceHubConfig, ThemeMode, ViewMode,
+    ParsedPage, PresetId, ProviderKind, ProviderOverride, ProviderProfile, ProviderProtocol,
+    ProviderRegion, ReaderTypography, RectError, RouteTargetKind, ServiceHubConfig, ThemeMode,
+    ViewMode,
 };
 pub use engine::memory_guard::{
     classify_pressure, parse_vm_stat, sample_system_pressure, ActivationPlan, EvictionAction,
@@ -35,8 +36,9 @@ pub use engine::memory_guard::{
     DEFAULT_VLM_IDLE_UNLOAD_SECS,
 };
 pub use engine::scheduler::{
-    enqueue_flash_then_refine, persist_parsed_document, JobHandle, JobKind, JobPriority,
+    enqueue_flash_then_refine, persist_parsed_document, JobHandle, JobKind, JobLease, JobPriority,
     JobSnapshot, JobSpec, JobStatus, PriorityScheduler, DEFAULT_MAX_CONCURRENT_JOBS,
+    DOC_SNAPSHOT_PAGE_IDX,
 };
 pub use providers::mineru::{
     build_llama_vlm_args, build_mineru_api_args, build_mineru_env, BlueGreenEnvManager, EnvSlot,
@@ -45,7 +47,8 @@ pub use providers::mineru::{
 pub use providers::model_hub::{
     download_verified_file, find_model_entry, is_model_installed, is_safe_gguf_quant,
     list_model_catalog_status, mirror_env_vars, model_registry, resolve_download_url,
-    DownloadOutcome, ModelCatalogStatus, ModelEntry, ModelFileSpec, ModelHubError,
+    resolve_model_target_path, safe_model_dir_name, validate_model_filename, DownloadOutcome,
+    ModelCatalogStatus, ModelEntry, ModelFileSpec, ModelHubError,
 };
 pub use providers::ocr::{
     extract_mineru_zip, normalize_azure_v4, normalize_llamaparse_bbox, normalize_llamaparse_v2,

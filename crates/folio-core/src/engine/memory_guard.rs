@@ -120,7 +120,7 @@ impl VmStatSnapshot {
             .saturating_add(self.inactive_pages)
             .saturating_add(self.speculative_pages);
         let bytes = pages.saturating_mul(self.page_size_bytes);
-        (bytes / (1024 * 1024)) as u32
+        u32::try_from(bytes / (1024 * 1024)).unwrap_or(u32::MAX)
     }
 
     pub fn pressure_used_mb(&self) -> u32 {
@@ -129,7 +129,7 @@ impl VmStatSnapshot {
             .saturating_add(self.wired_pages)
             .saturating_add(self.compressed_pages);
         let bytes = pages.saturating_mul(self.page_size_bytes);
-        (bytes / (1024 * 1024)) as u32
+        u32::try_from(bytes / (1024 * 1024)).unwrap_or(u32::MAX)
     }
 }
 
@@ -163,13 +163,11 @@ pub fn parse_vm_stat(output: &str) -> Option<VmStatSnapshot> {
         let Some((key, val)) = trimmed.split_once(':') else {
             continue;
         };
-        let digits: String = val
-            .trim()
-            .trim_end_matches('.')
-            .chars()
-            .filter(|c| c.is_ascii_digit())
-            .collect();
-        let Ok(parsed) = digits.parse::<u64>() else {
+        let cleaned = val.trim().trim_end_matches('.');
+        if cleaned.is_empty() || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(parsed) = cleaned.parse::<u64>() else {
             continue;
         };
 
@@ -895,5 +893,31 @@ Pages occupied by compressor:             210000.
             ..snap
         };
         assert_eq!(classify_pressure(&low, 16_384), MemoryPressureLevel::Critical);
+    }
+
+    #[test]
+    fn parse_vm_stat_rejects_malformed_values_and_saturates_u32() {
+        let malformed = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                -50.
+Pages active:                              12abc34.
+Pages inactive:                            +10.
+Pages speculative:                         1.2.
+Pages wired down:                          .
+";
+        assert!(parse_vm_stat(malformed).is_none());
+
+        let huge = VmStatSnapshot {
+            page_size_bytes: 16_384,
+            free_pages: 1_u64 << 48,
+            active_pages: 1_u64 << 48,
+            inactive_pages: 0,
+            speculative_pages: 0,
+            wired_pages: 0,
+            compressed_pages: 0,
+        };
+        assert_eq!(huge.available_mb(), u32::MAX);
+        assert_eq!(huge.pressure_used_mb(), u32::MAX);
+        assert_eq!(classify_pressure(&huge, 16_384), MemoryPressureLevel::Normal);
     }
 }

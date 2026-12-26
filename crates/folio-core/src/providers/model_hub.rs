@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,12 @@ pub enum ModelHubError {
     ModelScopeUnavailable { model_id: String },
     #[error("未知模型标识: {0}")]
     UnknownModel(String),
+    #[error("非法模型文件名: {0}")]
+    InvalidModelFilename(String),
+    #[error("非法模型标识: {0}")]
+    InvalidModelId(String),
+    #[error("目标路径超出模型目录范围: {0}")]
+    PathEscape(String),
     #[error("已拒绝不兼容的 STQ 极低量化权重 {0}（请使用 Q8_0 或 Q4_K_M）。")]
     UnsafeQuantization(String),
     #[error("文件大小校验失败: 期望 {expected} 字节，实际 {actual} 字节。")]
@@ -206,13 +212,197 @@ pub fn find_model_entry(model_id: &str) -> Option<ModelEntry> {
     model_registry().into_iter().find(|m| m.id == model_id)
 }
 
+fn matches_bounded_pattern(bytes: &[u8], pattern: &[u8]) -> bool {
+    let plen = pattern.len();
+    if bytes.len() < plen {
+        return false;
+    }
+    let mut i = 0;
+    while i + plen <= bytes.len() {
+        if &bytes[i..i + plen] == pattern {
+            let left_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'.');
+            let end = i + plen;
+            let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_stq_token(bytes: &[u8]) -> bool {
+    let pat = b"stq";
+    if bytes.len() < pat.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + pat.len() <= bytes.len() {
+        if &bytes[i..i + pat.len()] == pat {
+            let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let end = i + pat.len();
+            // Reject `stq`, `stq_0`, `stq-1_0`, `stq1_0`, `stq2`, etc. without matching e.g. `fastquery`.
+            let right_ok = end == bytes.len()
+                || matches!(bytes[end], b'_' | b'-' | b'.' | b'0'..=b'9');
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Reject STQ 1.25Bit / 2Bit quants that require custom `llama.cpp` PR #22836 kernels.
+///
+/// Uses token-boundary checks so `1.25_bit`, `1.25-bit`, `2_bit`, `2-bit`, `STQ_0`,
+/// `STQ-1_0`, `STQ1_0`, and `STQ2` are rejected without false-positiving `12Bit` or `32bit`.
 pub fn is_safe_gguf_quant(filename: &str) -> bool {
-    let lower = filename.to_ascii_lowercase();
-    !(lower.contains("1.25bit")
-        || lower.contains("2bit")
-        || lower.contains("stq_0")
-        || lower.contains("stq1_0"))
+    let base = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    let lower = base.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    const UNSAFE_BIT_PATTERNS: [&[u8]; 6] = [
+        b"1.25bit",
+        b"1.25_bit",
+        b"1.25-bit",
+        b"2bit",
+        b"2_bit",
+        b"2-bit",
+    ];
+    if UNSAFE_BIT_PATTERNS
+        .iter()
+        .any(|pat| matches_bounded_pattern(bytes, pat))
+    {
+        return false;
+    }
+    !contains_stq_token(bytes)
+}
+
+/// Validate a model download filename strictly against path traversal, absolute paths,
+/// backslashes, null/control chars, URI query/fragment injection, and `.`/`..` segments.
+///
+/// Returns a normalized relative `PathBuf` containing only `Component::Normal` segments.
+pub fn validate_model_filename(filename: &str) -> Result<PathBuf, ModelHubError> {
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.starts_with('/')
+        || filename.ends_with('/')
+    {
+        return Err(ModelHubError::InvalidModelFilename(filename.to_string()));
+    }
+    if filename.chars().any(|c| {
+        c == '\\' || c == ':' || c == '?' || c == '#' || c.is_control()
+    }) {
+        return Err(ModelHubError::InvalidModelFilename(filename.to_string()));
+    }
+    for seg in filename.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(ModelHubError::InvalidModelFilename(filename.to_string()));
+        }
+    }
+    let mut normalized = PathBuf::new();
+    for comp in Path::new(filename).components() {
+        match comp {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
+                return Err(ModelHubError::InvalidModelFilename(filename.to_string()));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(ModelHubError::InvalidModelFilename(filename.to_string()));
+    }
+    Ok(normalized)
+}
+
+/// Validate a registry `model_id` and map `/` to `--` as a single safe directory basename.
+pub fn safe_model_dir_name(model_id: &str) -> Result<String, ModelHubError> {
+    if model_id.is_empty()
+        || model_id == "."
+        || model_id == ".."
+        || model_id.starts_with('/')
+        || model_id.ends_with('/')
+    {
+        return Err(ModelHubError::InvalidModelId(model_id.to_string()));
+    }
+    if model_id
+        .chars()
+        .any(|c| c == '\\' || c == ':' || c.is_control())
+    {
+        return Err(ModelHubError::InvalidModelId(model_id.to_string()));
+    }
+    for seg in model_id.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(ModelHubError::InvalidModelId(model_id.to_string()));
+        }
+    }
+    let dir_name = model_id.replace('/', "--");
+    let mut comps = Path::new(&dir_name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(dir_name),
+        _ => Err(ModelHubError::InvalidModelId(model_id.to_string())),
+    }
+}
+
+/// Safely resolve `<model_dir>/<safe_model_dir_name>/<validated_filename>`, verifying
+/// lexical and (when ancestors exist) canonical containment strictly inside `<model_dir>/<dir>`.
+pub fn resolve_model_target_path(
+    model_dir: &Path,
+    model_id: &str,
+    filename: &str,
+) -> Result<PathBuf, ModelHubError> {
+    let dir_name = safe_model_dir_name(model_id)?;
+    let rel_file = validate_model_filename(filename)?;
+    let model_root = model_dir.join(&dir_name);
+    let candidate = model_root.join(&rel_file);
+
+    if !candidate.starts_with(&model_root) || !model_root.starts_with(model_dir) {
+        return Err(ModelHubError::PathEscape(filename.to_string()));
+    }
+
+    // If any prefix exists on disk, ensure symlinks cannot escape `model_dir`.
+    if let Ok(canonical_dir) = std::fs::canonicalize(model_dir) {
+        let mut probe = model_root.as_path();
+        while !probe.exists() {
+            let Some(parent) = probe.parent() else {
+                break;
+            };
+            probe = parent;
+        }
+        if probe.exists() {
+            let canonical_probe = std::fs::canonicalize(probe)?;
+            if !canonical_probe.starts_with(&canonical_dir) {
+                return Err(ModelHubError::PathEscape(model_id.to_string()));
+            }
+        }
+        if candidate.exists() {
+            let canonical_candidate = std::fs::canonicalize(&candidate)?;
+            if !canonical_candidate.starts_with(&canonical_dir) {
+                return Err(ModelHubError::PathEscape(filename.to_string()));
+            }
+        } else if let Some(parent) = candidate.parent() {
+            let mut p = parent;
+            while !p.exists() {
+                let Some(next) = p.parent() else {
+                    break;
+                };
+                p = next;
+            }
+            if p.exists() {
+                let canonical_parent = std::fs::canonicalize(p)?;
+                if !canonical_parent.starts_with(&canonical_dir) {
+                    return Err(ModelHubError::PathEscape(filename.to_string()));
+                }
+            }
+        }
+    }
+
+    Ok(candidate)
 }
 
 /// Resolve direct file download URL for the configured `ModelSource`.
@@ -221,9 +411,14 @@ pub fn resolve_download_url(
     filename: &str,
     source: ModelSource,
 ) -> Result<String, ModelHubError> {
-    let clean_file = filename.trim_start_matches('/');
-    if !is_safe_gguf_quant(clean_file) {
-        return Err(ModelHubError::UnsafeQuantization(clean_file.to_string()));
+    let rel = validate_model_filename(filename)?;
+    let clean_file = rel
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect::<Vec<_>>()
+        .join("/");
+    if !is_safe_gguf_quant(&clean_file) {
+        return Err(ModelHubError::UnsafeQuantization(clean_file));
     }
 
     match source {
@@ -631,5 +826,111 @@ mod tests {
         assert!(matches!(err, ModelHubError::Http(HttpError::BlockedByOfflineLock { .. })));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_filename_and_id_validators_block_traversal_and_escape() {
+        let torch = find_model_entry("MinerU-4.5_models_torch").unwrap();
+        let bad_files = [
+            "",
+            ".",
+            "..",
+            "/etc/passwd",
+            "../../other/evil.gguf",
+            "sub/../evil.gguf",
+            "sub/./model.gguf",
+            "sub//model.gguf",
+            "trailing/",
+            "a\\b.gguf",
+            "bad\0.gguf",
+            "bad\n.gguf",
+            "C:evil.gguf",
+            "model.gguf?token=1",
+            "model.gguf#frag",
+        ];
+        for bad in bad_files {
+            assert!(
+                validate_model_filename(bad).is_err(),
+                "validate_model_filename must reject {bad:?}"
+            );
+            assert!(
+                resolve_download_url(&torch, bad, ModelSource::Huggingface).is_err(),
+                "resolve_download_url must reject {bad:?}"
+            );
+        }
+
+        assert!(validate_model_filename("model.gguf").is_ok());
+        assert!(validate_model_filename("onnx/model.onnx").is_ok());
+
+        for bad_id in ["", ".", "..", "/abs", "a/../b", "a\\b", "a\0b", "a:b", "a/"] {
+            assert!(
+                safe_model_dir_name(bad_id).is_err(),
+                "safe_model_dir_name must reject {bad_id:?}"
+            );
+        }
+        assert_eq!(
+            safe_model_dir_name("google/embeddinggemma-2").unwrap(),
+            "google--embeddinggemma-2"
+        );
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("model_hub_escape_{}", uuid::Uuid::new_v4()));
+        let outside = root.parent().unwrap().join(format!("outside_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        assert!(resolve_model_target_path(&root, "google/embeddinggemma-2", "../../evil.gguf").is_err());
+        assert!(resolve_model_target_path(&root, "google/embeddinggemma-2", "/etc/passwd").is_err());
+        assert!(resolve_model_target_path(&root, "google/embeddinggemma-2", "ok.gguf").is_ok());
+
+        #[cfg(unix)]
+        {
+            let link_dir = root.join("google--embeddinggemma-2");
+            std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
+            assert!(
+                matches!(
+                    resolve_model_target_path(&root, "google/embeddinggemma-2", "ok.gguf"),
+                    Err(ModelHubError::PathEscape(_))
+                ),
+                "symlink escaping model_dir must be rejected"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn is_safe_gguf_quant_blocks_stq_variants_without_false_positive_on_12bit() {
+        let unsafe_names = [
+            "Hy-MT2-1.8B-1.25Bit.gguf",
+            "Hy-MT2-1.8B-1.25_bit.gguf",
+            "Hy-MT2-1.8B-1.25-bit.gguf",
+            "Hy-MT2-1.8B-1.25bit.gguf",
+            "Hy-MT2-1.8B-2-bit.gguf",
+            "Hy-MT2-1.8B-2_bit.gguf",
+            "Hy-MT2-1.8B-2bit.gguf",
+            "Hy-MT2-1.8B-STQ_0.gguf",
+            "Hy-MT2-1.8B-STQ-1_0.gguf",
+            "Hy-MT2-1.8B-STQ1_0.gguf",
+            "Hy-MT2-1.8B-STQ2.gguf",
+            "Hy-MT2-1.8B-STQ.gguf",
+        ];
+        for name in unsafe_names {
+            assert!(!is_safe_gguf_quant(name), "must reject unsafe quant {name}");
+        }
+
+        let safe_names = [
+            "Model-12Bit.gguf",
+            "Model-32bit.gguf",
+            "Hy-MT2-1.8B-Q8_0.gguf",
+            "Hy-MT2-1.8B-Q4_K_M.gguf",
+            "MinerU2.5-Pro-2605-1.2B-Q8_0.gguf",
+            "GLM-OCR-Q8_0.gguf",
+        ];
+        for name in safe_names {
+            assert!(is_safe_gguf_quant(name), "must accept safe quant {name}");
+        }
     }
 }

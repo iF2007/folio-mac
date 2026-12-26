@@ -1,35 +1,48 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Check, Download, KeyRound, PlugZap, Trash2 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { MODEL_SOURCE_META, SERVICE_HUB_COPY } from '@/lib/copy'
-import type { ModelCatalogStatus, ModelSource, ProviderProfile } from '@/lib/ipc'
+import type {
+  ModelCatalogStatus,
+  ModelSource,
+  ProviderOverride,
+  ProviderProfile,
+} from '@/lib/ipc'
 
 export interface ProviderEditorProps {
   provider: ProviderProfile
+  override?: ProviderOverride
   keyConfigured: boolean
   modelDir: string
   modelSource: ModelSource
   models: ModelCatalogStatus[]
   offlineLock: boolean
   onModelDirChange: (dir: string) => void
+  onModelDirBlur?: (dir: string) => void | Promise<void>
   onModelSourceChange: (source: ModelSource) => void
   onSaveKey: (keyId: string, value: string) => void | Promise<void>
   onDeleteKey: (keyId: string) => void | Promise<void>
-  onSaveConfig: (providerId: string, baseUrl: string, flags: { clearThinking: boolean; providerPin: string }) => void
+  onSaveConfig: (
+    providerId: string,
+    baseUrl: string,
+    flags: { clearThinking: boolean; providerPin: string },
+  ) => void | Promise<void>
   onDownloadModel: (modelId: string, filename: string) => void | Promise<void>
   onTestConnection: (providerId: string) => void | Promise<void>
 }
 
 export function ProviderEditor({
   provider,
+  override,
   keyConfigured,
   modelDir,
   modelSource,
   models,
   offlineLock,
   onModelDirChange,
+  onModelDirBlur,
   onModelSourceChange,
   onSaveKey,
   onDeleteKey,
@@ -37,10 +50,25 @@ export function ProviderEditor({
   onDownloadModel,
   onTestConnection,
 }: ProviderEditorProps) {
-  const [baseUrl, setBaseUrl] = useState(provider.base_url)
+  const [baseUrl, setBaseUrl] = useState(override?.base_url ?? provider.base_url)
   const [apiKeyDraft, setApiKeyDraft] = useState('')
-  const [clearThinking, setClearThinking] = useState(provider.supports_clear_thinking)
-  const [providerPin, setProviderPin] = useState('')
+  const [clearThinking, setClearThinking] = useState(
+    override?.clear_thinking_enabled ?? provider.supports_clear_thinking,
+  )
+  const [providerPin, setProviderPin] = useState(override?.provider_pin ?? '')
+
+  useEffect(() => {
+    setBaseUrl(override?.base_url ?? provider.base_url)
+    setClearThinking(override?.clear_thinking_enabled ?? provider.supports_clear_thinking)
+    setProviderPin(override?.provider_pin ?? '')
+  }, [
+    provider.id,
+    provider.base_url,
+    provider.supports_clear_thinking,
+    override?.base_url,
+    override?.clear_thinking_enabled,
+    override?.provider_pin,
+  ])
 
   const isLocal = provider.kind === 'local'
   const keyId = provider.secret_key_id ?? provider.id
@@ -99,6 +127,7 @@ export function ProviderEditor({
               type="text"
               value={modelDir}
               onChange={(e) => onModelDirChange(e.target.value)}
+              onBlur={(e) => void onModelDirBlur?.(e.target.value)}
               className="w-full rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent-blue focus:outline-none"
             />
           </label>
@@ -183,7 +212,7 @@ export function ProviderEditor({
                 const sizeMb = item.entry.total_size_bytes
                   ? `${(item.entry.total_size_bytes / 1_000_000).toFixed(1)} MB`
                   : null
-                const primaryFile = item.entry.default_files[0]?.filename ?? 'config.json'
+                const primaryFile = item.entry.default_files[0]?.filename ?? null
                 return (
                   <div
                     key={item.entry.id}
@@ -202,13 +231,18 @@ export function ProviderEditor({
                       <p className="truncate font-mono text-[11px] text-ink-muted">
                         {item.entry.hf_repo}
                         {item.entry.file_count ? ` · ${item.entry.file_count} 文件` : ''}
+                        {!primaryFile ? ' · 暂无预置文件清单' : ''}
                       </p>
                     </div>
                     <Button
                       size="sm"
                       variant="secondary"
-                      disabled={modelSource === 'local' || offlineLock}
-                      onClick={() => void onDownloadModel(item.entry.id, primaryFile)}
+                      disabled={modelSource === 'local' || offlineLock || !primaryFile}
+                      title={!primaryFile ? '暂无预置文件清单' : undefined}
+                      onClick={() => {
+                        if (!primaryFile) return
+                        void onDownloadModel(item.entry.id, primaryFile)
+                      }}
                     >
                       <Download className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>{SERVICE_HUB_COPY.downloadModel}</span>

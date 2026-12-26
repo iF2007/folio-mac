@@ -96,10 +96,16 @@ pub struct ExtractedMinerUZip {
     pub images: HashMap<String, Vec<u8>>,
 }
 
-/// Validate strict MinerU 4.5.3 `file_name` basename rule (no `/`, `\`, `:`, control chars, `.`, `..`).
+/// Validate strict MinerU 4.5.3 `file_name` basename rule (no `/`, `\`, `:`, control chars, `.`, `..`, max 1024 chars).
 pub fn validate_mineru_filename(file_name: &str) -> Result<(), OcrError> {
     if file_name.is_empty() || file_name == "." || file_name == ".." {
         return Err(OcrError::InvalidInput(format!("非法文件名: {file_name:?}")));
+    }
+    if file_name.chars().count() > 1024 {
+        return Err(OcrError::InvalidInput(format!(
+            "文件名长度超过 1024 字符上限: {}",
+            file_name.chars().count()
+        )));
     }
     if file_name
         .chars()
@@ -128,7 +134,7 @@ fn validate_zip_entry_path(name: &str) -> Result<(), OcrError> {
 }
 
 /// Safely extract `middle_json.json`, optional `markdown.md`, and `images/*`
-/// with strict zip-slip and zip-bomb bounds.
+/// with strict zip-slip, symlink, root-path, and zip-bomb bounds.
 pub fn extract_mineru_zip(zip_bytes: &[u8]) -> Result<ExtractedMinerUZip, OcrError> {
     let cursor = Cursor::new(zip_bytes);
     let mut archive = ZipArchive::new(cursor).map_err(|e| OcrError::Zip(e.to_string()))?;
@@ -153,6 +159,13 @@ pub fn extract_mineru_zip(zip_bytes: &[u8]) -> Result<ExtractedMinerUZip, OcrErr
             .map_err(|e| OcrError::Zip(e.to_string()))?
             .into_owned();
         validate_zip_entry_path(&name)?;
+        if entry.is_symlink()
+            || entry
+                .unix_mode()
+                .is_some_and(|mode| (mode & 0o170000) == 0o120000)
+        {
+            return Err(OcrError::Zip(format!("检测到非法 ZIP 符号链接: {name}")));
+        }
         if entry.is_dir() {
             continue;
         }
@@ -179,13 +192,16 @@ pub fn extract_mineru_zip(zip_bytes: &[u8]) -> Result<ExtractedMinerUZip, OcrErr
             )));
         }
 
-        let base = name.rsplit('/').next().unwrap_or(&name);
-        if base == "middle_json.json" {
+        let norm_name = name.strip_prefix("./").unwrap_or(&name);
+        if norm_name == "middle_json.json" {
+            if middle_json.is_some() {
+                return Err(OcrError::Zip("ZIP 中包含重复的根目录 middle_json.json".into()));
+            }
             middle_json = Some(buf);
-        } else if base == "markdown.md" {
+        } else if norm_name == "markdown.md" {
             markdown = Some(String::from_utf8_lossy(&buf).into_owned());
-        } else if name.contains("images/") || name.starts_with("images/") {
-            images.insert(name, buf);
+        } else if norm_name.starts_with("images/") {
+            images.insert(norm_name.to_string(), buf);
         }
     }
 
@@ -330,10 +346,8 @@ pub fn parse_docvortex_middle_json(
     engine_id: &str,
     bytes: &[u8],
 ) -> Result<ParsedDocument, OcrError> {
-    // Fast SIMD validation via sonic-rs before extracting dynamic JSON fields.
-    let _fast_check: sonic_rs::Value =
-        sonic_rs::from_slice(bytes).map_err(|e| OcrError::Json(e.to_string()))?;
-    let root: Value = serde_json::from_slice(bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+    // Single-pass SIMD parse via sonic-rs directly into serde_json::Value.
+    let root: Value = sonic_rs::from_slice(bytes).map_err(|e| OcrError::Json(e.to_string()))?;
 
     let schema = root
         .get("schema")
@@ -637,6 +651,9 @@ impl MinerUV1Driver {
         };
 
         // Step 1: POST /v1/tasks (strict JSON, NO query params)
+        if req.file_bytes.is_empty() {
+            return Err(OcrError::InvalidInput("输入文件内容为空".into()));
+        }
         let create_url = format!("{}/tasks", self.base_url);
         let create_body = json!({
             "tier": tier_str,
@@ -868,6 +885,12 @@ impl MinerUV1Driver {
                 return Err(OcrError::Timeout(batch_id));
             }
             let pr = self.apply_auth(http.request(Method::GET, &poll_url)?).send().await?;
+            if !pr.status().is_success() {
+                return Err(OcrError::HttpStatus {
+                    status: pr.status().as_u16(),
+                    body: pr.text().await.unwrap_or_default(),
+                });
+            }
             let pv: Value = pr.json().await?;
             let entry = pv
                 .get("data")
@@ -905,6 +928,12 @@ impl MinerUV1Driver {
         };
 
         let zip_resp = http.get(&zip_url).await?;
+        if !zip_resp.status().is_success() {
+            return Err(OcrError::HttpStatus {
+                status: zip_resp.status().as_u16(),
+                body: zip_resp.text().await.unwrap_or_default(),
+            });
+        }
         let zip_bytes = zip_resp.bytes().await?;
         let extracted = extract_mineru_zip(&zip_bytes)?;
         parse_docvortex_middle_json(&req.doc_id, &self.driver_id, &extracted.middle_json)
@@ -1012,10 +1041,14 @@ pub fn validate_llamaparse_tier_version(
     Ok(())
 }
 
-/// Guard against bare `"mistral-ocr-4"` alias which fails on `api.us.mistral.ai`.
+/// Guard against empty model names and bare `"mistral-ocr-4"` alias (case-insensitive)
+/// which fails on `api.us.mistral.ai`.
 pub fn validate_mistral_ocr_model(model: &str) -> Result<String, OcrError> {
     let trimmed = model.trim();
-    if trimmed == "mistral-ocr-4" {
+    if trimmed.is_empty() {
+        return Err(OcrError::InvalidInput("Mistral OCR 模型名称不能为空".into()));
+    }
+    if trimmed.eq_ignore_ascii_case("mistral-ocr-4") {
         return Err(OcrError::InvalidInput(
             "美国区不支持 mistral-ocr-4 别名，请使用 mistral-ocr-4-1 或 mistral-ocr-latest".into(),
         ));
@@ -1168,14 +1201,20 @@ pub fn normalize_textin_xparse(doc_id: &str, json_bytes: &[u8]) -> Result<Parsed
         for (idx, d) in details.iter().enumerate() {
             let page_id_1based = d.get("page_id").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
             let page_idx = page_id_1based.saturating_sub(1);
-            let pos: Vec<f64> = d
+            let raw_pos = d
                 .get("position")
                 .or_else(|| d.get("coordinates"))
-                .and_then(|v| v.as_array())
+                .and_then(|v| v.as_array());
+            let has_float_token = raw_pos
+                .is_some_and(|arr| arr.iter().any(|v| v.is_f64()));
+            let pos: Vec<f64> = raw_pos
                 .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
                 .unwrap_or_default();
-            // Extract v3 normalized float quad vs pixel int quad
-            let is_normalized = !pos.is_empty() && pos.iter().all(|&v| (0.0..=1.0).contains(&v));
+            // Integer pixel quads (even `[0,0,1,0,1,1,0,1]`) stay in pixel space;
+            // normalized v3 float quads (including slight overshoot like `1.01`) use `[0,1]` clamping.
+            let is_normalized = has_float_token
+                && !pos.is_empty()
+                && pos.iter().all(|&v| v.is_finite() && (-0.5..=1.5).contains(&v));
             let bbox = if is_normalized {
                 aabb_from_flat_points(&pos, 1.0, 1.0)?
             } else {
@@ -1497,15 +1536,6 @@ pub fn normalize_azure_v4(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocum
 
     if let Some(tables) = ar.get("tables").and_then(|v| v.as_array()) {
         for tbl in tables {
-            if let Some(spans) = tbl.get("spans").and_then(|v| v.as_array()) {
-                for s in spans {
-                    let off = s.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let len = s.get("length").and_then(|v| v.as_u64()).unwrap_or(0);
-                    if len > 0 {
-                        table_spans.push((off, off + len));
-                    }
-                }
-            }
             if let Some(br) = tbl
                 .get("boundingRegions")
                 .and_then(|v| v.as_array())
@@ -1547,6 +1577,19 @@ pub fn normalize_azure_v4(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocum
                     rotation_deg: 0.0,
                     spans: Vec::new(),
                 });
+                // Record spans ONLY after a Table block with valid geometry was emitted,
+                // so missing `boundingRegions` never silently drops cell text.
+                if let Some(spans) = tbl.get("spans").and_then(|v| v.as_array()) {
+                    for s in spans {
+                        let off = s.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let len = s.get("length").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if len > 0 {
+                            if let Some(end) = off.checked_add(len) {
+                                table_spans.push((off, end));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1556,9 +1599,22 @@ pub fn normalize_azure_v4(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocum
             let inside_table = para
                 .get("spans")
                 .and_then(|v| v.as_array())
-                .and_then(|a| a.first())
-                .and_then(|s| s.get("offset").and_then(|v| v.as_u64()))
-                .is_some_and(|off| table_spans.iter().any(|&(st, en)| off >= st && off < en));
+                .is_some_and(|spans| {
+                    spans.iter().any(|s| {
+                        let Some(off) = s.get("offset").and_then(|v| v.as_u64()) else {
+                            return false;
+                        };
+                        let len = s.get("length").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let end = off.saturating_add(len);
+                        table_spans.iter().any(|&(st, en)| {
+                            if len == 0 {
+                                off >= st && off < en
+                            } else {
+                                off < en && st < end
+                            }
+                        })
+                    })
+                });
             if inside_table {
                 continue;
             }
@@ -1766,6 +1822,12 @@ impl DocumentParser for StructuredDocApiDriver {
                         .bearer_auth(api_key)
                         .send()
                         .await?;
+                    if !pr.status().is_success() {
+                        return Err(OcrError::HttpStatus {
+                            status: pr.status().as_u16(),
+                            body: pr.text().await.unwrap_or_default(),
+                        });
+                    }
                     let bytes = pr.bytes().await?;
                     let val: Value =
                         serde_json::from_slice(&bytes).map_err(|e| OcrError::Json(e.to_string()))?;
@@ -1921,6 +1983,12 @@ impl DocumentParser for StructuredDocApiDriver {
                         .try_header("Ocp-Apim-Subscription-Key", api_key)?
                         .send()
                         .await?;
+                    if !pr.status().is_success() {
+                        return Err(OcrError::HttpStatus {
+                            status: pr.status().as_u16(),
+                            body: pr.text().await.unwrap_or_default(),
+                        });
+                    }
                     let bytes = pr.bytes().await?;
                     let val: Value =
                         serde_json::from_slice(&bytes).map_err(|e| OcrError::Json(e.to_string()))?;
@@ -1960,20 +2028,54 @@ pub struct NativeLineRect {
     pub bbox: NormalizedRect,
 }
 
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{4DBF}' // CJK Unified Ideographs Extension A
+            | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
+            | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
+            | '\u{3040}'..='\u{309F}' // Hiragana
+            | '\u{30A0}'..='\u{30FF}' // Katakana
+            | '\u{31F0}'..='\u{31FF}' // Katakana Phonetic Extensions
+            | '\u{1100}'..='\u{11FF}' // Hangul Jamo
+            | '\u{AC00}'..='\u{D7AF}' // Hangul Syllables
+    )
+}
+
 fn tokenize_normalized(s: &str) -> HashSet<String> {
     let mut tokens = HashSet::new();
-    let mut buf = String::new();
+    let mut latin_buf = String::new();
+    let mut prev_cjk: Option<char> = None;
+
     for ch in s.chars() {
-        if ch.is_alphanumeric() {
-            for lc in ch.to_lowercase() {
-                buf.push(lc);
+        if is_cjk_char(ch) {
+            if !latin_buf.is_empty() {
+                tokens.insert(std::mem::take(&mut latin_buf));
             }
-        } else if !buf.is_empty() {
-            tokens.insert(std::mem::take(&mut buf));
+            let mut uni = String::with_capacity(ch.len_utf8());
+            uni.push(ch);
+            tokens.insert(uni);
+            if let Some(prev) = prev_cjk {
+                let mut bi = String::with_capacity(prev.len_utf8() + ch.len_utf8());
+                bi.push(prev);
+                bi.push(ch);
+                tokens.insert(bi);
+            }
+            prev_cjk = Some(ch);
+        } else if ch.is_alphanumeric() {
+            prev_cjk = None;
+            for lc in ch.to_lowercase() {
+                latin_buf.push(lc);
+            }
+        } else {
+            prev_cjk = None;
+            if !latin_buf.is_empty() {
+                tokens.insert(std::mem::take(&mut latin_buf));
+            }
         }
     }
-    if !buf.is_empty() {
-        tokens.insert(buf);
+    if !latin_buf.is_empty() {
+        tokens.insert(latin_buf);
     }
     tokens
 }
@@ -2367,5 +2469,292 @@ mod tests {
         assert_eq!(doc.tier, ParseTier::Basic);
         assert_eq!(doc.pages[0].blocks.len(), 11);
         server.await.unwrap();
+    }
+
+    #[test]
+    fn bbox_aligner_handles_cjk_wrapped_typo_and_punctuation() {
+        let lines = vec![
+            NativeLineRect {
+                text: "深度学习模型需要".into(),
+                bbox: NormalizedRect::new(0.1, 0.1, 0.5, 0.14).unwrap(),
+            },
+            NativeLineRect {
+                text: "高效的局部重排。".into(),
+                bbox: NormalizedRect::new(0.1, 0.15, 0.48, 0.19).unwrap(),
+            },
+            NativeLineRect {
+                text: "你好，世界！".into(),
+                bbox: NormalizedRect::new(0.1, 0.3, 0.35, 0.34).unwrap(),
+            },
+            NativeLineRect {
+                text: "机器学习系统评估".into(),
+                bbox: NormalizedRect::new(0.1, 0.5, 0.5, 0.54).unwrap(),
+            },
+        ];
+
+        // 1. Wrapped CJK paragraph without spaces
+        let wrapped = BboxAligner::align_texts(&["深度学习模型需要高效的局部重排"], &lines);
+        assert_eq!(
+            wrapped[0],
+            Some(NormalizedRect::new(0.1, 0.1, 0.5, 0.19).unwrap())
+        );
+
+        // 2. Single-char CJK OCR typo ('习' -> '刁')
+        let typo = BboxAligner::align_texts(&["深刁学习模型需要"], &lines);
+        assert_eq!(typo[0], Some(lines[0].bbox));
+
+        // 3. Punctuation variant
+        let punct = BboxAligner::align_texts(&["你好世界"], &lines);
+        assert_eq!(punct[0], Some(lines[2].bbox));
+
+        // 4. Unrelated CJK line must stay None
+        let unrelated = BboxAligner::align_texts(&["天体物理学观测报告"], &lines);
+        assert_eq!(unrelated[0], None);
+    }
+
+    #[test]
+    fn extract_mineru_zip_rejects_symlinks_nested_middle_json_and_loose_images() {
+        // 1. Symlink image rejected
+        let mut sym_buf = Vec::new();
+        {
+            let mut zw = ZipWriter::new(Cursor::new(&mut sym_buf));
+            let regular = SimpleFileOptions::default();
+            zw.start_file("middle_json.json", regular).unwrap();
+            zw.write_all(br#"{"real":true}"#).unwrap();
+            zw.add_symlink("images/symlink_leak.png", "/etc/passwd", regular)
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(matches!(extract_mineru_zip(&sym_buf), Err(OcrError::Zip(_))));
+
+        // 2. Symlink middle_json.json rejected
+        let mut sym_mid = Vec::new();
+        {
+            let mut zw = ZipWriter::new(Cursor::new(&mut sym_mid));
+            let regular = SimpleFileOptions::default();
+            zw.add_symlink("middle_json.json", "/etc/shadow", regular)
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(matches!(extract_mineru_zip(&sym_mid), Err(OcrError::Zip(_))));
+
+        // 3. Nested evil/nested/middle_json.json must NOT overwrite root middle_json.json
+        //    and not_images/secret.bin must NOT match images/
+        let mut mixed_buf = Vec::new();
+        {
+            let mut zw = ZipWriter::new(Cursor::new(&mut mixed_buf));
+            let opts = SimpleFileOptions::default();
+            zw.start_file("middle_json.json", opts).unwrap();
+            zw.write_all(br#"{"real":true}"#).unwrap();
+            zw.start_file("evil/nested/middle_json.json", opts).unwrap();
+            zw.write_all(br#"{"real":false}"#).unwrap();
+            zw.start_file("not_images/secret.bin", opts).unwrap();
+            zw.write_all(b"secret").unwrap();
+            zw.start_file("images/ok.webp", opts).unwrap();
+            zw.write_all(b"img").unwrap();
+            zw.finish().unwrap();
+        }
+        let extracted = extract_mineru_zip(&mixed_buf).unwrap();
+        assert_eq!(extracted.middle_json, br#"{"real":true}"#);
+        assert!(extracted.images.contains_key("images/ok.webp"));
+        assert!(!extracted.images.contains_key("not_images/secret.bin"));
+        assert_eq!(extracted.images.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cloud_ocr_polling_returns_http_status_immediately_on_401() {
+        async fn spawn_submit_then_401(
+            submit_response: String,
+        ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hits_clone = hits.clone();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let n = hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let resp = if n == 0 {
+                        submit_response.replace("__ADDR__", &addr.to_string())
+                    } else {
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{\"detail\":\"Unauthorized\"}".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            (format!("http://{addr}"), hits)
+        }
+
+        let http = HttpClient::new(Arc::new(AtomicBool::new(false))).unwrap();
+
+        // LlamaParse v2
+        let (llama_url, llama_hits) = spawn_submit_then_401(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"id\":\"j1\"}".into(),
+        )
+        .await;
+        let mut llama = StructuredDocApiDriver::new(
+            StructuredOcrKind::LlamaParseV2,
+            llama_url,
+            Some("k".into()),
+            None,
+        );
+        llama.poll_interval = Duration::from_millis(10);
+        llama.timeout = Duration::from_secs(2);
+        let err = llama
+            .parse(
+                OcrRequest::pdf("d", "a.pdf", b"%PDF".to_vec()),
+                &http,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OcrError::HttpStatus { status: 401, .. }));
+        assert_eq!(llama_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // Azure v4
+        let (azure_url, azure_hits) = spawn_submit_then_401(
+            "HTTP/1.1 202 Accepted\r\nOperation-Location: http://__ADDR__/ops/1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+        )
+        .await;
+        let mut azure = StructuredDocApiDriver::new(
+            StructuredOcrKind::AzureDocIntelV4,
+            azure_url,
+            Some("k".into()),
+            None,
+        );
+        azure.poll_interval = Duration::from_millis(10);
+        azure.timeout = Duration::from_secs(2);
+        let err = azure
+            .parse(
+                OcrRequest::pdf("d", "a.pdf", b"%PDF".to_vec()),
+                &http,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OcrError::HttpStatus { status: 401, .. }));
+        assert_eq!(azure_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // MinerU Cloud v4 (POST batch -> PUT presigned -> GET poll 401)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mineru_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mh = mineru_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let n = mh.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let resp = match n {
+                    0 => {
+                        let body = format!(
+                            r#"{{"code":0,"data":{{"batch_id":"b1","file_urls":["http://{addr}/put/0"]}}}}"#
+                        );
+                        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                    }
+                    1 => "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                    _ => "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let mut mineru = MinerUV1Driver::cloud("tok");
+        mineru.base_url = format!("http://{addr}/api/v4");
+        mineru.poll_interval = Duration::from_millis(10);
+        mineru.timeout = Duration::from_secs(2);
+        let err = mineru
+            .parse(
+                OcrRequest::pdf("d", "a.pdf", b"%PDF".to_vec()),
+                &http,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OcrError::HttpStatus { status: 401, .. }));
+        assert_eq!(mineru_hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn azure_v4_handles_u64_overflow_missing_table_bbox_and_multispan_overlap() {
+        let payload = br#"{
+          "analyzeResult": {
+            "pages": [{ "pageNumber": 1, "width": 10.0, "height": 10.0, "unit": "inch" }],
+            "tables": [
+              {
+                "spans": [{ "offset": 18446744073709551615, "length": 10 }],
+                "boundingRegions": [{ "pageNumber": 1, "polygon": [1, 1, 5, 1, 5, 3, 1, 3] }],
+                "cells": [{ "content": "OverflowCell" }]
+              },
+              {
+                "spans": [{ "offset": 100, "length": 20 }],
+                "cells": [{ "content": "NoBboxCell" }]
+              },
+              {
+                "spans": [{ "offset": 10, "length": 10 }],
+                "boundingRegions": [{ "pageNumber": 1, "polygon": [1, 4, 5, 4, 5, 6, 1, 6] }],
+                "cells": [{ "content": "RealTable" }]
+              }
+            ],
+            "paragraphs": [
+              {
+                "content": "NoBboxCell",
+                "spans": [{ "offset": 100, "length": 10 }],
+                "boundingRegions": [{ "pageNumber": 1, "polygon": [1, 7, 3, 7, 3, 8, 1, 8] }]
+              },
+              {
+                "content": "MultiSpanDup",
+                "spans": [{ "offset": 5, "length": 2 }, { "offset": 12, "length": 3 }],
+                "boundingRegions": [{ "pageNumber": 1, "polygon": [1, 8, 3, 8, 3, 9, 1, 9] }]
+              }
+            ]
+          }
+        }"#;
+        let doc = normalize_azure_v4("az", payload).unwrap();
+        let texts: Vec<&str> = doc.pages[0].blocks.iter().map(|b| b.text.as_str()).collect();
+        assert!(texts.contains(&"OverflowCell"));
+        assert!(texts.contains(&"RealTable"));
+        assert!(texts.contains(&"NoBboxCell"), "table without boundingRegions must not drop cell text");
+        assert!(!texts.contains(&"MultiSpanDup"), "multi-span paragraph overlapping table must be deduped");
+    }
+
+    #[test]
+    fn textin_distinguishes_int_pixel_quad_from_overshooting_float_quad() {
+        let payload = br#"{
+          "result": {
+            "pages": [{ "page_id": 1, "width": 1191, "height": 1684 }],
+            "detail": [
+              {
+                "page_id": 1,
+                "paragraph_id": 0,
+                "text": "1x1 pixel",
+                "position": [0, 0, 1, 0, 1, 1, 0, 1]
+              },
+              {
+                "page_id": 1,
+                "paragraph_id": 1,
+                "text": "overshoot float",
+                "position": [0.0, 0.5, 1.01, 0.5, 1.01, 0.6, 0.0, 0.6]
+              }
+            ]
+          }
+        }"#;
+        let doc = normalize_textin_xparse("ti", payload).unwrap();
+        let px = doc.pages[0].blocks[0].bbox;
+        assert!((px.x1 - (1.0 / 1191.0)).abs() < 1e-5, "int quad must divide by width: {px:?}");
+        assert!((px.y1 - (1.0 / 1684.0)).abs() < 1e-5, "int quad must divide by height: {px:?}");
+        let fl = doc.pages[0].blocks[1].bbox;
+        assert_eq!(fl.x1, 1.0, "overshooting float quad must clamp to 1.0: {fl:?}");
+        assert!((fl.y0 - 0.5).abs() < 1e-5, "overshooting float quad must stay normalized: {fl:?}");
+    }
+
+    #[test]
+    fn extra_ocr_guards_reject_long_filename_and_mistral_case_empty() {
+        let long_name = format!("{}.pdf", "a".repeat(1025));
+        assert!(validate_mineru_filename(&long_name).is_err());
+        assert!(validate_mistral_ocr_model("").is_err());
+        assert!(validate_mistral_ocr_model("   ").is_err());
+        assert!(validate_mistral_ocr_model("MISTRAL-OCR-4").is_err());
+        assert!(validate_mistral_ocr_model("mistral-ocr-4-1").is_ok());
     }
 }

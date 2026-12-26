@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -440,6 +442,17 @@ pub struct MemoryBudget {
     pub auto_upscale: bool,
 }
 
+/// User-persisted overrides for a provider profile (kept separate from static capability flags).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_thinking_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_pin: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ServiceHubConfig {
     pub preset: PresetId,
@@ -454,6 +467,8 @@ pub struct ServiceHubConfig {
     pub fallback_policy: FallbackPolicy,
     pub memory_budget: MemoryBudget,
     pub routes: Vec<CapabilityRoute>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_overrides: BTreeMap<String, ProviderOverride>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
