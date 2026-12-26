@@ -88,12 +88,12 @@ pub use providers::model_hub::{
     ModelCatalogStatus, ModelEntry, ModelFileSpec, ModelHubError,
 };
 pub use providers::ocr::{
-    extract_mineru_zip, normalize_azure_v4, normalize_llamaparse_bbox, normalize_llamaparse_v2,
-    normalize_mistral_ocr_4_1, normalize_paddleocr_vl, normalize_reducto_parse,
-    normalize_textin_xparse, parse_docvortex_middle_json, validate_llamaparse_tier_version,
-    validate_mineru_filename, validate_mistral_ocr_model, validate_textin_dpi, BboxAligner,
-    DocumentParser, ExtractedMinerUZip, MinerUV1Driver, NativeLineRect, OcrError, OcrRequest,
-    StructuredDocApiDriver, StructuredOcrKind,
+    apply_source_transform_bbox, extract_mineru_zip, normalize_azure_v4, normalize_llamaparse_bbox,
+    normalize_llamaparse_v2, normalize_mistral_ocr_4_1, normalize_paddleocr_vl,
+    normalize_reducto_parse, normalize_textin_xparse, parse_docvortex_middle_json,
+    validate_llamaparse_tier_version, validate_mineru_filename, validate_mistral_ocr_model,
+    validate_textin_dpi, BboxAligner, DocumentParser, ExtractedMinerUZip, MinerUV1Driver,
+    NativeLineRect, OcrError, OcrRequest, StructuredDocApiDriver, StructuredOcrKind,
 };
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

@@ -55,7 +55,7 @@ pub fn scene_preset_config(preset: PresetId) -> ServiceHubConfig {
                     true,
                     RouteTargetKind::Local,
                     Some("mineru_local"),
-                    Some("MinerU-4.5-standard"),
+                    Some("MinerU-4.5-high"),
                 ),
                 route(
                     CapabilityId::Chat,
@@ -193,7 +193,7 @@ fn hybrid_fast_routes() -> Vec<CapabilityRoute> {
             true,
             RouteTargetKind::Local,
             Some("mineru_local"),
-            Some("MinerU-4.5-standard"),
+            Some("MinerU-4.5-high"),
         ),
         route(
             CapabilityId::Chat,
@@ -271,7 +271,7 @@ pub fn default_service_hub_config() -> ServiceHubConfig {
         offline_lock: false,
         model_dir: "~/Library/Application Support/Folio/models".to_string(),
         model_source: ModelSource::Huggingface,
-        default_parse_tier: ParseTier::Standard,
+        default_parse_tier: ParseTier::High,
         default_parse_mode: ParseMode::Auto,
         image_analysis_enabled: true,
         citation_validation_enabled: true,
@@ -306,7 +306,7 @@ pub fn local_runtime_presets() -> Vec<ProviderProfile> {
     vec![
         ProviderProfile {
             id: "mineru_local".into(),
-            name: "MinerU 4.5.3（本地 MPS）".into(),
+            name: "MinerU 4.5.5（本地 MPS）".into(),
             kind: ProviderKind::Local,
             region: ProviderRegion::Local,
             protocol: ProviderProtocol::MineruLocalV1,
@@ -314,10 +314,10 @@ pub fn local_runtime_presets() -> Vec<ProviderProfile> {
             rerank_url: None,
             capabilities: vec![CapabilityId::Ocr],
             default_models: vec![
-                "MinerU-4.5-standard".into(),
-                "MinerU-4.5-basic".into(),
+                "MinerU-4.5-high".into(),
+                "MinerU-4.5-medium".into(),
                 "MinerU-4.5-flash".into(),
-                "MinerU-4.5-advanced".into(),
+                "MinerU-4.5-xhigh".into(),
             ],
             secret_key_id: Some("mineru_local_api_key".into()),
             requires_api_key: false,
@@ -776,7 +776,7 @@ mod tests {
         assert_eq!(hub.preset, PresetId::HybridFast);
         assert!(!hub.offline_lock);
         assert_eq!(hub.model_source, ModelSource::Huggingface);
-        assert_eq!(hub.default_parse_tier, ParseTier::Standard);
+        assert_eq!(hub.default_parse_tier, ParseTier::High);
         assert_eq!(hub.default_parse_mode, ParseMode::Auto);
         assert_eq!(hub.fallback_policy, FallbackPolicy::NeverEscalateToCloud);
         assert_eq!(hub.memory_budget.processing_window_size, 16);

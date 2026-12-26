@@ -538,7 +538,7 @@ pub fn enqueue_flash_then_refine(
 
     // Step 2: Refine jobs preempted by visible viewport.
     let refine_kind = match refine_tier {
-        ParseTier::Advanced => JobKind::AdvancedRefine,
+        ParseTier::Xhigh => JobKind::AdvancedRefine,
         _ => JobKind::StandardRefine,
     };
     for page in 0..page_count {
@@ -549,12 +549,7 @@ pub fn enqueue_flash_then_refine(
         } else {
             JobPriority::P3BackgroundIndex
         };
-        let tier_label = match refine_tier {
-            ParseTier::Flash => "flash",
-            ParseTier::Basic => "basic",
-            ParseTier::Standard => "standard",
-            ParseTier::Advanced => "advanced",
-        };
+        let tier_label = refine_tier.as_str();
         handles.push(scheduler.submit(JobSpec {
             book_id: book_id.to_string(),
             page_idx: Some(page),
@@ -576,12 +571,7 @@ pub async fn persist_parsed_document(
     doc: &ParsedDocument,
     raw_middle_json: &[u8],
 ) -> Result<usize, DbError> {
-    let tier_str = match doc.tier {
-        ParseTier::Flash => "flash",
-        ParseTier::Basic => "basic",
-        ParseTier::Standard => "standard",
-        ParseTier::Advanced => "advanced",
-    };
+    let tier_str = doc.tier.as_str();
     let now = unix_now_ms();
     let mut stored_blocks = 0_usize;
 
@@ -695,7 +685,7 @@ mod tests {
             page_idx: Some(0),
             priority: JobPriority::P1VisiblePage,
             kind: JobKind::StandardRefine,
-            tier: Some(ParseTier::Standard),
+            tier: Some(ParseTier::High),
             engine_id: "mineru_local".into(),
             label: "p0".into(),
         });
@@ -704,7 +694,7 @@ mod tests {
             page_idx: Some(1),
             priority: JobPriority::P1VisiblePage,
             kind: JobKind::StandardRefine,
-            tier: Some(ParseTier::Standard),
+            tier: Some(ParseTier::High),
             engine_id: "mineru_local".into(),
             label: "p1".into(),
         });
@@ -727,14 +717,8 @@ mod tests {
     #[test]
     fn viewport_preemption_promotes_visible_and_demotes_offscreen() {
         let sched = PriorityScheduler::new(1);
-        let handles = enqueue_flash_then_refine(
-            &sched,
-            "book-1",
-            8,
-            &[0],
-            ParseTier::Standard,
-            "mineru_local",
-        );
+        let handles =
+            enqueue_flash_then_refine(&sched, "book-1", 8, &[0], ParseTier::High, "mineru_local");
         assert!(!handles.is_empty());
 
         // First claim MUST be FlashPreIndex on visible page 0
@@ -765,7 +749,7 @@ mod tests {
             page_idx: Some(0),
             priority: JobPriority::P1VisiblePage,
             kind: JobKind::StandardRefine,
-            tier: Some(ParseTier::Standard),
+            tier: Some(ParseTier::High),
             engine_id: "mineru_local".into(),
             label: "b1-p0".into(),
         });
@@ -774,7 +758,7 @@ mod tests {
             page_idx: Some(1),
             priority: JobPriority::P2AdjacentPreload,
             kind: JobKind::StandardRefine,
-            tier: Some(ParseTier::Standard),
+            tier: Some(ParseTier::High),
             engine_id: "mineru_local".into(),
             label: "b1-p1".into(),
         });
@@ -783,7 +767,7 @@ mod tests {
             page_idx: Some(0),
             priority: JobPriority::P1VisiblePage,
             kind: JobKind::StandardRefine,
-            tier: Some(ParseTier::Standard),
+            tier: Some(ParseTier::High),
             engine_id: "mineru_local".into(),
             label: "b2-p0".into(),
         });
@@ -872,7 +856,7 @@ mod tests {
             page_idx: Some(0),
             priority: JobPriority::P1VisiblePage,
             kind: JobKind::StandardRefine,
-            tier: Some(ParseTier::Standard),
+            tier: Some(ParseTier::High),
             engine_id: "mineru_local".into(),
             label: "p0".into(),
         });
@@ -881,7 +865,7 @@ mod tests {
             page_idx: Some(0),
             priority: JobPriority::P1VisiblePage,
             kind: JobKind::StandardRefine,
-            tier: Some(ParseTier::Standard),
+            tier: Some(ParseTier::High),
             engine_id: "mineru_local".into(),
             label: "p0".into(),
         });
@@ -954,7 +938,7 @@ mod tests {
                 page_idx: Some(i),
                 priority: JobPriority::P1VisiblePage,
                 kind: JobKind::StandardRefine,
-                tier: Some(ParseTier::Standard),
+                tier: Some(ParseTier::High),
                 engine_id: "mineru_local".into(),
                 label: format!("p{i}"),
             });
@@ -1014,7 +998,7 @@ mod tests {
         let doc = ParsedDocument {
             schema_version: "docvortex.middle 2.0".into(),
             doc_id: "book-mp".into(),
-            tier: ParseTier::Standard,
+            tier: ParseTier::High,
             parse_mode: crate::core::types::ParseMode::Auto,
             engine_id: "mineru_local".into(),
             pages: vec![make_page(0), make_page(1), make_page(2)],
@@ -1043,7 +1027,7 @@ mod tests {
             .get_parse_snapshot(
                 "book-mp".into(),
                 DOC_SNAPSHOT_PAGE_IDX,
-                "standard".into(),
+                "high".into(),
                 "mineru_local".into(),
             )
             .await
@@ -1064,7 +1048,7 @@ mod tests {
             file_format: "pdf".into(),
             page_count: 1,
             last_page_idx: 0,
-            parse_tier: "standard".into(),
+            parse_tier: "high".into(),
             parse_mode: "auto".into(),
             engine_id: Some("mineru_local".into()),
             added_at: 0,
@@ -1076,7 +1060,7 @@ mod tests {
         let doc = ParsedDocument {
             schema_version: "docvortex.middle 2.0".into(),
             doc_id: "book-cjk".into(),
-            tier: ParseTier::Standard,
+            tier: ParseTier::High,
             parse_mode: crate::core::types::ParseMode::Auto,
             engine_id: "mineru_local".into(),
             pages: vec![ParsedPage {

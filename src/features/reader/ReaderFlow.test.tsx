@@ -19,7 +19,7 @@ const sampleBook: BookRecord = {
   file_format: 'pdf',
   page_count: 15,
   last_page_idx: 2,
-  parse_tier: 'standard',
+  parse_tier: 'high',
   parse_mode: 'auto',
   engine_id: 'mineru_local',
   added_at: 1,

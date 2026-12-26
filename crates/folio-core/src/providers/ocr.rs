@@ -142,7 +142,7 @@ impl OcrRequest {
             file_name: file_name.into(),
             file_bytes,
             mime_type: "application/pdf".to_string(),
-            tier: ParseTier::Standard,
+            tier: ParseTier::High,
             parse_mode: ParseMode::Auto,
             page_range: None,
             dpi: None,
@@ -411,6 +411,103 @@ fn rect_from_norm_array(val: &Value) -> Result<NormalizedRect, OcrError> {
     NormalizedRect::clamped(f(0)?, f(1)?, f(2)?, f(3)?).map_err(|e| OcrError::Bbox(e.to_string()))
 }
 
+/// Project a normalized `[0, 1]` bbox from MinerU's rectified page space back
+/// onto the original display-oriented page image using a 3×3 row-major inverse
+/// homography from `extensions.mineru_source_transforms["<page_idx>"]`.
+///
+/// Mirrors MinerU's `mineru/integrations/source_geometry.py:_source_bbox`:
+/// returns `None` if any corner has `z <= 1e-6`, projects to a non-finite
+/// coordinate, or collapses outside `[0, 1]`.
+pub fn apply_source_transform_bbox(
+    bbox: NormalizedRect,
+    matrix: &[[f64; 3]; 3],
+) -> Option<NormalizedRect> {
+    let [[a, b, c], [d, e, f], [g, h, i]] = *matrix;
+    let mut left = 1.0_f64;
+    let mut top = 1.0_f64;
+    let mut right = 0.0_f64;
+    let mut bottom = 0.0_f64;
+
+    for x in [f64::from(bbox.x0), f64::from(bbox.x1)] {
+        for y in [f64::from(bbox.y0), f64::from(bbox.y1)] {
+            let z = g * x + h * y + i;
+            if z <= 1e-6 || !z.is_finite() {
+                return None;
+            }
+            let u = (a * x + b * y + c) / z;
+            let v = (d * x + e * y + f) / z;
+            if !u.is_finite() || !v.is_finite() {
+                return None;
+            }
+            left = left.min(u);
+            top = top.min(v);
+            right = right.max(u);
+            bottom = bottom.max(v);
+        }
+    }
+
+    let left = left.clamp(0.0, 1.0);
+    let top = top.clamp(0.0, 1.0);
+    let right = right.clamp(0.0, 1.0);
+    let bottom = bottom.clamp(0.0, 1.0);
+    if left < right && top < bottom {
+        NormalizedRect::clamped(left as f32, top as f32, right as f32, bottom as f32).ok()
+    } else {
+        None
+    }
+}
+
+fn parse_source_transforms(root: &Value) -> HashMap<u32, [[f64; 3]; 3]> {
+    let mut out = HashMap::new();
+    let Some(obj) = root
+        .get("extensions")
+        .and_then(|e| e.get("mineru_source_transforms"))
+        .and_then(|t| t.as_object())
+    else {
+        return out;
+    };
+
+    for (key, val) in obj {
+        let Ok(page_idx) = key.parse::<u32>() else {
+            continue;
+        };
+        let Some(rows) = val.as_array() else {
+            continue;
+        };
+        if rows.len() != 3 {
+            continue;
+        }
+        let mut mat = [[0.0_f64; 3]; 3];
+        let mut valid = true;
+        for (r, row_val) in rows.iter().enumerate() {
+            let Some(cols) = row_val.as_array() else {
+                valid = false;
+                break;
+            };
+            if cols.len() != 3 {
+                valid = false;
+                break;
+            }
+            for (c, cell) in cols.iter().enumerate() {
+                match cell.as_f64() {
+                    Some(v) if v.is_finite() => mat[r][c] = v,
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if !valid {
+                break;
+            }
+        }
+        if valid {
+            out.insert(page_idx, mat);
+        }
+    }
+    out
+}
+
 /// Parse canonical `docvortex.middle 2.0` (`middle_json.json`) bytes using `sonic-rs`
 /// SIMD validation followed by IR normalization.
 ///
@@ -418,6 +515,7 @@ fn rect_from_norm_array(val: &Value) -> Result<NormalizedRect, OcrError> {
 /// - omitted `extensions.docvortex_layout.pages[].image_rotations`
 /// - empty `equation.content` on `flash` tier (preserves `image_path`!)
 /// - HTML `<table>` both with and without `<tbody>`
+/// - rectified pages carrying `extensions.mineru_source_transforms` (inverse-projected back to source coords)
 pub fn parse_docvortex_middle_json(
     doc_id: &str,
     engine_id: &str,
@@ -436,15 +534,11 @@ pub fn parse_docvortex_middle_json(
         .unwrap_or("2.0");
 
     let mineru_ext = root.get("extensions").and_then(|e| e.get("mineru"));
-    let tier = match mineru_ext
-        .and_then(|m| m.get("tier"))
+    let tier = mineru_ext
+        .and_then(|m| m.get("effort").or_else(|| m.get("tier")))
         .and_then(|v| v.as_str())
-    {
-        Some("flash") => ParseTier::Flash,
-        Some("basic") => ParseTier::Basic,
-        Some("advanced") => ParseTier::Advanced,
-        _ => ParseTier::Standard,
-    };
+        .and_then(ParseTier::from_mineru_wire)
+        .unwrap_or(ParseTier::High);
     let parse_mode = match mineru_ext
         .and_then(|m| m.get("parse_mode"))
         .and_then(|v| v.as_str())
@@ -485,6 +579,8 @@ pub fn parse_docvortex_middle_json(
         }
     }
 
+    let source_transforms = parse_source_transforms(&root);
+
     let raw_pages = root
         .get("pages")
         .and_then(|v| v.as_array())
@@ -501,6 +597,7 @@ pub fn parse_docvortex_middle_json(
                 .get(&page_idx)
                 .cloned()
                 .unwrap_or((None, None, HashMap::new()));
+        let page_transform = source_transforms.get(&page_idx);
 
         let mut blocks = Vec::new();
         if let Some(raw_blocks) = raw_page.get("blocks").and_then(|v| v.as_array()) {
@@ -511,10 +608,13 @@ pub fn parse_docvortex_middle_json(
                     .get("index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(pos as u64) as u32;
-                let bbox = rect_from_norm_array(
+                let raw_bbox = rect_from_norm_array(
                     rb.get("bbox")
                         .ok_or_else(|| OcrError::Bbox("block 缺少 bbox 字段".into()))?,
                 )?;
+                let bbox = page_transform
+                    .and_then(|mat| apply_source_transform_bbox(raw_bbox, mat))
+                    .unwrap_or(raw_bbox);
                 let level = rb.get("level").and_then(|v| v.as_u64()).map(|l| l as u8);
                 let rotation_deg = rots.get(&index.to_string()).copied().unwrap_or(0.0);
                 let mut image_path = rb
@@ -804,12 +904,7 @@ impl MinerUV1Driver {
         cancel: CancellationToken,
     ) -> Result<(ParsedDocument, ExtractedMinerUZip), OcrError> {
         validate_mineru_filename(&req.file_name)?;
-        let tier_str = match req.tier {
-            ParseTier::Flash => "flash",
-            ParseTier::Basic => "basic",
-            ParseTier::Standard => "standard",
-            ParseTier::Advanced => "advanced",
-        };
+        let tier_str = req.tier.mineru_tier();
         let mode_str = match req.parse_mode {
             ParseMode::Auto => "auto",
             ParseMode::Txt => "txt",
@@ -1321,7 +1416,7 @@ pub fn normalize_paddleocr_vl(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedD
     Ok(ParsedDocument {
         schema_version: "paddleocr_vl 1.8".into(),
         doc_id: doc_id.into(),
-        tier: ParseTier::Standard,
+        tier: ParseTier::High,
         parse_mode: ParseMode::Ocr,
         engine_id: "paddleocr_vl".into(),
         pages,
@@ -1436,7 +1531,7 @@ pub fn normalize_textin_xparse(
     Ok(ParsedDocument {
         schema_version: "textin_xparse v1".into(),
         doc_id: doc_id.into(),
-        tier: ParseTier::Standard,
+        tier: ParseTier::High,
         parse_mode: ParseMode::Auto,
         engine_id: "textin".into(),
         pages,
@@ -1534,7 +1629,7 @@ pub fn normalize_llamaparse_v2(
     Ok(ParsedDocument {
         schema_version: "llamaparse v2".into(),
         doc_id: doc_id.into(),
-        tier: ParseTier::Standard,
+        tier: ParseTier::High,
         parse_mode: ParseMode::Auto,
         engine_id: "llamaparse".into(),
         pages,
@@ -1623,7 +1718,7 @@ pub fn normalize_mistral_ocr_4_1(
     Ok(ParsedDocument {
         schema_version: "mistral-ocr-4-1".into(),
         doc_id: doc_id.into(),
-        tier: ParseTier::Standard,
+        tier: ParseTier::High,
         parse_mode: ParseMode::Ocr,
         engine_id: "mistral_ocr".into(),
         pages,
@@ -1712,7 +1807,7 @@ pub fn normalize_reducto_parse(
     Ok(ParsedDocument {
         schema_version: "reducto parse".into(),
         doc_id: doc_id.into(),
-        tier: ParseTier::Standard,
+        tier: ParseTier::High,
         parse_mode: ParseMode::Auto,
         engine_id: "reducto".into(),
         pages,
@@ -1906,7 +2001,7 @@ pub fn normalize_azure_v4(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocum
     Ok(ParsedDocument {
         schema_version: "azure_doc_intel 2024-11-30".into(),
         doc_id: doc_id.into(),
-        tier: ParseTier::Standard,
+        tier: ParseTier::High,
         parse_mode: ParseMode::Ocr,
         engine_id: "azure_doc_intel".into(),
         pages,
@@ -2479,7 +2574,7 @@ mod tests {
             &fixture("mineru_basic_auto_middle.json"),
         )
         .unwrap();
-        assert_eq!(auto.tier, ParseTier::Basic);
+        assert_eq!(auto.tier, ParseTier::Medium);
         assert_eq!(auto.parse_mode, ParseMode::Txt);
         assert_eq!(auto.pages[0].width_pt, Some(612.0));
         assert_eq!(auto.pages[0].height_pt, Some(792.0));
@@ -2545,6 +2640,89 @@ mod tests {
             doc.pages[0].blocks[0].image_path.as_deref(),
             Some("images/p0_3.webp")
         );
+    }
+
+    #[test]
+    fn apply_source_transform_projects_rot90_homography_and_rejects_degenerate() {
+        let bbox = NormalizedRect::clamped(0.1, 0.2, 0.3, 0.5).unwrap();
+
+        // Identity preserves bbox.
+        let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let out_id = apply_source_transform_bbox(bbox, &id).unwrap();
+        assert!((out_id.x0 - 0.1).abs() < 1e-5);
+        assert!((out_id.y0 - 0.2).abs() < 1e-5);
+        assert!((out_id.x1 - 0.3).abs() < 1e-5);
+        assert!((out_id.y1 - 0.5).abs() < 1e-5);
+
+        // 90 deg CCW inverse mapping: (u, v) = (y, 1 - x).
+        let rot90 = [[0.0, 1.0, 0.0], [-1.0, 0.0, 1.0], [0.0, 0.0, 1.0]];
+        let out_rot = apply_source_transform_bbox(bbox, &rot90).unwrap();
+        assert!((out_rot.x0 - 0.2).abs() < 1e-5);
+        assert!((out_rot.y0 - 0.7).abs() < 1e-5);
+        assert!((out_rot.x1 - 0.5).abs() < 1e-5);
+        assert!((out_rot.y1 - 0.9).abs() < 1e-5);
+
+        // Projective matrix with non-trivial perspective denominator and out-of-range clamp.
+        let proj = [[1.2, 0.05, -0.05], [-0.02, 1.1, 0.01], [0.2, 0.1, 1.0]];
+        let out_proj = apply_source_transform_bbox(bbox, &proj).unwrap();
+        assert!(out_proj.x0 >= 0.0 && out_proj.x1 <= 1.0);
+        assert!(out_proj.y0 >= 0.0 && out_proj.y1 <= 1.0);
+        assert!(out_proj.x1 > out_proj.x0 && out_proj.y1 > out_proj.y0);
+
+        // Degenerate z <= 1e-6 returns None.
+        let bad = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]];
+        assert!(apply_source_transform_bbox(bbox, &bad).is_none());
+    }
+
+    #[test]
+    fn mineru_parser_applies_source_transforms_and_effort_metadata() {
+        let raw = br#"{
+          "schema": "docvortex.middle",
+          "schema_version": "2.0",
+          "extensions": {
+            "mineru": { "effort": "xhigh", "parse_mode": "ocr" },
+            "mineru_source_transforms": {
+              "0": [[0.0, 1.0, 0.0], [-1.0, 0.0, 1.0], [0.0, 0.0, 1.0]]
+            }
+          },
+          "pages": [
+            {
+              "page_idx": 0,
+              "blocks": [{ "type": "text", "index": 0, "bbox": [0.1, 0.2, 0.3, 0.5], "content": "rectified" }]
+            },
+            {
+              "page_idx": 1,
+              "blocks": [{ "type": "text", "index": 0, "bbox": [0.1, 0.2, 0.3, 0.5], "content": "untouched" }]
+            }
+          ]
+        }"#;
+        let doc = parse_docvortex_middle_json("st1", "mineru_local", raw).unwrap();
+        assert_eq!(doc.tier, ParseTier::Xhigh);
+        assert_eq!(doc.parse_mode, ParseMode::Ocr);
+
+        let b0 = doc.pages[0].blocks[0].bbox;
+        assert!((b0.x0 - 0.2).abs() < 1e-5);
+        assert!((b0.y0 - 0.7).abs() < 1e-5);
+        assert!((b0.x1 - 0.5).abs() < 1e-5);
+        assert!((b0.y1 - 0.9).abs() < 1e-5);
+
+        let b1 = doc.pages[1].blocks[0].bbox;
+        assert!((b1.x0 - 0.1).abs() < 1e-5);
+        assert!((b1.y0 - 0.2).abs() < 1e-5);
+        assert!((b1.x1 - 0.3).abs() < 1e-5);
+        assert!((b1.y1 - 0.5).abs() < 1e-5);
+
+        // Strict app ParseTier serde rejects legacy names.
+        assert!(serde_json::from_str::<ParseTier>("\"basic\"").is_err());
+        assert!(serde_json::from_str::<ParseTier>("\"standard\"").is_err());
+        assert!(serde_json::from_str::<ParseTier>("\"advanced\"").is_err());
+        assert_eq!(
+            serde_json::from_str::<ParseTier>("\"high\"").unwrap(),
+            ParseTier::High
+        );
+        assert_eq!(ParseTier::High.mineru_tier(), "standard");
+        assert_eq!(ParseTier::Medium.mineru_tier(), "basic");
+        assert_eq!(ParseTier::Xhigh.mineru_tier(), "advanced");
     }
 
     #[test]
@@ -2716,7 +2894,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(doc.doc_id, "doc-rt");
-        assert_eq!(doc.tier, ParseTier::Basic);
+        assert_eq!(doc.tier, ParseTier::Medium);
         assert_eq!(doc.pages[0].blocks.len(), 11);
         server.await.unwrap();
     }

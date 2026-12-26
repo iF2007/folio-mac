@@ -14,7 +14,7 @@ export type CapabilityId =
 
 export type PresetId = 'local_offline' | 'hybrid_fast' | 'cloud_lite' | 'custom'
 export type ModelSource = 'huggingface' | 'hf_mirror' | 'modelscope' | 'local'
-export type ParseTier = 'flash' | 'basic' | 'standard' | 'advanced'
+export type ParseTier = 'flash' | 'medium' | 'high' | 'xhigh'
 export type ParseMode = 'auto' | 'txt' | 'ocr'
 export type FallbackPolicy = 'never_escalate_to_cloud' | 'ask_before_cloud'
 export type RouteTargetKind = 'local' | 'cloud' | 'follow_chat' | 'disabled'

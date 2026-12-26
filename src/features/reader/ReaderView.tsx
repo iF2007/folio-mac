@@ -182,7 +182,7 @@ export function ReaderView({
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [drawerTab, setDrawerTab] = useState<'toc' | 'excerpts'>('toc')
   const [scale, setScale] = useState(1.4)
-  const [selectedTier, setSelectedTier] = useState<ParseTier>('standard')
+  const [selectedTier, setSelectedTier] = useState<ParseTier>('high')
   const [pageInput, setPageInput] = useState(String(pageIdx + 1))
   const [regionSelectMode, setRegionSelectMode] = useState(false)
   const [pipExpanded, setPipExpanded] = useState(false)
@@ -345,7 +345,7 @@ export function ReaderView({
       onSelectBlock={onSelectBlock}
       onUpgradeAdvanced={(p) => {
         onChangePage(p)
-        onReparsePage('advanced')
+        onReparsePage('xhigh')
       }}
       onTextSelection={(text, block) => setSelectionBar({ text, block })}
       onRequestTranslateVisible={onRequestTranslateVisible}
@@ -510,7 +510,7 @@ export function ReaderView({
                     size="sm"
                     value={selectedTier}
                     className="flex-1"
-                    options={(['flash', 'basic', 'standard', 'advanced'] as ParseTier[]).map((t) => ({
+                    options={(['flash', 'medium', 'high', 'xhigh'] as ParseTier[]).map((t) => ({
                       value: t,
                       label: TIER_META[t].label,
                     }))}

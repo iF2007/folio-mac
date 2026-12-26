@@ -223,7 +223,7 @@ export function ReflowPane({
         <div className="max-w-sm space-y-2">
           <p className="text-sm font-medium text-ink">当前页尚未生成重排内容</p>
           <p className="text-xs text-ink-secondary">
-            可在工具栏「⋯」中点击「重排当前页」，或前往「设置 → 预设与概览」确认 MinerU 4.5.3 状态。
+            可在工具栏「⋯」中点击「重排当前页」，或前往「设置 → 预设与概览」确认 MinerU 4.5.5 状态。
           </p>
         </div>
       </div>

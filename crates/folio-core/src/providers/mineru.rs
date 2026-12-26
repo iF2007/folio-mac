@@ -61,7 +61,7 @@ impl MinerULaunchConfig {
             binary_path: PathBuf::from("mineru-api"),
             host: "127.0.0.1".to_string(),
             port: 8000,
-            tier: ParseTier::Standard,
+            tier: ParseTier::High,
             concurrency: 1,
             preload_models: true,
             api_key,
@@ -82,15 +82,6 @@ impl MinerULaunchConfig {
     }
 }
 
-fn tier_cli_str(tier: ParseTier) -> &'static str {
-    match tier {
-        ParseTier::Flash => "flash",
-        ParseTier::Basic => "basic",
-        ParseTier::Standard => "standard",
-        ParseTier::Advanced => "advanced",
-    }
-}
-
 /// Build exact `mineru-api` CLI flags (NOT `mineru server start`!).
 pub fn build_mineru_api_args(cfg: &MinerULaunchConfig) -> Vec<String> {
     let mut args = vec![
@@ -99,7 +90,7 @@ pub fn build_mineru_api_args(cfg: &MinerULaunchConfig) -> Vec<String> {
         "--port".into(),
         cfg.port.to_string(),
         "--tier".into(),
-        tier_cli_str(cfg.tier).into(),
+        cfg.tier.mineru_tier().into(),
         "--concurrency".into(),
         cfg.concurrency.max(1).to_string(),
     ];
@@ -425,7 +416,7 @@ impl MinerUManager {
         Ok(())
     }
 
-    /// Check MinerU 4.5.3 health endpoint (`/v1/health`, verified in `mineru/parser/api_server.py:1389,1444,2158`).
+    /// Check MinerU 4.5.5 health endpoint (`/v1/health`).
     pub async fn check_health(&self, http: &HttpClient) -> MinerUHealthStatus {
         let url = format!("{}/health", self.config.base_url().trim_end_matches('/'));
         let req = match http.request(reqwest::Method::GET, &url) {

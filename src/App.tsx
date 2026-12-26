@@ -1109,7 +1109,7 @@ export function App() {
               font_family: typographyRef.current.font_family === 'sans' ? 'serif' : 'sans',
             })
           }
-          onReparseCurrentPage={() => void handleReparsePage(appSettingsRef.current?.service_hub.default_parse_tier ?? 'standard')}
+          onReparseCurrentPage={() => void handleReparsePage(appSettingsRef.current?.service_hub.default_parse_tier ?? 'high')}
           onSearchDocument={() => {
             if (activeBook) {
               setActiveNav('reader')

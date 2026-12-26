@@ -1323,7 +1323,7 @@ impl DocumentParser for VisionLlmOcrDriver {
         Ok(ParsedDocument {
             schema_version: "vision-llm-ocr-1.0".into(),
             doc_id: req.doc_id,
-            tier: ParseTier::Standard,
+            tier: ParseTier::High,
             parse_mode: ParseMode::Ocr,
             engine_id: self.engine_id.clone(),
             pages: vec![ParsedPage {
@@ -1617,7 +1617,7 @@ mod tests {
                     file_name: "p.png".into(),
                     file_bytes: vec![1, 2, 3],
                     mime_type: "image/png".into(),
-                    tier: ParseTier::Standard,
+                    tier: ParseTier::High,
                     parse_mode: ParseMode::Ocr,
                     page_range: None,
                     dpi: None,

@@ -1441,7 +1441,7 @@ CREATE TABLE IF NOT EXISTS books (
     file_format TEXT NOT NULL DEFAULT 'pdf',
     page_count INTEGER NOT NULL DEFAULT 0,
     last_page_idx INTEGER NOT NULL DEFAULT 0,
-    parse_tier TEXT NOT NULL DEFAULT 'standard',
+    parse_tier TEXT NOT NULL DEFAULT 'high',
     parse_mode TEXT NOT NULL DEFAULT 'auto',
     engine_id TEXT,
     added_at INTEGER NOT NULL,
@@ -1729,7 +1729,7 @@ mod tests {
             .put_parse_snapshot(ParseSnapshotRecord {
                 book_id: "bk1".into(),
                 page_idx: 0,
-                tier: "standard".into(),
+                tier: "high".into(),
                 engine_id: "mineru_local".into(),
                 schema_version: "2.0".into(),
                 payload_json: raw_bytes.clone(),
@@ -1743,7 +1743,7 @@ mod tests {
         );
 
         let loaded = db
-            .get_parse_snapshot("bk1".into(), 0, "standard".into(), "mineru_local".into())
+            .get_parse_snapshot("bk1".into(), 0, "high".into(), "mineru_local".into())
             .await
             .unwrap()
             .unwrap();
@@ -1851,7 +1851,7 @@ mod tests {
             file_format: "pdf".into(),
             page_count: 1,
             last_page_idx: 0,
-            parse_tier: "standard".into(),
+            parse_tier: "high".into(),
             parse_mode: "auto".into(),
             engine_id: Some("mineru_local".into()),
             added_at: 1,

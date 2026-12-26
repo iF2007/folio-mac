@@ -244,9 +244,42 @@ pub struct ParsedPage {
 #[serde(rename_all = "snake_case")]
 pub enum ParseTier {
     Flash,
-    Basic,
-    Standard,
-    Advanced,
+    Medium,
+    High,
+    Xhigh,
+}
+
+impl ParseTier {
+    /// Canonical effort parameter name (`flash` / `medium` / `high` / `xhigh`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Flash => "flash",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+        }
+    }
+
+    /// Corresponding MinerU API/CLI `--tier` value (`flash` / `basic` / `standard` / `advanced`).
+    pub const fn mineru_tier(self) -> &'static str {
+        match self {
+            Self::Flash => "flash",
+            Self::Medium => "basic",
+            Self::High => "standard",
+            Self::Xhigh => "advanced",
+        }
+    }
+
+    /// Map MinerU wire metadata (`extensions.mineru.effort` or `extensions.mineru.tier`) to `ParseTier`.
+    pub fn from_mineru_wire(val: &str) -> Option<Self> {
+        match val {
+            "flash" => Some(Self::Flash),
+            "medium" | "basic" => Some(Self::Medium),
+            "high" | "standard" => Some(Self::High),
+            "xhigh" | "advanced" => Some(Self::Xhigh),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -70,5 +70,5 @@ xattr -cr /Applications/Folio.app
 
 - [ ] **Root `LICENSE` file:** `Cargo.toml` sets `license = "MIT"`, but no root `LICENSE` file exists yet. Confirm license choice and commit `LICENSE`.
 - [ ] **Developer ID signing & notarization:** Configure `APPLE_SIGNING_IDENTITY` and `xcrun notarytool` secrets so macOS users skip Gatekeeper warnings (see [`docs/PACKAGING_MACOS.md`](PACKAGING_MACOS.md)).
-- [ ] **Physical 16 GB M1 Pro verification:** Run `./scripts/verify_local_mac.sh --build-app --bench-mineru <venv> <mineru_home> [vlm_url]` and record MPS/Metal `standard` and `advanced` results.
+- [ ] **Physical 16 GB M1 Pro verification:** Run `./scripts/verify_local_mac.sh --build-app --bench-mineru <venv> <mineru_home> [vlm_url]` and record MPS/Metal `high` (`standard`) and `xhigh` (`advanced`) results.
 - [ ] **Security & history audit:** Confirm git history contains zero API keys, local personal paths, or copyrighted PDFs (`tests/ocr_cases/` is `CC0-1.0` synthetic).

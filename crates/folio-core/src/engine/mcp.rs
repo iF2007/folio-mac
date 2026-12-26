@@ -466,7 +466,7 @@ mod tests {
             file_format: "pdf".into(),
             page_count: 2,
             last_page_idx: 0,
-            parse_tier: "standard".into(),
+            parse_tier: "high".into(),
             parse_mode: "auto".into(),
             engine_id: Some("mineru_local".into()),
             added_at: 1,

@@ -39,10 +39,10 @@ export const VIEW_MODE_LABELS: Record<ViewMode, string> = {
 }
 
 export const TIER_META: Record<ParseTier, { short: string; label: string; note: string }> = {
-  flash: { short: '预览', label: 'flash · 预览', note: '极速建索引，公式保留原图。' },
-  basic: { short: '基础', label: 'basic · 基础', note: '本地小模型解析文字与表格。' },
-  standard: { short: '标准', label: 'standard · 标准', note: '小模型 + 1.2B VLM 精排公式。' },
-  advanced: { short: '精排', label: 'advanced · 精排', note: '全量 VLM 解析复杂版面。' },
+  flash: { short: 'flash', label: 'flash (flash)', note: '极速建索引，公式保留原图。' },
+  medium: { short: 'medium', label: 'medium (basic)', note: '本地小模型解析文字与表格。' },
+  high: { short: 'high', label: 'high (standard)', note: '默认档：小模型 + 1.2B VLM 精排公式与复杂版面。' },
+  xhigh: { short: 'xhigh', label: 'xhigh (advanced)', note: '全量 VLM 解析复杂版面。' },
 }
 
 export const MODE_META: Record<ParseMode, { label: string; note: string }> = {
@@ -72,7 +72,7 @@ export const SECTION_EMPTY_STATES: Record<
     description: '尚未导入文档。拖入 PDF / EPUB 或点击导入；导入后先以预览档建索引，再精排当前页。',
     actionLabel: '导入文档',
     details: [
-      '默认解析档：MinerU 4.5.3（标准 / auto）',
+      '默认解析档：MinerU 4.5.5（high / auto）',
       '滑动窗口：16 页 · 并发窗口：1',
       '默认下载源：Hugging Face（支持切换 HF-Mirror / ModelScope / 本地）',
     ],
@@ -173,7 +173,7 @@ export const MODEL_SOURCE_META: ReadonlyArray<{
 ]
 
 export const CAPABILITY_META: Record<CapabilityId, { label: string; note: string }> = {
-  ocr: { label: 'OCR / 文档解析', note: '本地 MinerU 4.5.3 与中美结构化解析服务。' },
+  ocr: { label: 'OCR / 文档解析', note: '本地 MinerU 4.5.5 与中美结构化解析服务。' },
   chat: { label: '伴读主问答', note: '默认不自动回退云端，引用编号执行硬校验。' },
   vision_qa: { label: '视觉框选问答', note: '可跟随主问答模型，或指定多模态模型。' },
   translation: { label: '交错双语翻译', note: '默认开启 LaTeX 占位符保护，预取后 1 页。' },

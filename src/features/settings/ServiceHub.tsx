@@ -494,7 +494,7 @@ export function ServiceHub({
         setMineruHealth(health)
         const latencyMs = Math.round(performance.now() - start)
         const result: ConnectionTestResult = health.reachable
-          ? { ok: true, text: `MinerU 本地服务正常（${health.version ?? '4.5.3'}）。`, latencyMs }
+          ? { ok: true, text: `MinerU 本地服务正常（${health.version ?? '4.5.5'}）。`, latencyMs }
           : { ok: false, text: `MinerU 未启动或不可达：${health.status}。`, latencyMs }
         setTestResults((prev) => ({ ...prev, [providerId]: result }))
         notify(result.text, result.ok ? 'ok' : 'error')
@@ -818,7 +818,7 @@ export function ServiceHub({
           <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-hairline bg-surface p-4">
             <div className="space-y-1">
               <div className="flex items-center gap-2 text-xs font-semibold text-ink">
-                <span>MinerU 4.5.3 本地服务</span>
+                <span>MinerU 4.5.5 本地服务</span>
                 <Badge tone={mineruHealth?.reachable ? 'ok' : 'neutral'} data-testid="mineru-status-badge">
                   {mineruHealth?.reachable
                     ? `运行中${mineruHealth.version ? ` · ${mineruHealth.version}` : ''}`
@@ -1252,7 +1252,7 @@ export function ServiceHub({
                   ariaLabel="默认解析档位"
                   value={config.default_parse_tier}
                   className="w-full"
-                  options={(['flash', 'basic', 'standard', 'advanced'] as ParseTier[]).map((t) => ({
+                  options={(['flash', 'medium', 'high', 'xhigh'] as ParseTier[]).map((t) => ({
                     value: t,
                     label: TIER_META[t].label,
                   }))}
