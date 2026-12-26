@@ -301,7 +301,7 @@ pub fn default_app_settings() -> AppSettings {
     }
 }
 
-/// All 7 Apple Silicon local runtime presets.
+/// Apple Silicon local runtime presets, including a user-configured OpenAI-compatible gateway.
 pub fn local_runtime_presets() -> Vec<ProviderProfile> {
     vec![
         ProviderProfile {
@@ -443,6 +443,30 @@ pub fn local_runtime_presets() -> Vec<ProviderProfile> {
             notes: "复用本机 Ollama 服务；无原生 /rerank 接口。".into(),
         },
         ProviderProfile {
+            id: "custom_local".into(),
+            name: "自定义本地网关".into(),
+            kind: ProviderKind::Local,
+            region: ProviderRegion::Local,
+            protocol: ProviderProtocol::OpenaiCompat,
+            base_url: "http://127.0.0.1:1234/v1".into(),
+            rerank_url: None,
+            capabilities: vec![
+                CapabilityId::Chat,
+                CapabilityId::VisionQa,
+                CapabilityId::Translation,
+                CapabilityId::Embedding,
+                CapabilityId::Postprocess,
+            ],
+            default_models: vec![],
+            secret_key_id: Some("custom_local_api_key".into()),
+            requires_api_key: false,
+            estimated_memory_mb: 0,
+            supports_clear_thinking: false,
+            rejects_thinking_disabled: false,
+            supports_provider_pin: false,
+            notes: "填写本机或局域网 OpenAI 兼容网关的 URL、模型名和可选 API Key。".into(),
+        },
+        ProviderProfile {
             id: "mdx_local".into(),
             name: "本地 .mdx 词典".into(),
             kind: ProviderKind::Local,
@@ -494,7 +518,7 @@ fn cloud_profile(
     }
 }
 
-/// Complete provider registry: 7 local runtimes + 7 CN + 8 US cloud LLM/API providers
+/// Complete provider registry: 8 local runtimes + 7 CN + 8 US cloud LLM/API providers
 /// + dedicated cloud OCR presets (Survey 3 §1 & §2.5).
 pub fn provider_presets() -> Vec<ProviderProfile> {
     use CapabilityId::*;
@@ -818,9 +842,15 @@ mod tests {
     fn provider_presets_include_7_local_7_cn_8_us_and_2026_quirks() {
         let all = provider_presets();
         let local_count = all.iter().filter(|p| p.kind == ProviderKind::Local).count();
-        assert_eq!(local_count, 7);
+        assert_eq!(local_count, 8);
 
         let by_id = |id: &str| all.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(
+            by_id("custom_local").secret_key_id.as_deref(),
+            Some("custom_local_api_key")
+        );
+        assert_eq!(by_id("custom_local").base_url, "http://127.0.0.1:1234/v1");
+        assert!(!by_id("custom_local").requires_api_key);
         assert_eq!(
             by_id("dashscope").rerank_url.as_deref(),
             Some("https://dashscope.aliyuncs.com/compatible-api/v1/reranks")

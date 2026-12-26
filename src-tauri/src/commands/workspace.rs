@@ -562,6 +562,52 @@ pub async fn get_pdf_page_info(
 }
 
 #[tauri::command]
+pub async fn get_book_native_blocks(
+    state: State<'_, AppState>,
+    book_id: String,
+) -> Result<Vec<ParsedBlockRow>, String> {
+    validate_doc_id(&book_id).map_err(|e| e.to_string())?;
+    if !state.pdf_backend.is_available() {
+        return Ok(Vec::new());
+    }
+    ensure_pdf_open(&state, &book_id).await?;
+    let page_count = state
+        .pdf_backend
+        .page_count(&book_id)
+        .map_err(|e| e.to_string())?;
+    let mut blocks = Vec::new();
+    for page_idx in 0..page_count {
+        let lines = state
+            .pdf_backend
+            .extract_line_rects(&book_id, page_idx)
+            .map_err(|e| e.to_string())?;
+        for (block_index, line) in lines.into_iter().enumerate() {
+            let text = line.text.trim().to_string();
+            if text.is_empty() {
+                continue;
+            }
+            let bbox_json = serde_json::to_string(&line.bbox).unwrap_or_else(|_| "{}".into());
+            blocks.push(ParsedBlockRow {
+                id: format!("{book_id}-native-{page_idx}-{block_index}"),
+                book_id: book_id.clone(),
+                page_idx,
+                block_index: block_index as u32,
+                block_type: "paragraph".into(),
+                bbox_json,
+                tokenized_text: tokenize_for_fts(&text),
+                text,
+                content_html: None,
+                latex: None,
+                image_path: None,
+                level: None,
+                rotation_deg: 0.0,
+            });
+        }
+    }
+    Ok(blocks)
+}
+
+#[tauri::command]
 pub async fn get_book_toc(
     state: State<'_, AppState>,
     book_id: String,

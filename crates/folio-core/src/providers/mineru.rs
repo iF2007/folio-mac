@@ -664,11 +664,19 @@ mod tests {
 
         let mut mgr = MinerUManager::new(cfg);
         mgr.start().unwrap();
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        assert!(mgr
-            .last_stderr_tail()
-            .iter()
-            .any(|l| l.contains("missing model weights")));
+        let mut captured = false;
+        for _ in 0..20 {
+            if mgr
+                .last_stderr_tail()
+                .iter()
+                .any(|l| l.contains("missing model weights"))
+            {
+                captured = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(captured, "stderr tail did not capture mineru crash output");
         mgr.stop().await;
         let _ = std::fs::remove_dir_all(&root);
     }

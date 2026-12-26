@@ -1,7 +1,7 @@
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { useEffect, useRef, useState } from 'react'
 import { parseBbox } from '@/lib/bbox'
-import type { NormalizedRect, ParsedBlockRow } from '@/lib/ipc'
+import { ipcErrorMessage, type NormalizedRect, type ParsedBlockRow } from '@/lib/ipc'
 import { cn } from '@/lib/utils'
 
 interface OriginalPdfPaneProps {
@@ -198,7 +198,7 @@ export function OriginalPdfPane({
       } catch (err: unknown) {
         if (!cancelled) {
           setPdfLoading(false)
-          const msg = err instanceof Error ? err.message : 'PDF 预览渲染失败。'
+          const msg = ipcErrorMessage(err, 'PDF 预览渲染失败。')
           if (!msg.toLowerCase().includes('cancel')) {
             setPdfError(msg)
           }

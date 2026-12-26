@@ -70,7 +70,7 @@ pub fn run() {
                 secrets: Arc::new(secrets),
                 data_dir,
                 asset_root,
-                memory_guard: Arc::new(Mutex::new(MemoryGuard::new_m1_pro_16gb())),
+                memory_guard: Arc::new(Mutex::new(detect_memory_guard())),
                 scheduler: PriorityScheduler::default(),
                 mineru: Arc::new(tokio::sync::Mutex::new(MinerUManager::new(mineru_cfg))),
                 pdf_backend,
@@ -113,6 +113,7 @@ pub fn run() {
             commands::workspace::get_snapshot_payload,
             commands::workspace::reparse_page,
             commands::workspace::get_pdf_page_info,
+            commands::workspace::get_book_native_blocks,
             commands::workspace::get_book_toc,
             commands::workspace::index_page_blocks,
             commands::workspace::test_provider_connection,
@@ -140,6 +141,34 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("Folio 启动失败");
+}
+
+fn detect_memory_guard() -> MemoryGuard {
+    let total_mb = host_memory_mb().unwrap_or(16_384);
+    let safe_mb = ((total_mb as u64) * 85 / 100).min(total_mb as u64) as u32;
+    let profile = if total_mb >= 15_000 {
+        "M1 Pro 16GB".to_string()
+    } else {
+        format!("{:.0} GB", (total_mb as f64) / 1024.0)
+    };
+    MemoryGuard::with_budget(profile, total_mb, safe_mb.max(2_048), 90)
+}
+
+fn host_memory_mb() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()?;
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let bytes: u64 = raw.trim().parse().ok()?;
+        Some((bytes / (1024 * 1024)) as u32)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 fn init_secret_vault(
@@ -173,15 +202,11 @@ fn init_secret_vault(
                     );
                     return Err(err);
                 }
-                let allow_file_dek = std::env::var("FOLIO_ALLOW_FILE_DEK")
-                    .map(|v| v == "1")
-                    .unwrap_or(false);
-                if !allow_file_dek {
-                    return Err(err);
-                }
-                tracing::warn!(
-                    "已显式设置 FOLIO_ALLOW_FILE_DEK=1 且 secrets 表为空，回退到受限权限文件主密钥"
-                );
+                // Ad-hoc signed alpha builds change identity across installs, so Keychain
+                // often rejects the previous item. With an empty secrets table it is safe
+                // to create a local file DEK instead of aborting startup.
+                tracing::warn!("钥匙串不可用且 secrets 表为空，回退到受限权限文件主密钥");
+                let _ = err;
             }
         }
     }

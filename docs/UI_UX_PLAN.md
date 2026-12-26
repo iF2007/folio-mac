@@ -32,7 +32,7 @@
 | **P0** | `OriginalPdfPane.tsx` | macOS 原生路径跳过框选截图；未配置 `pdfjs-dist` worker | 经 `folio://tile/<id>/<p>?x&y&w&h&scale=2` 抓取 PNG base64；绑定 `?url` 打包 worker |
 | **P0** | `markdown.ts` | `worker.onerror` 悬挂 Promise；**DOMPurify `SAFE_URL_RE` 误删 KaTeX 根号 SVG `d`/`viewBox`** | 异常时终止 Worker 并回退同步渲染；修复正则并保留 `javascript:`/`data:`/`vbscript:` 拦截 |
 | **P1** | `App.tsx` | 查词追问读取过期 `attachedSelection`；跨书引用跳转不切书 | 显式传入 `selectedText`；引用跳转支持跨书 `loadBookContext` |
-| **P1** | `ServiceHub.tsx` | 单页平铺 28 个供应商；模型目录全tab重复；`mmproj` 不可下载 | 拆分为 **5 个渐进式分页**；侧栏分组可搜；按运行时过滤模型；支持多文件逐个下载与取消 |
+| **P1** | `ServiceHub.tsx` | 单页平铺 29 个供应商；模型目录全tab重复；`mmproj` 不可下载 | 拆分为 **5 个渐进式分页**；侧栏分组可搜；按运行时过滤模型；支持多文件逐个下载与取消 |
 | **P1** | `SystemToolsSection.tsx` | MCP 状态徽章写死 `默认关`；日志占位格式与 MinerU 4.5.3 不符 | 实时绑定 `已开启/已关闭`；更新为 `MinerU stage: name=..., elapsed_s=..., pid=...`；接入报告对比与恢复确认 |
 | **P1** | `CommandPalette.tsx` | 自定义 `div` 遮罩缺少 `Escape` 关闭与焦点陷阱 | 基于 `@base-ui/react/dialog` 重建，补全搜索、预设、主题、字体与重排命令 |
 | **P1** | `DictPopover.tsx` / `EpubSandbox.tsx` | 硬编码暗色与无效 `prose-invert`；未响应浅色模式 | 新增主题感知 `.folio-prose`；向沙箱 `srcDoc` 传入主题与排版变量 |
@@ -81,7 +81,7 @@
 - **⚙️ 设置 (`ServiceHub`) — 5 分页渐进披露**
   1. `预设与概览`：4 张带说明的预设卡片、唯一全局隐私锁声明、统一内存预算条（`M1 Pro 16GB`）与 MinerU 启停控制。
   2. `能力路由`：8 行矩阵，支持运行位置、供应商、自定义模型 ID（`mdx_local` 隐藏模型输入）与 `去配置` 直跳。
-  3. `引擎与供应商`：按 `本地 / 国内云端 / 海外云端 / 专用 OCR` 分组的可搜索垂直 `tablist`（含状态圆点与方向键导航），同步全部 28 个供应商预设与 9 个模型条目，支持多文件（含 `mmproj`）下载/取消、`打开模型目录`、IME 安全回车存密钥、未保存状态提示与延迟测速结果。
+  3. `引擎与供应商`：按 `本地 / 国内云端 / 海外云端 / 专用 OCR` 分组的可搜索垂直 `tablist`（含状态圆点与方向键导航），同步全部 29 个供应商预设与 9 个模型条目，支持多文件（含 `mmproj`）下载/取消、`打开模型目录`、IME 安全回车存密钥、未保存状态提示与延迟测速结果。自定义本地网关可填写 Base URL、模型名和可选 API Key。
   4. `阅读与排版`：字体、视图、字号、行高、栏宽、预载页数、反相开关，以及默认解析档/模式与护栏开关。
   5. `高级与工具`：折叠的 M1 Pro 调参面板 + `SystemToolsSection`（词典、MCP、备份/恢复确认、日志解析与吞吐报告对比表）。
 

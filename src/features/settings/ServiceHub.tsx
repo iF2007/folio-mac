@@ -31,6 +31,7 @@ import {
 } from '@/lib/copy'
 import {
   ipc,
+  ipcErrorMessage,
   isTauriRuntime,
   type AppSettings,
   type CapabilityId,
@@ -218,7 +219,7 @@ export function ServiceHub({
       })
       .catch((err: unknown) => {
         if (cancelled) return
-        setLoadError(err instanceof Error ? err.message : '读取服务配置失败。')
+        setLoadError(ipcErrorMessage(err, '读取服务配置失败。'))
       })
     return () => {
       cancelled = true
@@ -286,7 +287,7 @@ export function ServiceHub({
           configRef.current = rollback
           setConfig(rollback)
         }
-        notify(err instanceof Error ? err.message : '保存配置失败。', 'error')
+        notify(ipcErrorMessage(err, '保存配置失败。'), 'error')
       }
     })
   }
@@ -304,7 +305,7 @@ export function ServiceHub({
         appSettingsRef.current = saved
         setAppSettings(saved)
       } catch (err: unknown) {
-        notify(err instanceof Error ? err.message : '保存排版设置失败。', 'error')
+        notify(ipcErrorMessage(err, '保存排版设置失败。'), 'error')
       }
     })
   }
@@ -390,7 +391,7 @@ export function ServiceHub({
           configRef.current = rollback
           setConfig(rollback)
         }
-        notify(err instanceof Error ? err.message : '切换下载源失败。', 'error')
+        notify(ipcErrorMessage(err, '切换下载源失败。'), 'error')
       }
     })
   }
@@ -406,7 +407,7 @@ export function ServiceHub({
       setKeyStatusMap((prev) => ({ ...prev, [keyId]: status.configured }))
       notify(`已加密保存密钥：${keyId}。`, 'ok')
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : '保存密钥失败。', 'error')
+      notify(ipcErrorMessage(err, '保存密钥失败。'), 'error')
     }
   }
 
@@ -419,7 +420,7 @@ export function ServiceHub({
       notify(`已删除密钥：${keyId}。`, 'ok')
     } catch (err: unknown) {
       setKeyStatusMap((prev) => ({ ...prev, [keyId]: prevVal }))
-      notify(err instanceof Error ? err.message : '删除密钥失败。', 'error')
+      notify(ipcErrorMessage(err, '删除密钥失败。'), 'error')
     }
   }
 
@@ -447,7 +448,7 @@ export function ServiceHub({
       notify(`下载完成：${filename}（${(out.bytes_written / 1_000_000).toFixed(1)} MB）。`, 'ok')
       setModels(await ipc.listModelCatalog())
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : '下载模型失败。', 'error')
+      notify(ipcErrorMessage(err, '下载模型失败。'), 'error')
     } finally {
       setActiveDownloads((prev) => {
         const next = { ...prev }
@@ -463,7 +464,7 @@ export function ServiceHub({
       const ok = await ipc.cancelModelDownload(modelId, filename)
       if (ok) notify(`已取消下载：${filename}`, 'info')
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : '取消下载失败。', 'error')
+      notify(ipcErrorMessage(err, '取消下载失败。'), 'error')
     }
   }
 
@@ -481,7 +482,7 @@ export function ServiceHub({
       const { revealItemInDir } = await import('@tauri-apps/plugin-opener')
       await revealItemInDir(target)
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : '打开模型目录失败。', 'error')
+      notify(ipcErrorMessage(err, '打开模型目录失败。'), 'error')
     }
   }
 
@@ -530,7 +531,7 @@ export function ServiceHub({
       setTestResults((prev) => ({ ...prev, [providerId]: { ok: true, text } }))
       notify(text, 'info')
     } catch (err: unknown) {
-      const text = err instanceof Error ? err.message : '测试连接失败。'
+      const text = ipcErrorMessage(err, '测试连接失败。')
       setTestResults((prev) => ({ ...prev, [providerId]: { ok: false, text } }))
       notify(text, 'error')
     } finally {
@@ -583,7 +584,7 @@ export function ServiceHub({
         notify('MinerU 服务已停止。', 'ok')
       }
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : '操作 MinerU 失败。', 'error')
+      notify(ipcErrorMessage(err, '操作 MinerU 失败。'), 'error')
     } finally {
       setMineruBusy(false)
     }
@@ -1032,10 +1033,14 @@ export function ServiceHub({
                         const active = p.id === selectedProvider.id
                         const flatIdx = flatFilteredIds.indexOf(p.id)
                         const configured =
-                          p.kind === 'local'
-                            ? filterModelsForProvider(p.id, models).some((m) => m.installed) ||
-                              (p.id === 'mineru_local' && Boolean(mineruHealth?.reachable))
-                            : Boolean(p.secret_key_id && keyStatusMap[p.secret_key_id])
+                          p.id === 'custom_local'
+                            ? Boolean(
+                                (config.provider_overrides?.[p.id]?.base_url ?? p.base_url).trim(),
+                              )
+                            : p.kind === 'local'
+                              ? filterModelsForProvider(p.id, models).some((m) => m.installed) ||
+                                (p.id === 'mineru_local' && Boolean(mineruHealth?.reachable))
+                              : Boolean(p.secret_key_id && keyStatusMap[p.secret_key_id])
 
                         return (
                           <button

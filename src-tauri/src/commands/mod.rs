@@ -51,6 +51,26 @@ fn download_key(model_id: &str, filename: &str) -> String {
     serde_json::json!([model_id, filename]).to_string()
 }
 
+fn migrate_legacy_route_models(settings: &mut AppSettings) -> bool {
+    let mut changed = false;
+    for route in &mut settings.service_hub.routes {
+        let Some(model_id) = route.model_id.as_deref() else {
+            continue;
+        };
+        let mapped = match model_id {
+            "MinerU-4.5-basic" => Some("MinerU-4.5-medium"),
+            "MinerU-4.5-standard" => Some("MinerU-4.5-high"),
+            "MinerU-4.5-advanced" => Some("MinerU-4.5-xhigh"),
+            _ => None,
+        };
+        if let Some(next) = mapped {
+            route.model_id = Some(next.to_string());
+            changed = true;
+        }
+    }
+    changed
+}
+
 struct DownloadTokenGuard {
     tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
     key: String,
@@ -99,7 +119,17 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, Str
         .await
         .map_err(|e| e.to_string())?
     {
-        Some(raw) => serde_json::from_str(&raw).map_err(|e| e.to_string()),
+        Some(raw) => {
+            let mut settings: AppSettings =
+                serde_json::from_str(&raw).map_err(|e| format!("读取设置失败：{e}"))?;
+            if migrate_legacy_route_models(&mut settings) {
+                let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
+                db.set_setting(SETTINGS_DB_KEY.to_string(), json)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(settings)
+        }
         None => Ok(default_app_settings()),
     }
 }
@@ -336,14 +366,49 @@ pub fn update_viewport_priority(
 #[tauri::command]
 pub async fn check_mineru_health(state: State<'_, AppState>) -> Result<MinerUHealthStatus, String> {
     let mgr = state.mineru.lock().await;
-    Ok(mgr.check_health(&state.http).await)
+    let mut health = mgr.check_health(&state.http).await;
+    if !health.reachable {
+        health.status = localize_mineru_status(&health.status);
+    }
+    Ok(health)
 }
 
 #[tauri::command]
 pub async fn start_mineru(state: State<'_, AppState>) -> Result<MinerUHealthStatus, String> {
     let mut mgr = state.mineru.lock().await;
-    mgr.start().map_err(|e| e.to_string())?;
-    Ok(mgr.check_health(&state.http).await)
+    mgr.start().map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("No such file") || msg.contains("not found") || msg.contains("os error 2") {
+            "未找到 mineru-api。请先安装 MinerU 4.5.5，并确认 mineru-api 在 PATH 中。".to_string()
+        } else {
+            format!("MinerU 启动失败：{msg}")
+        }
+    })?;
+    match mgr
+        .wait_ready(&state.http, std::time::Duration::from_secs(8))
+        .await
+    {
+        Ok(health) => Ok(health),
+        Err(_) => {
+            let health = mgr.check_health(&state.http).await;
+            if health.reachable {
+                Ok(health)
+            } else {
+                Err(format!(
+                    "MinerU 已尝试启动，但健康检查未通过：{}",
+                    localize_mineru_status(&health.status)
+                ))
+            }
+        }
+    }
+}
+
+fn localize_mineru_status(status: &str) -> String {
+    if status.contains("error sending request") || status.contains("Connection refused") {
+        "本地服务未响应，请确认 MinerU 已安装并成功启动。".to_string()
+    } else {
+        status.to_string()
+    }
 }
 
 #[tauri::command]

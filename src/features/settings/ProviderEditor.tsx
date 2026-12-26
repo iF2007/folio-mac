@@ -82,6 +82,10 @@ export function ProviderEditor({
   }, [provider.id, defaultBaseUrl, defaultClearThinking, defaultProviderPin])
 
   const isLocal = provider.kind === 'local'
+  const isCustomGateway = provider.id === 'custom_local'
+  const showModelDir = isLocal && !isCustomGateway
+  const showApiKey =
+    (provider.requires_api_key || Boolean(provider.secret_key_id)) && provider.protocol !== 'local_mdx'
   const keyId = provider.secret_key_id ?? provider.id
   const isDirty =
     baseUrl.trim() !== defaultBaseUrl.trim() ||
@@ -113,7 +117,7 @@ export function ProviderEditor({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {!isLocal && (
+          {showApiKey && (
             <Badge tone={keyConfigured ? 'ok' : 'neutral'}>
               <KeyRound className="h-3 w-3" aria-hidden="true" />
               <span>{keyConfigured ? SERVICE_HUB_COPY.keyConfigured : SERVICE_HUB_COPY.keyMissing}</span>
@@ -164,7 +168,7 @@ export function ProviderEditor({
           />
         </label>
 
-        {isLocal && (
+        {showModelDir && (
           <div className="space-y-1 text-xs">
             <label htmlFor={`model-dir-${provider.id}`} className="text-ink-secondary block">
               {SERVICE_HUB_COPY.modelDirLabel}
@@ -194,7 +198,7 @@ export function ProviderEditor({
           </div>
         )}
 
-        {!isLocal && provider.requires_api_key && (
+        {showApiKey && (
           <div className="space-y-1 text-xs">
             <label htmlFor={`api-key-${provider.id}`} className="text-ink-secondary block">
               API Key
@@ -240,7 +244,7 @@ export function ProviderEditor({
       </div>
 
       {/* Local runtime controls: download source + provider-filtered model catalog */}
-      {isLocal && (
+      {showModelDir && (
         <div className="space-y-3 border-t border-hairline pt-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-medium text-ink">
@@ -422,6 +426,8 @@ export function ProviderEditor({
         <span className="text-[11px] text-ink-muted tabular-nums">
           {isDirty ? (
             <span className="font-medium text-amber-text">有未保存修改 · 点击右侧保存生效</span>
+          ) : isCustomGateway ? (
+            'API Key 可选；保存接口地址后即可测试连接。'
           ) : isLocal ? (
             `预计统一内存：${(provider.estimated_memory_mb / 1024).toFixed(2)} GB`
           ) : (

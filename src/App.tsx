@@ -37,6 +37,7 @@ import {
 } from '@/lib/copy'
 import {
   ipc,
+  ipcErrorMessage,
   isTauriRuntime,
   listenCompanionStream,
   type AppSettings,
@@ -298,7 +299,7 @@ export function App() {
       })
       .catch((err: unknown) => {
         if (cancelled) return
-        setIpcNotice(err instanceof Error ? err.message : '读取应用状态失败。')
+        setIpcNotice(ipcErrorMessage(err, '读取应用状态失败。'))
       })
     return () => {
       cancelled = true
@@ -312,6 +313,7 @@ export function App() {
       setActiveBlockId(null)
       setConversationId(null)
       setCompanionMessages([])
+      setCompanionError(null)
       setTranslations({})
       if (!desktopConnected) return
       try {
@@ -321,13 +323,21 @@ export function App() {
           ipc.listPageSnapshots(book.id, targetPage),
           ipc.listConversations(book.id),
         ])
-        setBlocks(loadedBlocks)
+        let nextBlocks = loadedBlocks
+        if (nextBlocks.length === 0 && book.file_format === 'pdf') {
+          try {
+            nextBlocks = await ipc.getBookNativeBlocks(book.id)
+          } catch {
+            nextBlocks = []
+          }
+        }
+        setBlocks(nextBlocks)
         setToc(loadedToc)
         setSnapshots(loadedSnaps)
         setConversations(loadedConvs)
         void ipc.updateViewportPriority(book.id, [targetPage])
       } catch (err: unknown) {
-        toast.error(err instanceof Error ? err.message : '读取文档内容失败。')
+        toast.error(ipcErrorMessage(err, '读取文档内容失败。'))
       }
     },
     [desktopConnected],
@@ -343,7 +353,7 @@ export function App() {
       appSettingsRef.current = payload
       setAppSettings(payload)
       void ipc.saveSettings(payload).catch((err: unknown) => {
-        toast.error(err instanceof Error ? err.message : '保存排版设置失败。')
+        toast.error(ipcErrorMessage(err, '保存排版设置失败。'))
       })
     },
     [desktopConnected],
@@ -381,7 +391,7 @@ export function App() {
         setActiveNav('reader')
         toast.success(`已导入：${created.title}`)
       } catch (err: unknown) {
-        toast.error(err instanceof Error ? err.message : '导入文档失败。')
+        toast.error(ipcErrorMessage(err, '导入文档失败。'))
       }
     },
     [desktopConnected, loadBookContext],
@@ -400,7 +410,7 @@ export function App() {
       if (!selected || Array.isArray(selected)) return
       await handleImportPath(selected)
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : '导入文档失败。')
+      toast.error(ipcErrorMessage(err, '导入文档失败。'))
     }
   }, [desktopConnected, handleImportPath])
 
@@ -456,7 +466,7 @@ export function App() {
       }
     } catch (err: unknown) {
       setOfflineLock(!checked)
-      toast.error(err instanceof Error ? err.message : '更新离线锁失败。')
+      toast.error(ipcErrorMessage(err, '更新离线锁失败。'))
     }
   }
 
@@ -484,7 +494,7 @@ export function App() {
       syncSettingsSummary(saved)
       toast.success('已切换场景预设')
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : '切换预设失败。')
+      toast.error(ipcErrorMessage(err, '切换预设失败。'))
     }
   }
 
@@ -505,7 +515,7 @@ export function App() {
       }
       toast.success('已移除文档')
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : '删除文档失败。')
+      toast.error(ipcErrorMessage(err, '删除文档失败。'))
     }
   }
 
@@ -513,6 +523,16 @@ export function App() {
     setPageIdx(nextPage)
     if (!desktopConnected || !activeBook) return
     void ipc.updateBookProgress(activeBook.id, nextPage)
+    setBooks((prev) =>
+      prev.map((book) =>
+        book.id === activeBook.id
+          ? { ...book, last_page_idx: nextPage, updated_at: Date.now() }
+          : book,
+      ),
+    )
+    setActiveBook((prev) =>
+      prev && prev.id === activeBook.id ? { ...prev, last_page_idx: nextPage } : prev,
+    )
     void ipc.updateViewportPriority(activeBook.id, [nextPage])
     try {
       const snaps = await ipc.listPageSnapshots(activeBook.id, nextPage)
@@ -538,7 +558,7 @@ export function App() {
           return next
         })
       } catch (err: unknown) {
-        toast.error(err instanceof Error ? err.message : '翻译请求失败。')
+        toast.error(ipcErrorMessage(err, '翻译请求失败。'))
       }
     },
     [desktopConnected, activeBook],
@@ -608,7 +628,7 @@ export function App() {
     } catch (err: unknown) {
       activeStreamMsgIdRef.current = null
       setCompanionMessages((prev) => prev.filter((m) => m.id !== streamMsgId))
-      setCompanionError(err instanceof Error ? err.message : '伴读问答失败。')
+      setCompanionError(ipcErrorMessage(err, '伴读问答失败。'))
     } finally {
       setCompanionLoading(false)
     }
@@ -638,7 +658,7 @@ export function App() {
         }),
       )
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : '读取历史对话失败。')
+      toast.error(ipcErrorMessage(err, '读取历史对话失败。'))
     }
   }
 
@@ -653,7 +673,7 @@ export function App() {
       }
       toast.success('已删除对话')
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : '删除对话失败。')
+      toast.error(ipcErrorMessage(err, '删除对话失败。'))
     }
   }
 
@@ -681,7 +701,7 @@ export function App() {
       setExcerpts((prev) => [saved, ...prev])
       toast.success('已保存摘录')
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : '保存摘录失败。')
+      toast.error(ipcErrorMessage(err, '保存摘录失败。'))
     }
   }
 
@@ -697,7 +717,7 @@ export function App() {
       setExcerpts((prev) => prev.map((e) => (e.id === exc.id ? saved : e)))
       toast.success('已保存备注')
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : '保存备注失败。')
+      toast.error(ipcErrorMessage(err, '保存备注失败。'))
     }
   }
 
@@ -712,7 +732,7 @@ export function App() {
       setExcerpts((prev) => prev.filter((e) => e.id !== excerptId))
       toast.success('已删除摘录')
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : '删除摘录失败。')
+      toast.error(ipcErrorMessage(err, '删除摘录失败。'))
     }
   }
 
@@ -735,7 +755,7 @@ export function App() {
       setTimeout(() => URL.revokeObjectURL(url), 1000)
       toast.success('已导出摘录 Markdown')
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : '导出摘录失败。')
+      toast.error(ipcErrorMessage(err, '导出摘录失败。'))
     }
   }
 
@@ -756,7 +776,7 @@ export function App() {
         query: cleaned,
         loading: false,
         result: null,
-        error: err instanceof Error ? err.message : '查词失败。',
+        error: ipcErrorMessage(err, '查词失败。'),
       })
     }
   }
@@ -807,7 +827,7 @@ export function App() {
       setSnapshots(res.snapshots)
       toast.success(`第 ${targetPage + 1} 页已按 ${res.tier} 档重排（${res.blocks.length} 块）`)
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : '重排当前页失败。')
+      toast.error(ipcErrorMessage(err, '重排当前页失败。'))
     } finally {
       setReparsing(false)
     }
@@ -1004,7 +1024,13 @@ export function App() {
                   setActiveBlockId(b.id)
                   setPageIdx(b.page_idx)
                 }}
-                onToggleBilingual={() => setBilingualEnabled((v) => !v)}
+                onToggleBilingual={() => {
+                  if (!bilingualEnabled && blocks.length === 0) {
+                    toast.info('当前文档还没有可翻译的文本。扫描件需要先完成解析。')
+                    return
+                  }
+                  setBilingualEnabled((v) => !v)
+                }}
                 onTypographyChange={handleTypographyChange}
                 onToggleCompanion={() => setCompanionOpen((v) => !v)}
                 onReparsePage={(tier) => void handleReparsePage(tier)}

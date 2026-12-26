@@ -34,6 +34,7 @@ import {
 } from '@/lib/copy'
 import {
   ipc,
+  ipcErrorMessage,
   isTauriRuntime,
   type BookRecord,
   type ExcerptRecord,
@@ -327,7 +328,7 @@ export function ReaderView({
       }
       setSnapshotPreview({ meta, payload: formatted })
     } catch (err: unknown) {
-      toast.error(err instanceof Error ? err.message : '读取快照失败')
+      toast.error(ipcErrorMessage(err, '读取快照失败'))
     }
   }
 

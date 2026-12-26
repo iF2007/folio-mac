@@ -240,13 +240,27 @@ pub struct ParsedPage {
     pub blocks: Vec<DocumentBlock>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParseTier {
     Flash,
     Medium,
     High,
     Xhigh,
+}
+
+impl<'de> Deserialize<'de> for ParseTier {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_mineru_wire(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "unknown parse tier `{raw}` (expected flash/medium/high/xhigh)"
+            ))
+        })
+    }
 }
 
 impl ParseTier {
