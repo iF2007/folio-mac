@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,10 @@ pub enum SecretError {
     InvalidDekLength(usize),
     #[error("密文 Nonce 长度无效: 期望 {NONCE_LEN} 字节，实际 {0} 字节")]
     InvalidNonceLength(usize),
+    #[error("密钥标识不能为空")]
+    EmptyKeyId,
+    #[error("密钥值不能为空")]
+    EmptySecret,
     #[error("密钥加密失败")]
     EncryptFailed,
     #[error("密钥解密失败（可能密文被篡改或主密钥不匹配）")]
@@ -57,21 +61,32 @@ pub fn generate_nonce() -> [u8; NONCE_LEN] {
     nonce
 }
 
-/// Encrypt plaintext bytes with AES-256-GCM using the given DEK.
-pub fn encrypt_value(dek: &[u8; DEK_LEN], plaintext: &[u8]) -> Result<(Vec<u8>, Vec<u8>), SecretError> {
+/// Encrypt plaintext bytes with AES-256-GCM using the given DEK and `key_id` as AAD.
+pub fn encrypt_value(
+    dek: &[u8; DEK_LEN],
+    key_id: &str,
+    plaintext: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), SecretError> {
     let key = Key::<Aes256Gcm>::from(*dek);
     let cipher = Aes256Gcm::new(&key);
     let nonce_bytes = generate_nonce();
     let nonce = Nonce::from(nonce_bytes);
     let ciphertext = cipher
-        .encrypt(&nonce, plaintext)
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: plaintext,
+                aad: key_id.as_bytes(),
+            },
+        )
         .map_err(|_| SecretError::EncryptFailed)?;
     Ok((nonce_bytes.to_vec(), ciphertext))
 }
 
-/// Decrypt AES-256-GCM ciphertext using the given DEK and nonce.
+/// Decrypt AES-256-GCM ciphertext using the given DEK, `key_id` AAD, and nonce.
 pub fn decrypt_value(
     dek: &[u8; DEK_LEN],
+    key_id: &str,
     nonce_bytes: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, SecretError> {
@@ -82,7 +97,13 @@ pub fn decrypt_value(
     let cipher = Aes256Gcm::new(&key);
     let nonce = Nonce::from(nonce_arr);
     cipher
-        .decrypt(&nonce, ciphertext)
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: ciphertext,
+                aad: key_id.as_bytes(),
+            },
+        )
         .map_err(|_| SecretError::DecryptFailed)
 }
 
@@ -139,47 +160,112 @@ impl FileDekStore {
     }
 }
 
+fn read_existing_dek(path: &Path) -> Result<[u8; DEK_LEN], SecretError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            let perms = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(path, perms)?;
+        }
+    }
+
+    let raw = std::fs::read(path)?;
+    if raw.len() != DEK_LEN {
+        return Err(SecretError::InvalidDekLength(raw.len()));
+    }
+    let mut dek = [0u8; DEK_LEN];
+    dek.copy_from_slice(&raw);
+    Ok(dek)
+}
+
+fn ensure_parent_dir_private(parent: &Path) -> Result<(), std::io::Error> {
+    if parent.as_os_str().is_empty() || parent.exists() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(parent)
+    }
+}
+
 impl DekStore for FileDekStore {
     fn load_or_create_dek(&self) -> Result<[u8; DEK_LEN], SecretError> {
         if self.path.exists() {
-            let raw = std::fs::read(&self.path)?;
-            if raw.len() != DEK_LEN {
-                return Err(SecretError::InvalidDekLength(raw.len()));
-            }
-            let mut dek = [0u8; DEK_LEN];
-            dek.copy_from_slice(&raw);
-            return Ok(dek);
+            return read_existing_dek(&self.path);
         }
 
         if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+            ensure_parent_dir_private(parent)?;
         }
 
         let dek = generate_dek();
-        #[cfg(unix)]
-        {
+
+        // Write fully to a uniquely named 0600 temp file in the same directory,
+        // fsync it, then atomically publish via hard_link so concurrent callers
+        // never overwrite the winner or observe a partial/empty DEK file.
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("master.dek");
+        let parent_dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let nonce_suffix = u64::from_le_bytes(generate_nonce()[..8].try_into().unwrap());
+        let tmp_path = parent_dir.join(format!(
+            ".{file_name}.tmp.{}.{:016x}",
+            std::process::id(),
+            nonce_suffix
+        ));
+
+        let create_result = {
             use std::io::Write;
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .mode(0o600)
-                .open(&self.path)?;
-            file.write_all(&dek)?;
-            file.sync_all()?;
-            // Explicitly enforce 0600 regardless of process umask.
-            let perms = std::fs::Permissions::from_mode(0o600);
-            std::fs::set_permissions(&self.path, perms)?;
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&self.path, dek)?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path)?;
+            let write_res = file.write_all(&dek).and_then(|()| file.sync_all());
+            #[cfg(unix)]
+            let perm_res = {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+            };
+            #[cfg(not(unix))]
+            let perm_res: Result<(), std::io::Error> = Ok(());
+            write_res.and(perm_res)
+        };
+
+        if let Err(err) = create_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
         }
 
-        Ok(dek)
+        match std::fs::hard_link(&tmp_path, &self.path) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Ok(dek)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = std::fs::remove_file(&tmp_path);
+                read_existing_dek(&self.path)
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Err(e.into())
+            }
+        }
     }
 }
 
@@ -256,7 +342,14 @@ impl SecretVault {
     }
 
     pub async fn set_key(&self, key_id: &str, plaintext: &str) -> Result<(), SecretError> {
-        let (nonce, ciphertext) = encrypt_value(&self.dek, plaintext.as_bytes())?;
+        let key_id = key_id.trim();
+        if key_id.is_empty() {
+            return Err(SecretError::EmptyKeyId);
+        }
+        if plaintext.trim().is_empty() {
+            return Err(SecretError::EmptySecret);
+        }
+        let (nonce, ciphertext) = encrypt_value(&self.dek, key_id, plaintext.as_bytes())?;
         self.db
             .put_secret(key_id.to_string(), nonce, ciphertext)
             .await?;
@@ -264,10 +357,11 @@ impl SecretVault {
     }
 
     pub async fn get_key(&self, key_id: &str) -> Result<Option<String>, SecretError> {
+        let key_id = key_id.trim();
         let Some((nonce, ciphertext)) = self.db.get_secret(key_id.to_string()).await? else {
             return Ok(None);
         };
-        let plain = decrypt_value(&self.dek, &nonce, &ciphertext)?;
+        let plain = decrypt_value(&self.dek, key_id, &nonce, &ciphertext)?;
         String::from_utf8(plain)
             .map(Some)
             .map_err(|_| SecretError::DecryptFailed)
@@ -302,6 +396,8 @@ impl SecretVault {
 mod tests {
     use super::*;
     use rusqlite::params;
+    use std::collections::HashSet;
+    use std::sync::Barrier;
 
     #[tokio::test]
     async fn secret_vault_round_trip_and_zero_plaintext_in_sqlite() {
@@ -397,6 +493,61 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn secret_vault_rejects_cross_key_ciphertext_swap_via_aad() {
+        let db = DbHandle::open_in_memory().unwrap();
+        let store = InMemoryDekStore::new_random();
+        let vault = SecretVault::open(db.clone(), &store).unwrap();
+
+        vault.set_key("deepseek", "sk-deepseek-secret").await.unwrap();
+
+        // Copy (nonce, ciphertext) from deepseek row into openai row.
+        db.call(|conn| {
+            let (nonce, ct): (Vec<u8>, Vec<u8>) = conn.query_row(
+                "SELECT nonce, ciphertext FROM secrets WHERE key_id = 'deepseek'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            conn.execute(
+                "INSERT INTO secrets (key_id, nonce, ciphertext, updated_at) VALUES ('openai', ?1, ?2, 0)",
+                params![nonce, ct],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            vault.get_key("openai").await,
+            Err(SecretError::DecryptFailed)
+        ));
+        assert_eq!(
+            vault.get_key("deepseek").await.unwrap().as_deref(),
+            Some("sk-deepseek-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn secret_vault_rejects_empty_and_whitespace_secrets() {
+        let db = DbHandle::open_in_memory().unwrap();
+        let store = InMemoryDekStore::new_random();
+        let vault = SecretVault::open(db.clone(), &store).unwrap();
+
+        assert!(matches!(
+            vault.set_key("openai", "").await,
+            Err(SecretError::EmptySecret)
+        ));
+        assert!(matches!(
+            vault.set_key("openai", "   \t\n  ").await,
+            Err(SecretError::EmptySecret)
+        ));
+        assert!(matches!(
+            vault.set_key("   ", "sk-valid").await,
+            Err(SecretError::EmptyKeyId)
+        ));
+        assert!(!vault.has_key("openai").await.unwrap());
+    }
+
     #[test]
     fn file_dek_store_persists_with_0600_perms() {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -412,9 +563,64 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let parent_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(parent_mode & 0o077, 0, "new DEK parent dir must be private (0700)");
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "DEK file must have 0600 permissions");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_dek_store_tightens_loose_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("dek_perm_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("master.key");
+        let expected = generate_dek();
+        std::fs::write(&path, expected).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let store = FileDekStore::new(&path);
+        let loaded = store.load_or_create_dek().unwrap();
+        assert_eq!(loaded, expected);
+        let mode_after = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_after, 0o600);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_dek_store_creation_race_yields_single_unique_dek() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("dek_race_{}", uuid::Uuid::new_v4()));
+        let path = dir.join("master.key");
+
+        let threads = 16;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::new();
+        for _ in 0..threads {
+            let b = Arc::clone(&barrier);
+            let p = path.clone();
+            handles.push(std::thread::spawn(move || {
+                let store = FileDekStore::new(p);
+                b.wait();
+                store.load_or_create_dek()
+            }));
+        }
+
+        let mut unique = HashSet::new();
+        for h in handles {
+            let dek = h.join().unwrap().unwrap();
+            unique.insert(dek);
+        }
+        assert_eq!(unique.len(), 1, "all 16 threads must observe the exact same DEK");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

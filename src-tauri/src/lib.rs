@@ -8,7 +8,6 @@ use commands::AppState;
 use folio_core::{default_app_settings, AppSettings, DbHandle, FileDekStore, HttpClient, SecretVault};
 use tauri::Manager;
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -80,8 +79,40 @@ fn init_secret_vault(
     #[cfg(all(target_os = "macos", not(debug_assertions)))]
     {
         let store = folio_core::KeychainDekStore::new("com.folio-mac.app", "master-dek-v1");
-        if let Ok(vault) = SecretVault::open(db.clone(), &store) {
-            return Ok(vault);
+        match SecretVault::open(db.clone(), &store) {
+            Ok(vault) => return Ok(vault),
+            Err(err) => {
+                tracing::error!(
+                    error = %err,
+                    "macOS 钥匙串访问失败，无法加载主密钥（DEK）"
+                );
+                let has_existing_secrets = match tauri::async_runtime::block_on(db.list_secret_ids())
+                {
+                    Ok(ids) => !ids.is_empty(),
+                    Err(db_err) => {
+                        tracing::error!(
+                            error = %db_err,
+                            "检查 secrets 表状态失败，拒绝回退到文件主密钥"
+                        );
+                        return Err(err);
+                    }
+                };
+                if has_existing_secrets {
+                    tracing::error!(
+                        "数据库已存在加密密钥，拒绝生成新的文件主密钥以免造成混合 DEK 损坏"
+                    );
+                    return Err(err);
+                }
+                let allow_file_dek = std::env::var("FOLIO_ALLOW_FILE_DEK")
+                    .map(|v| v == "1")
+                    .unwrap_or(false);
+                if !allow_file_dek {
+                    return Err(err);
+                }
+                tracing::warn!(
+                    "已显式设置 FOLIO_ALLOW_FILE_DEK=1 且 secrets 表为空，回退到受限权限文件主密钥"
+                );
+            }
         }
     }
     let file_store = FileDekStore::new(data_dir.join("master.dek"));

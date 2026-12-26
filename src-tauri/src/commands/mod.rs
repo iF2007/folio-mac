@@ -53,15 +53,19 @@ pub async fn save_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    state
-        .http
-        .set_offline_lock(settings.service_hub.offline_lock);
+    let target_lock = settings.service_hub.offline_lock;
+    if target_lock {
+        state.http.set_offline_lock(true);
+    }
     let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
     state
         .db
         .set_setting(SETTINGS_DB_KEY.to_string(), json)
         .await
         .map_err(|e| e.to_string())?;
+    if !target_lock {
+        state.http.set_offline_lock(false);
+    }
     Ok(settings)
 }
 
@@ -70,7 +74,9 @@ pub async fn set_offline_lock(
     state: State<'_, AppState>,
     locked: bool,
 ) -> Result<bool, String> {
-    state.http.set_offline_lock(locked);
+    if locked {
+        state.http.set_offline_lock(true);
+    }
     let mut settings = get_settings(state.clone()).await?;
     settings.service_hub.offline_lock = locked;
     let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
@@ -79,6 +85,9 @@ pub async fn set_offline_lock(
         .set_setting(SETTINGS_DB_KEY.to_string(), json)
         .await
         .map_err(|e| e.to_string())?;
+    if !locked {
+        state.http.set_offline_lock(false);
+    }
     Ok(locked)
 }
 
@@ -114,16 +123,20 @@ pub async fn set_secret(
     key_id: String,
     value: String,
 ) -> Result<KeyStatus, String> {
-    if key_id.trim().is_empty() {
+    let trimmed_id = key_id.trim();
+    if trimmed_id.is_empty() {
         return Err("密钥标识不能为空。".to_string());
+    }
+    if value.trim().is_empty() {
+        return Err("密钥值不能为空。".to_string());
     }
     state
         .secrets
-        .set_key(key_id.trim(), &value)
+        .set_key(trimmed_id, &value)
         .await
         .map_err(|e| e.to_string())?;
     Ok(KeyStatus {
-        key_id: key_id.trim().to_string(),
+        key_id: trimmed_id.to_string(),
         configured: true,
     })
 }

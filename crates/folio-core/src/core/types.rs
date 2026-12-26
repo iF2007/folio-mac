@@ -12,6 +12,23 @@ pub enum RectError {
     Degenerate { x0: f32, y0: f32, x1: f32, y1: f32 },
 }
 
+#[derive(Deserialize)]
+struct RawNormalizedRect {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+}
+
+#[inline]
+fn normalize_zero(v: f32) -> f32 {
+    if v == 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
 /// Canonical normalized bounding box in `[0.0, 1.0]` with top-left origin.
 ///
 /// Invariants:
@@ -19,11 +36,20 @@ pub enum RectError {
 /// - `0.0 <= x0 < x1 <= 1.0`
 /// - `0.0 <= y0 < y1 <= 1.0`
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "RawNormalizedRect")]
 pub struct NormalizedRect {
     pub x0: f32,
     pub y0: f32,
     pub x1: f32,
     pub y1: f32,
+}
+
+impl TryFrom<RawNormalizedRect> for NormalizedRect {
+    type Error = RectError;
+
+    fn try_from(raw: RawNormalizedRect) -> Result<Self, Self::Error> {
+        Self::new(raw.x0, raw.y0, raw.x1, raw.y1)
+    }
 }
 
 impl NormalizedRect {
@@ -32,6 +58,10 @@ impl NormalizedRect {
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
             return Err(RectError::NonFinite { x0, y0, x1, y1 });
         }
+        let x0 = normalize_zero(x0);
+        let y0 = normalize_zero(y0);
+        let x1 = normalize_zero(x1);
+        let y1 = normalize_zero(y1);
         if !(0.0..=1.0).contains(&x0)
             || !(0.0..=1.0).contains(&y0)
             || !(0.0..=1.0).contains(&x1)
@@ -50,10 +80,10 @@ impl NormalizedRect {
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
             return Err(RectError::NonFinite { x0, y0, x1, y1 });
         }
-        let cx0 = x0.clamp(0.0, 1.0);
-        let cy0 = y0.clamp(0.0, 1.0);
-        let cx1 = x1.clamp(0.0, 1.0);
-        let cy1 = y1.clamp(0.0, 1.0);
+        let cx0 = normalize_zero(x0.clamp(0.0, 1.0));
+        let cy0 = normalize_zero(y0.clamp(0.0, 1.0));
+        let cx1 = normalize_zero(x1.clamp(0.0, 1.0));
+        let cy1 = normalize_zero(y1.clamp(0.0, 1.0));
         if !(cx1 > cx0 && cy1 > cy0) {
             return Err(RectError::Degenerate {
                 x0: cx0,
@@ -549,5 +579,36 @@ mod tests {
         assert_eq!(CapabilityId::ALL.len(), 8);
         assert_eq!(CapabilityId::Ocr.as_str(), "ocr");
         assert_eq!(CapabilityId::Postprocess.as_str(), "postprocess");
+    }
+
+    #[test]
+    fn normalized_rect_serde_enforces_invariants_and_normalizes_neg_zero() {
+        let bad_payloads = [
+            r#"{"x0":-5.0,"y0":2.0,"x1":0.1,"y1":0.1}"#,
+            r#"{"x0":0.8,"y0":0.1,"x1":0.2,"y1":0.9}"#,
+            r#"{"x0":0.2,"y0":0.5,"x1":0.8,"y1":0.5}"#,
+            r#"{"x0":0.0,"y0":0.0,"x1":1.5,"y1":0.5}"#,
+            r#"{"x0":"NaN","y0":0.0,"x1":0.5,"y1":0.5}"#,
+        ];
+        for raw in bad_payloads {
+            assert!(
+                serde_json::from_str::<NormalizedRect>(raw).is_err(),
+                "serde_json must reject {raw}"
+            );
+            assert!(
+                sonic_rs::from_str::<NormalizedRect>(raw).is_err(),
+                "sonic_rs must reject {raw}"
+            );
+        }
+
+        let valid = r#"{"x0":-0.0,"y0":-0.0,"x1":1.0,"y1":1.0}"#;
+        let r1: NormalizedRect = serde_json::from_str(valid).unwrap();
+        let r2: NormalizedRect = sonic_rs::from_str(valid).unwrap();
+        assert_eq!(r1, r2);
+        assert!(!r1.x0.is_sign_negative() && !r1.y0.is_sign_negative());
+        assert!(!r2.x0.is_sign_negative() && !r2.y0.is_sign_negative());
+
+        let r3 = NormalizedRect::new(-0.0, -0.0, 0.5, 0.5).unwrap();
+        assert!(!r3.x0.is_sign_negative() && !r3.y0.is_sign_negative());
     }
 }

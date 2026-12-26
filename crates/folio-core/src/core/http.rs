@@ -3,8 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
-use reqwest::{Client, Method, Request, RequestBuilder, Response};
+use reqwest::{Body, Client, Method, Request, RequestBuilder, Response};
 use serde::Serialize;
 use thiserror::Error;
 use url::Url;
@@ -26,11 +27,17 @@ pub enum HttpError {
     BuildClient(String),
 }
 
-/// Returns `true` if `url` targets loopback (`127.0.0.1`, `localhost`, `[::1]`)
-/// or a Unix domain socket (`unix:`).
+/// Returns `true` if `url` targets an HTTP/HTTPS loopback host (`127.0.0.1`,
+/// `localhost`, `localhost.`, `[::1]`, or any loopback IP) or a hostless Unix
+/// domain socket (`unix:///path`).
 pub fn is_loopback_or_unix_url(url: &Url) -> bool {
-    if url.scheme().eq_ignore_ascii_case("unix") {
-        return true;
+    let scheme = url.scheme();
+    if scheme.eq_ignore_ascii_case("unix") {
+        return url.host().is_none() && url.host_str().is_none_or(|h| h.is_empty());
+    }
+
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return false;
     }
 
     match url.host() {
@@ -40,20 +47,20 @@ pub fn is_loopback_or_unix_url(url: &Url) -> bool {
         }
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => {
-            // Handle edge cases like `http://127.0.0.1` already covered above,
-            // or raw host_str parse fallback.
-            url.host_str()
-                .and_then(|s| s.trim_matches(['[', ']']).parse::<IpAddr>().ok())
-                .is_some_and(|ip| ip.is_loopback())
-        }
+        None => url
+            .host_str()
+            .and_then(|s| s.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+            .is_some_and(|ip| ip.is_loopback()),
     }
 }
 
 fn display_host(url: &Url) -> String {
     if let Some(host) = url.host_str() {
-        host.to_string()
-    } else if url.scheme().eq_ignore_ascii_case("unix") {
+        if !host.is_empty() {
+            return host.to_string();
+        }
+    }
+    if url.scheme().eq_ignore_ascii_case("unix") {
         "unix".to_string()
     } else {
         url.as_str().to_string()
@@ -74,40 +81,120 @@ pub fn check_outbound_allowed(url: &Url, offline_lock: bool) -> Result<(), HttpE
     })
 }
 
+/// Opaque outbound request wrapper that cannot bypass [`HttpClient`]'s
+/// send-time offline lock or `no_proxy` enforcement.
+pub struct HttpRequest {
+    inner: RequestBuilder,
+    gateway: HttpClient,
+}
+
+impl HttpRequest {
+    pub fn header(self, key: HeaderName, value: HeaderValue) -> Self {
+        Self {
+            inner: self.inner.header(key, value),
+            gateway: self.gateway,
+        }
+    }
+
+    pub fn try_header(self, key: &str, value: &str) -> Result<Self, HttpError> {
+        let name = HeaderName::from_bytes(key.as_bytes())
+            .map_err(|e| HttpError::BuildClient(format!("无效请求头名称: {e}")))?;
+        let val = HeaderValue::from_str(value)
+            .map_err(|e| HttpError::BuildClient(format!("无效请求头值: {e}")))?;
+        Ok(self.header(name, val))
+    }
+
+    pub fn headers(self, headers: HeaderMap) -> Self {
+        Self {
+            inner: self.inner.headers(headers),
+            gateway: self.gateway,
+        }
+    }
+
+    pub fn bearer_auth<T: std::fmt::Display>(self, token: T) -> Self {
+        Self {
+            inner: self.inner.bearer_auth(token),
+            gateway: self.gateway,
+        }
+    }
+
+    pub fn json<T: Serialize + ?Sized>(self, json: &T) -> Self {
+        Self {
+            inner: self.inner.json(json),
+            gateway: self.gateway,
+        }
+    }
+
+    pub fn body<T: Into<Body>>(self, body: T) -> Self {
+        Self {
+            inner: self.inner.body(body),
+            gateway: self.gateway,
+        }
+    }
+
+    pub fn timeout(self, timeout: Duration) -> Self {
+        Self {
+            inner: self.inner.timeout(timeout),
+            gateway: self.gateway,
+        }
+    }
+
+    pub async fn send(self) -> Result<Response, HttpError> {
+        let req = self.inner.build()?;
+        self.gateway.send(req).await
+    }
+}
+
 /// Single outbound HTTP gateway for the entire application.
 ///
 /// Enforces the transport-level strict offline lock before every request AND on
-/// every HTTP redirect hop.
+/// every HTTP redirect hop. Loopback/Unix requests and all requests sent while
+/// `offline_lock == true` unconditionally use a `.no_proxy()` client so system
+/// proxies (`HTTP_PROXY` / macOS proxy settings) cannot intercept local traffic.
 #[derive(Clone)]
 pub struct HttpClient {
-    inner: Client,
+    direct: Client,
+    proxied: Client,
     offline_lock: Arc<AtomicBool>,
+}
+
+fn make_redirect_policy(offline_lock: Arc<AtomicBool>) -> Policy {
+    Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("重定向次数超过上限（10 次）。");
+        }
+        if let Err(err) =
+            check_outbound_allowed(attempt.url(), offline_lock.load(Ordering::Acquire))
+        {
+            return attempt.error(err);
+        }
+        attempt.follow()
+    })
 }
 
 impl HttpClient {
     /// Construct a new HTTP client bound to a shared `offline_lock` flag.
     pub fn new(offline_lock: Arc<AtomicBool>) -> Result<Self, HttpError> {
-        let redirect_lock = Arc::clone(&offline_lock);
-        let redirect_policy = Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 10 {
-                return attempt.error("重定向次数超过上限（10 次）。");
-            }
-            if let Err(err) = check_outbound_allowed(attempt.url(), redirect_lock.load(Ordering::Acquire)) {
-                return attempt.error(err);
-            }
-            attempt.follow()
-        });
-
-        let inner = Client::builder()
+        let direct = Client::builder()
+            .no_proxy()
             .connect_timeout(Duration::from_secs(15))
             .pool_max_idle_per_host(8)
-            .redirect(redirect_policy)
+            .redirect(make_redirect_policy(Arc::clone(&offline_lock)))
+            .user_agent(concat!("folio-mac/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| HttpError::BuildClient(e.to_string()))?;
+
+        let proxied = Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .pool_max_idle_per_host(8)
+            .redirect(make_redirect_policy(Arc::clone(&offline_lock)))
             .user_agent(concat!("folio-mac/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| HttpError::BuildClient(e.to_string()))?;
 
         Ok(Self {
-            inner,
+            direct,
+            proxied,
             offline_lock,
         })
     }
@@ -130,24 +217,39 @@ impl HttpClient {
         Ok(url)
     }
 
-    pub fn request(&self, method: Method, raw_url: &str) -> Result<RequestBuilder, HttpError> {
-        let url = self.parse_and_check(raw_url)?;
-        Ok(self.inner.request(method, url))
+    pub fn request(&self, method: Method, raw_url: &str) -> Result<HttpRequest, HttpError> {
+        let locked = self.is_offline_locked();
+        let url = Url::parse(raw_url)?;
+        check_outbound_allowed(&url, locked)?;
+        let client = if locked || is_loopback_or_unix_url(&url) {
+            &self.direct
+        } else {
+            &self.proxied
+        };
+        Ok(HttpRequest {
+            inner: client.request(method, url),
+            gateway: self.clone(),
+        })
     }
 
     pub async fn get(&self, raw_url: &str) -> Result<Response, HttpError> {
-        let req = self.request(Method::GET, raw_url)?.build()?;
-        self.send(req).await
+        self.request(Method::GET, raw_url)?.send().await
     }
 
     pub async fn post(&self, raw_url: &str) -> Result<Response, HttpError> {
-        let req = self.request(Method::POST, raw_url)?.build()?;
-        self.send(req).await
+        self.request(Method::POST, raw_url)?.send().await
     }
 
     pub async fn put(&self, raw_url: &str) -> Result<Response, HttpError> {
-        let req = self.request(Method::PUT, raw_url)?.build()?;
-        self.send(req).await
+        self.request(Method::PUT, raw_url)?.send().await
+    }
+
+    pub async fn put_bytes(
+        &self,
+        raw_url: &str,
+        bytes: impl Into<Body>,
+    ) -> Result<Response, HttpError> {
+        self.request(Method::PUT, raw_url)?.body(bytes).send().await
     }
 
     pub async fn post_json<T: Serialize + ?Sized>(
@@ -155,14 +257,20 @@ impl HttpClient {
         raw_url: &str,
         body: &T,
     ) -> Result<Response, HttpError> {
-        let req = self.request(Method::POST, raw_url)?.json(body).build()?;
-        self.send(req).await
+        self.request(Method::POST, raw_url)?.json(body).send().await
     }
 
-    /// Execute a pre-built `reqwest::Request`, enforcing the offline lock.
+    /// Execute a pre-built `reqwest::Request`, enforcing the offline lock and
+    /// selecting the `.no_proxy()` client for loopback/Unix URLs or when locked.
     pub async fn send(&self, request: Request) -> Result<Response, HttpError> {
-        check_outbound_allowed(request.url(), self.is_offline_locked())?;
-        match self.inner.execute(request).await {
+        let locked = self.is_offline_locked();
+        check_outbound_allowed(request.url(), locked)?;
+        let client = if locked || is_loopback_or_unix_url(request.url()) {
+            &self.direct
+        } else {
+            &self.proxied
+        };
+        match client.execute(request).await {
             Ok(resp) => Ok(resp),
             Err(err) => {
                 // Unwrap our custom redirect policy error into BlockedByOfflineLock when applicable.
@@ -313,5 +421,144 @@ mod tests {
             "严格离线锁已开启，已阻止请求 api.deepseek.com。"
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn offline_lock_blocks_non_http_schemes_and_unix_with_host() {
+        for blocked in [
+            "ftp://localhost/",
+            "ws://localhost:8000/",
+            "wss://127.0.0.1:8443/stream",
+            "gopher://127.0.0.1:70/",
+            "unix://evil.com/tmp/folio.sock",
+            "unix://127.0.0.1/tmp/folio.sock",
+        ] {
+            let url = Url::parse(blocked).unwrap();
+            assert!(
+                matches!(
+                    check_outbound_allowed(&url, true),
+                    Err(HttpError::BlockedByOfflineLock { .. })
+                ),
+                "expected blocked: {blocked}"
+            );
+        }
+
+        for allowed in [
+            "http://127.0.0.2:8000/x",
+            "http://localhost.:8000/x",
+            "https://[::1]:8443/x",
+            "unix:///tmp/folio-mineru.sock",
+        ] {
+            let url = Url::parse(allowed).unwrap();
+            assert!(
+                check_outbound_allowed(&url, true).is_ok(),
+                "expected allowed: {allowed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_request_enforces_lock_at_send_time() {
+        let lock = Arc::new(AtomicBool::new(false));
+        let client = HttpClient::new(Arc::clone(&lock)).unwrap();
+
+        let req = client
+            .request(Method::GET, "https://api.deepseek.com/v1/models")
+            .unwrap();
+        lock.store(true, Ordering::Release);
+
+        let err = req.send().await.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "严格离线锁已开启，已阻止请求 api.deepseek.com。"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_lock_ignores_http_proxy_for_loopback() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Mutex;
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+
+        struct EnvRestore {
+            saved: Vec<(&'static str, Option<String>)>,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                for (k, v) in self.saved.drain(..) {
+                    match v {
+                        Some(val) => std::env::set_var(k, val),
+                        None => std::env::remove_var(k),
+                    }
+                }
+            }
+        }
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&proxy_hits);
+
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = proxy_listener.accept().await else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nproxied",
+                    )
+                    .await;
+            }
+        });
+
+        let keys = ["HTTP_PROXY", "http_proxy", "NO_PROXY", "no_proxy"];
+        let _restore = EnvRestore {
+            saved: keys.iter().map(|k| (*k, std::env::var(k).ok())).collect(),
+        };
+        let proxy_url = format!("http://{proxy_addr}");
+        std::env::set_var("HTTP_PROXY", &proxy_url);
+        std::env::set_var("http_proxy", &proxy_url);
+        std::env::remove_var("NO_PROXY");
+        std::env::remove_var("no_proxy");
+
+        // Build client AFTER setting HTTP_PROXY so the proxied client inherits it.
+        let client = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
+
+        // Pick an ephemeral unused port so direct loopback connections fail fast.
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        for target in [
+            format!("http://127.0.0.1:{dead_port}/x"),
+            format!("http://[::1]:{dead_port}/x"),
+            format!("http://127.0.0.2:{dead_port}/x"),
+            format!("http://localhost.:{dead_port}/x"),
+        ] {
+            let res = client
+                .request(Method::GET, &target)
+                .unwrap()
+                .timeout(Duration::from_secs(2))
+                .send()
+                .await;
+            assert!(
+                res.is_err(),
+                "loopback request to {target} should not succeed via mock proxy"
+            );
+        }
+
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            0,
+            "HTTP_PROXY must never be consulted for loopback requests while locked"
+        );
+        proxy_task.abort();
     }
 }

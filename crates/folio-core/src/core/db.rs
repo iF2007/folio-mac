@@ -7,6 +7,7 @@ use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 
 pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024; // 64 MiB decompression cap
 const MMAP_SIZE_BYTES: i64 = 268_435_456; // 256 MB
 const CACHE_SIZE_KIB: i64 = -65_536; // 64 MB (negative = KiB)
 const BUSY_TIMEOUT_MS: i64 = 5_000;
@@ -20,6 +21,8 @@ pub enum DbError {
     Json(String),
     #[error("Zstd 压缩/解压失败: {0}")]
     Compression(String),
+    #[error("数据库线程异常: {0}")]
+    ActorPanic(String),
     #[error("数据库写入通道已关闭")]
     ChannelClosed,
     #[error("IO 错误: {0}")]
@@ -132,7 +135,17 @@ impl DbHandle {
     {
         let (reply_tx, reply_rx) = oneshot::channel();
         let task: DbTask = Box::new(move |conn| {
-            let res = f(conn);
+            let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(conn))) {
+                Ok(inner) => inner,
+                Err(payload) => {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .map(|s| (*s).to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "未知 panic".to_string());
+                    Err(DbError::ActorPanic(msg))
+                }
+            };
             let _ = reply_tx.send(res);
         });
         self.tx
@@ -343,14 +356,38 @@ impl DbHandle {
     }
 }
 
-/// Compress bytes using Zstandard (level 3 default).
+/// Compress bytes using Zstandard (level 3 default) with content checksum enabled.
 pub fn compress_zstd(raw: &[u8]) -> Result<Vec<u8>, DbError> {
-    zstd::encode_all(raw, ZSTD_LEVEL).map_err(|e| DbError::Compression(e.to_string()))
+    use std::io::Write;
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), ZSTD_LEVEL)
+        .map_err(|e| DbError::Compression(e.to_string()))?;
+    encoder
+        .include_checksum(true)
+        .map_err(|e| DbError::Compression(e.to_string()))?;
+    encoder
+        .write_all(raw)
+        .map_err(|e| DbError::Compression(e.to_string()))?;
+    encoder
+        .finish()
+        .map_err(|e| DbError::Compression(e.to_string()))
 }
 
-/// Decompress Zstandard bytes.
+/// Decompress Zstandard bytes with a strict [`MAX_SNAPSHOT_BYTES`] output limit.
 pub fn decompress_zstd(compressed: &[u8]) -> Result<Vec<u8>, DbError> {
-    zstd::decode_all(compressed).map_err(|e| DbError::Compression(e.to_string()))
+    use std::io::Read;
+    let decoder = zstd::stream::read::Decoder::new(compressed)
+        .map_err(|e| DbError::Compression(e.to_string()))?;
+    let mut limited = decoder.take((MAX_SNAPSHOT_BYTES as u64) + 1);
+    let mut out = Vec::new();
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| DbError::Compression(e.to_string()))?;
+    if out.len() > MAX_SNAPSHOT_BYTES {
+        return Err(DbError::Compression(format!(
+            "解压结果超过上限（{MAX_SNAPSHOT_BYTES} 字节）"
+        )));
+    }
+    Ok(out)
 }
 
 /// Fast SIMD JSON deserialization via `sonic-rs` (NEON-accelerated on Apple Silicon).
@@ -740,5 +777,68 @@ mod tests {
         }
         let val = db.get_setting("k_17".into()).await.unwrap();
         assert_eq!(val.as_deref(), Some("{\"v\":17}"));
+    }
+
+    #[test]
+    fn zstd_enables_checksum_and_rejects_bitflip() {
+        let orig = br#"{"hello":"world","secret_field":12345}"#;
+        let mut compressed = compress_zstd(orig).unwrap();
+        assert_eq!(decompress_zstd(&compressed).unwrap(), orig);
+
+        // Frame header descriptor is byte 4 after 4-byte zstd magic number; bit 2 (0x04) is checksum flag.
+        assert_ne!(
+            compressed[4] & 0x04,
+            0,
+            "zstd frame must include content checksum flag"
+        );
+
+        // Flip one bit in the payload / checksum tail.
+        let last = compressed.len() - 1;
+        compressed[last] ^= 0x01;
+        assert!(matches!(
+            decompress_zstd(&compressed),
+            Err(DbError::Compression(_))
+        ));
+    }
+
+    #[test]
+    fn zstd_rejects_oversized_decompressed_frame() {
+        use std::io::Write;
+        // Compress 65 MiB of zeros (larger than MAX_SNAPSHOT_BYTES) via streaming encoder.
+        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        let chunk = vec![0u8; 1024 * 1024];
+        for _ in 0..65 {
+            encoder.write_all(&chunk).unwrap();
+        }
+        let bomb = encoder.finish().unwrap();
+        assert!(bomb.len() < 1024 * 1024, "zero-filled test frame should compress tightly");
+
+        assert!(matches!(
+            decompress_zstd(&bomb),
+            Err(DbError::Compression(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn db_handle_survives_actor_closure_panic() {
+        let db = DbHandle::open_in_memory().unwrap();
+        let panic_res: Result<(), DbError> = db
+            .call(|_conn| {
+                panic!("simulated actor panic");
+            })
+            .await;
+        assert!(
+            matches!(panic_res, Err(DbError::ActorPanic(ref msg)) if msg.contains("simulated actor panic")),
+            "expected ActorPanic, got {panic_res:?}"
+        );
+
+        // Subsequent calls must continue working on the same actor thread.
+        db.set_setting("after_panic".into(), "\"ok\"".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            db.get_setting("after_panic".into()).await.unwrap().as_deref(),
+            Some("\"ok\"")
+        );
     }
 }

@@ -1,6 +1,10 @@
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
+/// Maximum single response chunk served by `folio://` (8 MiB) to bound memory
+/// on the 16GB M1 Pro baseline.
+pub const MAX_PROTOCOL_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Parsed single HTTP byte range (inclusive `start..=end`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ByteRange {
@@ -32,23 +36,86 @@ pub enum RangeParseError {
     Unsatisfiable,
 }
 
-/// Parse an HTTP `Range: bytes=...` header against `total_size`.
-///
-/// Supports:
-/// - `bytes=start-end`
-/// - `bytes=start-`
-/// - `bytes=-suffix`
-pub fn parse_range_header(header: &str, total_size: u64) -> Result<ByteRange, RangeParseError> {
-    if total_size == 0 {
-        return Err(RangeParseError::Unsatisfiable);
+/// Response plan computed for a `folio://` file request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeResponsePlan {
+    /// Serve the entire file (`200 OK`) because `total_size <= max_chunk_bytes`.
+    Full { total_size: u64 },
+    /// Serve a bounded byte range (`206 Partial Content`).
+    Partial { range: ByteRange, total_size: u64 },
+    /// Requested range is unsatisfiable (`416 Range Not Satisfiable`).
+    NotSatisfiable { total_size: u64 },
+}
+
+/// Plan a bounded `folio://` response following RFC 9110 §14.1.2:
+/// - `RangeParseError::Malformed` is ignored and falls through to full-file handling.
+/// - `RangeParseError::Unsatisfiable` yields `NotSatisfiable` (`416`).
+/// - Open-ended ranges and full GETs exceeding `max_chunk_bytes` are capped to a
+///   `206 Partial Content` chunk of at most `max_chunk_bytes` bytes.
+pub fn plan_protocol_response(
+    range_header: Option<&str>,
+    total_size: u64,
+    max_chunk_bytes: u64,
+) -> RangeResponsePlan {
+    let chunk_cap = max_chunk_bytes.max(1);
+
+    if let Some(raw_range) = range_header {
+        match parse_range_header(raw_range, total_size) {
+            Ok(range) => {
+                let capped_end = range
+                    .end
+                    .min(range.start.saturating_add(chunk_cap - 1))
+                    .min(total_size - 1);
+                return RangeResponsePlan::Partial {
+                    range: ByteRange {
+                        start: range.start,
+                        end: capped_end,
+                    },
+                    total_size,
+                };
+            }
+            Err(RangeParseError::Unsatisfiable) => {
+                return RangeResponsePlan::NotSatisfiable { total_size };
+            }
+            Err(RangeParseError::Malformed) => {
+                // RFC 9110 §14.1.2: ignore syntactically invalid Range header.
+            }
+        }
     }
 
+    if total_size <= chunk_cap {
+        RangeResponsePlan::Full { total_size }
+    } else {
+        RangeResponsePlan::Partial {
+            range: ByteRange {
+                start: 0,
+                end: chunk_cap - 1,
+            },
+            total_size,
+        }
+    }
+}
+
+#[inline]
+fn parse_ascii_digits_u64(s: &str) -> Result<u64, RangeParseError> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(RangeParseError::Malformed);
+    }
+    s.parse::<u64>().map_err(|_| RangeParseError::Malformed)
+}
+
+/// Parse an HTTP `Range: bytes=...` header against `total_size`.
+///
+/// Strictly follows RFC 9110 grammar for single byte ranges:
+/// - `bytes` unit is matched case-insensitively (`eq_ignore_ascii_case`)
+/// - Only pure ASCII digits are accepted (rejects leading `+` and inner whitespace)
+/// - Supports `bytes=start-end`, `bytes=start-`, `bytes=-suffix`
+pub fn parse_range_header(header: &str, total_size: u64) -> Result<ByteRange, RangeParseError> {
     let trimmed = header.trim();
-    let spec = trimmed
-        .strip_prefix("bytes=")
-        .or_else(|| trimmed.strip_prefix("BYTES="))
-        .ok_or(RangeParseError::Malformed)?
-        .trim();
+    let (unit, spec) = trimmed.split_once('=').ok_or(RangeParseError::Malformed)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return Err(RangeParseError::Malformed);
+    }
 
     // Only single range serving is needed for PDF/tile streaming.
     if spec.contains(',') {
@@ -56,46 +123,46 @@ pub fn parse_range_header(header: &str, total_size: u64) -> Result<ByteRange, Ra
     }
 
     let (start_s, end_s) = spec.split_once('-').ok_or(RangeParseError::Malformed)?;
-    let start_s = start_s.trim();
-    let end_s = end_s.trim();
 
-    match (start_s.is_empty(), end_s.is_empty()) {
-        (true, true) => Err(RangeParseError::Malformed),
+    let parsed = match (start_s.is_empty(), end_s.is_empty()) {
+        (true, true) => return Err(RangeParseError::Malformed),
         (true, false) => {
             // Suffix range: bytes=-N
-            let suffix: u64 = end_s.parse().map_err(|_| RangeParseError::Malformed)?;
-            if suffix == 0 {
+            let suffix = parse_ascii_digits_u64(end_s)?;
+            if total_size == 0 || suffix == 0 {
                 return Err(RangeParseError::Unsatisfiable);
             }
             let len = suffix.min(total_size);
-            Ok(ByteRange {
+            ByteRange {
                 start: total_size - len,
                 end: total_size - 1,
-            })
+            }
         }
         (false, true) => {
             // Open-ended range: bytes=N-
-            let start: u64 = start_s.parse().map_err(|_| RangeParseError::Malformed)?;
-            if start >= total_size {
+            let start = parse_ascii_digits_u64(start_s)?;
+            if total_size == 0 || start >= total_size {
                 return Err(RangeParseError::Unsatisfiable);
             }
-            Ok(ByteRange {
+            ByteRange {
                 start,
                 end: total_size - 1,
-            })
+            }
         }
         (false, false) => {
-            let start: u64 = start_s.parse().map_err(|_| RangeParseError::Malformed)?;
-            let end: u64 = end_s.parse().map_err(|_| RangeParseError::Malformed)?;
-            if start > end || start >= total_size {
+            let start = parse_ascii_digits_u64(start_s)?;
+            let end = parse_ascii_digits_u64(end_s)?;
+            if total_size == 0 || start > end || start >= total_size {
                 return Err(RangeParseError::Unsatisfiable);
             }
-            Ok(ByteRange {
+            ByteRange {
                 start,
                 end: end.min(total_size - 1),
-            })
+            }
         }
-    }
+    };
+
+    Ok(parsed)
 }
 
 #[derive(Debug, Error)]
@@ -109,17 +176,17 @@ pub enum ProtocolUtilError {
 }
 
 /// Safely resolve a relative URI path under `root_dir`, rejecting absolute paths,
-/// null bytes, `..` traversal, and symlinks escaping `root_dir`.
+/// leading `/`, null bytes, backslashes, `..` traversal, and symlinks escaping `root_dir`.
 pub fn resolve_safe_path(root_dir: &Path, relative_path: &str) -> Result<PathBuf, ProtocolUtilError> {
-    if relative_path.is_empty() || relative_path.contains('\0') {
-        return Err(ProtocolUtilError::PathTraversal(relative_path.to_string()));
-    }
-    if relative_path.contains('\\') {
+    if relative_path.is_empty()
+        || relative_path.starts_with('/')
+        || relative_path.contains('\0')
+        || relative_path.contains('\\')
+    {
         return Err(ProtocolUtilError::PathTraversal(relative_path.to_string()));
     }
 
-    let trimmed = relative_path.trim_start_matches('/');
-    let rel = Path::new(trimmed);
+    let rel = Path::new(relative_path);
     let mut normalized = PathBuf::new();
 
     for comp in rel.components() {
@@ -262,5 +329,119 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_range_strictly_follows_rfc_9110() {
+        assert_eq!(
+            parse_range_header("Bytes=0-4", 100),
+            Ok(ByteRange { start: 0, end: 4 })
+        );
+        assert_eq!(
+            parse_range_header("bYtEs=10-19", 100),
+            Ok(ByteRange { start: 10, end: 19 })
+        );
+        assert_eq!(
+            parse_range_header("bytes=0-5 ", 100),
+            Ok(ByteRange { start: 0, end: 5 })
+        );
+        for malformed in [
+            "bytes=+0-+5",
+            "bytes=-+5",
+            "bytes= 0 - 5 ",
+            "bytes=0 -5",
+            "bytes=0- 5",
+            "bytes= 0-5",
+            "bytes =0-5",
+        ] {
+            assert_eq!(
+                parse_range_header(malformed, 100),
+                Err(RangeParseError::Malformed),
+                "expected Malformed for {malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_safe_path_rejects_leading_slash() {
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("folio_proto_slash_{}", uuid::Uuid::new_v4()));
+        let root = base.join("library");
+        fs::create_dir_all(root.join("book1")).unwrap();
+        fs::write(root.join("book1/page.webp"), b"ok").unwrap();
+
+        assert!(matches!(
+            resolve_safe_path(&root, "/etc/passwd"),
+            Err(ProtocolUtilError::PathTraversal(_))
+        ));
+        assert!(matches!(
+            resolve_safe_path(&root, "/book1/page.webp"),
+            Err(ProtocolUtilError::PathTraversal(_))
+        ));
+        assert!(matches!(
+            resolve_safe_path(&root, "//book1/page.webp"),
+            Err(ProtocolUtilError::PathTraversal(_))
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn plan_protocol_response_handles_malformed_and_chunk_cap() {
+        let cap = MAX_PROTOCOL_CHUNK_BYTES; // 8 MiB
+        let big = cap * 3 + 10;
+
+        // Small full GET -> 200 OK
+        assert_eq!(
+            plan_protocol_response(None, 1024, cap),
+            RangeResponsePlan::Full { total_size: 1024 }
+        );
+
+        // Huge full GET -> 206 capped to first 8 MiB
+        assert_eq!(
+            plan_protocol_response(None, big, cap),
+            RangeResponsePlan::Partial {
+                range: ByteRange {
+                    start: 0,
+                    end: cap - 1
+                },
+                total_size: big
+            }
+        );
+
+        // Open-ended range on huge file -> 206 capped to 8 MiB chunk
+        assert_eq!(
+            plan_protocol_response(Some("bytes=100-"), big, cap),
+            RangeResponsePlan::Partial {
+                range: ByteRange {
+                    start: 100,
+                    end: 100 + cap - 1
+                },
+                total_size: big
+            }
+        );
+
+        // Malformed Range ignored per RFC 9110 §14.1.2 (falls through to full/capped)
+        assert_eq!(
+            plan_protocol_response(Some("bytes=+0-+5"), 1024, cap),
+            RangeResponsePlan::Full { total_size: 1024 }
+        );
+        assert_eq!(
+            plan_protocol_response(Some("bytes=+0-+5"), big, cap),
+            RangeResponsePlan::Partial {
+                range: ByteRange {
+                    start: 0,
+                    end: cap - 1
+                },
+                total_size: big
+            }
+        );
+
+        // Unsatisfiable Range -> 416
+        assert_eq!(
+            plan_protocol_response(Some("bytes=9999-"), 1024, cap),
+            RangeResponsePlan::NotSatisfiable { total_size: 1024 }
+        );
     }
 }
