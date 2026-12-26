@@ -6,7 +6,7 @@
 ![React](https://img.shields.io/badge/React-19.3-61DAFB?logo=react&logoColor=black)
 ![MinerU](https://img.shields.io/badge/MinerU-4.5.5-blue)
 ![CI](https://img.shields.io/badge/CI-ubuntu--24.04%20%7C%20macos--15-brightgreen)
-![Release](https://img.shields.io/badge/release-v0.1.0--alpha.1-orange)
+![Release](https://img.shields.io/badge/release-v0.1.0--alpha.2-orange)
 
 Desktop reading, OCR reflow, and grounded document Q&A workbench built for Apple Silicon macOS (`arm64`, 16 GB M1 Pro baseline, macOS 14.0+).
 
