@@ -1,0 +1,158 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "SF Pro Text", "SF Pro Display", "PingFang SC", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+  --font-serif: "New York", "Songti SC", "STSong", Georgia, serif;
+  --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-canvas: var(--folio-canvas);
+  --color-surface: var(--folio-surface);
+  --color-surface-elevated: var(--folio-surface-elevated);
+  --color-hairline: var(--folio-hairline);
+  --color-ink: var(--folio-ink);
+  --color-ink-secondary: var(--folio-ink-secondary);
+  --color-ink-muted: var(--folio-ink-muted);
+  --color-amber-highlight: var(--folio-amber);
+  --color-amber-soft: var(--folio-amber-soft);
+  --color-accent-blue: var(--folio-blue);
+  --color-accent-blue-soft: var(--folio-blue-soft);
+  --color-status-ok: var(--folio-ok);
+  --color-status-warn: var(--folio-warn);
+}
+
+:root {
+  color-scheme: dark light;
+
+  /* Quiet Atelier — Obsidian Dark (default) */
+  --folio-canvas: #0f1012;
+  --folio-surface: #17181b;
+  --folio-surface-elevated: #1f2127;
+  --folio-hairline: #292c33;
+  --folio-ink: #f0efe9;
+  --folio-ink-secondary: #b4b7c0;
+  --folio-ink-muted: #7c818c;
+
+  /* Signature semantic tokens: Amber for 5-way highlights, Crisp Blue for focus/selection/streaming */
+  --folio-amber: #d99b43;
+  --folio-amber-soft: oklch(0.72 0.12 72 / 0.16);
+  --folio-blue: #4f8ef7;
+  --folio-blue-soft: oklch(0.65 0.16 258 / 0.16);
+
+  --folio-ok: #4cb782;
+  --folio-warn: #d99b43;
+
+  --folio-scrollbar-track: #17181b;
+  --folio-scrollbar-thumb: #3c404a;
+
+  accent-color: var(--folio-blue);
+  scrollbar-color: var(--folio-scrollbar-thumb) var(--folio-scrollbar-track);
+}
+
+:root[data-theme="dark"],
+:root:has(> head > meta[name="color-scheme"][content="dark"]) {
+  color-scheme: dark;
+  --folio-canvas: #0f1012;
+  --folio-surface: #17181b;
+  --folio-surface-elevated: #1f2127;
+  --folio-hairline: #292c33;
+  --folio-ink: #f0efe9;
+  --folio-ink-secondary: #b4b7c0;
+  --folio-ink-muted: #7c818c;
+  --folio-amber: #d99b43;
+  --folio-amber-soft: oklch(0.72 0.12 72 / 0.16);
+  --folio-blue: #4f8ef7;
+  --folio-blue-soft: oklch(0.65 0.16 258 / 0.16);
+  --folio-ok: #4cb782;
+  --folio-warn: #d99b43;
+  --folio-scrollbar-track: #17181b;
+  --folio-scrollbar-thumb: #3c404a;
+}
+
+/* Warm Paper Light */
+:root[data-theme="light"],
+:root:has(> head > meta[name="color-scheme"][content="light"]) {
+  color-scheme: light;
+  --folio-canvas: #faf8f4;
+  --folio-surface: #f2efe9;
+  --folio-surface-elevated: #ffffff;
+  --folio-hairline: #e2ddd3;
+  --folio-ink: #1d1c1a;
+  --folio-ink-secondary: #53504a;
+  --folio-ink-muted: #7d786f;
+  --folio-amber: #b87414;
+  --folio-amber-soft: oklch(0.72 0.14 70 / 0.18);
+  --folio-blue: #2563eb;
+  --folio-blue-soft: oklch(0.55 0.2 260 / 0.12);
+  --folio-ok: #1f7a4c;
+  --folio-warn: #b87414;
+  --folio-scrollbar-track: #f2efe9;
+  --folio-scrollbar-thumb: #c6bfb2;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:has(> head > meta[name="color-scheme"][content="light dark"]):not([data-theme="dark"]) {
+    color-scheme: light;
+    --folio-canvas: #faf8f4;
+    --folio-surface: #f2efe9;
+    --folio-surface-elevated: #ffffff;
+    --folio-hairline: #e2ddd3;
+    --folio-ink: #1d1c1a;
+    --folio-ink-secondary: #53504a;
+    --folio-ink-muted: #7d786f;
+    --folio-amber: #b87414;
+    --folio-amber-soft: oklch(0.72 0.14 70 / 0.18);
+    --folio-blue: #2563eb;
+    --folio-blue-soft: oklch(0.55 0.2 260 / 0.12);
+    --folio-ok: #1f7a4c;
+    --folio-warn: #b87414;
+    --folio-scrollbar-track: #f2efe9;
+    --folio-scrollbar-thumb: #c6bfb2;
+  }
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--folio-canvas);
+  color: var(--folio-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+::selection {
+  background-color: var(--folio-blue-soft);
+  color: var(--folio-ink);
+}
+
+/* macOS Overlay window drag region */
+[data-tauri-drag-region] {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+[data-tauri-drag-region] button,
+[data-tauri-drag-region] a,
+[data-tauri-drag-region] [role="switch"] {
+  -webkit-app-region: no-drag;
+}
+
+@supports not (scrollbar-color: auto) {
+  .folio-scroll::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  .folio-scroll::-webkit-scrollbar-thumb {
+    background: var(--folio-scrollbar-thumb);
+  }
+  .folio-scroll::-webkit-scrollbar-track {
+    background: var(--folio-scrollbar-track);
+  }
+}

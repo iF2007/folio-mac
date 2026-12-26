@@ -1,0 +1,553 @@
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Validation error for [`NormalizedRect`].
+#[derive(Debug, Error, Clone, PartialEq)]
+pub enum RectError {
+    #[error("坐标包含非有限值: [{x0}, {y0}, {x1}, {y1}]")]
+    NonFinite { x0: f32, y0: f32, x1: f32, y1: f32 },
+    #[error("坐标超出归一化范围 [0, 1]: [{x0}, {y0}, {x1}, {y1}]")]
+    OutOfRange { x0: f32, y0: f32, x1: f32, y1: f32 },
+    #[error("矩形尺寸无效（须满足 x1 > x0 且 y1 > y0）: [{x0}, {y0}, {x1}, {y1}]")]
+    Degenerate { x0: f32, y0: f32, x1: f32, y1: f32 },
+}
+
+/// Canonical normalized bounding box in `[0.0, 1.0]` with top-left origin.
+///
+/// Invariants:
+/// - All coordinates are finite (`!is_nan() && !is_infinite()`)
+/// - `0.0 <= x0 < x1 <= 1.0`
+/// - `0.0 <= y0 < y1 <= 1.0`
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NormalizedRect {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+impl NormalizedRect {
+    /// Validate coordinates strictly without clamping.
+    pub fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Result<Self, RectError> {
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            return Err(RectError::NonFinite { x0, y0, x1, y1 });
+        }
+        if !(0.0..=1.0).contains(&x0)
+            || !(0.0..=1.0).contains(&y0)
+            || !(0.0..=1.0).contains(&x1)
+            || !(0.0..=1.0).contains(&y1)
+        {
+            return Err(RectError::OutOfRange { x0, y0, x1, y1 });
+        }
+        if !(x1 > x0 && y1 > y0) {
+            return Err(RectError::Degenerate { x0, y0, x1, y1 });
+        }
+        Ok(Self { x0, y0, x1, y1 })
+    }
+
+    /// Clamp finite coordinates into `[0.0, 1.0]` and verify positive width/height.
+    pub fn clamped(x0: f32, y0: f32, x1: f32, y1: f32) -> Result<Self, RectError> {
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            return Err(RectError::NonFinite { x0, y0, x1, y1 });
+        }
+        let cx0 = x0.clamp(0.0, 1.0);
+        let cy0 = y0.clamp(0.0, 1.0);
+        let cx1 = x1.clamp(0.0, 1.0);
+        let cy1 = y1.clamp(0.0, 1.0);
+        if !(cx1 > cx0 && cy1 > cy0) {
+            return Err(RectError::Degenerate {
+                x0: cx0,
+                y0: cy0,
+                x1: cx1,
+                y1: cy1,
+            });
+        }
+        Ok(Self {
+            x0: cx0,
+            y0: cy0,
+            x1: cx1,
+            y1: cy1,
+        })
+    }
+
+    #[inline]
+    pub fn width(&self) -> f32 {
+        self.x1 - self.x0
+    }
+
+    #[inline]
+    pub fn height(&self) -> f32 {
+        self.y1 - self.y0
+    }
+
+    #[inline]
+    pub fn center(&self) -> (f32, f32) {
+        ((self.x0 + self.x1) * 0.5, (self.y0 + self.y1) * 0.5)
+    }
+
+    #[inline]
+    pub fn intersects(&self, other: &Self) -> bool {
+        self.x0 < other.x1 && self.x1 > other.x0 && self.y0 < other.y1 && self.y1 > other.y0
+    }
+}
+
+/// All 16 top-level and 13 nested `docvortex.middle 2.0` block types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockType {
+    // 16 top-level PageBlockTypes
+    Image,
+    Table,
+    Chart,
+    Text,
+    Equation,
+    List,
+    Index,
+    Code,
+    RefText,
+    Header,
+    Footer,
+    PageNumber,
+    AsideText,
+    PageFootnote,
+    DocTitle,
+    ParagraphTitle,
+
+    // 13 nested sub-block types
+    ImageBody,
+    ImageCaption,
+    ImageFootnote,
+    TableBody,
+    TableCaption,
+    TableFootnote,
+    ChartBody,
+    ChartCaption,
+    ChartFootnote,
+    CodeBody,
+    AlgorithmBody,
+    CodeCaption,
+    CodeFootnote,
+}
+
+impl BlockType {
+    /// Returns true if this is one of the 16 top-level DocVortex block types.
+    pub fn is_top_level(self) -> bool {
+        matches!(
+            self,
+            Self::Image
+                | Self::Table
+                | Self::Chart
+                | Self::Text
+                | Self::Equation
+                | Self::List
+                | Self::Index
+                | Self::Code
+                | Self::RefText
+                | Self::Header
+                | Self::Footer
+                | Self::PageNumber
+                | Self::AsideText
+                | Self::PageFootnote
+                | Self::DocTitle
+                | Self::ParagraphTitle
+        )
+    }
+}
+
+/// Inline span matching `docvortex/content/spans.py`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum InlineSpan {
+    Text {
+        content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        styles: Vec<String>,
+    },
+    EquationInline {
+        content: String,
+    },
+    CodeInline {
+        content: String,
+    },
+    Hyperlink {
+        url: String,
+        #[serde(default)]
+        content: Vec<InlineSpan>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DocumentBlock {
+    pub id: String,
+    pub page_idx: u32,
+    pub index: u32,
+    pub block_type: BlockType,
+    pub bbox: NormalizedRect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_html: Option<String>,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<u8>,
+    #[serde(default)]
+    pub rotation_deg: f32,
+    #[serde(default)]
+    pub spans: Vec<InlineSpan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedPage {
+    pub page_idx: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_pt: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_pt: Option<f32>,
+    pub blocks: Vec<DocumentBlock>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParseTier {
+    Flash,
+    Basic,
+    Standard,
+    Advanced,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParseMode {
+    Auto,
+    Txt,
+    Ocr,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedDocument {
+    pub schema_version: String,
+    pub doc_id: String,
+    pub tier: ParseTier,
+    pub parse_mode: ParseMode,
+    pub engine_id: String,
+    pub pages: Vec<ParsedPage>,
+}
+
+/// The 8 independently routable capabilities in Unified Service Hub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityId {
+    Ocr,
+    Chat,
+    VisionQa,
+    Translation,
+    Embedding,
+    Reranker,
+    Dictionary,
+    Postprocess,
+}
+
+impl CapabilityId {
+    pub const ALL: [CapabilityId; 8] = [
+        Self::Ocr,
+        Self::Chat,
+        Self::VisionQa,
+        Self::Translation,
+        Self::Embedding,
+        Self::Reranker,
+        Self::Dictionary,
+        Self::Postprocess,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ocr => "ocr",
+            Self::Chat => "chat",
+            Self::VisionQa => "vision_qa",
+            Self::Translation => "translation",
+            Self::Embedding => "embedding",
+            Self::Reranker => "reranker",
+            Self::Dictionary => "dictionary",
+            Self::Postprocess => "postprocess",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresetId {
+    LocalOffline,
+    HybridFast,
+    CloudLite,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSource {
+    Huggingface,
+    HfMirror,
+    Modelscope,
+    Local,
+}
+
+impl ModelSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Huggingface => "huggingface",
+            Self::HfMirror => "hf_mirror",
+            Self::Modelscope => "modelscope",
+            Self::Local => "local",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FallbackPolicy {
+    #[default]
+    NeverEscalateToCloud,
+    AskBeforeCloud,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    Local,
+    Cloud,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderRegion {
+    Local,
+    Cn,
+    Us,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderProtocol {
+    MineruLocalV1,
+    MineruCloudV4,
+    OpenaiCompat,
+    AnthropicMessages,
+    StructuredOcrApi,
+    LocalMdx,
+    Ollama,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderProfile {
+    pub id: String,
+    pub name: String,
+    pub kind: ProviderKind,
+    pub region: ProviderRegion,
+    pub protocol: ProviderProtocol,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_url: Option<String>,
+    pub capabilities: Vec<CapabilityId>,
+    #[serde(default)]
+    pub default_models: Vec<String>,
+    /// Keychain / SecretVault identifier (never stores plaintext secrets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_key_id: Option<String>,
+    #[serde(default)]
+    pub requires_api_key: bool,
+    /// Estimated unified memory footprint in MB for local runtimes.
+    #[serde(default)]
+    pub estimated_memory_mb: u32,
+    /// GLM-5.3+ rejects `thinking.type: "disabled"` and supports `clear_thinking`.
+    #[serde(default)]
+    pub supports_clear_thinking: bool,
+    #[serde(default)]
+    pub rejects_thinking_disabled: bool,
+    /// OpenRouter provider routing/pinning support.
+    #[serde(default)]
+    pub supports_provider_pin: bool,
+    /// Concise factual note displayed in ServiceHub.
+    #[serde(default)]
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteTargetKind {
+    Local,
+    Cloud,
+    FollowChat,
+    Disabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CapabilityRoute {
+    pub capability: CapabilityId,
+    pub enabled: bool,
+    pub target: RouteTargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub fallback_policy: FallbackPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryBudget {
+    pub device_profile: String,
+    pub total_unified_memory_mb: u32,
+    pub app_safe_limit_mb: u32,
+    pub estimated_active_mb: u32,
+    pub vlm_idle_unload_secs: u32,
+    pub processing_window_size: u32,
+    pub max_concurrent_windows: u32,
+    pub llama_parallel: u32,
+    pub pdf_render_dpi: u32,
+    pub auto_upscale: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServiceHubConfig {
+    pub preset: PresetId,
+    pub offline_lock: bool,
+    pub model_dir: String,
+    pub model_source: ModelSource,
+    pub default_parse_tier: ParseTier,
+    pub default_parse_mode: ParseMode,
+    pub image_analysis_enabled: bool,
+    pub citation_validation_enabled: bool,
+    pub latex_shield_enabled: bool,
+    pub fallback_policy: FallbackPolicy,
+    pub memory_budget: MemoryBudget,
+    pub routes: Vec<CapabilityRoute>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewMode {
+    #[default]
+    Split,
+    Reflow,
+    Original,
+    Pip,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReaderTypography {
+    pub font_family: String,
+    pub font_size_px: u8,
+    pub line_height: f32,
+    pub measure_ch: u8,
+    pub preload_pages: u8,
+    pub original_dark_invert: bool,
+    pub view_mode: ViewMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub theme: ThemeMode,
+    pub locale: String,
+    pub typography: ReaderTypography,
+    pub service_hub: ServiceHubConfig,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalized_rect_accepts_valid_bounds() {
+        let r = NormalizedRect::new(0.1, 0.2, 0.8, 0.9).unwrap();
+        assert!((r.width() - 0.7).abs() < 1e-6);
+        assert!((r.height() - 0.7).abs() < 1e-6);
+        let (cx, cy) = r.center();
+        assert!((cx - 0.45).abs() < 1e-6);
+        assert!((cy - 0.55).abs() < 1e-6);
+    }
+
+    #[test]
+    fn normalized_rect_rejects_nan_inf_out_of_range_and_degenerate() {
+        assert!(matches!(
+            NormalizedRect::new(f32::NAN, 0.0, 0.5, 0.5),
+            Err(RectError::NonFinite { .. })
+        ));
+        assert!(matches!(
+            NormalizedRect::new(0.0, f32::INFINITY, 0.5, 0.5),
+            Err(RectError::NonFinite { .. })
+        ));
+        assert!(matches!(
+            NormalizedRect::new(-0.01, 0.0, 0.5, 0.5),
+            Err(RectError::OutOfRange { .. })
+        ));
+        assert!(matches!(
+            NormalizedRect::new(0.0, 0.0, 1.01, 0.5),
+            Err(RectError::OutOfRange { .. })
+        ));
+        assert!(matches!(
+            NormalizedRect::new(0.5, 0.1, 0.5, 0.9),
+            Err(RectError::Degenerate { .. })
+        ));
+        assert!(matches!(
+            NormalizedRect::new(0.2, 0.8, 0.9, 0.3),
+            Err(RectError::Degenerate { .. })
+        ));
+    }
+
+    #[test]
+    fn normalized_rect_clamped_handles_edge_values() {
+        let r = NormalizedRect::clamped(-0.1, -0.2, 1.2, 1.1).unwrap();
+        assert_eq!(r.x0, 0.0);
+        assert_eq!(r.y0, 0.0);
+        assert_eq!(r.x1, 1.0);
+        assert_eq!(r.y1, 1.0);
+        assert!(matches!(
+            NormalizedRect::clamped(1.2, 0.0, 1.5, 0.5),
+            Err(RectError::Degenerate { .. })
+        ));
+    }
+
+    #[test]
+    fn block_type_counts_match_docvortex_spec() {
+        let all_top = [
+            BlockType::Image,
+            BlockType::Table,
+            BlockType::Chart,
+            BlockType::Text,
+            BlockType::Equation,
+            BlockType::List,
+            BlockType::Index,
+            BlockType::Code,
+            BlockType::RefText,
+            BlockType::Header,
+            BlockType::Footer,
+            BlockType::PageNumber,
+            BlockType::AsideText,
+            BlockType::PageFootnote,
+            BlockType::DocTitle,
+            BlockType::ParagraphTitle,
+        ];
+        assert_eq!(all_top.len(), 16);
+        assert!(all_top.iter().all(|b| b.is_top_level()));
+        assert!(!BlockType::TableBody.is_top_level());
+    }
+
+    #[test]
+    fn capability_id_has_all_eight_capabilities() {
+        assert_eq!(CapabilityId::ALL.len(), 8);
+        assert_eq!(CapabilityId::Ocr.as_str(), "ocr");
+        assert_eq!(CapabilityId::Postprocess.as_str(), "postprocess");
+    }
+}

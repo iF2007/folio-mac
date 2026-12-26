@@ -1,0 +1,27 @@
+import { Tooltip as BaseTooltip } from '@base-ui/react/tooltip'
+import type { ReactNode } from 'react'
+
+export function TooltipProvider({ children }: { children: ReactNode }) {
+  return <BaseTooltip.Provider delay={250}>{children}</BaseTooltip.Provider>
+}
+
+export function Tooltip({
+  content,
+  children,
+}: {
+  content: string
+  children: ReactNode
+}) {
+  return (
+    <BaseTooltip.Root>
+      <BaseTooltip.Trigger render={<span className="inline-flex">{children}</span>} />
+      <BaseTooltip.Portal>
+        <BaseTooltip.Positioner side="right" sideOffset={8}>
+          <BaseTooltip.Popup className="z-50 rounded-md border border-hairline bg-surface-elevated px-2 py-1 text-[11px] font-medium text-ink shadow-md">
+            {content}
+          </BaseTooltip.Popup>
+        </BaseTooltip.Positioner>
+      </BaseTooltip.Portal>
+    </BaseTooltip.Root>
+  )
+}

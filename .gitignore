@@ -1,0 +1,40 @@
+# Dependencies & build artifacts
+node_modules/
+dist/
+dist-ssr/
+target/
+*.tsbuildinfo
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Logs & environment
+*.log
+.env
+.env.*
+!.env.example
+
+# Agent metadata & scratch
+.agents/
+.gemini/
+
+# Local app data / SQLite test artifacts
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Tauri generated / signing artifacts
+src-tauri/gen/
+*.dmg
+*.app
+*.p12
+*.cer
+*.mobileprovision

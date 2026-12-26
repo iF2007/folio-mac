@@ -1,0 +1,118 @@
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+use folio_core::{guess_mime_type, parse_range_header, resolve_safe_path, ProtocolUtilError, RangeParseError};
+use tauri::http::{header, Request, Response, StatusCode};
+
+/// Serve local library/asset files over `folio://` with Range (`206 Partial Content`)
+/// support and strict directory traversal / symlink-escape protection.
+///
+/// Supported URL form: `folio://localhost/<relative-path>` (or `folio://asset/<relative-path>`).
+pub fn handle_folio_protocol(asset_root: &Path, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
+    let raw_path = request.uri().path();
+    let decoded = percent_decode(raw_path);
+
+    let safe_path = match resolve_safe_path(asset_root, &decoded) {
+        Ok(p) => p,
+        Err(ProtocolUtilError::NotFound(_)) => {
+            return plain_response(StatusCode::NOT_FOUND, "未找到文件。");
+        }
+        Err(ProtocolUtilError::PathTraversal(_)) => {
+            return plain_response(StatusCode::FORBIDDEN, "路径越界，已拒绝访问。");
+        }
+        Err(ProtocolUtilError::Io(_)) => {
+            return plain_response(StatusCode::INTERNAL_SERVER_ERROR, "无法读取文件路径。");
+        }
+    };
+
+    let mut file = match File::open(&safe_path) {
+        Ok(f) => f,
+        Err(_) => return plain_response(StatusCode::NOT_FOUND, "无法打开文件。"),
+    };
+
+    let total_size = match file.metadata() {
+        Ok(m) if m.is_file() => m.len(),
+        _ => return plain_response(StatusCode::FORBIDDEN, "目标不是常规文件。"),
+    };
+
+    let mime = guess_mime_type(&safe_path);
+
+    if let Some(range_val) = request.headers().get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        match parse_range_header(range_val, total_size) {
+            Ok(range) => {
+                if file.seek(SeekFrom::Start(range.start)).is_err() {
+                    return plain_response(StatusCode::INTERNAL_SERVER_ERROR, "文件定位失败。");
+                }
+                let mut buf = vec![0u8; range.len() as usize];
+                if file.read_exact(&mut buf).is_err() {
+                    return plain_response(StatusCode::INTERNAL_SERVER_ERROR, "读取文件分段失败。");
+                }
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(header::CONTENT_TYPE, mime)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_RANGE, range.content_range_header(total_size))
+                    .header(header::CONTENT_LENGTH, buf.len().to_string())
+                    .header("X-Content-Type-Options", "nosniff")
+                    .body(buf)
+                    .unwrap_or_else(|_| plain_response(StatusCode::INTERNAL_SERVER_ERROR, "响应构建失败。"))
+            }
+            Err(RangeParseError::Unsatisfiable | RangeParseError::Malformed) => Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{total_size}"))
+                .header(header::ACCEPT_RANGES, "bytes")
+                .body(Vec::new())
+                .unwrap_or_else(|_| plain_response(StatusCode::RANGE_NOT_SATISFIABLE, "")),
+        }
+    } else {
+        let mut buf = Vec::with_capacity(total_size as usize);
+        if file.read_to_end(&mut buf).is_err() {
+            return plain_response(StatusCode::INTERNAL_SERVER_ERROR, "读取文件失败。");
+        }
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, buf.len().to_string())
+            .header("X-Content-Type-Options", "nosniff")
+            .body(buf)
+            .unwrap_or_else(|_| plain_response(StatusCode::INTERNAL_SERVER_ERROR, "响应构建失败。"))
+    }
+}
+
+fn plain_response(status: StatusCode, msg: &str) -> Response<Vec<u8>> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(msg.as_bytes().to_vec())
+        .expect("valid static response")
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
