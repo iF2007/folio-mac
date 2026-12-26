@@ -2712,14 +2712,24 @@ mod tests {
         assert!((b1.x1 - 0.3).abs() < 1e-5);
         assert!((b1.y1 - 0.5).abs() < 1e-5);
 
-        // Strict app ParseTier serde rejects legacy names.
-        assert!(serde_json::from_str::<ParseTier>("\"basic\"").is_err());
-        assert!(serde_json::from_str::<ParseTier>("\"standard\"").is_err());
-        assert!(serde_json::from_str::<ParseTier>("\"advanced\"").is_err());
+        // Settings written by older builds used MinerU wire names; accept them on read.
+        assert_eq!(
+            serde_json::from_str::<ParseTier>("\"basic\"").unwrap(),
+            ParseTier::Medium
+        );
+        assert_eq!(
+            serde_json::from_str::<ParseTier>("\"standard\"").unwrap(),
+            ParseTier::High
+        );
+        assert_eq!(
+            serde_json::from_str::<ParseTier>("\"advanced\"").unwrap(),
+            ParseTier::Xhigh
+        );
         assert_eq!(
             serde_json::from_str::<ParseTier>("\"high\"").unwrap(),
             ParseTier::High
         );
+        assert_eq!(serde_json::to_string(&ParseTier::High).unwrap(), "\"high\"");
         assert_eq!(ParseTier::High.mineru_tier(), "standard");
         assert_eq!(ParseTier::Medium.mineru_tier(), "basic");
         assert_eq!(ParseTier::Xhigh.mineru_tier(), "advanced");

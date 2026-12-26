@@ -23,9 +23,10 @@ function Harness() {
 }
 
 describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
-  it('syncs all 28 provider presets and filters models per runtime', async () => {
+  it('syncs all 29 provider presets and filters models per runtime', async () => {
     const { FALLBACK_MODELS } = await import('./defaults')
-    expect(FALLBACK_PROVIDERS).toHaveLength(28)
+    expect(FALLBACK_PROVIDERS).toHaveLength(29)
+    expect(FALLBACK_PROVIDERS.some((p) => p.id === 'custom_local')).toBe(true)
     expect(FALLBACK_MODELS).toHaveLength(9)
     expect(filterModelsForProvider('mdx_local', FALLBACK_MODELS)).toHaveLength(0)
     expect(filterModelsForProvider('ollama', FALLBACK_MODELS)).toHaveLength(0)
@@ -115,6 +116,13 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(
       screen.getByPlaceholderText(SERVICE_HUB_COPY.providerPinPlaceholder),
     ).toBeInTheDocument()
+
+    // Custom local gateway exposes editable URL + optional API Key, without model downloads.
+    fireEvent.click(screen.getByTestId('provider-tab-custom_local'))
+    expect(screen.getByDisplayValue('http://127.0.0.1:1234/v1')).toBeInTheDocument()
+    expect(screen.getByPlaceholderText(SERVICE_HUB_COPY.apiKeyPlaceholder)).toBeInTheDocument()
+    expect(screen.queryByLabelText(SERVICE_HUB_COPY.modelDirLabel)).not.toBeInTheDocument()
+    expect(screen.queryByText(SERVICE_HUB_COPY.modelSourceTitle)).not.toBeInTheDocument()
   })
 
   it('contains zero banned AI-fluff words and zero excluded scope terms across all 5 tabs', () => {

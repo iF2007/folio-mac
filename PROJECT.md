@@ -10,7 +10,7 @@ Target platform is Apple Silicon macOS (`arm64`, 16 GB M1 Pro baseline: 200 GB/s
 ## 🧱 Architecture
 
 - **`crates/folio-core/`**: pure Rust domain logic (`core/`, `providers/`, `engine/`) with zero `tauri` or `webkit2gtk` dependencies. Runs headless via `cargo test -p folio-core` (**124 tests**: 120 unit + 4 golden OCR integration).
-- **`src-tauri/`**: thin Tauri `2.13.1` shell registering **54 IPC commands** (`src-tauri/src/lib.rs:86-139`), `folio://` protocol handler, and macOS-only `src-tauri/swift-bridge/FolioPdfBridge.swift` (**233 lines**).
+- **`src-tauri/`**: thin Tauri `2.13.1` shell registering **55 IPC commands** (`src-tauri/src/lib.rs:86-140`), `folio://` protocol handler, and macOS-only `src-tauri/swift-bridge/FolioPdfBridge.swift` (**233 lines**).
 - **`src/`**: React `19.3.1`, React Compiler `1.0.0`, Vite `8.4.6`, Tailwind CSS `v4.3.5`, `@base-ui/react`, `lucide-react`, `react-resizable-panels`, `cmdk`, `katex`, `@tanstack/react-virtual`, `dompurify`, `pdfjs-dist` (Linux fallback), `react-markdown`, `remark-gfm`, `remark-math`, `rehype-katex`, `sonner`, and `@tauri-apps/plugin-opener` (all actively wired; `foliate-js` removed; **`28/28` Vitest tests across 5 files**).
 
 ### Four Reuse Rules
@@ -38,7 +38,7 @@ Target platform is Apple Silicon macOS (`arm64`, 16 GB M1 Pro baseline: 200 GB/s
 | :--- | :--- |
 | `core/http.rs` | `check_outbound_allowed` permits only `127.0.0.1`, `localhost`, `[::1]`, or `unix:` when `offline_lock == true`. Returns `严格离线锁已开启，已阻止请求 {host}。`. |
 | `core/db.rs` | `ParsedBlockRow` persists `level` and `rotation_deg` with idempotent `ALTER TABLE` migration; `delete_book` cleans `translations` and `tasks`; `get_blocks_by_ids` chunks at 500 IDs. |
-| `core/presets.rs` | Shared `hybrid_fast_routes()` and `cloud_profile(...)` helpers producing **7 local + 21 cloud = 28** provider presets. |
+| `core/presets.rs` | Shared `hybrid_fast_routes()` and `cloud_profile(...)` helpers producing **8 local + 21 cloud = 29** provider presets, including `custom_local` (editable OpenAI-compatible URL + optional API Key). |
 | `core/secrets.rs` | Single-DEK AES-256-GCM vault; `read_existing_dek` uses `symlink_metadata` to reject symlinks; `SecretVault.db` uses `RwLock<DbHandle>` with `replace_db` for restore swaps. |
 | `core/types.rs` | `NormalizedRect` requires finite values in `[0.0, 1.0]`, top-left origin, `x1 > x0`, and `y1 > y0`. |
 | `providers/ocr.rs` | `MinerUV1Driver::parse_with_assets` retains `images/*`, `markdown`, and raw `middle_json`. Enforces `same_origin` on auth redirects, streaming byte caps, math-safe `strip_html_tags`, Mistral equation `latex`, resilient Azure polygons, and 1-char-safe `BboxAligner`. |

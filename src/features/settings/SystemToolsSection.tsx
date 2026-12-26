@@ -8,6 +8,7 @@ import { Switch } from '@/components/ui/switch'
 import { PREVIEW_MODE_NOTICE } from '@/lib/copy'
 import {
   ipc,
+  ipcErrorMessage,
   isTauriRuntime,
   type BackendBenchmarkReport,
   type BenchmarkComparison,
@@ -67,7 +68,7 @@ export function SystemToolsSection({
       onNotice(saved.enabled ? `已开启只读 MCP（${saved.bind_addr}）。` : '已关闭本机只读 MCP 服务。', 'ok')
     } catch (err: unknown) {
       setMcp(prev)
-      onNotice(err instanceof Error ? err.message : '更新 MCP 状态失败。', 'error')
+      onNotice(ipcErrorMessage(err, '更新 MCP 状态失败。'), 'error')
     }
   }
 
@@ -82,7 +83,7 @@ export function SystemToolsSection({
       setStages(parsed)
       onNotice(`已解析 ${parsed.length} 条阶段耗时。`, 'ok')
     } catch (err: unknown) {
-      onNotice(err instanceof Error ? err.message : '解析基准日志失败。', 'error')
+      onNotice(ipcErrorMessage(err, '解析基准日志失败。'), 'error')
     }
   }
 
@@ -115,7 +116,7 @@ export function SystemToolsSection({
       setComparison(res)
       onNotice(res.recommended_backend_id ? `推荐后端：${res.recommended_backend_id}` : '已完成对比。', 'ok')
     } catch (err: unknown) {
-      onNotice(err instanceof Error ? err.message : '对比报告失败。', 'error')
+      onNotice(ipcErrorMessage(err, '对比报告失败。'), 'error')
     }
   }
 
@@ -134,7 +135,7 @@ export function SystemToolsSection({
       setDicts((prev) => [...prev.filter((d) => d.id !== added.id), added])
       onNotice(`已添加离线词典：${added.name}（${added.entry_count} 条）。`, 'ok')
     } catch (err: unknown) {
-      onNotice(err instanceof Error ? err.message : '添加词典失败。', 'error')
+      onNotice(ipcErrorMessage(err, '添加词典失败。'), 'error')
     }
   }
 
@@ -148,7 +149,7 @@ export function SystemToolsSection({
       setDicts((prev) => prev.filter((d) => d.id !== id))
       onNotice('已移除离线词典。', 'ok')
     } catch (err: unknown) {
-      onNotice(err instanceof Error ? err.message : '移除词典失败。', 'error')
+      onNotice(ipcErrorMessage(err, '移除词典失败。'), 'error')
     }
   }
 
@@ -166,7 +167,7 @@ export function SystemToolsSection({
       const manifest = await ipc.exportBackup(target)
       onNotice(`已导出备份（${manifest.file_count} 个文件，已剔除凭据与 API Key）。`, 'ok')
     } catch (err: unknown) {
-      onNotice(err instanceof Error ? err.message : '导出备份失败。', 'error')
+      onNotice(ipcErrorMessage(err, '导出备份失败。'), 'error')
     }
   }
 
@@ -184,7 +185,7 @@ export function SystemToolsSection({
       const manifest = await ipc.restoreBackup(source)
       onNotice(`已恢复备份（${manifest.file_count} 个文件，数据库已重载）。`, 'ok')
     } catch (err: unknown) {
-      onNotice(err instanceof Error ? err.message : '恢复备份失败。', 'error')
+      onNotice(ipcErrorMessage(err, '恢复备份失败。'), 'error')
     }
   }
 

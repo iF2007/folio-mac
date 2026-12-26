@@ -159,15 +159,16 @@ function cloudPreset(
   }
 }
 
-/** Synced 1:1 with `crates/folio-core/src/core/presets.rs` (28 providers). */
+/** Synced 1:1 with `crates/folio-core/src/core/presets.rs` (29 providers). */
 export const FALLBACK_PROVIDERS: ProviderProfile[] = [
-  // 7 local Apple Silicon runtimes
+  // 8 local Apple Silicon runtimes
   localPreset('mineru_local', 'MinerU 4.5.5（本地 MPS）', 'mineru_local_v1', 'http://127.0.0.1:8000/v1', ['ocr'], ['MinerU-4.5-high', 'MinerU-4.5-medium', 'MinerU-4.5-flash', 'MinerU-4.5-xhigh'], 3900, 'MPS 小模型（412 MB）+ Q8_0 视觉模型，窗口 16 页，空闲 90 秒卸载。', 'mineru_local_api_key'),
   localPreset('omlx', 'oMLX（本地连续批处理）', 'openai_compat', 'http://127.0.0.1:8088/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], ['embeddinggemma-2'], 256, '支持 OpenAI / Anthropic 协议与 SSD KV 前缀缓存。'),
   localPreset('llama_cpp', 'llama.cpp（Metal）', 'openai_compat', 'http://127.0.0.1:30000/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'reranker'], ['Hy-MT2-1.8B-Q8_0', 'Qwen3-Embedding-0.6B-Q8_0', 'Qwen3-Reranker-0.6B-Q8_0'], 1900, 'Metal Q8_0，默认 --parallel 2，兼容标准 GGUF 权重。'),
   localPreset('mlx_lm', 'mlx-lm', 'openai_compat', 'http://127.0.0.1:8081/v1', ['chat', 'translation', 'postprocess'], ['Hy-MT3-7B-8bit'], 4800, 'Apple Silicon MLX 8-bit 文本推理服务。'),
   localPreset('mlx_vlm', 'mlx-vlm', 'openai_compat', 'http://127.0.0.1:8080/v1', ['ocr', 'vision_qa'], ['MinerU2.5-Pro-2605-1.2B-8bit'], 1800, '进阶 8-bit 视觉模型后端，约占 1.76 GB 内存。'),
   localPreset('ollama', 'Ollama', 'ollama', 'http://127.0.0.1:11434/v1', ['chat', 'vision_qa', 'translation', 'embedding'], [], 0, '复用本机 Ollama 服务；无原生 /rerank 接口。'),
+  localPreset('custom_local', '自定义本地网关', 'openai_compat', 'http://127.0.0.1:1234/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], [], 0, '填写本机或局域网 OpenAI 兼容网关的 URL、模型名和可选 API Key。', 'custom_local_api_key'),
   localPreset('mdx_local', '本地 .mdx 词典', 'local_mdx', 'file://local-mdx', ['dictionary'], [], 24, 'memmap2 只读映射，支持 MDict v1.2 / v2.0 词库。'),
 
   // 7 CN cloud LLM/API providers

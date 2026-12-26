@@ -19,12 +19,12 @@ Desktop reading, OCR reflow, and grounded document Q&A workbench built for Apple
 
 ## ✨ Core Features
 
-All 8 capabilities route independently inside `设置 -> 服务与模型` across **7 local runtimes + 21 cloud providers** (28 presets total).
+All 8 capabilities route independently inside `设置 -> 服务与模型` across **8 local runtimes + 21 cloud providers** (29 presets total). Local LLM runtimes include a **自定义本地网关**: set an OpenAI-compatible base URL, model ID, and optional API Key.
 
 | Capability | Local Runtime | Cloud Providers | Default (16 GB M1 Pro) |
 | :--- | :--- | :--- | :--- |
 | **OCR & Layout (`ocr`)** | MinerU 4.5.5 (PyTorch MPS + `llama.cpp` Metal `Q8_0` or `mlx-vlm` 8-bit) | MinerU `/api/v4`, PaddleOCR-VL 1.8, TextIn xParse, LlamaParse v2, Mistral OCR 4.1, Reducto, Azure v4, Vision LLMs | Local MinerU 4.5.5 (`high`, `auto`) |
-| **Primary Q&A (`chat`)** | `oMLX`, `llama.cpp`, `mlx-lm`, Ollama | DeepSeek, Qwen, Zhipu GLM, Kimi, Doubao, MiniMax, SiliconFlow, OpenAI, Anthropic, Gemini, xAI, OpenRouter, Fireworks, Together, Mistral | Unset until key added or local `oMLX` connected |
+| **Primary Q&A (`chat`)** | `oMLX`, `llama.cpp`, `mlx-lm`, Ollama, 自定义本地网关 | DeepSeek, Qwen, Zhipu GLM, Kimi, Doubao, MiniMax, SiliconFlow, OpenAI, Anthropic, Gemini, xAI, OpenRouter, Fireworks, Together, Mistral | Unset until key added or local `oMLX` / custom gateway connected |
 | **Region Vision Q&A (`vision_qa`)** | `oMLX`, `mlx-vlm`, `llama.cpp` (`mmproj`) | Any configured vision model | Follows `chat` |
 | **Bilingual Translation (`translation`)** | `Hy-MT2-1.8B-GGUF`, `Hy-MT3-7B`, `PLaMo 3`, or chat model | DeepSeek Flash, Qwen Flash, GLM Flash, OpenAI, Claude, Gemini | Follows `chat` with `⟪M0⟫` LaTeX shield |
 | **Embeddings (`embedding`)** | `EmbeddingGemma 2` (768d), `Qwen3-Embedding-0.6B` | OpenAI, DashScope, SiliconFlow, Jina, Voyage | On demand; FTS5 fallback when unset |
@@ -99,7 +99,7 @@ sha256sum -c SHA256SUMS.txt
 
 ```mermaid
 flowchart LR
-  UI["src/ (React 19 + Vite 8 + Tailwind v4)"] -->|"54 typed IPC cmds + folio://"| SHELL["src-tauri/ (Tauri 2.13.1)"]
+  UI["src/ (React 19 + Vite 8 + Tailwind v4)"] -->|"55 typed IPC cmds + folio://"| SHELL["src-tauri/ (Tauri 2.13.1)"]
   SHELL --> CORE["crates/folio-core/ (Pure Rust)"]
   SHELL -->|"macOS arm64 only"| SWIFT["FolioPdfBridge.swift"]
   CORE --> DB["SQLite WAL + zstd + sonic-rs"]

@@ -216,6 +216,12 @@ function invokeTauri<T>(command: string, args?: Record<string, unknown>): Promis
   return invoke<T>(command, args)
 }
 
+export function ipcErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim()) return err.message
+  if (typeof err === 'string' && err.trim()) return err
+  return fallback
+}
+
 export const ipc = {
   getAppInfo: () => invokeTauri<AppInfo>('get_app_info'),
   getSettings: () => invokeTauri<AppSettings>('get_settings'),
@@ -246,6 +252,8 @@ export const ipc = {
   deleteBook: (bookId: string) => invokeTauri<boolean>('delete_book', { bookId }),
   updateBookProgress: (bookId: string, lastPageIdx: number) =>
     invokeTauri<void>('update_book_progress', { bookId, lastPageIdx }),
+  getBookNativeBlocks: (bookId: string) =>
+    invokeTauri<ParsedBlockRow[]>('get_book_native_blocks', { bookId }),
   getBookBlocks: (bookId: string, pageIdx?: number | null) =>
     invokeTauri<ParsedBlockRow[]>('get_book_blocks', { bookId, pageIdx: pageIdx ?? null }),
   listPageSnapshots: (bookId: string, pageIdx: number) =>
