@@ -227,8 +227,25 @@ impl NativePdfBackend for MacOsPdfBridge {
             return Ok(Vec::new());
         }
         let bytes = Self::read_owned_bytes(ptr, out_len);
-        serde_json::from_slice(&bytes)
-            .map_err(|e| PdfNativeError::RenderFailed(format!("解析原生字符矩形失败: {e}")))
+        #[derive(serde::Deserialize)]
+        struct RawSwiftLineRect {
+            text: String,
+            x0: f32,
+            y0: f32,
+            x1: f32,
+            y1: f32,
+        }
+        let raw: Vec<RawSwiftLineRect> = serde_json::from_slice(&bytes)
+            .map_err(|e| PdfNativeError::RenderFailed(format!("解析原生字符矩形失败: {e}")))?;
+        let out = raw
+            .into_iter()
+            .filter_map(|r| {
+                folio_core::NormalizedRect::clamped(r.x0, r.y0, r.x1, r.y1)
+                    .ok()
+                    .map(|bbox| NativeLineRect { text: r.text, bbox })
+            })
+            .collect();
+        Ok(out)
     }
 
     fn extract_toc(&self, doc_id: &str) -> Result<Vec<PdfTocEntry>, PdfNativeError> {
