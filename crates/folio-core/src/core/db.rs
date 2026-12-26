@@ -69,6 +69,10 @@ pub struct ParsedBlockRow {
     pub content_html: Option<String>,
     pub latex: Option<String>,
     pub image_path: Option<String>,
+    #[serde(default)]
+    pub level: Option<u8>,
+    #[serde(default)]
+    pub rotation_deg: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,8 +260,7 @@ impl DbHandle {
 
     pub async fn pragma_status(&self) -> Result<DbPragmaStatus, DbError> {
         self.call(|conn| {
-            let journal_mode: String =
-                conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+            let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
             let mmap_size: i64 = conn.query_row("PRAGMA mmap_size", [], |r| r.get(0))?;
             let cache_size: i64 = conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
             let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
@@ -360,7 +363,8 @@ impl DbHandle {
 
     pub async fn delete_secret(&self, key_id: String) -> Result<bool, DbError> {
         self.call(move |conn| {
-            let affected = conn.execute("DELETE FROM secrets WHERE key_id = ?1", params![key_id])?;
+            let affected =
+                conn.execute("DELETE FROM secrets WHERE key_id = ?1", params![key_id])?;
             Ok(affected > 0)
         })
         .await
@@ -432,7 +436,15 @@ impl DbHandle {
                     )
                     .optional()?;
                 Ok(res.map(|(schema_version, compressed, updated_at)| {
-                    (book_id, page_idx, tier, engine_id, schema_version, compressed, updated_at)
+                    (
+                        book_id,
+                        page_idx,
+                        tier,
+                        engine_id,
+                        schema_version,
+                        compressed,
+                        updated_at,
+                    )
                 }))
             })
             .await?;
@@ -527,8 +539,19 @@ impl DbHandle {
     pub async fn delete_book(&self, book_id: String) -> Result<bool, DbError> {
         self.call(move |conn| {
             let tx = conn.transaction()?;
-            tx.execute("DELETE FROM blocks_fts WHERE book_id = ?1", params![book_id])?;
-            tx.execute("DELETE FROM blocks_trigram WHERE book_id = ?1", params![book_id])?;
+            tx.execute(
+                "DELETE FROM blocks_fts WHERE book_id = ?1",
+                params![book_id],
+            )?;
+            tx.execute(
+                "DELETE FROM blocks_trigram WHERE book_id = ?1",
+                params![book_id],
+            )?;
+            tx.execute(
+                "DELETE FROM translations WHERE book_id = ?1",
+                params![book_id],
+            )?;
+            tx.execute("DELETE FROM tasks WHERE book_id = ?1", params![book_id])?;
             let affected = tx.execute("DELETE FROM books WHERE id = ?1", params![book_id])?;
             tx.commit()?;
             Ok(affected > 0)
@@ -536,7 +559,11 @@ impl DbHandle {
         .await
     }
 
-    pub async fn update_book_progress(&self, book_id: String, last_page_idx: u32) -> Result<(), DbError> {
+    pub async fn update_book_progress(
+        &self,
+        book_id: String,
+        last_page_idx: u32,
+    ) -> Result<(), DbError> {
         let now = unix_now_ms();
         self.call(move |conn| {
             conn.execute(
@@ -628,8 +655,8 @@ impl DbHandle {
             )?;
             for b in blocks {
                 tx.execute(
-                    "INSERT INTO blocks (id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    "INSERT INTO blocks (id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path, level, rotation_deg)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     params![
                         b.id,
                         b.book_id,
@@ -642,6 +669,8 @@ impl DbHandle {
                         b.content_html,
                         b.latex,
                         b.image_path,
+                        b.level.map(i64::from),
+                        b.rotation_deg,
                     ],
                 )?;
                 if !b.tokenized_text.trim().is_empty() {
@@ -672,7 +701,7 @@ impl DbHandle {
             let mut out = Vec::new();
             if let Some(p) = page_idx {
                 let mut stmt = conn.prepare(
-                    "SELECT id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path
+                    "SELECT id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path, level, rotation_deg
                      FROM blocks WHERE book_id = ?1 AND page_idx = ?2 ORDER BY block_index ASC",
                 )?;
                 let rows = stmt.query_map(params![book_id, p], map_block_row)?;
@@ -681,7 +710,7 @@ impl DbHandle {
                 }
             } else {
                 let mut stmt = conn.prepare(
-                    "SELECT id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path
+                    "SELECT id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path, level, rotation_deg
                      FROM blocks WHERE book_id = ?1 ORDER BY page_idx ASC, block_index ASC",
                 )?;
                 let rows = stmt.query_map(params![book_id], map_block_row)?;
@@ -694,23 +723,29 @@ impl DbHandle {
         .await
     }
 
-    pub async fn get_blocks_by_ids(&self, block_ids: Vec<String>) -> Result<Vec<ParsedBlockRow>, DbError> {
+    pub async fn get_blocks_by_ids(
+        &self,
+        block_ids: Vec<String>,
+    ) -> Result<Vec<ParsedBlockRow>, DbError> {
         if block_ids.is_empty() {
             return Ok(Vec::new());
         }
+        const CHUNK_SIZE: usize = 500;
         self.call(move |conn| {
-            let placeholders = vec!["?"; block_ids.len()].join(",");
-            let sql = format!(
-                "SELECT id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path
-                 FROM blocks WHERE id IN ({placeholders})"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let params_refs: Vec<&dyn rusqlite::ToSql> =
-                block_ids.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-            let rows = stmt.query_map(params_refs.as_slice(), map_block_row)?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r?);
+            let mut out = Vec::with_capacity(block_ids.len());
+            for chunk in block_ids.chunks(CHUNK_SIZE) {
+                let placeholders = vec!["?"; chunk.len()].join(",");
+                let sql = format!(
+                    "SELECT id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path, level, rotation_deg
+                     FROM blocks WHERE id IN ({placeholders})"
+                );
+                let mut stmt = conn.prepare(&sql)?;
+                let params_refs: Vec<&dyn rusqlite::ToSql> =
+                    chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+                let rows = stmt.query_map(params_refs.as_slice(), map_block_row)?;
+                for r in rows {
+                    out.push(r?);
+                }
             }
             Ok(out)
         })
@@ -725,47 +760,8 @@ impl DbHandle {
         query: String,
         limit: usize,
     ) -> Result<Vec<SearchHit>, DbError> {
-        let limit_i = limit.clamp(1, 200) as i64;
-        self.call(move |conn| {
-            let mut out = Vec::new();
-            if let Some(bid) = book_id {
-                let mut stmt = conn.prepare(
-                    "SELECT block_id, book_id, page_idx, bm25(blocks_fts) AS rank
-                     FROM blocks_fts WHERE blocks_fts MATCH ?1 AND book_id = ?2
-                     ORDER BY rank ASC LIMIT ?3",
-                )?;
-                let rows = stmt.query_map(params![query, bid, limit_i], |r| {
-                    Ok(SearchHit {
-                        block_id: r.get(0)?,
-                        book_id: r.get(1)?,
-                        page_idx: r.get(2)?,
-                        score: -r.get::<_, f64>(3)?,
-                    })
-                })?;
-                for r in rows {
-                    out.push(r?);
-                }
-            } else {
-                let mut stmt = conn.prepare(
-                    "SELECT block_id, book_id, page_idx, bm25(blocks_fts) AS rank
-                     FROM blocks_fts WHERE blocks_fts MATCH ?1
-                     ORDER BY rank ASC LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![query, limit_i], |r| {
-                    Ok(SearchHit {
-                        block_id: r.get(0)?,
-                        book_id: r.get(1)?,
-                        page_idx: r.get(2)?,
-                        score: -r.get::<_, f64>(3)?,
-                    })
-                })?;
-                for r in rows {
-                    out.push(r?);
-                }
-            }
-            Ok(out)
-        })
-        .await
+        self.search_fts_table("blocks_fts", book_id, query, limit)
+            .await
     }
 
     pub async fn search_blocks_trigram(
@@ -774,43 +770,52 @@ impl DbHandle {
         query: String,
         limit: usize,
     ) -> Result<Vec<SearchHit>, DbError> {
+        self.search_fts_table("blocks_trigram", book_id, query, limit)
+            .await
+    }
+
+    async fn search_fts_table(
+        &self,
+        table: &'static str,
+        book_id: Option<String>,
+        query: String,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, DbError> {
         let limit_i = limit.clamp(1, 200) as i64;
         self.call(move |conn| {
+            let (sql, params_vec): (String, Vec<Box<dyn rusqlite::ToSql>>) =
+                if let Some(bid) = book_id {
+                    (
+                        format!(
+                            "SELECT block_id, book_id, page_idx, bm25({table}) AS rank
+                         FROM {table} WHERE {table} MATCH ?1 AND book_id = ?2
+                         ORDER BY rank ASC LIMIT ?3"
+                        ),
+                        vec![Box::new(query), Box::new(bid), Box::new(limit_i)],
+                    )
+                } else {
+                    (
+                        format!(
+                            "SELECT block_id, book_id, page_idx, bm25({table}) AS rank
+                         FROM {table} WHERE {table} MATCH ?1
+                         ORDER BY rank ASC LIMIT ?2"
+                        ),
+                        vec![Box::new(query), Box::new(limit_i)],
+                    )
+                };
+            let mut stmt = conn.prepare(&sql)?;
+            let refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|b| b.as_ref()).collect();
+            let rows = stmt.query_map(refs.as_slice(), |r| {
+                Ok(SearchHit {
+                    block_id: r.get(0)?,
+                    book_id: r.get(1)?,
+                    page_idx: r.get(2)?,
+                    score: -r.get::<_, f64>(3)?,
+                })
+            })?;
             let mut out = Vec::new();
-            if let Some(bid) = book_id {
-                let mut stmt = conn.prepare(
-                    "SELECT block_id, book_id, page_idx, bm25(blocks_trigram) AS rank
-                     FROM blocks_trigram WHERE blocks_trigram MATCH ?1 AND book_id = ?2
-                     ORDER BY rank ASC LIMIT ?3",
-                )?;
-                let rows = stmt.query_map(params![query, bid, limit_i], |r| {
-                    Ok(SearchHit {
-                        block_id: r.get(0)?,
-                        book_id: r.get(1)?,
-                        page_idx: r.get(2)?,
-                        score: -r.get::<_, f64>(3)?,
-                    })
-                })?;
-                for r in rows {
-                    out.push(r?);
-                }
-            } else {
-                let mut stmt = conn.prepare(
-                    "SELECT block_id, book_id, page_idx, bm25(blocks_trigram) AS rank
-                     FROM blocks_trigram WHERE blocks_trigram MATCH ?1
-                     ORDER BY rank ASC LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![query, limit_i], |r| {
-                    Ok(SearchHit {
-                        block_id: r.get(0)?,
-                        book_id: r.get(1)?,
-                        page_idx: r.get(2)?,
-                        score: -r.get::<_, f64>(3)?,
-                    })
-                })?;
-                for r in rows {
-                    out.push(r?);
-                }
+            for r in rows {
+                out.push(r?);
             }
             Ok(out)
         })
@@ -931,7 +936,10 @@ impl DbHandle {
         .await
     }
 
-    pub async fn list_conversations(&self, book_id: Option<String>) -> Result<Vec<ConversationRecord>, DbError> {
+    pub async fn list_conversations(
+        &self,
+        book_id: Option<String>,
+    ) -> Result<Vec<ConversationRecord>, DbError> {
         self.call(move |conn| {
             let mut out = Vec::new();
             if let Some(bid) = book_id {
@@ -958,9 +966,27 @@ impl DbHandle {
         .await
     }
 
+    pub async fn get_conversation(
+        &self,
+        conv_id: String,
+    ) -> Result<Option<ConversationRecord>, DbError> {
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT id, book_id, title, provider_id, model_id, created_at, updated_at
+                 FROM conversations WHERE id = ?1",
+                params![conv_id],
+                map_conversation_row,
+            )
+            .optional()
+            .map_err(DbError::from)
+        })
+        .await
+    }
+
     pub async fn delete_conversation(&self, conv_id: String) -> Result<bool, DbError> {
         self.call(move |conn| {
-            let affected = conn.execute("DELETE FROM conversations WHERE id = ?1", params![conv_id])?;
+            let affected =
+                conn.execute("DELETE FROM conversations WHERE id = ?1", params![conv_id])?;
             Ok(affected > 0)
         })
         .await
@@ -990,7 +1016,10 @@ impl DbHandle {
         .await
     }
 
-    pub async fn list_messages(&self, conversation_id: String) -> Result<Vec<MessageRecord>, DbError> {
+    pub async fn list_messages(
+        &self,
+        conversation_id: String,
+    ) -> Result<Vec<MessageRecord>, DbError> {
         self.call(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT id, conversation_id, role, content, reasoning_content, citations_json, created_at
@@ -1018,7 +1047,10 @@ impl DbHandle {
 
     // ---- Translation Cache ----
 
-    pub async fn get_translation(&self, cache_key: String) -> Result<Option<TranslationCacheRecord>, DbError> {
+    pub async fn get_translation(
+        &self,
+        cache_key: String,
+    ) -> Result<Option<TranslationCacheRecord>, DbError> {
         self.call(move |conn| {
             conn.query_row(
                 "SELECT cache_key, book_id, page_idx, block_id, model_id, source_lang, target_lang, glossary_hash, source_text, translated_text, shield_fallback, updated_at
@@ -1106,7 +1138,10 @@ impl DbHandle {
         .await
     }
 
-    pub async fn list_excerpts(&self, book_id: Option<String>) -> Result<Vec<ExcerptRecord>, DbError> {
+    pub async fn list_excerpts(
+        &self,
+        book_id: Option<String>,
+    ) -> Result<Vec<ExcerptRecord>, DbError> {
         self.call(move |conn| {
             let mut out = Vec::new();
             if let Some(bid) = book_id {
@@ -1135,7 +1170,8 @@ impl DbHandle {
 
     pub async fn delete_excerpt(&self, excerpt_id: String) -> Result<bool, DbError> {
         self.call(move |conn| {
-            let affected = conn.execute("DELETE FROM excerpts WHERE id = ?1", params![excerpt_id])?;
+            let affected =
+                conn.execute("DELETE FROM excerpts WHERE id = ?1", params![excerpt_id])?;
             Ok(affected > 0)
         })
         .await
@@ -1199,7 +1235,8 @@ impl DbHandle {
 
     pub async fn delete_dictionary(&self, dict_id: String) -> Result<bool, DbError> {
         self.call(move |conn| {
-            let affected = conn.execute("DELETE FROM dictionaries WHERE id = ?1", params![dict_id])?;
+            let affected =
+                conn.execute("DELETE FROM dictionaries WHERE id = ?1", params![dict_id])?;
             Ok(affected > 0)
         })
         .await
@@ -1225,6 +1262,7 @@ fn map_book_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BookRecord> {
 }
 
 fn map_block_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ParsedBlockRow> {
+    let level_opt: Option<i64> = r.get(11)?;
     Ok(ParsedBlockRow {
         id: r.get(0)?,
         book_id: r.get(1)?,
@@ -1237,6 +1275,8 @@ fn map_block_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ParsedBlockRow> {
         content_html: r.get(8)?,
         latex: r.get(9)?,
         image_path: r.get(10)?,
+        level: level_opt.and_then(|v| u8::try_from(v).ok()),
+        rotation_deg: r.get::<_, Option<f64>>(12)?.unwrap_or(0.0) as f32,
     })
 }
 
@@ -1370,6 +1410,24 @@ fn run_migrations(conn: &mut Connection) -> Result<(), DbError> {
         tx.commit()?;
     }
 
+    ensure_block_column(conn, "level", "INTEGER")?;
+    ensure_block_column(conn, "rotation_deg", "REAL NOT NULL DEFAULT 0.0")?;
+
+    Ok(())
+}
+
+fn ensure_block_column(conn: &Connection, col: &str, sql_type: &str) -> Result<(), DbError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(blocks)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if !cols.iter().any(|c| c == col) {
+        conn.execute(
+            &format!("ALTER TABLE blocks ADD COLUMN {col} {sql_type}"),
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -1603,7 +1661,10 @@ mod tests {
             "tasks",
             "schema_migrations",
         ] {
-            assert!(tables.contains(&expected.to_string()), "missing table: {expected}");
+            assert!(
+                tables.contains(&expected.to_string()),
+                "missing table: {expected}"
+            );
         }
 
         drop(db);
@@ -1676,7 +1737,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(comp_len < raw_bytes.len(), "expected zstd compression shrinkage");
+        assert!(
+            comp_len < raw_bytes.len(),
+            "expected zstd compression shrinkage"
+        );
 
         let loaded = db
             .get_parse_snapshot("bk1".into(), 0, "standard".into(), "mineru_local".into())
@@ -1695,7 +1759,8 @@ mod tests {
         for i in 0..32 {
             let h = db.clone();
             handles.push(tokio::spawn(async move {
-                h.set_setting(format!("k_{i}"), format!("{{\"v\":{i}}}")).await
+                h.set_setting(format!("k_{i}"), format!("{{\"v\":{i}}}"))
+                    .await
             }));
         }
         for handle in handles {
@@ -1737,7 +1802,10 @@ mod tests {
             encoder.write_all(&chunk).unwrap();
         }
         let bomb = encoder.finish().unwrap();
-        assert!(bomb.len() < 1024 * 1024, "zero-filled test frame should compress tightly");
+        assert!(
+            bomb.len() < 1024 * 1024,
+            "zero-filled test frame should compress tightly"
+        );
 
         assert!(matches!(
             decompress_zstd(&bomb),
@@ -1763,8 +1831,111 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            db.get_setting("after_panic".into()).await.unwrap().as_deref(),
+            db.get_setting("after_panic".into())
+                .await
+                .unwrap()
+                .as_deref(),
             Some("\"ok\"")
         );
+    }
+
+    #[tokio::test]
+    async fn db_blocks_preserve_level_rotation_chunk_in_clause_and_delete_book_cleans_all() {
+        let db = DbHandle::open_in_memory().unwrap();
+        db.upsert_book(BookRecord {
+            id: "bk_meta".into(),
+            title: "Meta".into(),
+            authors_json: "[]".into(),
+            file_path: "/tmp/meta.pdf".into(),
+            file_sha256: "d".repeat(64),
+            file_format: "pdf".into(),
+            page_count: 1,
+            last_page_idx: 0,
+            parse_tier: "standard".into(),
+            parse_mode: "auto".into(),
+            engine_id: Some("mineru_local".into()),
+            added_at: 1,
+            updated_at: 1,
+        })
+        .await
+        .unwrap();
+
+        let mut blocks = Vec::with_capacity(550);
+        for i in 0..550_u32 {
+            blocks.push(ParsedBlockRow {
+                id: format!("bk_meta-p0-b{i}"),
+                book_id: "bk_meta".into(),
+                page_idx: 0,
+                block_index: i,
+                block_type: if i == 0 {
+                    "paragraph_title".into()
+                } else {
+                    "text".into()
+                },
+                bbox_json: "{\"x0\":0.1,\"y0\":0.1,\"x1\":0.9,\"y1\":0.2}".into(),
+                text: format!("block {i}"),
+                tokenized_text: format!("block {i}"),
+                content_html: None,
+                latex: None,
+                image_path: None,
+                level: (i == 0).then_some(2),
+                rotation_deg: if i == 0 { 90.0 } else { 0.0 },
+            });
+        }
+        let ids: Vec<String> = blocks.iter().map(|b| b.id.clone()).collect();
+        db.replace_page_blocks("bk_meta".into(), 0, blocks)
+            .await
+            .unwrap();
+
+        let fetched = db.get_blocks_by_ids(ids).await.unwrap();
+        assert_eq!(fetched.len(), 550);
+        let first = fetched.iter().find(|b| b.block_index == 0).unwrap();
+        assert_eq!(first.level, Some(2));
+        assert!((first.rotation_deg - 90.0).abs() < 1e-4);
+
+        db.put_translation(TranslationCacheRecord {
+            cache_key: "ck1".into(),
+            book_id: Some("bk_meta".into()),
+            page_idx: Some(0),
+            block_id: Some("bk_meta-p0-b0".into()),
+            model_id: "m".into(),
+            source_lang: "en".into(),
+            target_lang: "zh".into(),
+            glossary_hash: "".into(),
+            source_text: "s".into(),
+            translated_text: "t".into(),
+            shield_fallback: false,
+            updated_at: 1,
+        })
+        .await
+        .unwrap();
+        db.call(|conn| {
+            conn.execute(
+                "INSERT INTO tasks (id, kind, book_id, status, created_at, updated_at) VALUES ('t1', 'parse', 'bk_meta', 'queued', 1, 1)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        assert!(db.delete_book("bk_meta".into()).await.unwrap());
+        let (tr_cnt, task_cnt): (i64, i64) = db
+            .call(|conn| {
+                let tr = conn.query_row(
+                    "SELECT COUNT(*) FROM translations WHERE book_id = 'bk_meta'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let tk = conn.query_row(
+                    "SELECT COUNT(*) FROM tasks WHERE book_id = 'bk_meta'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((tr, tk))
+            })
+            .await
+            .unwrap();
+        assert_eq!((tr_cnt, task_cnt), (0, 0));
     }
 }

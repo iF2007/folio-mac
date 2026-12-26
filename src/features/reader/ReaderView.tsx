@@ -1,30 +1,50 @@
 import {
+  BookOpen,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
-  Columns2,
+  ChevronUp,
+  Crop,
   Highlighter,
   Languages,
   ListTree,
+  Loader2,
+  Maximize2,
   MessageSquareText,
-  Moon,
-  PictureInPicture2,
+  Minimize2,
+  MoreHorizontal,
   RefreshCw,
-  Sun,
 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Group, Panel, Separator } from 'react-resizable-panels'
+import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import type {
-  BookRecord,
-  ExcerptRecord,
-  NormalizedRect,
-  ParsedBlockRow,
-  ParseTier,
-  PdfTocEntry,
-  SnapshotMeta,
-  TranslateBlockResult,
-  ViewMode,
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
+import { EmptyState } from '@/components/ui/empty-state'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { Select } from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
+import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs'
+import {
+  FONT_LABELS,
+  SECTION_EMPTY_STATES,
+  TIER_META,
+  VIEW_MODE_LABELS,
+} from '@/lib/copy'
+import {
+  ipc,
+  isTauriRuntime,
+  type BookRecord,
+  type ExcerptRecord,
+  type NormalizedRect,
+  type ParsedBlockRow,
+  type ParseTier,
+  type PdfTocEntry,
+  type ReaderTypography,
+  type SnapshotMeta,
+  type TranslateBlockResult,
+  type ViewMode,
 } from '@/lib/ipc'
 import { cn } from '@/lib/utils'
 import { DictPopover, type DictLookupResult } from './DictPopover'
@@ -42,13 +62,14 @@ interface ReaderViewProps {
   nativePdfAvailable: boolean
   fileUrl: string | null
   epubHtml?: string
+  effectiveTheme?: 'dark' | 'light'
   translations: Record<string, TranslateBlockResult>
   bilingualEnabled: boolean
-  darkInvert: boolean
-  viewMode: ViewMode
-  fontFamily: 'sans' | 'serif'
+  typography: ReaderTypography
   companionOpen: boolean
+  reparsing?: boolean
   activeBlockId: string | null
+  searchTrigger?: number
   dictState: {
     open: boolean
     query: string
@@ -59,9 +80,7 @@ interface ReaderViewProps {
   onChangePage: (pageIdx: number) => void
   onSelectBlock: (block: ParsedBlockRow) => void
   onToggleBilingual: () => void
-  onToggleDarkInvert: () => void
-  onChangeViewMode: (mode: ViewMode) => void
-  onToggleFontFamily: () => void
+  onTypographyChange: (patch: Partial<ReaderTypography>) => void
   onToggleCompanion: () => void
   onReparsePage: (tier: ParseTier) => void
   onRequestTranslateVisible: (blocks: ParsedBlockRow[]) => void
@@ -76,6 +95,54 @@ interface ReaderViewProps {
   companionSlot?: React.ReactNode
 }
 
+function cleanLookupPhrase(raw: string): string {
+  const trimmed = raw
+    .trim()
+    .replace(/^[^A-Za-z0-9\u4e00-\u9fa5]+|[^A-Za-z0-9\u4e00-\u9fa5]+$/g, '')
+  const words = trimmed.split(/\s+/).filter(Boolean)
+  if (words.length <= 3) return trimmed
+  return words.slice(0, 3).join(' ')
+}
+
+function TocTree({
+  items,
+  depth = 0,
+  onNavigate,
+}: {
+  items: ReadonlyArray<PdfTocEntry>
+  depth?: number
+  onNavigate: (pageIdx: number) => void
+}) {
+  if (depth > 12 || items.length === 0) return null
+  return (
+    <ul className="space-y-0.5">
+      {items.map((item, i) => (
+        <li key={`${depth}-${i}-${item.title}`}>
+          <button
+            type="button"
+            disabled={typeof item.page_idx !== 'number'}
+            onClick={() => {
+              if (typeof item.page_idx === 'number') onNavigate(item.page_idx)
+            }}
+            style={{ paddingLeft: `${8 + Math.min(depth, 6) * 12}px` }}
+            className="flex w-full items-center justify-between rounded py-1.5 pr-2 text-left text-ink-secondary hover:bg-surface-elevated hover:text-ink disabled:cursor-default disabled:opacity-60 cursor-pointer"
+          >
+            <span className="truncate">{item.title}</span>
+            {typeof item.page_idx === 'number' && (
+              <span className="ml-2 shrink-0 text-[10px] text-ink-muted tabular-nums">
+                {item.page_idx + 1}
+              </span>
+            )}
+          </button>
+          {item.children && item.children.length > 0 && (
+            <TocTree items={item.children} depth={depth + 1} onNavigate={onNavigate} />
+          )}
+        </li>
+      ))}
+    </ul>
+  )
+}
+
 export function ReaderView({
   book,
   pageIdx,
@@ -86,20 +153,19 @@ export function ReaderView({
   nativePdfAvailable,
   fileUrl,
   epubHtml,
+  effectiveTheme = 'dark',
   translations,
   bilingualEnabled,
-  darkInvert,
-  viewMode,
-  fontFamily,
+  typography,
   companionOpen,
+  reparsing = false,
   activeBlockId,
+  searchTrigger = 0,
   dictState,
   onChangePage,
   onSelectBlock,
   onToggleBilingual,
-  onToggleDarkInvert,
-  onChangeViewMode,
-  onToggleFontFamily,
+  onTypographyChange,
   onToggleCompanion,
   onReparsePage,
   onRequestTranslateVisible,
@@ -117,14 +183,37 @@ export function ReaderView({
   const [drawerTab, setDrawerTab] = useState<'toc' | 'excerpts'>('toc')
   const [scale, setScale] = useState(1.4)
   const [selectedTier, setSelectedTier] = useState<ParseTier>('standard')
+  const [pageInput, setPageInput] = useState(String(pageIdx + 1))
+  const [regionSelectMode, setRegionSelectMode] = useState(false)
+  const [pipExpanded, setPipExpanded] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
+  const [searchHitIdx, setSearchHitIdx] = useState(0)
   const [selectionBar, setSelectionBar] = useState<{
     text: string
     block: ParsedBlockRow
   } | null>(null)
+  const [snapshotPreview, setSnapshotPreview] = useState<{
+    meta: SnapshotMeta
+    payload: string
+  } | null>(null)
+  const selectionBarRef = useRef<HTMLDivElement | null>(null)
+
+  const { view_mode: viewMode, font_family: fontFamily, original_dark_invert: darkInvert } = typography
 
   useEffect(() => {
+    setPageInput(String(pageIdx + 1))
+  }, [pageIdx])
+
+  useEffect(() => {
+    if (searchTrigger > 0 && book) {
+      setSearchOpen(true)
+    }
+  }, [searchTrigger, book])
+
+  // Cmd+F opens search only when a document is open.
+  useEffect(() => {
+    if (!book) return
     function onKeyDown(e: KeyboardEvent) {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
         e.preventDefault()
@@ -133,39 +222,126 @@ export function ReaderView({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+  }, [book])
+
+  // Dismiss selectionBar on Escape, outside click, or cleared text selection.
+  useEffect(() => {
+    if (!selectionBar) return
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') setSelectionBar(null)
+    }
+    function onPointerDown(e: PointerEvent) {
+      if (selectionBarRef.current && !selectionBarRef.current.contains(e.target as Node)) {
+        setSelectionBar(null)
+      }
+    }
+    function onSelectionChange() {
+      const sel = String(window.getSelection() ?? '').trim()
+      if (!sel) setSelectionBar(null)
+    }
+    document.addEventListener('keydown', onKeyDown)
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('selectionchange', onSelectionChange)
+    return () => {
+      document.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('selectionchange', onSelectionChange)
+    }
+  }, [selectionBar])
+
+  const searchHits = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase()
+    if (!q) return []
+    return blocks.filter((b) => b.text.toLowerCase().includes(q))
+  }, [blocks, searchQuery])
+
+  useEffect(() => {
+    setSearchHitIdx(0)
+  }, [searchQuery])
 
   if (!book) {
+    const emptyMeta = SECTION_EMPTY_STATES.reader
     return (
-      <section className="mx-auto flex w-full max-w-xl flex-1 flex-col justify-center">
-        <div className="rounded-lg border border-hairline bg-surface p-6 text-center">
-          <h1 className="text-base font-semibold text-ink">当前无打开文档</h1>
-          <p className="mt-1.5 text-xs text-ink-secondary">
-            从书库选择文档后启用原版与重排分屏、双向高亮及画中画核对。
-          </p>
-          <Button className="mt-4" onClick={onBackToLibrary}>
-            打开书库
-          </Button>
-        </div>
+      <section className="mx-auto flex w-full max-w-xl flex-1 flex-col justify-center px-6 py-10">
+        <EmptyState
+          icon={<BookOpen className="h-5 w-5" aria-hidden="true" />}
+          heading="当前无打开文档"
+          description={emptyMeta.description}
+          details={emptyMeta.details}
+          actions={
+            <Button variant="default" onClick={onBackToLibrary}>
+              {emptyMeta.actionLabel}
+            </Button>
+          }
+        />
       </section>
     )
   }
 
-  const totalPages = Math.max(1, book.page_count || blocks.reduce((m, b) => Math.max(m, b.page_idx + 1), 1))
+  const totalPages = Math.max(
+    1,
+    book.page_count || blocks.reduce((m, b) => Math.max(m, b.page_idx + 1), 1),
+  )
+  // Strict per-page filter: never dump all pages when the current page has 0 parsed blocks.
   const pageBlocks = blocks.filter((b) => b.page_idx === pageIdx)
   const isEpub = book.file_format.toLowerCase() === 'epub'
+  const tierInfo = TIER_META[book.parse_tier as ParseTier]
+
+  function jumpToSearchHit(delta: number) {
+    if (searchHits.length === 0) return
+    const next = (searchHitIdx + delta + searchHits.length) % searchHits.length
+    setSearchHitIdx(next)
+    const hit = searchHits[next]
+    onChangePage(hit.page_idx)
+    onSelectBlock(hit)
+  }
+
+  function commitPageInput() {
+    const parsed = Number.parseInt(pageInput, 10)
+    if (!Number.isFinite(parsed)) {
+      setPageInput(String(pageIdx + 1))
+      return
+    }
+    const clamped = Math.max(1, Math.min(totalPages, parsed))
+    setPageInput(String(clamped))
+    if (clamped - 1 !== pageIdx) onChangePage(clamped - 1)
+  }
+
+  async function handleInspectSnapshot(meta: SnapshotMeta) {
+    if (!isTauriRuntime()) {
+      setSnapshotPreview({
+        meta,
+        payload: JSON.stringify(meta, null, 2),
+      })
+      return
+    }
+    try {
+      const payload = await ipc.getSnapshotPayload(meta.book_id, meta.page_idx, meta.tier, meta.engine_id)
+      let formatted = payload ?? '该快照暂无载荷数据。'
+      if (payload) {
+        try {
+          formatted = JSON.stringify(JSON.parse(payload), null, 2)
+        } catch {
+          // keep raw string
+        }
+      }
+      setSnapshotPreview({ meta, payload: formatted })
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : '读取快照失败')
+    }
+  }
 
   const renderReflow = () => (
     <ReflowPane
       bookId={book.id}
-      blocks={pageBlocks.length > 0 ? pageBlocks : blocks}
+      blocks={pageBlocks}
       activeBlockId={activeBlockId}
       bilingualEnabled={bilingualEnabled}
       translations={translations}
       fontFamily={fontFamily}
-      fontSizePx={16}
-      lineHeight={1.75}
-      measureCh={68}
+      fontSizePx={typography.font_size_px}
+      lineHeight={typography.line_height}
+      measureCh={typography.measure_ch}
       onSelectBlock={onSelectBlock}
       onUpgradeAdvanced={(p) => {
         onChangePage(p)
@@ -181,6 +357,11 @@ export function ReaderView({
       <EpubSandbox
         title={book.title}
         chapterHtml={epubHtml ?? '<p>EPUB 沙箱预览已就绪。</p>'}
+        theme={effectiveTheme}
+        fontFamily={fontFamily}
+        fontSizePx={typography.font_size_px}
+        lineHeight={typography.line_height}
+        measureCh={typography.measure_ch}
         onSelectText={(text) => onAskSelection(text)}
       />
     ) : (
@@ -193,15 +374,18 @@ export function ReaderView({
         fileUrl={fileUrl}
         blocks={blocks}
         activeBlockId={activeBlockId}
+        regionSelectMode={regionSelectMode}
+        onExitRegionSelect={() => setRegionSelectMode(false)}
         onSelectBlock={onSelectBlock}
         onRegionSelect={onRegionSelect}
       />
     )
 
   return (
-    <div className="relative flex min-h-0 flex-1 flex-col -mx-8 -my-10">
-      {/* Reader Toolbar */}
+    <div className="relative flex min-h-0 flex-1 flex-col">
+      {/* Streamlined Reader Toolbar (fits 960px cleanly without overflow) */}
       <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-hairline bg-surface px-3">
+        {/* Left: Drawer + Book Title + Tier */}
         <div className="flex min-w-0 items-center gap-2">
           <Button
             size="sm"
@@ -212,14 +396,16 @@ export function ReaderView({
             <ListTree className="h-3.5 w-3.5" aria-hidden="true" />
             目录
           </Button>
-          <span className="truncate text-xs font-medium text-ink max-w-[200px]">{book.title}</span>
-          <Badge tone={book.parse_tier === 'flash' ? 'amber' : 'neutral'}>
-            {book.parse_tier === 'flash' ? '预览·待精排' : book.parse_tier}
+          <span className="max-w-[140px] truncate text-xs font-medium text-ink lg:max-w-[220px]" title={book.title}>
+            {book.title}
+          </span>
+          <Badge tone={book.parse_tier === 'flash' ? 'amber' : 'neutral'} className="hidden sm:inline-flex">
+            {tierInfo?.short ?? book.parse_tier}
           </Badge>
         </div>
 
-        {/* Page Nav */}
-        <div className="flex items-center gap-1 tabular-nums">
+        {/* Center: Page Jump */}
+        <div className="flex shrink-0 items-center gap-1 tabular-nums">
           <Button
             size="sm"
             variant="ghost"
@@ -229,9 +415,22 @@ export function ReaderView({
           >
             <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
           </Button>
-          <span className="px-1.5 text-xs text-ink-secondary">
-            {pageIdx + 1} / {totalPages}
-          </span>
+          <input
+            type="text"
+            inputMode="numeric"
+            aria-label="当前页码"
+            value={pageInput}
+            onChange={(e) => setPageInput(e.target.value)}
+            onBlur={commitPageInput}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault()
+                commitPageInput()
+              }
+            }}
+            className="h-6 w-10 rounded border border-hairline bg-canvas text-center text-xs text-ink focus:border-accent-blue focus:outline-none"
+          />
+          <span className="text-xs text-ink-muted">/ {totalPages}</span>
           <Button
             size="sm"
             variant="ghost"
@@ -241,53 +440,37 @@ export function ReaderView({
           >
             <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
           </Button>
-          {!isEpub && (
-            <button
-              type="button"
-              onClick={() => setScale((s) => (s >= 2.0 ? 1.2 : +(s + 0.2).toFixed(1)))}
-              className="ml-1 rounded px-1.5 py-0.5 text-[11px] text-ink-muted hover:bg-surface-elevated hover:text-ink cursor-pointer"
-              aria-label="调整原版缩放倍率"
-            >
-              {Math.round(scale * 100)}%
-            </button>
-          )}
         </div>
 
-        {/* Mode & Compare Controls */}
-        <div className="flex items-center gap-1">
-          <select
-            aria-label="选择重解析档位"
-            value={selectedTier}
-            onChange={(e) => setSelectedTier(e.target.value as ParseTier)}
-            className="h-7 rounded border border-hairline bg-surface-elevated px-1.5 text-[11px] text-ink"
+        {/* Right: Segmented View Modes + Bilingual + Companion + Overflow Popover */}
+        <div className="flex shrink-0 items-center gap-1">
+          <div
+            className="inline-flex items-center rounded-md border border-hairline bg-canvas p-0.5"
+            role="group"
+            aria-label="阅读视图模式"
           >
-            <option value="flash">flash</option>
-            <option value="basic">basic</option>
-            <option value="standard">standard</option>
-            <option value="advanced">advanced</option>
-          </select>
-          <Button size="sm" variant="ghost" onClick={() => onReparsePage(selectedTier)}>
-            <RefreshCw className="h-3 w-3" aria-hidden="true" />
-            重解析
-          </Button>
+            {(['original', 'split', 'pip', 'reflow'] as ViewMode[]).map((mode) => {
+              const active = viewMode === mode
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => onTypographyChange({ view_mode: mode })}
+                  data-testid={`view-mode-${mode}`}
+                  className={cn(
+                    'rounded px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer',
+                    active
+                      ? 'bg-surface-elevated text-ink shadow-xs'
+                      : 'text-ink-muted hover:text-ink',
+                  )}
+                >
+                  {VIEW_MODE_LABELS[mode]}
+                </button>
+              )
+            })}
+          </div>
 
-          <Button
-            size="sm"
-            variant={viewMode === 'split' ? 'secondary' : 'ghost'}
-            onClick={() => onChangeViewMode(viewMode === 'split' ? 'reflow' : 'split')}
-            aria-label="切换分屏"
-          >
-            <Columns2 className="h-3.5 w-3.5" aria-hidden="true" />
-            分屏
-          </Button>
-          <Button
-            size="sm"
-            variant={viewMode === 'pip' ? 'secondary' : 'ghost'}
-            onClick={() => onChangeViewMode(viewMode === 'pip' ? 'split' : 'pip')}
-            aria-label="切换画中画"
-          >
-            <PictureInPicture2 className="h-3.5 w-3.5" aria-hidden="true" />
-          </Button>
           <Button
             size="sm"
             variant={bilingualEnabled ? 'secondary' : 'ghost'}
@@ -297,22 +480,7 @@ export function ReaderView({
             <Languages className="h-3.5 w-3.5" aria-hidden="true" />
             双语
           </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={onToggleFontFamily}
-            aria-label="切换字体"
-          >
-            {fontFamily === 'serif' ? '衬线' : '无衬线'}
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={onToggleDarkInvert}
-            aria-label="切换原版暗色反相关"
-          >
-            {darkInvert ? <Moon className="h-3.5 w-3.5" /> : <Sun className="h-3.5 w-3.5" />}
-          </Button>
+
           <Button
             size="sm"
             variant={companionOpen ? 'secondary' : 'ghost'}
@@ -322,22 +490,191 @@ export function ReaderView({
             <MessageSquareText className="h-3.5 w-3.5" aria-hidden="true" />
             伴读
           </Button>
+
+          {/* Overflow Popover (⋯): Zoom, Parse/Reparse, Dark Invert, Typography, Region Crop */}
+          <Popover>
+            <PopoverTrigger
+              render={
+                <Button size="sm" variant="ghost" aria-label="更多阅读选项" data-testid="reader-more-trigger">
+                  <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
+                </Button>
+              }
+            />
+            <PopoverContent className="w-72 space-y-3 p-3.5">
+              {/* Parse Tier & Reparse */}
+              <div className="space-y-2 border-b border-hairline pb-3">
+                <p className="text-[11px] font-semibold text-ink">解析与重排</p>
+                <div className="flex items-center gap-1.5">
+                  <Select
+                    ariaLabel="选择重解析档位"
+                    size="sm"
+                    value={selectedTier}
+                    className="flex-1"
+                    options={(['flash', 'basic', 'standard', 'advanced'] as ParseTier[]).map((t) => ({
+                      value: t,
+                      label: TIER_META[t].label,
+                    }))}
+                    onValueChange={setSelectedTier}
+                  />
+                  <Button
+                    size="sm"
+                    variant="default"
+                    disabled={reparsing}
+                    onClick={() => onReparsePage(selectedTier)}
+                  >
+                    {reparsing ? (
+                      <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                    )}
+                    重排当前页
+                  </Button>
+                </div>
+              </div>
+
+              {/* Original PDF Tools */}
+              {!isEpub && (
+                <div className="space-y-2 border-b border-hairline pb-3">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-ink-secondary">原版缩放</span>
+                    <div className="flex items-center gap-1 tabular-nums">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        aria-label="缩小原版"
+                        onClick={() => setScale((s) => Math.max(0.8, +(s - 0.2).toFixed(1)))}
+                      >
+                        −
+                      </Button>
+                      <span className="w-10 text-center text-ink">{Math.round(scale * 100)}%</span>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        aria-label="放大原版"
+                        onClick={() => setScale((s) => Math.min(2.4, +(s + 0.2).toFixed(1)))}
+                      >
+                        +
+                      </Button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-ink-secondary">原版暗色反相</span>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] text-ink-muted">
+                        {darkInvert ? '已开启' : '已关闭'}
+                      </span>
+                      <Switch
+                        aria-label="原版暗色反相"
+                        checked={darkInvert}
+                        onCheckedChange={(checked) =>
+                          onTypographyChange({ original_dark_invert: checked })
+                        }
+                      />
+                    </div>
+                  </div>
+
+                  <Button
+                    size="sm"
+                    variant={regionSelectMode ? 'default' : 'secondary'}
+                    className="w-full"
+                    onClick={() => setRegionSelectMode((v) => !v)}
+                  >
+                    <Crop className="h-3.5 w-3.5" aria-hidden="true" />
+                    {regionSelectMode ? '退出框选' : '框选截图'}
+                  </Button>
+                </div>
+              )}
+
+              {/* Typography Sliders */}
+              <div className="space-y-2.5 text-[11px]">
+                <div className="flex items-center justify-between">
+                  <span className="text-ink-secondary">重排字体</span>
+                  <div className="flex gap-1">
+                    {(['sans', 'serif'] as const).map((f) => (
+                      <Button
+                        key={f}
+                        size="sm"
+                        variant={fontFamily === f ? 'default' : 'secondary'}
+                        onClick={() => onTypographyChange({ font_family: f })}
+                      >
+                        {FONT_LABELS[f]}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="block space-y-1">
+                  <span className="flex justify-between text-ink-secondary tabular-nums">
+                    <span>字号</span>
+                    <span>{typography.font_size_px} px</span>
+                  </span>
+                  <input
+                    type="range"
+                    min={13}
+                    max={22}
+                    step={1}
+                    value={typography.font_size_px}
+                    onChange={(e) => onTypographyChange({ font_size_px: Number(e.target.value) })}
+                    className="w-full"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="flex justify-between text-ink-secondary tabular-nums">
+                    <span>行高</span>
+                    <span>{typography.line_height.toFixed(2)}</span>
+                  </span>
+                  <input
+                    type="range"
+                    min={1.4}
+                    max={2.1}
+                    step={0.05}
+                    value={typography.line_height}
+                    onChange={(e) => onTypographyChange({ line_height: Number(e.target.value) })}
+                    className="w-full"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="flex justify-between text-ink-secondary tabular-nums">
+                    <span>栏宽</span>
+                    <span>{typography.measure_ch} ch</span>
+                  </span>
+                  <input
+                    type="range"
+                    min={52}
+                    max={88}
+                    step={2}
+                    value={typography.measure_ch}
+                    onChange={(e) => onTypographyChange({ measure_ch: Number(e.target.value) })}
+                    className="w-full"
+                  />
+                </label>
+              </div>
+            </PopoverContent>
+          </Popover>
         </div>
       </div>
 
-      {/* Multi-tier / Multi-engine compare strip (shown when snapshots exist) */}
+      {/* Clickable Multi-tier / Multi-engine Snapshot Compare Strip */}
       {snapshots.length > 0 && (
-        <div className="flex shrink-0 items-center gap-2 border-b border-hairline bg-surface-elevated/60 px-3 py-1 text-[11px] text-ink-secondary">
-          <span>本页已有 {snapshots.length} 份快照：</span>
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-hairline bg-surface-elevated/60 px-3 py-1 text-[11px] text-ink-secondary">
+          <span>本页快照（{snapshots.length}）：</span>
           {snapshots.map((s) => (
-            <Badge key={`${s.tier}-${s.engine_id}`} tone="neutral">
-              {s.tier} · {s.engine_id}
-            </Badge>
+            <button
+              key={`${s.tier}-${s.engine_id}`}
+              type="button"
+              onClick={() => void handleInspectSnapshot(s)}
+              className="rounded-full border border-hairline bg-surface px-2 py-0.5 text-[11px] text-ink-secondary hover:border-accent-blue hover:text-accent-blue cursor-pointer"
+            >
+              {TIER_META[s.tier as ParseTier]?.short ?? s.tier} · {s.engine_id}
+            </button>
           ))}
         </div>
       )}
 
-      {/* In-page search bar (Cmd+F) */}
+      {/* In-page search bar (Cmd+F) with prev/next & counter */}
       {searchOpen && (
         <div className="flex shrink-0 items-center gap-2 border-b border-hairline bg-surface px-3 py-1.5 text-xs">
           <input
@@ -349,33 +686,39 @@ export function ReaderView({
               if (e.key === 'Escape') {
                 setSearchOpen(false)
                 setSearchQuery('')
+              } else if (e.key === 'Enter') {
+                e.preventDefault()
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                jumpToSearchHit(e.shiftKey ? -1 : 1)
               }
             }}
-            placeholder="在当前文档已解析块中搜索…"
+            placeholder="在已解析块中搜索（Enter 下一处 / Shift+Enter 上一处）…"
             aria-label="文档内搜索"
-            className="h-7 flex-1 rounded border border-hairline bg-canvas px-2.5 text-xs text-ink focus:border-accent-blue focus:outline-none"
+            className="h-7 flex-1 rounded border border-hairline bg-canvas px-2.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
           />
-          {searchQuery.trim() && (() => {
-            const q = searchQuery.trim().toLowerCase()
-            const hits = blocks.filter((b) => b.text.toLowerCase().includes(q))
-            return (
-              <span className="text-[11px] text-ink-muted tabular-nums">
-                {hits.length} 处匹配
-                {hits[0] && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onChangePage(hits[0].page_idx)
-                      onSelectBlock(hits[0])
-                    }}
-                    className="ml-2 text-accent-blue hover:underline cursor-pointer"
-                  >
-                    跳转首处
-                  </button>
-                )}
-              </span>
-            )
-          })()}
+          {searchQuery.trim() && (
+            <div className="flex items-center gap-1 text-[11px] text-ink-muted tabular-nums">
+              <span>{searchHits.length > 0 ? `${searchHitIdx + 1} / ${searchHits.length}` : '0 处匹配'}</span>
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-label="上一处匹配"
+                disabled={searchHits.length === 0}
+                onClick={() => jumpToSearchHit(-1)}
+              >
+                <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-label="下一处匹配"
+                disabled={searchHits.length === 0}
+                onClick={() => jumpToSearchHit(1)}
+              >
+                <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+              </Button>
+            </div>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -391,79 +734,52 @@ export function ReaderView({
 
       {/* Workspace Area */}
       <div className="relative flex min-h-0 flex-1">
-        {/* Left TOC / Excerpts Drawer */}
+        {/* Left TOC / Excerpts Drawer with proper WAI-ARIA Tabs */}
         {drawerOpen && (
           <aside className="flex w-64 shrink-0 flex-col border-r border-hairline bg-surface">
-            <div className="flex border-b border-hairline">
-              <button
-                type="button"
-                onClick={() => setDrawerTab('toc')}
-                className={cn(
-                  'flex-1 py-2 text-xs font-medium cursor-pointer',
-                  drawerTab === 'toc' ? 'border-b-2 border-accent-blue text-ink' : 'text-ink-muted',
-                )}
-              >
-                目录
-              </button>
-              <button
-                type="button"
-                onClick={() => setDrawerTab('excerpts')}
-                className={cn(
-                  'flex-1 py-2 text-xs font-medium cursor-pointer',
-                  drawerTab === 'excerpts' ? 'border-b-2 border-accent-blue text-ink' : 'text-ink-muted',
-                )}
-              >
-                摘录 ({excerpts.length})
-              </button>
-            </div>
-            <div className="folio-scroll flex-1 overflow-y-auto p-2 text-xs">
-              {drawerTab === 'toc' ? (
-                toc.length === 0 ? (
+            <Tabs
+              value={drawerTab}
+              onValueChange={(v) => setDrawerTab(v as 'toc' | 'excerpts')}
+              className="flex min-h-0 flex-1 flex-col"
+            >
+              <TabsList aria-label="侧栏内容">
+                <TabsTab value="toc" className="flex-1 text-center">
+                  目录
+                </TabsTab>
+                <TabsTab value="excerpts" className="flex-1 text-center">
+                  摘录 ({excerpts.length})
+                </TabsTab>
+              </TabsList>
+              <TabsPanel value="toc" className="folio-scroll flex-1 overflow-y-auto p-2 text-xs">
+                {toc.length === 0 ? (
                   <p className="p-2 text-ink-muted">未提取到文档目录。</p>
                 ) : (
-                  <ul className="space-y-1">
-                    {toc.map((item, i) => (
-                      <li key={`${item.title}-${i}`}>
+                  <TocTree items={toc} onNavigate={onChangePage} />
+                )}
+              </TabsPanel>
+              <TabsPanel value="excerpts" className="folio-scroll flex-1 overflow-y-auto p-2 text-xs">
+                {excerpts.length === 0 ? (
+                  <p className="p-2 text-ink-muted">本书暂无摘录。划词后点击「摘录」保存。</p>
+                ) : (
+                  <ul className="space-y-2">
+                    {excerpts.map((exc) => (
+                      <li key={exc.id}>
                         <button
                           type="button"
-                          onClick={() => {
-                            if (typeof item.page_idx === 'number') onChangePage(item.page_idx)
-                          }}
-                          style={{ paddingLeft: `${8 + item.level * 12}px` }}
-                          className="flex w-full items-center justify-between rounded py-1.5 pr-2 text-left text-ink-secondary hover:bg-surface-elevated hover:text-ink cursor-pointer"
+                          onClick={() => onJumpToExcerpt(exc)}
+                          className="w-full rounded border border-hairline bg-surface-elevated p-2 text-left hover:border-amber-highlight/60 cursor-pointer"
                         >
-                          <span className="truncate">{item.title}</span>
-                          {typeof item.page_idx === 'number' && (
-                            <span className="ml-2 shrink-0 text-[10px] text-ink-muted tabular-nums">
-                              {item.page_idx + 1}
-                            </span>
-                          )}
+                          <p className="line-clamp-3 text-ink">{exc.quote_text}</p>
+                          <p className="mt-1 text-[10px] text-ink-muted tabular-nums">
+                            第 {exc.page_idx + 1} 页
+                          </p>
                         </button>
                       </li>
                     ))}
                   </ul>
-                )
-              ) : excerpts.length === 0 ? (
-                <p className="p-2 text-ink-muted">本书暂无摘录。划词后点击「摘录」保存。</p>
-              ) : (
-                <ul className="space-y-2">
-                  {excerpts.map((exc) => (
-                    <li key={exc.id}>
-                      <button
-                        type="button"
-                        onClick={() => onJumpToExcerpt(exc)}
-                        className="w-full rounded border border-hairline bg-surface-elevated p-2 text-left hover:border-amber-highlight/60 cursor-pointer"
-                      >
-                        <p className="line-clamp-3 text-ink">{exc.quote_text}</p>
-                        <p className="mt-1 text-[10px] text-ink-muted tabular-nums">
-                          第 {exc.page_idx + 1} 页
-                        </p>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
+                )}
+              </TabsPanel>
+            </Tabs>
           </aside>
         )}
 
@@ -474,7 +790,7 @@ export function ReaderView({
               <Panel defaultSize={50} minSize={25}>
                 {renderOriginal()}
               </Panel>
-              <Separator className="w-px bg-hairline hover:bg-accent-blue transition-colors" />
+              <Separator className="w-px bg-hairline transition-colors hover:bg-accent-blue" />
               <Panel defaultSize={50} minSize={25}>
                 {renderReflow()}
               </Panel>
@@ -487,17 +803,34 @@ export function ReaderView({
               {viewMode === 'pip' && (
                 <div
                   data-testid="pip-verify-window"
-                  className="absolute bottom-4 right-4 z-20 h-64 w-56 overflow-hidden rounded-lg border border-hairline bg-surface shadow-2xl"
+                  className={cn(
+                    'absolute bottom-4 right-4 z-20 overflow-hidden rounded-lg border border-hairline bg-surface shadow-2xl transition-all',
+                    pipExpanded ? 'h-[420px] w-[360px]' : 'h-72 w-64',
+                  )}
                 >
-                  <div className="flex items-center justify-between border-b border-hairline px-2 py-1 text-[10px] text-ink-secondary">
-                    <span>原版核对 · 第 {pageIdx + 1} 页</span>
-                    <button
-                      type="button"
-                      onClick={() => onChangeViewMode('split')}
-                      className="text-accent-blue cursor-pointer"
-                    >
-                      展开
-                    </button>
+                  <div className="flex items-center justify-between border-b border-hairline px-2.5 py-1 text-[10px] text-ink-secondary">
+                    <span>原版核对 · P{pageIdx + 1}</span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        aria-label={pipExpanded ? '缩小画中画' : '放大画中画'}
+                        onClick={() => setPipExpanded((v) => !v)}
+                        className="text-ink-muted hover:text-ink cursor-pointer"
+                      >
+                        {pipExpanded ? (
+                          <Minimize2 className="h-3 w-3" aria-hidden="true" />
+                        ) : (
+                          <Maximize2 className="h-3 w-3" aria-hidden="true" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onTypographyChange({ view_mode: 'split' })}
+                        className="font-medium text-accent-blue cursor-pointer"
+                      >
+                        展开分屏
+                      </button>
+                    </div>
                   </div>
                   <div className="h-[calc(100%-24px)] overflow-auto">{renderOriginal()}</div>
                 </div>
@@ -508,6 +841,7 @@ export function ReaderView({
           {/* Ask-on-Select floating bar */}
           {selectionBar && (
             <div
+              ref={selectionBarRef}
               role="toolbar"
               aria-label="划词操作"
               data-testid="ask-on-select-bar"
@@ -539,7 +873,7 @@ export function ReaderView({
                 size="sm"
                 variant="ghost"
                 onClick={() => {
-                  onLookupWord(selectionBar.text.split(/\s+/)[0] ?? selectionBar.text)
+                  onLookupWord(cleanLookupPhrase(selectionBar.text))
                   setSelectionBar(null)
                 }}
               >
@@ -570,6 +904,45 @@ export function ReaderView({
           </aside>
         )}
       </div>
+
+      {/* Snapshot Payload Preview Dialog */}
+      <Dialog
+        open={Boolean(snapshotPreview)}
+        onOpenChange={(open) => {
+          if (!open) setSnapshotPreview(null)
+        }}
+      >
+        <DialogContent showClose className="max-w-2xl">
+          <DialogTitle>
+            解析快照 · 第 {(snapshotPreview?.meta.page_idx ?? 0) + 1} 页
+          </DialogTitle>
+          <DialogDescription>
+            {snapshotPreview
+              ? `${snapshotPreview.meta.tier} · ${snapshotPreview.meta.engine_id} · schema ${snapshotPreview.meta.schema_version}`
+              : ''}
+          </DialogDescription>
+          <pre className="folio-scroll mt-3 max-h-[60vh] overflow-auto rounded-lg border border-hairline bg-canvas p-3 font-mono text-[11px] text-ink-secondary">
+            {snapshotPreview?.payload}
+          </pre>
+          <div className="mt-3 flex justify-end">
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={async () => {
+                if (!snapshotPreview) return
+                try {
+                  await navigator.clipboard.writeText(snapshotPreview.payload)
+                  toast.success('已复制快照 JSON')
+                } catch {
+                  toast.error('无法访问剪贴板')
+                }
+              }}
+            >
+              复制 JSON
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }

@@ -65,7 +65,7 @@ pub fn run() {
                 Arc::from(pdf_bridge::create_platform_pdf_backend());
 
             app.manage(AppState {
-                db,
+                db: Arc::new(tokio::sync::RwLock::new(Some(db))),
                 http,
                 secrets: Arc::new(secrets),
                 data_dir,
@@ -77,6 +77,8 @@ pub fn run() {
                 tile_cache: Arc::new(TileCache::default()),
                 dict_cache: Arc::new(Mutex::new(HashMap::new())),
                 mcp_config: Arc::new(Mutex::new(folio_core::McpServerConfig::default())),
+                mcp_server: Arc::new(tokio::sync::Mutex::new(None)),
+                download_tokens: Arc::new(Mutex::new(HashMap::new())),
             });
             Ok(())
         })
@@ -94,10 +96,13 @@ pub fn run() {
             commands::list_model_catalog,
             commands::set_model_source,
             commands::download_model,
+            commands::cancel_model_download,
             commands::list_parse_jobs,
             commands::cancel_parse_job,
             commands::update_viewport_priority,
             commands::check_mineru_health,
+            commands::start_mineru,
+            commands::stop_mineru,
             commands::workspace::get_native_pdf_available,
             commands::workspace::list_books,
             commands::workspace::import_book,
@@ -151,17 +156,17 @@ fn init_secret_vault(
                     error = %err,
                     "macOS 钥匙串访问失败，无法加载主密钥（DEK）"
                 );
-                let has_existing_secrets = match tauri::async_runtime::block_on(db.list_secret_ids())
-                {
-                    Ok(ids) => !ids.is_empty(),
-                    Err(db_err) => {
-                        tracing::error!(
-                            error = %db_err,
-                            "检查 secrets 表状态失败，拒绝回退到文件主密钥"
-                        );
-                        return Err(err);
-                    }
-                };
+                let has_existing_secrets =
+                    match tauri::async_runtime::block_on(db.list_secret_ids()) {
+                        Ok(ids) => !ids.is_empty(),
+                        Err(db_err) => {
+                            tracing::error!(
+                                error = %db_err,
+                                "检查 secrets 表状态失败，拒绝回退到文件主密钥"
+                            );
+                            return Err(err);
+                        }
+                    };
                 if has_existing_secrets {
                     tracing::error!(
                         "数据库已存在加密密钥，拒绝生成新的文件主密钥以免造成混合 DEK 损坏"

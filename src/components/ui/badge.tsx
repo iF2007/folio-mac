@@ -9,8 +9,9 @@ const badgeVariants = cva(
       tone: {
         neutral: 'border-hairline bg-surface-elevated text-ink-secondary',
         blue: 'border-accent-blue/30 bg-accent-blue-soft text-accent-blue',
-        amber: 'border-amber-highlight/35 bg-amber-soft text-amber-highlight',
+        amber: 'border-amber-highlight/35 bg-amber-soft text-amber-text',
         ok: 'border-status-ok/30 bg-status-ok/10 text-status-ok',
+        danger: 'border-danger/35 bg-danger/10 text-danger',
       },
     },
     defaultVariants: {

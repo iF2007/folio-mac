@@ -14,7 +14,9 @@ use crate::core::types::ModelSource;
 pub enum ModelHubError {
     #[error("当前为本地离线模式，拒绝从网络下载模型 {model_id}。")]
     LocalModeRefusesRemote { model_id: String },
-    #[error("模型 {model_id} 暂无已验证的 ModelScope 仓库标识，请切换 Hugging Face 或 HF-Mirror。")]
+    #[error(
+        "模型 {model_id} 暂无已验证的 ModelScope 仓库标识，请切换 Hugging Face 或 HF-Mirror。"
+    )]
     ModelScopeUnavailable { model_id: String },
     #[error("未知模型标识: {0}")]
     UnknownModel(String),
@@ -102,9 +104,85 @@ pub fn model_registry() -> Vec<ModelEntry> {
             hf_repo: "opendatalab/MinerU-4.5_models_onnx".into(),
             modelscope_repo: Some("OpenDataLab/MinerU-4.5_models_onnx".into()),
             file_count: Some(15),
-            total_size_bytes: Some(433_220_824), // 413.2 MiB / 433.2 MB
-            default_files: Vec::new(),
-            notes: "15 个文件，433.2 MB（413.2 MiB），跨平台 CPU/WebGPU 回退后端。".into(),
+            total_size_bytes: Some(433_220_824), // 413.15 MiB / 433.22 MB (verified)
+            default_files: vec![
+                ModelFileSpec {
+                    filename: "Layout/PP-DocLayoutV4/inference.onnx".into(),
+                    size_bytes: Some(136_832_715),
+                    sha256: Some("47e158c877ba082674a00463e01a52aa84917f3ba5a2c77731688c85eb4b6e75".into()),
+                },
+                ModelFileSpec {
+                    filename: "Layout/PP-DocLayoutV4/inference.yml".into(),
+                    size_bytes: Some(1_482),
+                    sha256: Some("12073ce49d0f7c96fc5ad5ebda2098267913b6b4a21fe453a9085765034ee408".into()),
+                },
+                ModelFileSpec {
+                    filename: "MFR/pp_formulanet_plus_m_lite/graphs.zip".into(),
+                    size_bytes: Some(20_678_475),
+                    sha256: Some("531ad1c92aaa1fa84f7f0f30f5344bed5b085e021354a3fd73241b350162857d".into()),
+                },
+                ModelFileSpec {
+                    filename: "MFR/pp_formulanet_plus_m_lite/weights.data".into(),
+                    size_bytes: Some(181_646_464),
+                    sha256: Some("1a06e1d27c810ffece90908b51af070c5ee066280cc970939d62a7c00a3893dd".into()),
+                },
+                ModelFileSpec {
+                    filename: "OCR/paddleocr/ch_PP-OCRv6_small_det_infer.onnx".into(),
+                    size_bytes: Some(9_880_512),
+                    sha256: Some("d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e".into()),
+                },
+                ModelFileSpec {
+                    filename: "OCR/paddleocr/ch_PP-OCRv6_small_det_inference.yml".into(),
+                    size_bytes: Some(1_070),
+                    sha256: Some("ec3a7a04155cfe4393d1cdac866da47cbfafc7f2ee202d684d04d281f80427c6".into()),
+                },
+                ModelFileSpec {
+                    filename: "OCR/paddleocr/ch_PP-OCRv6_small_rec_infer.onnx".into(),
+                    size_bytes: Some(21_159_378),
+                    sha256: Some("5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634".into()),
+                },
+                ModelFileSpec {
+                    filename: "OCR/paddleocr/ch_PP-OCRv6_small_rec_inference.yml".into(),
+                    size_bytes: Some(150_752),
+                    sha256: Some("c0541b06832948d7d3052e9ac6b572c6063d79ecd800493f4ec14d1b901c16d7".into()),
+                },
+                ModelFileSpec {
+                    filename: "OCR/paddleocr/ch_PP-OCRv6_tiny_det_infer.onnx".into(),
+                    size_bytes: Some(1_780_590),
+                    sha256: Some("193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8".into()),
+                },
+                ModelFileSpec {
+                    filename: "OCR/paddleocr/ch_PP-OCRv6_tiny_det_inference.yml".into(),
+                    size_bytes: Some(1_068),
+                    sha256: Some("a1fa68ab31e29252936328e728633180908f997023d9eacb81f175e326676554".into()),
+                },
+                ModelFileSpec {
+                    filename: "OCR/paddleocr/seal_PP-OCRv4_det_infer.onnx".into(),
+                    size_bytes: Some(4_769_171),
+                    sha256: Some("3e190df84542c2756975febe8f73603b587a23c7f7badfdd3fc8a986540d5bc0".into()),
+                },
+                ModelFileSpec {
+                    filename: "OCR/paddleocr/seal_PP-OCRv4_det_inference.yml".into(),
+                    size_bytes: Some(711),
+                    sha256: Some("e5b8dd5a727602bdd526d9db152cc767bc761198c453460df7c8f7ae59d2ea3c".into()),
+                },
+                ModelFileSpec {
+                    filename: "Table/LynxTSR/eyes_splitter.onnx".into(),
+                    size_bytes: Some(43_789_130),
+                    sha256: Some("49fce9ac7aed286352c6590e5e3fd954039b309ada764f92d6a0c49566402198".into()),
+                },
+                ModelFileSpec {
+                    filename: "Table/LynxTSR/head.onnx".into(),
+                    size_bytes: Some(4_194_299),
+                    sha256: Some("f1e88cd6255c7083ce0a49fbd0210949686a0be921984e21e5507d9b114103bb".into()),
+                },
+                ModelFileSpec {
+                    filename: "Table/unet.onnx".into(),
+                    size_bytes: Some(8_335_007),
+                    sha256: Some("0ea48d3a17e35ef5c2e498a5e799566073234d39b1079ca21d9f4fafe73c6d20".into()),
+                },
+            ],
+            notes: "15 个文件，433.2 MB（413.2 MiB），跨平台 CPU/WebGPU 回退后端（含实测 SHA-256）。".into(),
         },
         ModelEntry {
             id: "MinerU2.5-Pro-2605-1.2B".into(),
@@ -243,8 +321,8 @@ fn contains_stq_token(bytes: &[u8]) -> bool {
             let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
             let end = i + pat.len();
             // Reject `stq`, `stq_0`, `stq-1_0`, `stq1_0`, `stq2`, etc. without matching e.g. `fastquery`.
-            let right_ok = end == bytes.len()
-                || matches!(bytes[end], b'_' | b'-' | b'.' | b'0'..=b'9');
+            let right_ok =
+                end == bytes.len() || matches!(bytes[end], b'_' | b'-' | b'.' | b'0'..=b'9');
             if left_ok && right_ok {
                 return true;
             }
@@ -292,9 +370,10 @@ pub fn validate_model_filename(filename: &str) -> Result<PathBuf, ModelHubError>
     {
         return Err(ModelHubError::InvalidModelFilename(filename.to_string()));
     }
-    if filename.chars().any(|c| {
-        c == '\\' || c == ':' || c == '?' || c == '#' || c.is_control()
-    }) {
+    if filename
+        .chars()
+        .any(|c| c == '\\' || c == ':' || c == '?' || c == '#' || c.is_control())
+    {
         return Err(ModelHubError::InvalidModelFilename(filename.to_string()));
     }
     for seg in filename.split('/') {
@@ -380,7 +459,10 @@ fn unique_part_path(target_path: &Path) -> PathBuf {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("download");
-    target_path.with_file_name(format!("{file_name}.{pid}.{seq}.{}.part", hex::encode(nonce)))
+    target_path.with_file_name(format!(
+        "{file_name}.{pid}.{seq}.{}.part",
+        hex::encode(nonce)
+    ))
 }
 
 /// Safely resolve `<model_dir>/<safe_model_dir_name>/<validated_filename>`, verifying
@@ -457,12 +539,11 @@ pub fn resolve_download_url(
             entry.hf_repo, clean_file
         )),
         ModelSource::Modelscope => {
-            let repo = entry
-                .modelscope_repo
-                .as_deref()
-                .ok_or_else(|| ModelHubError::ModelScopeUnavailable {
+            let repo = entry.modelscope_repo.as_deref().ok_or_else(|| {
+                ModelHubError::ModelScopeUnavailable {
                     model_id: entry.id.clone(),
-                })?;
+                }
+            })?;
             Ok(format!(
                 "https://modelscope.cn/models/{repo}/resolve/master/{clean_file}"
             ))
@@ -490,24 +571,84 @@ pub fn mirror_env_vars(source: ModelSource) -> Vec<(String, String)> {
     }
 }
 
-/// Check if a model directory appears installed (contains `.mineru_complete` or non-empty files).
+/// Check if a model directory appears genuinely installed (ignores empty subdirs,
+/// `.part` temp files, and tiny stub files).
 pub fn is_model_installed(model_dir: &Path, entry: &ModelEntry) -> bool {
     let dir_name = entry.id.replace('/', "--");
     let candidate_a = model_dir.join(&entry.id);
     let candidate_b = model_dir.join(&dir_name);
     for dir in [candidate_a, candidate_b] {
+        if !dir.is_dir() {
+            continue;
+        }
         if dir.join(".mineru_complete").is_file() {
             return true;
         }
-        if let Ok(mut rd) = std::fs::read_dir(&dir) {
-            if let Some(Ok(first)) = rd.next() {
-                if first.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-                    return true;
-                }
+        if !entry.default_files.is_empty() {
+            let all_present = entry.default_files.iter().all(|spec| {
+                let p = dir.join(&spec.filename);
+                std::fs::metadata(&p)
+                    .map(|m| {
+                        m.is_file()
+                            && match spec.size_bytes {
+                                Some(expected) => m.len() == expected,
+                                None => m.len() >= 1024,
+                            }
+                    })
+                    .unwrap_or(false)
+            });
+            if all_present {
+                return true;
             }
+            continue;
+        }
+        let (file_count, total_bytes) = scan_regular_model_files(&dir);
+        let count_ok = entry
+            .file_count
+            .map(|c| file_count >= c)
+            .unwrap_or(file_count >= 1);
+        let size_ok = entry
+            .total_size_bytes
+            .map(|sz| total_bytes >= sz)
+            .unwrap_or(total_bytes >= 1024);
+        if count_ok && size_ok {
+            return true;
         }
     }
     false
+}
+
+fn scan_regular_model_files(root: &Path) -> (u32, u64) {
+    let mut stack = vec![root.to_path_buf()];
+    let mut files = 0_u32;
+    let mut bytes = 0_u64;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let name = ent.file_name().to_string_lossy().to_string();
+            if name.ends_with(".part") || name.starts_with('.') {
+                continue;
+            }
+            if meta.is_file() && meta.len() > 0 {
+                files = files.saturating_add(1);
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    (files, bytes)
 }
 
 /// Build catalog status list for UI display without hitting the network.
@@ -600,14 +741,8 @@ pub async fn download_verified_file(
         .open(&part_path)
         .await?;
 
-    let result = stream_to_part_and_verify(
-        resp,
-        file,
-        expected_size,
-        expected_sha256,
-        cancel,
-    )
-    .await;
+    let result =
+        stream_to_part_and_verify(resp, file, expected_size, expected_sha256, cancel).await;
 
     match result {
         Ok((bytes_written, sha256)) => {
@@ -737,7 +872,9 @@ mod tests {
             resolve_download_url(&hymt, "Hy-MT2-1.8B-1.25Bit.gguf", ModelSource::Huggingface),
             Err(ModelHubError::UnsafeQuantization(_))
         ));
-        assert!(resolve_download_url(&hymt, "Hy-MT2-1.8B-Q8_0.gguf", ModelSource::Huggingface).is_ok());
+        assert!(
+            resolve_download_url(&hymt, "Hy-MT2-1.8B-Q8_0.gguf", ModelSource::Huggingface).is_ok()
+        );
     }
 
     #[test]
@@ -748,7 +885,10 @@ mod tests {
         assert!(env.contains(&("MINERU_MODEL_SOURCE".into(), "huggingface".into())));
 
         let local_env = mirror_env_vars(ModelSource::Local);
-        assert_eq!(local_env, vec![("MINERU_MODEL_SOURCE".into(), "local".into())]);
+        assert_eq!(
+            local_env,
+            vec![("MINERU_MODEL_SOURCE".into(), "local".into())]
+        );
     }
 
     async fn serve_bytes_once(payload: &'static [u8]) -> String {
@@ -872,7 +1012,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, ModelHubError::Http(HttpError::BlockedByOfflineLock { .. })));
+        assert!(matches!(
+            err,
+            ModelHubError::Http(HttpError::BlockedByOfflineLock { .. })
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -925,12 +1068,19 @@ mod tests {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test_tmp")
             .join(format!("model_hub_escape_{}", uuid::Uuid::new_v4()));
-        let outside = root.parent().unwrap().join(format!("outside_{}", uuid::Uuid::new_v4()));
+        let outside = root
+            .parent()
+            .unwrap()
+            .join(format!("outside_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
 
-        assert!(resolve_model_target_path(&root, "google/embeddinggemma-2", "../../evil.gguf").is_err());
-        assert!(resolve_model_target_path(&root, "google/embeddinggemma-2", "/etc/passwd").is_err());
+        assert!(
+            resolve_model_target_path(&root, "google/embeddinggemma-2", "../../evil.gguf").is_err()
+        );
+        assert!(
+            resolve_model_target_path(&root, "google/embeddinggemma-2", "/etc/passwd").is_err()
+        );
         assert!(resolve_model_target_path(&root, "google/embeddinggemma-2", "ok.gguf").is_ok());
 
         #[cfg(unix)]
@@ -1014,7 +1164,10 @@ mod tests {
             matches!(err, ModelHubError::PathEscape(_)),
             "download_verified_file must reject pre-existing .part symlink, got {err:?}"
         );
-        assert!(!outside_victim.exists(), "outside victim must never be created");
+        assert!(
+            !outside_victim.exists(),
+            "outside victim must never be created"
+        );
         assert!(
             std::fs::symlink_metadata(&target_ok).is_err(),
             "target must not be created or replaced with symlink"
@@ -1036,7 +1189,10 @@ mod tests {
             matches!(err, ModelHubError::PathEscape(_)),
             "download_verified_file must reject dangling target symlink, got {err:?}"
         );
-        assert!(!outside_missing.exists(), "dangling target destination must not be created");
+        assert!(
+            !outside_missing.exists(),
+            "dangling target destination must not be created"
+        );
 
         // 5. Clean download succeeds and leaves no `.part` files behind
         let clean_target = entry_dir.join("clean.gguf");
@@ -1066,7 +1222,10 @@ mod tests {
                 name != "ok.gguf.part" && name.ends_with(".part")
             })
             .collect();
-        assert!(stray_parts.is_empty(), "temp .part files must be cleaned up: {stray_parts:?}");
+        assert!(
+            stray_parts.is_empty(),
+            "temp .part files must be cleaned up: {stray_parts:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1102,5 +1261,43 @@ mod tests {
         for name in safe_names {
             assert!(is_safe_gguf_quant(name), "must accept safe quant {name}");
         }
+    }
+
+    #[test]
+    fn mineru_onnx_pins_match_verified_total_and_is_model_installed_rejects_stubs() {
+        let onnx = find_model_entry("MinerU-4.5_models_onnx").unwrap();
+        assert_eq!(onnx.default_files.len(), 15);
+        let sum: u64 = onnx
+            .default_files
+            .iter()
+            .map(|f| f.size_bytes.expect("verified size"))
+            .sum();
+        assert_eq!(sum, 433_220_824);
+        assert_eq!(onnx.total_size_bytes, Some(sum));
+        assert!(onnx
+            .default_files
+            .iter()
+            .all(|f| f.sha256.as_ref().is_some_and(|h| h.len() == 64)));
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("mhub_inst_{}", uuid::Uuid::new_v4()));
+        let emb = find_model_entry("google/embeddinggemma-2").unwrap();
+        let emb_dir = root.join(emb.id.replace('/', "--"));
+        std::fs::create_dir_all(emb_dir.join("empty_subdir")).unwrap();
+        assert!(
+            !is_model_installed(&root, &emb),
+            "empty subdir must not count"
+        );
+        std::fs::write(emb_dir.join("tiny.bin"), b"stub").unwrap();
+        assert!(!is_model_installed(&root, &emb), "tiny stub must not count");
+        std::fs::write(emb_dir.join("weights.part"), vec![0u8; 4096]).unwrap();
+        assert!(
+            !is_model_installed(&root, &emb),
+            ".part file must not count"
+        );
+        std::fs::write(emb_dir.join("config.json"), vec![b'a'; 2048]).unwrap();
+        assert!(is_model_installed(&root, &emb));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

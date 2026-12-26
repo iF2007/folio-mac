@@ -1,0 +1,215 @@
+{
+  "metadata": {
+    "file_suffix": "pdf",
+    "producer": {
+      "name": "mineru",
+      "version": "4.5.3"
+    },
+    "document": {
+      "title": "03_scanned_en_zh_raster",
+      "authors": [
+        "folio-mac synthetic benchmark"
+      ],
+      "subject": "unspecified",
+      "keywords": [],
+      "languages": [],
+      "identifiers": [],
+      "created_at": "2026-12-26T14:40:04+00:00",
+      "modified_at": "2026-12-26T14:40:04+00:00",
+      "creator_application": "anonymous",
+      "producer_application": "ReportLab PDF Library - (opensource)",
+      "page_count": 1,
+      "page_count_kind": "physical"
+    }
+  },
+  "extensions": {
+    "mineru": {
+      "tier": "flash",
+      "parse_mode": "ocr"
+    },
+    "docvortex_layout": {
+      "version": 1,
+      "pages": [
+        {
+          "page_idx": 0,
+          "width_pt": 612,
+          "height_pt": 792
+        }
+      ]
+    }
+  },
+  "schema_version": "2.0",
+  "schema": "docvortex.middle",
+  "pages": [
+    {
+      "page_idx": 0,
+      "blocks": [
+        {
+          "type": "doc_title",
+          "index": 0,
+          "bbox": [
+            0.078,
+            0.059,
+            0.602,
+            0.084
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "扫描版中英文测试页 Scanned OCR Sample",
+              "styles": []
+            }
+          ],
+          "level": 1
+        },
+        {
+          "type": "text",
+          "index": 1,
+          "bbox": [
+            0.078,
+            0.099,
+            0.501,
+            0.115
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "No embedded text layer |Rasterized at 150 DPI | 2026-12-26",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "paragraph_title",
+          "index": 2,
+          "bbox": [
+            0.078,
+            0.135,
+            0.219,
+            0.153
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "1. 扫描文档说明",
+              "styles": []
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "text",
+          "index": 3,
+          "bbox": [
+            0.078,
+            0.163,
+            0.904,
+            0.203
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "本页在生成时已完整栅格化为纯图像，不含任何可复制的PDF文本层。解析引擎必须依赖光学字符识别提取中英文内容与数字指标。",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "index": 4,
+          "bbox": [
+            0.077,
+            0.218,
+            0.882,
+            0.257
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Offline study tools process scanned handouts locally so private course notes stay on the laptop. Peak memory stays below the 8704 MB budget for a 16 GB machine.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "paragraph_title",
+          "index": 5,
+          "bbox": [
+            0.078,
+            0.276,
+            0.2,
+            0.294
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "2. 关键参数表",
+              "styles": []
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "table",
+          "index": 6,
+          "bbox": [
+            0.081,
+            0.306,
+            0.919,
+            0.43
+          ],
+          "content": [
+            {
+              "type": "table_body",
+              "index": 6,
+              "bbox": [
+                0.081,
+                0.306,
+                0.919,
+                0.43
+              ],
+              "image_path": "images/page_0_table_6.webp",
+              "content": "Metric                                   Value                Unit\nONNX Pack Size                           413.15               MiB\nSafe Limit                               8704                 MB\nScan Density                             150                  DPI"
+            }
+          ]
+        },
+        {
+          "type": "paragraph_title",
+          "index": 7,
+          "bbox": [
+            0.078,
+            0.448,
+            0.162,
+            0.466
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "3. 校验句",
+              "styles": []
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "text",
+          "index": 8,
+          "bbox": [
+            0.078,
+            0.477,
+            0.772,
+            0.496
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "预期读取编号:SCAN-2026-03;精度评估采用归一化字符错误率(CER)与关键词召回率。",
+              "styles": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "is_full_document": true
+}

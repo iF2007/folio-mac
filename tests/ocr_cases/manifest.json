@@ -1,0 +1,96 @@
+{
+  "license": "CC0-1.0 (self-authored synthetic)",
+  "total_input_bytes": 805804,
+  "cases": [
+    {
+      "case_id": "01_en_two_col_academic",
+      "file": "inputs/01_en_two_col_academic.pdf",
+      "bytes": 68977,
+      "pages": 1,
+      "text_chars": 1638,
+      "sha256": "9e892ad1c17d6498642383f79670f6556226b1eb036384fd48433bdfd4b0ec02",
+      "category": "pdf_two_column"
+    },
+    {
+      "case_id": "02_zh_en_bilingual",
+      "file": "inputs/02_zh_en_bilingual.pdf",
+      "bytes": 386602,
+      "pages": 1,
+      "text_chars": 607,
+      "sha256": "25ca064eef944589c6fd238509256be9d3285c95ccf4b32c60231d4ed1172c60",
+      "category": "pdf_bilingual"
+    },
+    {
+      "case_id": "03_scanned_en_zh_raster",
+      "file": "inputs/03_scanned_en_zh_raster.pdf",
+      "bytes": 146687,
+      "pages": 1,
+      "text_chars": 0,
+      "sha256": "03a694065326e4cc4a3a06209047acdf5c31ad173fd8fafeceb412b17e5d9408",
+      "category": "pdf_scanned_raster"
+    },
+    {
+      "case_id": "04_multipage_reading_order",
+      "file": "inputs/04_multipage_reading_order.pdf",
+      "bytes": 55701,
+      "pages": 3,
+      "text_chars": 1762,
+      "sha256": "891fc125d189f01e90fe654378ec45634c38a93a041d6b6556add94468a3d20c",
+      "category": "pdf_multipage"
+    },
+    {
+      "case_id": "05_img_clean_printed",
+      "file": "inputs/05_img_clean_printed.png",
+      "bytes": 28280,
+      "pages": 1,
+      "text_chars": null,
+      "sha256": "4c1928466d7ac3cd972ef775217b906f5775303e077f5f9cddb1815620e8ce60",
+      "category": "image_clean_en"
+    },
+    {
+      "case_id": "06_img_math_block",
+      "file": "inputs/06_img_math_block.png",
+      "bytes": 21568,
+      "pages": 1,
+      "text_chars": null,
+      "sha256": "65143ecb3c3245dcd11d2b307d164bef67c835f924034818352ef310a84e6147",
+      "category": "image_math_formulas"
+    },
+    {
+      "case_id": "07_img_table_grid",
+      "file": "inputs/07_img_table_grid.png",
+      "bytes": 23602,
+      "pages": 1,
+      "text_chars": null,
+      "sha256": "343e2efe9c0457d156d905e24f5d1e9a7a0a8e17cd2706e17d68196d880faf44",
+      "category": "image_table"
+    },
+    {
+      "case_id": "08_img_bilingual_para",
+      "file": "inputs/08_img_bilingual_para.png",
+      "bytes": 30846,
+      "pages": 1,
+      "text_chars": null,
+      "sha256": "472dc42b9fe3e4f632e65e904c458db5033c162ed97f9d5bc3fd542e05b7aa37",
+      "category": "image_bilingual"
+    },
+    {
+      "case_id": "09_img_rotated_90",
+      "file": "inputs/09_img_rotated_90.png",
+      "bytes": 24607,
+      "pages": 1,
+      "text_chars": null,
+      "sha256": "8c6eb622386ae4414aa90e308c56e7b19eea96f73b303cee0fe58b5ec7bb0514",
+      "category": "image_rotated_stress"
+    },
+    {
+      "case_id": "10_img_low_contrast_small",
+      "file": "inputs/10_img_low_contrast_small.jpg",
+      "bytes": 18934,
+      "pages": 1,
+      "text_chars": null,
+      "sha256": "60e9f879391cf065731d4fedfcd96b8763127c21295590033874e4d17e4ca2f2",
+      "category": "image_low_contrast_stress"
+    }
+  ]
+}

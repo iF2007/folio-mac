@@ -1,7 +1,7 @@
 {
   "name": "folio-mac",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -22,7 +22,6 @@
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
     "dompurify": "^3.5.2",
-    "foliate-js": "^1.0.1",
     "katex": "^0.16.47",
     "lucide-react": "^1.96.0",
     "pdfjs-dist": "^6.5.438",

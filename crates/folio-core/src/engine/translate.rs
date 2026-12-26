@@ -91,11 +91,14 @@ pub fn shield_latex(input: &str) -> (String, Vec<String>) {
                 continue;
             }
         }
-        // Inline math: $ ... $ (single line, non-empty, not preceded by escape)
+        // Inline math: $ ... $ (single line, non-empty, not preceded by escape, not currency range)
         if bytes[i] == b'$' {
             if let Some(end) = find_closing_single_dollar(input, i + 1) {
                 let span = &input[i..=end];
-                if span.len() > 2 && !span.contains('\n') {
+                if span.len() > 2
+                    && !span.contains('\n')
+                    && !looks_like_currency_span(input, i, end)
+                {
                     let token = format!("⟪M{}⟫", slots.len());
                     slots.push(span.to_string());
                     out.push_str(&token);
@@ -111,6 +114,35 @@ pub fn shield_latex(input: &str) -> (String, Vec<String>) {
     }
 
     (out, slots)
+}
+
+fn looks_like_currency_span(input: &str, start_dollar: usize, end_dollar: usize) -> bool {
+    let inner = &input[start_dollar + 1..end_dollar];
+    let bytes = input.as_bytes();
+    // If immediately followed by a digit (e.g. `$5-$10`, `$5~$10`, `$10/$20`), treat as currency range.
+    if end_dollar + 1 < bytes.len() && bytes[end_dollar + 1].is_ascii_digit() {
+        return true;
+    }
+    let starts_digit = inner.chars().next().is_some_and(|c| c.is_ascii_digit());
+    let has_math_syntax = inner.chars().any(|c| {
+        matches!(
+            c,
+            '\\' | '=' | '+' | '*' | '^' | '_' | '{' | '}' | '(' | ')'
+        )
+    });
+    if starts_digit && !has_math_syntax {
+        let ends_range_sep = inner
+            .chars()
+            .last()
+            .is_some_and(|c| matches!(c, '-' | '–' | '—' | '~' | '/'));
+        let only_numeric_currency = inner.chars().all(|c| {
+            c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '–' | '—' | '~' | '/' | ' ')
+        });
+        if ends_range_sep || only_numeric_currency {
+            return true;
+        }
+    }
+    false
 }
 
 fn find_closing_single_dollar(input: &str, start: usize) -> Option<usize> {
@@ -227,7 +259,8 @@ pub async fn translate_blocks_cached(
             });
             continue;
         }
-        let cache_key = translation_cache_key(trimmed, model_id, source_lang, target_lang, glossary_hash);
+        let cache_key =
+            translation_cache_key(trimmed, model_id, source_lang, target_lang, glossary_hash);
         if let Some(hit) = db.get_translation(cache_key.clone()).await? {
             results.push(TranslateBlockResult {
                 block_id: blk.block_id,
@@ -264,22 +297,21 @@ pub async fn translate_blocks_cached(
             (resp.content.trim().to_string(), false)
         };
 
-        let _ = db
-            .put_translation(TranslationCacheRecord {
-                cache_key,
-                book_id: book_id.map(str::to_string),
-                page_idx: Some(blk.page_idx),
-                block_id: Some(blk.block_id.clone()),
-                model_id: model_id.to_string(),
-                source_lang: source_lang.to_string(),
-                target_lang: target_lang.to_string(),
-                glossary_hash: glossary_hash.to_string(),
-                source_text: trimmed.to_string(),
-                translated_text: final_text.clone(),
-                shield_fallback,
-                updated_at: unix_now_ms(),
-            })
-            .await;
+        db.put_translation(TranslationCacheRecord {
+            cache_key,
+            book_id: book_id.map(str::to_string),
+            page_idx: Some(blk.page_idx),
+            block_id: Some(blk.block_id.clone()),
+            model_id: model_id.to_string(),
+            source_lang: source_lang.to_string(),
+            target_lang: target_lang.to_string(),
+            glossary_hash: glossary_hash.to_string(),
+            source_text: trimmed.to_string(),
+            translated_text: final_text.clone(),
+            shield_fallback,
+            updated_at: unix_now_ms(),
+        })
+        .await?;
 
         results.push(TranslateBlockResult {
             block_id: blk.block_id,
@@ -298,13 +330,19 @@ mod tests {
 
     #[test]
     fn shield_and_restore_latex_round_trip() {
-        let src = r"能量方程 $E=mc^2$ 与矩阵 $$\begin{bmatrix}1&0\\0&1\end{bmatrix}$$ 以及 \(a+b\)。";
+        let src =
+            r"能量方程 $E=mc^2$ 与矩阵 $$\begin{bmatrix}1&0\\0&1\end{bmatrix}$$ 以及 \(a+b\)。";
         let (shielded, slots) = shield_latex(src);
         assert_eq!(slots.len(), 3);
-        assert!(shielded.contains("⟪M0⟫") && shielded.contains("⟪M1⟫") && shielded.contains("⟪M2⟫"));
+        assert!(
+            shielded.contains("⟪M0⟫") && shielded.contains("⟪M1⟫") && shielded.contains("⟪M2⟫")
+        );
         assert!(!shielded.contains("mc^2"));
 
-        let simulated = shielded.replace("能量方程", "Energy equation").replace("与矩阵", "and matrix").replace("以及", "and");
+        let simulated = shielded
+            .replace("能量方程", "Energy equation")
+            .replace("与矩阵", "and matrix")
+            .replace("以及", "and");
         let restored = restore_latex(&simulated, &slots).unwrap();
         assert!(restored.contains("$E=mc^2$"));
         assert!(restored.contains(r"$$\begin{bmatrix}1&0\\0&1\end{bmatrix}$$"));
@@ -334,11 +372,15 @@ mod tests {
     }
 
     #[test]
-    fn shield_latex_ignores_plain_currency_amounts() {
-        let src = "Price is $5 and $10, while $x + y$ is math.";
+    fn shield_latex_ignores_plain_currency_amounts_and_ranges() {
+        let src =
+            "Price is $5 and $10, range $5-$10 or $5.50–$12.00, while $x + y$ and $a-b$ are math.";
         let (shielded, slots) = shield_latex(src);
-        assert_eq!(slots, vec!["$x + y$"]);
+        assert_eq!(slots, vec!["$x + y$", "$a-b$"]);
         assert!(shielded.contains("$5 and $10"));
+        assert!(shielded.contains("$5-$10"));
+        assert!(shielded.contains("$5.50–$12.00"));
         assert!(shielded.contains("⟪M0⟫"));
+        assert!(shielded.contains("⟪M1⟫"));
     }
 }

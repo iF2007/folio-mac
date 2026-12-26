@@ -1,0 +1,43 @@
+{
+  "case_id": "09_img_rotated_90",
+  "input": "inputs/09_img_rotated_90.png",
+  "license": "CC0-1.0 (self-authored synthetic)",
+  "pages": 1,
+  "language": [
+    "en",
+    "zh"
+  ],
+  "has_text_layer": false,
+  "category": "image_rotated_stress",
+  "rotation_applied_deg": 90,
+  "expected_text": "Orientation Stress Test (90 deg) This synthetic image is rotated 90 degrees clockwise to test whether the OCR pipeline detects page orientation and produces upright reading order. 旋转校验文本：ROTATE-90-CHECK；预期关键词包含 Orientation 与 upright。",
+  "expected_headings": [
+    "Orientation Stress Test (90 deg)"
+  ],
+  "expected_key_terms": [
+    "Orientation",
+    "90 degrees clockwise",
+    "upright",
+    "ROTATE-90-CHECK"
+  ],
+  "expected_reading_order": [
+    "Orientation Stress Test",
+    "90 degrees clockwise",
+    "ROTATE-90-CHECK"
+  ],
+  "expected_table_cells": [],
+  "expected_latex": [],
+  "min_text_similarity": 0.5,
+  "bbox_invariants": {
+    "min_blocks": 1,
+    "range": [
+      0.0,
+      1.0
+    ],
+    "require_positive_area": true
+  },
+  "image_size_px": [
+    671,
+    991
+  ]
+}

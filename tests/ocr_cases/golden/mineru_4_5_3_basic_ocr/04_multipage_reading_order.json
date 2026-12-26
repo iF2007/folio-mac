@@ -1,0 +1,475 @@
+{
+  "metadata": {
+    "file_suffix": "pdf",
+    "producer": {
+      "name": "mineru",
+      "version": "4.5.3"
+    },
+    "document": {
+      "title": "04_multipage_reading_order.html",
+      "authors": [],
+      "keywords": [],
+      "languages": [
+        "en"
+      ],
+      "identifiers": [],
+      "created_at": "2026-12-26T14:40:02+00:00",
+      "modified_at": "2026-12-26T14:40:02+00:00",
+      "creator_application": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+      "producer_application": "Skia/PDF m158",
+      "page_count": 3,
+      "page_count_kind": "physical"
+    }
+  },
+  "extensions": {
+    "mineru": {
+      "tier": "basic",
+      "parse_mode": "ocr"
+    },
+    "docvortex_layout": {
+      "version": 1,
+      "pages": [
+        {
+          "page_idx": 0,
+          "width_pt": 612,
+          "height_pt": 792
+        },
+        {
+          "page_idx": 1,
+          "width_pt": 612,
+          "height_pt": 792
+        },
+        {
+          "page_idx": 2,
+          "width_pt": 612,
+          "height_pt": 792
+        }
+      ]
+    }
+  },
+  "schema_version": "2.0",
+  "schema": "docvortex.middle",
+  "pages": [
+    {
+      "page_idx": 0,
+      "blocks": [
+        {
+          "type": "doc_title",
+          "index": 0,
+          "bbox": [
+            0.075,
+            0.057,
+            0.815,
+            0.081
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Multi-Page Academic Handout: Local Indexing Architecture",
+              "styles": []
+            }
+          ],
+          "level": 1
+        },
+        {
+          "type": "text",
+          "index": 1,
+          "bbox": [
+            0.075,
+            0.093,
+            0.445,
+            0.109
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Course Note 04 · Synthetic 3-Page Fixture · CC0-1.0",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "paragraph_title",
+          "index": 2,
+          "bbox": [
+            0.075,
+            0.128,
+            0.365,
+            0.146
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "1. Overview and Page Pipeline",
+              "styles": []
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "text",
+          "index": 3,
+          "bbox": [
+            0.074,
+            0.158,
+            0.898,
+            0.197
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Interactive PDF reading separates immediate page viewing from background parsing. Page one renders first through the native viewer while the scheduler queues extraction jobs sequentially without blocking pointer input.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "index": 4,
+          "bbox": [
+            0.074,
+            0.211,
+            0.9,
+            0.25
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "This handout spans three pages to verify page_idx ordering (0, 1, 2), partial range queries such as page 2 extraction, perpage bounding box normalization, and linear latency scaling on CPU-only workers.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "paragraph_title",
+          "index": 5,
+          "bbox": [
+            0.075,
+            0.268,
+            0.328,
+            0.286
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "2. Paragraph Continuation",
+              "styles": []
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "text",
+          "index": 6,
+          "bbox": [
+            0.075,
+            0.298,
+            0.907,
+            0.356
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Every block record carries a zero-based page index, a normalized rectangle inside [0, 1], a coarse block type, and cleaned text or LaTeX payload. When a discussion spans across a page break, both halves remain independently addressable for citation jumps.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "page_number",
+          "index": 7,
+          "bbox": [
+            0.461,
+            0.875,
+            0.538,
+            0.89
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Page 1 of 3",
+              "styles": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "page_idx": 1,
+      "blocks": [
+        {
+          "type": "paragraph_title",
+          "index": 0,
+          "bbox": [
+            0.075,
+            0.072,
+            0.337,
+            0.091
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "3. Runtime Memory Budget",
+              "styles": []
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "text",
+          "index": 1,
+          "bbox": [
+            0.075,
+            0.101,
+            0.894,
+            0.141
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Continuing from section two, the table below lists synthetic reference allocations designed to verify table parsing on an interior page without title blocks.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "table",
+          "index": 2,
+          "bbox": [
+            0.078,
+            0.151,
+            0.921,
+            0.3
+          ],
+          "content": [
+            {
+              "type": "table_body",
+              "index": 2,
+              "bbox": [
+                0.078,
+                0.151,
+                0.921,
+                0.3
+              ],
+              "image_path": "images/page_1_table_2.webp",
+              "content": "<table><tr><td>Component</td><td>Role</td><td>Budget MB</td></tr><tr><td>PDF Viewer</td><td>Tile cache</td><td>320</td></tr><tr><td>ONNX Layout</td><td>PP-DocLayoutV4</td><td>450</td></tr><tr><td>OCR Engine</td><td>PP-OCRv6 small</td><td>280</td></tr><tr><td>SQLite FTS5</td><td>Search index</td><td>128</td></tr></table>"
+            }
+          ]
+        },
+        {
+          "type": "paragraph_title",
+          "index": 3,
+          "bbox": [
+            0.075,
+            0.318,
+            0.341,
+            0.336
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "4. Partial Range Verification",
+              "styles": []
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "text",
+          "index": 4,
+          "bbox": [
+            0.074,
+            0.348,
+            0.911,
+            0.387
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "When a caller requests only page two, the parser must return a single-page output whose original page index maps cleanly back to slot 1 while keeping bounding boxes strictly positive and inside unit bounds.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "index": 5,
+          "bbox": [
+            0.075,
+            0.4,
+            0.558,
+            0.418
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Marker token for page-two verification: MULTIPAGE-MARKER-P2.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "page_number",
+          "index": 6,
+          "bbox": [
+            0.461,
+            0.89,
+            0.538,
+            0.905
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Page 2 of 3",
+              "styles": []
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "page_idx": 2,
+      "blocks": [
+        {
+          "type": "paragraph_title",
+          "index": 0,
+          "bbox": [
+            0.074,
+            0.072,
+            0.29,
+            0.09
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "5. Validation Checklist",
+              "styles": []
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "text",
+          "index": 1,
+          "bbox": [
+            0.076,
+            0.102,
+            0.893,
+            0.119
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Before committing golden fixtures into the repository, run these automated assertions across every extracted document:",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "index": 2,
+          "bbox": [
+            0.137,
+            0.135,
+            0.631,
+            0.151
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "• Page count equals 3 for full parse and 1 for targeted page-range parse.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "index": 3,
+          "bbox": [
+            0.138,
+            0.155,
+            0.696,
+            0.172
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "• Bounding boxes are finite floats with 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "index": 4,
+          "bbox": [
+            0.138,
+            0.175,
+            0.76,
+            0.192
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "• Section headings appear strictly in ascending numerical order from section 1 to section 6.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "paragraph_title",
+          "index": 5,
+          "bbox": [
+            0.075,
+            0.211,
+            0.211,
+            0.229
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "6. Conclusion",
+              "styles": []
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "text",
+          "index": 6,
+          "bbox": [
+            0.075,
+            0.241,
+            0.921,
+            0.279
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Deterministic synthetic handouts allow fast regression checks after upgrading layout models, table splitters, or Rust schema normalizers. Final marker token: MULTIPAGE-MARKER-P3.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "page_number",
+          "index": 7,
+          "bbox": [
+            0.461,
+            0.89,
+            0.539,
+            0.905
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Page 3 of 3",
+              "styles": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "is_full_document": true
+}

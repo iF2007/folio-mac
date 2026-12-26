@@ -124,16 +124,28 @@ impl TileRequest {
     }
 
     /// Compute and validate pixel dimensions given page dimensions in points (72 dpi base).
-    pub fn compute_pixel_size(&self, page_width_pt: f32, page_height_pt: f32) -> Result<(u32, u32), PdfNativeError> {
+    pub fn compute_pixel_size(
+        &self,
+        page_width_pt: f32,
+        page_height_pt: f32,
+    ) -> Result<(u32, u32), PdfNativeError> {
         self.validate()?;
-        if !(page_width_pt.is_finite() && page_height_pt.is_finite() && page_width_pt > 0.0 && page_height_pt > 0.0) {
-            return Err(PdfNativeError::InvalidTileRequest("页面尺寸无效".to_string()));
+        if !(page_width_pt.is_finite()
+            && page_height_pt.is_finite()
+            && page_width_pt > 0.0
+            && page_height_pt > 0.0)
+        {
+            return Err(PdfNativeError::InvalidTileRequest(
+                "页面尺寸无效".to_string(),
+            ));
         }
 
         let px_w = (page_width_pt * self.width * self.scale).ceil();
         let px_h = (page_height_pt * self.height * self.scale).ceil();
         if !(px_w.is_finite() && px_h.is_finite() && px_w >= 1.0 && px_h >= 1.0) {
-            return Err(PdfNativeError::InvalidTileRequest("计算像素尺寸无效".to_string()));
+            return Err(PdfNativeError::InvalidTileRequest(
+                "计算像素尺寸无效".to_string(),
+            ));
         }
         if px_w > MAX_TILE_EDGE_PX as f32 || px_h > MAX_TILE_EDGE_PX as f32 {
             return Err(PdfNativeError::InvalidTileRequest(format!(
@@ -184,7 +196,11 @@ pub fn validate_doc_id(doc_id: &str) -> Result<(), PdfNativeError> {
 }
 
 /// Parse a `folio://tile/<doc_id>/<page_idx>?x=0&y=0&w=1&h=1&scale=1.5&dark=1` query string.
-pub fn parse_tile_query(doc_id: &str, page_idx: u32, query: Option<&str>) -> Result<TileRequest, PdfNativeError> {
+pub fn parse_tile_query(
+    doc_id: &str,
+    page_idx: u32,
+    query: Option<&str>,
+) -> Result<TileRequest, PdfNativeError> {
     validate_doc_id(doc_id)?;
 
     let mut x = 0.0_f32;
@@ -200,7 +216,9 @@ pub fn parse_tile_query(doc_id: &str, page_idx: u32, query: Option<&str>) -> Res
                 continue;
             }
             let Some((k, v)) = pair.split_once('=') else {
-                return Err(PdfNativeError::InvalidTileRequest(format!("查询参数格式错误: {pair}")));
+                return Err(PdfNativeError::InvalidTileRequest(format!(
+                    "查询参数格式错误: {pair}"
+                )));
             };
             match k {
                 "x" => x = parse_finite_f32(k, v)?,
@@ -212,7 +230,11 @@ pub fn parse_tile_query(doc_id: &str, page_idx: u32, query: Option<&str>) -> Res
                     dark = match v {
                         "1" | "true" => true,
                         "0" | "false" => false,
-                        _ => return Err(PdfNativeError::InvalidTileRequest(format!("dark 参数无效: {v}"))),
+                        _ => {
+                            return Err(PdfNativeError::InvalidTileRequest(format!(
+                                "dark 参数无效: {v}"
+                            )))
+                        }
                     };
                 }
                 _ => {}
@@ -239,7 +261,9 @@ fn parse_finite_f32(key: &str, value: &str) -> Result<f32, PdfNativeError> {
         .parse::<f32>()
         .map_err(|_| PdfNativeError::InvalidTileRequest(format!("{key} 不是有效数字: {value}")))?;
     if !parsed.is_finite() {
-        return Err(PdfNativeError::InvalidTileRequest(format!("{key} 包含非有限值: {value}")));
+        return Err(PdfNativeError::InvalidTileRequest(format!(
+            "{key} 包含非有限值: {value}"
+        )));
     }
     Ok(parsed)
 }
@@ -308,8 +332,12 @@ impl TileCache {
         }
     }
 
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, TileCacheInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn get(&self, key: &TileCacheKey) -> Option<TileResult> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         if let Some(found) = inner.map.get(key).cloned() {
             inner.hits += 1;
             if let Some(pos) = inner.order.iter().position(|k| k == key) {
@@ -327,7 +355,7 @@ impl TileCache {
 
     pub fn insert(&self, key: TileCacheKey, mut value: TileResult) {
         let entry_bytes = value.png_bytes.len();
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         if entry_bytes > inner.max_bytes {
             return;
         }
@@ -352,7 +380,7 @@ impl TileCache {
     }
 
     pub fn invalidate_doc(&self, doc_id: &str) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         inner.order.retain(|k| k.doc_id != doc_id);
         let mut freed = 0_usize;
         inner.map.retain(|k, v| {
@@ -366,8 +394,15 @@ impl TileCache {
         inner.bytes_used = inner.bytes_used.saturating_sub(freed);
     }
 
+    pub fn clear(&self) {
+        let mut inner = self.lock_inner();
+        inner.order.clear();
+        inner.map.clear();
+        inner.bytes_used = 0;
+    }
+
     pub fn stats(&self) -> TileCacheStats {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock_inner();
         TileCacheStats {
             entries: inner.map.len(),
             bytes_used: inner.bytes_used,
@@ -382,12 +417,20 @@ impl TileCache {
 /// bridge and testable mock backends on Linux.
 pub trait NativePdfBackend: Send + Sync {
     fn is_available(&self) -> bool;
-    fn open_document(&self, doc_id: &str, file_path: &std::path::Path) -> Result<u32, PdfNativeError>;
+    fn open_document(
+        &self,
+        doc_id: &str,
+        file_path: &std::path::Path,
+    ) -> Result<u32, PdfNativeError>;
     fn close_document(&self, doc_id: &str);
     fn page_count(&self, doc_id: &str) -> Result<u32, PdfNativeError>;
     fn page_info(&self, doc_id: &str, page_idx: u32) -> Result<PdfPageInfo, PdfNativeError>;
     fn render_tile(&self, req: &TileRequest) -> Result<TileResult, PdfNativeError>;
-    fn extract_line_rects(&self, doc_id: &str, page_idx: u32) -> Result<Vec<NativeLineRect>, PdfNativeError>;
+    fn extract_line_rects(
+        &self,
+        doc_id: &str,
+        page_idx: u32,
+    ) -> Result<Vec<NativeLineRect>, PdfNativeError>;
     fn extract_toc(&self, doc_id: &str) -> Result<Vec<PdfTocEntry>, PdfNativeError>;
 }
 
@@ -413,7 +456,9 @@ pub fn normalize_pdf_rect_to_top_left(
         && w > 0.0
         && h > 0.0)
     {
-        return Err(PdfNativeError::InvalidTileRequest("PDF 矩形参数无效".to_string()));
+        return Err(PdfNativeError::InvalidTileRequest(
+            "PDF 矩形参数无效".to_string(),
+        ));
     }
 
     // Raw PDF normalized coords with bottom-left origin -> convert to top-left unrotated first.
@@ -565,7 +610,9 @@ pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, 
         .and_then(|p| p.checked_mul(4))
         .ok_or_else(|| PdfNativeError::RenderFailed("PNG 尺寸溢出".to_string()))?;
     if width == 0 || height == 0 || rgba.len() < expected {
-        return Err(PdfNativeError::RenderFailed("PNG 输入像素缓冲区无效".to_string()));
+        return Err(PdfNativeError::RenderFailed(
+            "PNG 输入像素缓冲区无效".to_string(),
+        ));
     }
 
     let row_bytes = width as usize * 4;
@@ -620,7 +667,11 @@ impl NativePdfBackend for FallbackPdfBackend {
         false
     }
 
-    fn open_document(&self, _doc_id: &str, _file_path: &std::path::Path) -> Result<u32, PdfNativeError> {
+    fn open_document(
+        &self,
+        _doc_id: &str,
+        _file_path: &std::path::Path,
+    ) -> Result<u32, PdfNativeError> {
         Err(PdfNativeError::UnsupportedPlatform)
     }
 
@@ -638,7 +689,11 @@ impl NativePdfBackend for FallbackPdfBackend {
         Err(PdfNativeError::UnsupportedPlatform)
     }
 
-    fn extract_line_rects(&self, _doc_id: &str, _page_idx: u32) -> Result<Vec<NativeLineRect>, PdfNativeError> {
+    fn extract_line_rects(
+        &self,
+        _doc_id: &str,
+        _page_idx: u32,
+    ) -> Result<Vec<NativeLineRect>, PdfNativeError> {
         Err(PdfNativeError::UnsupportedPlatform)
     }
 
@@ -653,9 +708,18 @@ mod tests {
 
     #[test]
     fn tile_request_validation_rejects_bad_bounds_scale_and_dos_size() {
-        assert!(TileRequest::full_page("book_01-a", 0, 1.5, false).validate().is_ok());
+        assert!(TileRequest::full_page("book_01-a", 0, 1.5, false)
+            .validate()
+            .is_ok());
 
-        for bad_id in ["", "../etc", "a/b", "a\\b", "id with spaces", &"x".repeat(129)] {
+        for bad_id in [
+            "",
+            "../etc",
+            "a/b",
+            "a\\b",
+            "id with spaces",
+            &"x".repeat(129),
+        ] {
             assert!(
                 matches!(
                     TileRequest::full_page(bad_id, 0, 1.0, false).validate(),
@@ -700,7 +764,12 @@ mod tests {
 
     #[test]
     fn parse_tile_query_validates_and_parses_params() {
-        let req = parse_tile_query("doc_42", 3, Some("x=0.1&y=0.2&w=0.5&h=0.4&scale=2.0&dark=1")).unwrap();
+        let req = parse_tile_query(
+            "doc_42",
+            3,
+            Some("x=0.1&y=0.2&w=0.5&h=0.4&scale=2.0&dark=1"),
+        )
+        .unwrap();
         assert_eq!(req.doc_id, "doc_42");
         assert_eq!(req.page_idx, 3);
         assert!((req.x - 0.1).abs() < 1e-5);
@@ -719,7 +788,7 @@ mod tests {
         let mut rgba = vec![0u8; w * h * 4];
 
         // Fill everything with white paper (#FFFFFF)
-        for p in rgba.chunks_exact_mut(4) {
+        for p in rgba.as_chunks_mut::<4>().0 {
             p.copy_from_slice(&[255, 255, 255, 255]);
         }
         // Left top pixel: black text stroke on white paper
@@ -741,15 +810,27 @@ mod tests {
 
         // White paper pixel far from photo -> inverted to Obsidian Dark (#0F1012)
         let paper_after = &rgba[(12 * w + 4) * 4..(12 * w + 4) * 4 + 4];
-        assert_eq!(paper_after, &[15, 16, 18, 255], "paper must invert to #0F1012");
+        assert_eq!(
+            paper_after,
+            &[15, 16, 18, 255],
+            "paper must invert to #0F1012"
+        );
 
         // Black text pixel -> inverted to warm off-white (#E8E6E0)
         let text_after = &rgba[0..4];
-        assert_eq!(text_after, &[232, 230, 224, 255], "black text must invert to light ink");
+        assert_eq!(
+            text_after,
+            &[232, 230, 224, 255],
+            "black text must invert to light ink"
+        );
 
         // Colorful photo pixel -> preserved untouched!
         let photo_after = &rgba[(2 * w + 26) * 4..(2 * w + 26) * 4 + 4];
-        assert_eq!(photo_after, photo_sample_before.as_slice(), "photo pixels must be preserved");
+        assert_eq!(
+            photo_after,
+            photo_sample_before.as_slice(),
+            "photo pixels must be preserved"
+        );
     }
 
     #[test]
@@ -759,12 +840,36 @@ mod tests {
         let k2 = TileRequest::full_page("a", 1, 1.0, false).cache_key();
         let k3 = TileRequest::full_page("b", 0, 1.0, false).cache_key();
 
-        cache.insert(k1.clone(), TileResult { width: 10, height: 10, png_bytes: vec![1; 400], from_cache: false });
-        cache.insert(k2.clone(), TileResult { width: 10, height: 10, png_bytes: vec![2; 400], from_cache: false });
+        cache.insert(
+            k1.clone(),
+            TileResult {
+                width: 10,
+                height: 10,
+                png_bytes: vec![1; 400],
+                from_cache: false,
+            },
+        );
+        cache.insert(
+            k2.clone(),
+            TileResult {
+                width: 10,
+                height: 10,
+                png_bytes: vec![2; 400],
+                from_cache: false,
+            },
+        );
         assert!(cache.get(&k1).unwrap().from_cache); // Touch k1 so k2 becomes LRU
 
         // Inserting k3 (400B) should evict k2 (not k1)
-        cache.insert(k3.clone(), TileResult { width: 10, height: 10, png_bytes: vec![3; 400], from_cache: false });
+        cache.insert(
+            k3.clone(),
+            TileResult {
+                width: 10,
+                height: 10,
+                png_bytes: vec![3; 400],
+                from_cache: false,
+            },
+        );
         assert!(cache.get(&k1).is_some());
         assert!(cache.get(&k2).is_none());
         assert!(cache.get(&k3).is_some());
@@ -776,6 +881,42 @@ mod tests {
     }
 
     #[test]
+    fn tile_cache_clear_empties_entries_and_resets_bytes() {
+        let cache = TileCache::new(2048);
+        let k1 = TileRequest::full_page("old_book", 0, 1.0, false).cache_key();
+        let k2 = TileRequest::full_page("other_book", 0, 1.0, false).cache_key();
+
+        cache.insert(
+            k1.clone(),
+            TileResult {
+                width: 10,
+                height: 10,
+                png_bytes: vec![1; 512],
+                from_cache: false,
+            },
+        );
+        cache.insert(
+            k2.clone(),
+            TileResult {
+                width: 10,
+                height: 10,
+                png_bytes: vec![2; 256],
+                from_cache: false,
+            },
+        );
+        assert_eq!(cache.stats().entries, 2);
+        assert_eq!(cache.stats().bytes_used, 768);
+
+        cache.clear();
+        let stats = cache.stats();
+        assert_eq!(stats.entries, 0);
+        assert_eq!(stats.bytes_used, 0);
+        assert_eq!(stats.max_bytes, 2048);
+        assert!(cache.get(&k1).is_none());
+        assert!(cache.get(&k2).is_none());
+    }
+
+    #[test]
     fn normalize_pdf_rect_compensates_page_rotation() {
         // Bottom-left box (x=60, y=600, w=120, h=80) on 600x800 unrotated page
         let r0 = normalize_pdf_rect_to_top_left(60.0, 600.0, 120.0, 80.0, 600.0, 800.0, 0).unwrap();
@@ -784,7 +925,8 @@ mod tests {
         assert!((r0.y0 - 0.15).abs() < 1e-4);
         assert!((r0.y1 - 0.25).abs() < 1e-4);
 
-        let r180 = normalize_pdf_rect_to_top_left(60.0, 600.0, 120.0, 80.0, 600.0, 800.0, 180).unwrap();
+        let r180 =
+            normalize_pdf_rect_to_top_left(60.0, 600.0, 120.0, 80.0, 600.0, 800.0, 180).unwrap();
         assert!((r180.x0 - 0.7).abs() < 1e-4);
         assert!((r180.x1 - 0.9).abs() < 1e-4);
         assert!((r180.y0 - 0.75).abs() < 1e-4);
@@ -793,7 +935,9 @@ mod tests {
 
     #[test]
     fn encode_png_rgba_writes_valid_png_signature_and_chunks() {
-        let rgba = [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255];
+        let rgba = [
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
         let png = encode_png_rgba(&rgba, 2, 2).unwrap();
         assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(&png[12..16], b"IHDR");

@@ -9,6 +9,15 @@ import {
   STATUS_COPY,
 } from './lib/copy'
 
+function assertCleanCopy(text: string, label: string) {
+  for (const banned of BANNED_COPY_WORDS) {
+    expect(text, `[${label}] found banned word: ${banned}`).not.toContain(banned)
+  }
+  for (const excluded of EXCLUDED_SCOPE_TERMS) {
+    expect(text, `[${label}] found excluded term: ${excluded}`).not.toContain(excluded)
+  }
+}
+
 describe('Quiet Atelier Shell', () => {
   it('renders exactly the four rail navigation items (书库 / 阅读 / 摘录 / 设置)', () => {
     render(<App />)
@@ -53,9 +62,7 @@ describe('Quiet Atelier Shell', () => {
 
   it('displays active cloud count badge and updates offline lock status accurately', () => {
     render(<App />)
-    expect(screen.getByTestId('cloud-count-badge')).toHaveTextContent(
-      '当前 0 项使用云端',
-    )
+    expect(screen.getByTestId('cloud-count-badge')).toHaveTextContent('云端 0 项')
     expect(screen.getByTestId('offline-lock-status')).toHaveTextContent(
       STATUS_COPY.offlineLockOff,
     )
@@ -66,8 +73,8 @@ describe('Quiet Atelier Shell', () => {
     )
   })
 
-  it('contains zero banned AI-fluff words and zero excluded scope terms in UI copy', () => {
-    const allCopy = [
+  it('contains zero banned AI-fluff words and zero excluded scope terms across all views & copy tables', () => {
+    const tableCopy = [
       ...NAV_ITEMS.map((item) => item.label),
       STATUS_COPY.activeCloudBadge(0),
       STATUS_COPY.offlineLockOn,
@@ -81,12 +88,22 @@ describe('Quiet Atelier Shell', () => {
         ...s.details,
       ]),
     ].join('\n')
+    assertCleanCopy(tableCopy, 'copy.ts')
 
-    for (const banned of BANNED_COPY_WORDS) {
-      expect(allCopy, `found banned word: ${banned}`).not.toContain(banned)
-    }
-    for (const excluded of EXCLUDED_SCOPE_TERMS) {
-      expect(allCopy, `found excluded term: ${excluded}`).not.toContain(excluded)
+    const { container } = render(<App />)
+    assertCleanCopy(container.textContent ?? '', 'library')
+
+    fireEvent.click(screen.getByRole('button', { name: '阅读' }))
+    assertCleanCopy(container.textContent ?? '', 'reader-empty')
+
+    fireEvent.click(screen.getByRole('button', { name: '摘录' }))
+    assertCleanCopy(container.textContent ?? '', 'excerpts')
+
+    fireEvent.click(screen.getByRole('button', { name: '设置' }))
+    assertCleanCopy(container.textContent ?? '', 'settings-overview')
+    for (const tab of ['routing', 'providers', 'typography', 'advanced'] as const) {
+      fireEvent.click(screen.getByTestId(`settings-tab-${tab}`))
+      assertCleanCopy(container.textContent ?? '', `settings-${tab}`)
     }
   })
 })

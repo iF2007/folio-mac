@@ -15,9 +15,16 @@ Thumbs.db
 
 # Logs & environment
 *.log
+!tests/ocr_cases/golden/*.log
 .env
 .env.*
 !.env.example
+
+# Temp, Python cache & test coverage
+*.part
+__pycache__/
+*.py[cod]
+coverage/
 
 # Agent metadata & scratch
 .agents/
@@ -31,10 +38,15 @@ Thumbs.db
 *.sqlite-wal
 *.sqlite-shm
 
-# Tauri generated / signing artifacts
+# Tauri generated, release & signing artifacts
 src-tauri/gen/
+release-assets/
+SHA256SUMS.txt
 *.dmg
 *.app
+*.app.tar.gz
+*.AppImage
+*.deb
 *.p12
 *.cer
 *.mobileprovision

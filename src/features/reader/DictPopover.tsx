@@ -1,4 +1,5 @@
 import { BookText, Sparkles, X } from 'lucide-react'
+import { useEffect, useRef } from 'react'
 import { Button } from '@/components/ui/button'
 import { sanitizeHtml } from '@/lib/markdown'
 
@@ -19,7 +20,7 @@ interface DictPopoverProps {
 }
 
 /**
- * Local-first `.mdx` dictionary popover (plan §1.4).
+ * Local-first `.mdx` dictionary popover.
  * Never sends automatic cloud requests on miss; exposes manual `用伴读解释`.
  */
 export function DictPopover({
@@ -30,15 +31,38 @@ export function DictPopover({
   onClose,
   onExplainWithCompanion,
 }: DictPopoverProps) {
+  const rootRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        onClose()
+      }
+    }
+    function onPointerDown(e: PointerEvent) {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+        onClose()
+      }
+    }
+    document.addEventListener('keydown', onKeyDown)
+    document.addEventListener('pointerdown', onPointerDown)
+    return () => {
+      document.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('pointerdown', onPointerDown)
+    }
+  }, [onClose])
+
   return (
     <div
+      ref={rootRef}
       role="dialog"
       aria-label="快速查词"
       data-testid="dict-popover"
       className="w-80 rounded-lg border border-hairline bg-surface-elevated p-3 shadow-xl"
     >
-      <div className="flex items-center justify-between gap-2 pb-2 border-b border-hairline">
-        <div className="flex items-center gap-1.5 min-w-0">
+      <div className="flex items-center justify-between gap-2 border-b border-hairline pb-2">
+        <div className="flex min-w-0 items-center gap-1.5">
           <BookText className="h-3.5 w-3.5 shrink-0 text-accent-blue" aria-hidden="true" />
           <span className="truncate text-xs font-semibold text-ink">{query}</span>
           {result && (
@@ -55,14 +79,14 @@ export function DictPopover({
         </button>
       </div>
 
-      <div className="mt-2.5 max-h-56 overflow-y-auto folio-scroll text-xs leading-relaxed text-ink-secondary">
+      <div className="folio-scroll mt-2.5 max-h-56 overflow-y-auto text-xs leading-relaxed text-ink-secondary">
         {loading ? (
           <p className="text-ink-muted">正在检索本地 .mdx 词典…</p>
         ) : error ? (
-          <p role="alert" className="text-amber-highlight">{error}</p>
+          <p role="alert" className="text-amber-text">{error}</p>
         ) : result ? (
           <div
-            className="prose prose-invert max-w-none text-xs"
+            className="folio-prose max-w-none text-xs"
             dangerouslySetInnerHTML={{ __html: sanitizeHtml(result.html) }}
           />
         ) : (

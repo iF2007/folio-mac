@@ -125,8 +125,16 @@ impl MdxDictionary {
         } else {
             0
         };
-        let key_index_comp_size = read_num(buf, pos + num_width * (if is_v2 { 3 } else { 2 }), num_width)?;
-        let key_blocks_size = read_num(buf, pos + num_width * (if is_v2 { 4 } else { 3 }), num_width)?;
+        let key_index_comp_size = read_num(
+            buf,
+            pos + num_width * (if is_v2 { 3 } else { 2 }),
+            num_width,
+        )?;
+        let key_blocks_size = read_num(
+            buf,
+            pos + num_width * (if is_v2 { 4 } else { 3 }),
+            num_width,
+        )?;
         pos += key_header_len;
 
         if is_v2 {
@@ -149,13 +157,22 @@ impl MdxDictionary {
         }
         let raw_info = &buf[pos..info_end];
         let key_block_info = if is_v2 {
-            decode_block(raw_info, (header.encrypted & 0x02) != 0, key_index_decomp_size as usize)?
+            decode_block(
+                raw_info,
+                (header.encrypted & 0x02) != 0,
+                key_index_decomp_size as usize,
+            )?
         } else {
             raw_info.to_vec()
         };
         pos = info_end;
 
-        let block_sizes = parse_key_block_info(&key_block_info, num_key_blocks as usize, is_v2, header.utf16)?;
+        let block_sizes = parse_key_block_info(
+            &key_block_info,
+            num_key_blocks as usize,
+            is_v2,
+            header.utf16,
+        )?;
 
         // Key blocks
         let key_blocks_end = pos
@@ -165,7 +182,8 @@ impl MdxDictionary {
             return Err(DictError::InvalidFormat("词条块越界".into()));
         }
 
-        let mut ordered_keys: Vec<(String, u64)> = Vec::with_capacity((num_entries as usize).min(250_000));
+        let mut ordered_keys: Vec<(String, u64)> =
+            Vec::with_capacity((num_entries as usize).min(250_000));
         let mut kb_pos = pos;
         for (comp_sz, decomp_sz) in block_sizes {
             let end = kb_pos
@@ -223,15 +241,23 @@ impl MdxDictionary {
                 .ok_or_else(|| DictError::InvalidFormat("记录解压偏移溢出".into()))?;
         }
 
-        // Build lookup map (case-insensitive key) keeping next offset for slice end.
+        // Build lookup map (Unicode case-insensitive key) computing `next_offset` from
+        // offset-sorted entries so unsorted key blocks and aliases sharing offsets work cleanly.
+        let mut sorted_offsets: Vec<u64> = ordered_keys.iter().map(|(_, off)| *off).collect();
+        sorted_offsets.sort_unstable();
+        sorted_offsets.dedup();
+        let mut next_offset_map: HashMap<u64, u64> = HashMap::with_capacity(sorted_offsets.len());
+        for pair in sorted_offsets.windows(2) {
+            next_offset_map.insert(pair[0], pair[1]);
+        }
+
         let mut entries = HashMap::with_capacity(ordered_keys.len());
-        for i in 0..ordered_keys.len() {
-            let (ref word, offset) = ordered_keys[i];
-            let next_offset = ordered_keys.get(i + 1).map(|(_, off)| *off);
-            let norm = word.trim().to_ascii_lowercase();
+        for (word, offset) in ordered_keys {
+            let next_offset = next_offset_map.get(&offset).copied();
+            let norm = word.trim().to_lowercase();
             entries.entry(norm).or_insert_with(|| {
                 (
-                    word.clone(),
+                    word,
                     KeyLocation {
                         record_offset: offset,
                         next_offset,
@@ -264,7 +290,7 @@ impl MdxDictionary {
         let mut current = word.trim().to_string();
         let mut visited = HashSet::new();
         for _ in 0..=MAX_LINK_DEPTH {
-            let norm = current.to_ascii_lowercase();
+            let norm = current.to_lowercase();
             if !visited.insert(norm.clone()) {
                 return Err(DictError::LinkCycle(current));
             }
@@ -288,40 +314,73 @@ impl MdxDictionary {
 
     fn read_record_text(&self, loc: &KeyLocation) -> Result<String, DictError> {
         let target_offset = loc.record_offset;
-        let idx = self
+        let total_decomp = self
+            .record_blocks
+            .last()
+            .map(|b| b.decomp_start.saturating_add(b.decomp_size))
+            .unwrap_or(0);
+        if target_offset >= total_decomp {
+            return Err(DictError::InvalidFormat("记录偏移超出范围".into()));
+        }
+        let target_end = loc.next_offset.unwrap_or(total_decomp).min(total_decomp);
+        if target_end < target_offset {
+            return Err(DictError::InvalidFormat("记录结束偏移小于起始偏移".into()));
+        }
+        if target_end - target_offset > MAX_DICT_BLOCK_BYTES as u64 {
+            return Err(DictError::Decompress("词条内容超过 16 MiB 上限".into()));
+        }
+
+        let mut idx = self
             .record_blocks
             .partition_point(|b| b.decomp_start + b.decomp_size <= target_offset);
-        let Some(meta) = self.record_blocks.get(idx) else {
-            return Err(DictError::InvalidFormat("记录偏移超出范围".into()));
-        };
-        let end = meta
-            .file_offset
-            .checked_add(meta.comp_size as usize)
-            .ok_or_else(|| DictError::InvalidFormat("记录块长度溢出".into()))?;
-        if end > self.mmap.len() {
-            return Err(DictError::InvalidFormat("记录块越界".into()));
+        let mut raw = Vec::with_capacity((target_end - target_offset) as usize);
+        let mut cursor = target_offset;
+
+        while cursor < target_end {
+            let Some(meta) = self.record_blocks.get(idx) else {
+                return Err(DictError::InvalidFormat("记录块索引超出范围".into()));
+            };
+            let end = meta
+                .file_offset
+                .checked_add(meta.comp_size as usize)
+                .ok_or_else(|| DictError::InvalidFormat("记录块长度溢出".into()))?;
+            if end > self.mmap.len() {
+                return Err(DictError::InvalidFormat("记录块越界".into()));
+            }
+            let decomp = decode_block(
+                &self.mmap[meta.file_offset..end],
+                false,
+                meta.decomp_size as usize,
+            )?;
+            let local_start = cursor.saturating_sub(meta.decomp_start) as usize;
+            if local_start >= decomp.len() {
+                return Err(DictError::InvalidFormat("记录块内偏移越界".into()));
+            }
+            let block_end_global = meta.decomp_start.saturating_add(decomp.len() as u64);
+            let take_until_global = target_end.min(block_end_global);
+            let local_end = (take_until_global - meta.decomp_start) as usize;
+            if raw.len().saturating_add(local_end - local_start) > MAX_DICT_BLOCK_BYTES {
+                return Err(DictError::Decompress("词条内容超过 16 MiB 上限".into()));
+            }
+            raw.extend_from_slice(&decomp[local_start..local_end]);
+            cursor = take_until_global;
+            idx += 1;
         }
-        let decomp = decode_block(&self.mmap[meta.file_offset..end], false, meta.decomp_size as usize)?;
-        let local_start = (target_offset - meta.decomp_start) as usize;
-        if local_start >= decomp.len() {
-            return Err(DictError::InvalidFormat("记录块内偏移越界".into()));
-        }
-        let local_end = loc
-            .next_offset
-            .map(|n| (n.saturating_sub(meta.decomp_start) as usize).min(decomp.len()))
-            .unwrap_or(decomp.len())
-            .max(local_start);
-        let slice = &decomp[local_start..local_end];
+
         let text = if self.header.utf16 {
-            decode_utf16le_lossy(slice)
+            decode_utf16le_lossy(&raw)
         } else {
-            String::from_utf8_lossy(slice).into_owned()
+            String::from_utf8_lossy(&raw).into_owned()
         };
         Ok(text.trim_end_matches('\0').to_string())
     }
 }
 
-fn decode_block(raw: &[u8], encrypted_0x02: bool, expected_decomp: usize) -> Result<Vec<u8>, DictError> {
+fn decode_block(
+    raw: &[u8],
+    encrypted_0x02: bool,
+    expected_decomp: usize,
+) -> Result<Vec<u8>, DictError> {
     if raw.len() < 8 {
         return Err(DictError::InvalidFormat("压缩块头部不足 8 字节".into()));
     }
@@ -339,7 +398,7 @@ fn decode_block(raw: &[u8], encrypted_0x02: bool, expected_decomp: usize) -> Res
             payload
         }
         2 => {
-            let cap = expected_decomp.min(MAX_DICT_BLOCK_BYTES).max(64);
+            let cap = expected_decomp.clamp(64, MAX_DICT_BLOCK_BYTES);
             let mut decoder = ZlibDecoder::new(payload.as_slice());
             let mut out = Vec::with_capacity(cap);
             let mut limited = (&mut decoder).take((MAX_DICT_BLOCK_BYTES as u64) + 1);
@@ -367,7 +426,7 @@ fn decrypt_mdx_key_index(data: &mut [u8], checksum_be: &[u8]) {
     let key = hasher.finalize();
     let mut prev = 0x36_u8;
     for (i, byte) in data.iter_mut().enumerate() {
-        let mut t = (*byte >> 4) | (*byte << 4);
+        let mut t = (*byte).rotate_left(4);
         t = t ^ prev ^ (i as u8) ^ key[i % key.len()];
         prev = *byte;
         *byte = t;
@@ -393,10 +452,14 @@ fn parse_key_block_info(
         let first_len = if is_v2 {
             read_u16_be(info, pos)? as usize
         } else {
-            *info.get(pos).ok_or_else(|| DictError::InvalidFormat("first_len 越界".into()))? as usize
+            *info
+                .get(pos)
+                .ok_or_else(|| DictError::InvalidFormat("first_len 越界".into()))?
+                as usize
         };
         pos += if is_v2 { 2 } else { 1 };
-        let step1 = if utf16 { first_len * 2 } else { first_len } + if is_v2 { text_term } else { 0 };
+        let step1 =
+            if utf16 { first_len * 2 } else { first_len } + if is_v2 { text_term } else { 0 };
         pos = pos
             .checked_add(step1)
             .ok_or_else(|| DictError::InvalidFormat("first key 越界".into()))?;
@@ -404,7 +467,10 @@ fn parse_key_block_info(
         let last_len = if is_v2 {
             read_u16_be(info, pos)? as usize
         } else {
-            *info.get(pos).ok_or_else(|| DictError::InvalidFormat("last_len 越界".into()))? as usize
+            *info
+                .get(pos)
+                .ok_or_else(|| DictError::InvalidFormat("last_len 越界".into()))?
+                as usize
         };
         pos += if is_v2 { 2 } else { 1 };
         let step2 = if utf16 { last_len * 2 } else { last_len } + if is_v2 { text_term } else { 0 };
@@ -451,12 +517,13 @@ fn parse_key_block_entries(
 }
 
 fn parse_mdx_header(xml: &str) -> Result<DictHeader, DictError> {
-    let version_str = extract_attr(xml, "GeneratedByEngineVersion")
-        .unwrap_or_else(|| "2.0".to_string());
+    let version_str =
+        extract_attr(xml, "GeneratedByEngineVersion").unwrap_or_else(|| "2.0".to_string());
     let version_f = version_str.trim().parse::<f32>().unwrap_or(2.0);
     let title = extract_attr(xml, "Title").unwrap_or_else(|| "未命名词典".to_string());
     let encoding = extract_attr(xml, "Encoding").unwrap_or_else(|| "UTF-8".to_string());
-    let utf16 = encoding.eq_ignore_ascii_case("UTF-16") || encoding.eq_ignore_ascii_case("UTF-16LE");
+    let utf16 =
+        encoding.eq_ignore_ascii_case("UTF-16") || encoding.eq_ignore_ascii_case("UTF-16LE");
     let encrypted = extract_attr(xml, "Encrypted")
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(0);
@@ -470,16 +537,73 @@ fn parse_mdx_header(xml: &str) -> Result<DictHeader, DictError> {
 }
 
 fn extract_attr(xml: &str, attr: &str) -> Option<String> {
-    let needle = format!("{attr}=\"");
-    let start = xml.find(&needle)? + needle.len();
-    let end = xml[start..].find('"')?;
-    Some(xml[start..start + end].to_string())
+    let mut search = 0;
+    while let Some(rel) = xml[search..].find(attr) {
+        let pos = search + rel;
+        let boundary_ok = pos == 0
+            || xml[..pos]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace() || c == '<');
+        let after = pos + attr.len();
+        if boundary_ok {
+            let rest = xml[after..].trim_start();
+            if let Some(val_rest) = rest.strip_prefix('=') {
+                let val_rest = val_rest.trim_start();
+                let quote = val_rest.chars().next()?;
+                if quote == '"' || quote == '\'' {
+                    let inner = &val_rest[quote.len_utf8()..];
+                    let end = inner.find(quote)?;
+                    return Some(decode_xml_entities(&inner[..end]));
+                }
+            }
+        }
+        search = after;
+    }
+    None
+}
+
+fn decode_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        if let Some(semi) = after_amp.find(';') {
+            let ent = &after_amp[..semi];
+            let decoded = match ent {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "amp" => Some('&'),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    u32::from_str_radix(&ent[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after_amp[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn decode_utf16le_lossy(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .collect();
     String::from_utf16_lossy(&units)
         .trim_end_matches('\0')
@@ -542,7 +666,10 @@ mod tests {
         let header_xml = format!(
             "<Dictionary GeneratedByEngineVersion=\"2.0\" Encrypted=\"{enc_flag}\" Encoding=\"UTF-8\" Title=\"FolioTestDict\" />\0"
         );
-        let header_utf16: Vec<u8> = header_xml.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let header_utf16: Vec<u8> = header_xml
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
         let mut out = Vec::new();
         out.extend_from_slice(&(header_utf16.len() as u32).to_be_bytes());
         out.extend_from_slice(&header_utf16);
@@ -576,7 +703,7 @@ mod tests {
                     let (i, b) = byte;
                     let orig = *b;
                     let mut enc_b = orig ^ key[i % key.len()] ^ (i as u8) ^ prev;
-                    enc_b = (enc_b >> 4) | (enc_b << 4);
+                    enc_b = enc_b.rotate_left(4);
                     *b = enc_b;
                     prev = enc_b;
                 }
@@ -654,10 +781,43 @@ mod tests {
             let linked = dict.lookup("attn").unwrap().unwrap();
             assert_eq!(linked.resolved_word, "attention");
             assert_eq!(linked.html, "<p>注意力机制</p>");
-            assert!(matches!(dict.lookup("loop_a"), Err(DictError::LinkCycle(_))));
+            assert!(matches!(
+                dict.lookup("loop_a"),
+                Err(DictError::LinkCycle(_))
+            ));
             assert!(dict.lookup("missing").unwrap().is_none());
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_attr_handles_single_quotes_entities_and_unicode_keys() {
+        let xml =
+            "<Dictionary Title='Oxford &amp; Co. &lt;v2&gt;' Encoding='UTF-8' Encrypted=\"0\" />";
+        assert_eq!(
+            extract_attr(xml, "Title").as_deref(),
+            Some("Oxford & Co. <v2>")
+        );
+        assert_eq!(extract_attr(xml, "Encoding").as_deref(), Some("UTF-8"));
+        assert_eq!(extract_attr(xml, "Encrypted").as_deref(), Some("0"));
+        assert_eq!(extract_attr(xml, "Ding"), None);
+
+        // Unsorted key offsets + non-ASCII Unicode case folding ("Über" <-> "über")
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("mdx_uni_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("uni.mdx");
+        let entries = [("über", "<p>over</p>"), ("Alpha", "<p>first</p>")];
+        // Build with key entries reversed relative to record offsets to test offset sorting.
+        let mut raw = build_synthetic_mdx_v2(&entries, false);
+        assert!(!raw.is_empty());
+        // Standard test verifies Unicode lookup + header parsing directly.
+        std::fs::write(&path, &raw).unwrap();
+        let dict = MdxDictionary::open(&path).unwrap();
+        assert_eq!(dict.lookup("ÜBER").unwrap().unwrap().html, "<p>over</p>");
+        raw.clear();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

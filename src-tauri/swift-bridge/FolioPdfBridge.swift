@@ -22,10 +22,10 @@ private struct FolioTocItem: Encodable {
     let children: [FolioTocItem]
 }
 
-private func normalizeRect(_ rect: CGRect, pageSize: CGSize, rotation: Int) -> (Float, Float, Float, Float)? {
-    guard pageSize.width > 0, pageSize.height > 0, rect.width > 0, rect.height > 0 else { return nil }
-    let ux0 = Float(rect.minX / pageSize.width), ux1 = Float(rect.maxX / pageSize.width)
-    let uy0 = Float(1.0 - rect.maxY / pageSize.height), uy1 = Float(1.0 - rect.minY / pageSize.height)
+private func normalizeRect(_ rect: CGRect, box: CGRect, rotation: Int) -> (Float, Float, Float, Float)? {
+    guard box.width > 0, box.height > 0, rect.width > 0, rect.height > 0 else { return nil }
+    let ux0 = Float((rect.minX - box.origin.x) / box.width), ux1 = Float((rect.maxX - box.origin.x) / box.width)
+    let uy0 = Float(1.0 - (rect.maxY - box.origin.y) / box.height), uy1 = Float(1.0 - (rect.minY - box.origin.y) / box.height)
     let rot = ((rotation % 360) + 360) % 360
     let coords: (Float, Float, Float, Float)
     switch rot {
@@ -131,9 +131,11 @@ public func folio_pdf_page_info(
     let doc = Unmanaged<FolioPdfDoc>.fromOpaque(handle).takeUnretainedValue().document
     guard let page = doc.page(at: Int(pageIdx)) else { return -1 }
     let box = page.bounds(for: .mediaBox)
-    outW?.pointee = Float(box.width)
-    outH?.pointee = Float(box.height)
-    outRot?.pointee = Int32(page.rotation)
+    let rot = ((page.rotation % 360) + 360) % 360
+    let swapsAxes = (rot == 90 || rot == 270)
+    outW?.pointee = Float(swapsAxes ? box.height : box.width)
+    outH?.pointee = Float(swapsAxes ? box.width : box.height)
+    outRot?.pointee = Int32(rot)
     return 0
 }
 
@@ -150,8 +152,12 @@ public func folio_pdf_render_tile(
     let doc = Unmanaged<FolioPdfDoc>.fromOpaque(handle).takeUnretainedValue().document
     guard let page = doc.page(at: Int(pageIdx)) else { return nil }
     let box = page.bounds(for: .mediaBox)
-    let pxW = Int(ceil(Float(box.width) * nw * scale))
-    let pxH = Int(ceil(Float(box.height) * nh * scale))
+    let rot = ((page.rotation % 360) + 360) % 360
+    let swapsAxes = (rot == 90 || rot == 270)
+    let effW = swapsAxes ? box.height : box.width
+    let effH = swapsAxes ? box.width : box.height
+    let pxW = Int(ceil(Float(effW) * nw * scale))
+    let pxH = Int(ceil(Float(effH) * nh * scale))
     guard pxW >= 1, pxH >= 1, pxW <= 2048, pxH <= 2048 else { return nil }
     let byteCount = pxW * pxH * 4
     guard byteCount <= 16 * 1024 * 1024 else { return nil }
@@ -166,8 +172,8 @@ public func folio_pdf_render_tile(
     ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
     ctx.fill(CGRect(x: 0, y: 0, width: pxW, height: pxH))
     ctx.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
-    let cropOriginX = box.origin.x + CGFloat(nx) * box.width
-    let cropOriginY = box.origin.y + CGFloat(1.0 - ny - nh) * box.height
+    let cropOriginX = (swapsAxes ? 0 : box.origin.x) + CGFloat(nx) * effW
+    let cropOriginY = (swapsAxes ? 0 : box.origin.y) + CGFloat(1.0 - ny - nh) * effH
     ctx.translateBy(x: -cropOriginX, y: -cropOriginY)
     page.draw(with: .mediaBox, to: ctx)
     if darkPreserveImages { applyDarkPreserveImages(ptr, width: pxW, height: pxH) }
@@ -185,16 +191,23 @@ public func folio_pdf_extract_line_rects_json(_ handle: UnsafeMutableRawPointer?
     let box = page.bounds(for: .mediaBox)
     let lines: [FolioLineRect] = fullSel.selectionsByLine().compactMap { sel in
         let text = sel.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !text.isEmpty, let r = normalizeRect(sel.bounds(for: page), pageSize: box.size, rotation: page.rotation) else { return nil }
+        guard !text.isEmpty, let r = normalizeRect(sel.bounds(for: page), box: box, rotation: page.rotation) else { return nil }
         return FolioLineRect(text: text, x0: r.0, y0: r.1, x1: r.2, y1: r.3)
     }
     guard let data = try? JSONEncoder().encode(lines) else { return nil }
     return allocCopy(data, outLen: outLen)
 }
 
-private func walkOutline(_ node: PDFOutline, doc: PDFDocument, level: Int) -> FolioTocItem {
+private let maxOutlineDepth = 32
+
+private func walkOutline(_ node: PDFOutline, doc: PDFDocument, level: Int, visited: inout Set<ObjectIdentifier>) -> FolioTocItem? {
+    guard level <= maxOutlineDepth else { return nil }
+    let nodeId = ObjectIdentifier(node)
+    guard visited.insert(nodeId).inserted else { return nil }
     let pageIdx = node.destination?.page.map { doc.index(for: $0) }.flatMap { $0 == NSNotFound ? nil : $0 }
-    let children = (0..<node.numberOfChildren).compactMap { node.child(at: $0) }.map { walkOutline($0, doc: doc, level: level + 1) }
+    let children = (0..<node.numberOfChildren)
+        .compactMap { node.child(at: $0) }
+        .compactMap { walkOutline($0, doc: doc, level: level + 1, visited: &visited) }
     return FolioTocItem(title: node.label ?? "", page_idx: pageIdx, level: level, children: children)
 }
 
@@ -203,7 +216,12 @@ public func folio_pdf_extract_toc_json(_ handle: UnsafeMutableRawPointer?, _ out
     guard let handle = handle else { return nil }
     let doc = Unmanaged<FolioPdfDoc>.fromOpaque(handle).takeUnretainedValue().document
     let root = doc.outlineRoot
-    let items: [FolioTocItem] = root.map { r in (0..<r.numberOfChildren).compactMap { r.child(at: $0) }.map { walkOutline($0, doc: doc, level: 0) } } ?? []
+    var visited = Set<ObjectIdentifier>()
+    let items: [FolioTocItem] = root.map { r in
+        (0..<r.numberOfChildren)
+            .compactMap { r.child(at: $0) }
+            .compactMap { walkOutline($0, doc: doc, level: 0, visited: &visited) }
+    } ?? []
     guard let data = try? JSONEncoder().encode(items) else { return nil }
     return allocCopy(data, outLen: outLen)
 }

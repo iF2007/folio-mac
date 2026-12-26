@@ -1,0 +1,147 @@
+{
+  "metadata": {
+    "file_suffix": "pdf",
+    "producer": {
+      "name": "mineru",
+      "version": "4.5.3"
+    },
+    "document": {
+      "authors": [],
+      "keywords": [],
+      "languages": [],
+      "identifiers": []
+    }
+  },
+  "extensions": {
+    "mineru": {
+      "tier": "basic",
+      "parse_mode": "ocr"
+    },
+    "docvortex_layout": {
+      "version": 1,
+      "pages": [
+        {
+          "page_idx": 0,
+          "width_pt": 374,
+          "height_pt": 242
+        }
+      ]
+    },
+    "mineru_single_page_image_plan": {
+      "algorithm_version": "image-pagination-v9",
+      "cuts": [
+        0,
+        671
+      ],
+      "diagnostics": [],
+      "height_px": 671,
+      "normalized_sha256": "e3e031ba4ba1acd3599f476cae93ab9fb1ab67b33c30f7aa081c9aef0077399a",
+      "options": {
+        "dpi": 200.0,
+        "encoding": "auto",
+        "max_analysis_pixels": 8000000,
+        "max_candidates": 20000,
+        "max_page_height_px": 3400,
+        "max_pages": 1000,
+        "max_search_edges": 2000000,
+        "max_source_pixels": 320000000,
+        "mode": "auto",
+        "target_aspect_ratio": 1.4142135623730951
+      },
+      "pixel_encoding": "flate_rgb",
+      "schema_version": 1,
+      "source_mode": "P",
+      "source_orientation": 1,
+      "source_sha256": "4c1928466d7ac3cd972ef775217b906f5775303e077f5f9cddb1815620e8ce60",
+      "status": "not_needed",
+      "width_px": 1040
+    }
+  },
+  "schema_version": "2.0",
+  "schema": "docvortex.middle",
+  "pages": [
+    {
+      "page_idx": 0,
+      "blocks": [
+        {
+          "type": "paragraph_title",
+          "index": 0,
+          "bbox": [
+            0.059,
+            0.106,
+            0.67,
+            0.167
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Release Readiness Summary (v4.5.3)",
+              "styles": []
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "text",
+          "index": 1,
+          "bbox": [
+            0.056,
+            0.21,
+            0.915,
+            0.365
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Clean printed English screenshot testing standalone PNG ingestion through the image-to-PDF adapter. Every decimal point, currency symbol, comma separator, and identifier must survive recognition without hallucination.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "index": 2,
+          "bbox": [
+            0.058,
+            0.402,
+            0.908,
+            0.503
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Batch throughput reached 16,384 tokens per second with 99.42% checksum match across 15 local weight files totaling 433,220,824 bytes.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "code",
+          "index": 3,
+          "bbox": [
+            0.081,
+            0.565,
+            0.426,
+            0.763
+          ],
+          "content": [
+            {
+              "type": "code_body",
+              "index": 3,
+              "bbox": [
+                0.081,
+                0.565,
+                0.426,
+                0.763
+              ],
+              "content": "build_date = 2026-12-26\npi_approx = 3.14159\nunit_cost = $42.50\nengine_id = mineru_onnx_cpu"
+            }
+          ],
+          "sub_type": "code",
+          "guess_lang": "ini"
+        }
+      ]
+    }
+  ],
+  "is_full_document": true
+}

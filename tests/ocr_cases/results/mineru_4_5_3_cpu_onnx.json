@@ -1,0 +1,4646 @@
+{
+  "benchmark": "folio-mac OCR evaluation",
+  "timestamp_utc": "2026-12-26T14:44:10Z",
+  "execution_mode": "cpu_onnx_only_in_process",
+  "vlm_server_url": null,
+  "vlm_model": null,
+  "host": {
+    "os": "Ubuntu 24.04.5 LTS",
+    "kernel": "6.18.65",
+    "arch": "x86_64",
+    "cpu_model": "Intel(R) Xeon(R) CPU @ 2.30GHz",
+    "cpu_count": 4,
+    "memory_gib": 15.64,
+    "python": "3.12.16",
+    "packages": {
+      "mineru": "4.5.3",
+      "docvortex": "0.9.5",
+      "onnxruntime": "1.32.0",
+      "pypdfium2": "5.16.0",
+      "pillow": "13.0.0",
+      "numpy": "2.5.5",
+      "reportlab": "5.2.0",
+      "pypdf": "7.2.0",
+      "loguru": "0.8.0",
+      "fastapi": "0.168.5",
+      "uvicorn": "0.58.0",
+      "pydantic": "2.14.4"
+    }
+  },
+  "dataset_total_input_bytes": 805804,
+  "modes": [
+    "flash",
+    "basic_auto",
+    "basic_ocr"
+  ],
+  "aggregates": {
+    "flash": {
+      "cases_ok": 10,
+      "cases_error": 0,
+      "total_pages": 12,
+      "total_wall_ms": 24136.6,
+      "avg_ms_per_page_all": 2011.38,
+      "avg_ms_per_page_warm": 1853.33,
+      "pages_per_minute_warm": 32.37,
+      "mean_text_similarity": 0.9009,
+      "mean_cer": 0.0991,
+      "key_term_recall": "59/70",
+      "key_term_recall_ratio": 0.8429,
+      "mean_table_f1": 0.5,
+      "mean_formula_token_sim": 0.0,
+      "total_order_inversions": 0,
+      "total_bbox_violations": 0,
+      "stage_totals_ms": {
+        "pdf.layout": 8832.93,
+        "pdf.ocr_recognition": 3975.37,
+        "pdf.prepare": 2311.3,
+        "model.initialize": 1962.58,
+        "pdf.ocr_detection": 1255.14,
+        "pdf.cleanup": 783.62,
+        "pdf.render": 318.08,
+        "pdf.table_orientation": 296.72,
+        "pdf.image_assets": 113.07,
+        "pdf.text_fill": 12.92,
+        "pdf.geometry": 2.84
+      },
+      "max_peak_rss_mb": 1268.18
+    },
+    "basic_auto": {
+      "cases_ok": 10,
+      "cases_error": 0,
+      "total_pages": 12,
+      "total_wall_ms": 60534.27,
+      "avg_ms_per_page_all": 5044.52,
+      "avg_ms_per_page_warm": 2703.05,
+      "pages_per_minute_warm": 22.2,
+      "mean_text_similarity": 0.9852,
+      "mean_cer": 0.0148,
+      "key_term_recall": "68/70",
+      "key_term_recall_ratio": 0.9714,
+      "mean_table_f1": 1.0,
+      "mean_formula_token_sim": 0.8044,
+      "total_order_inversions": 0,
+      "total_bbox_violations": 0,
+      "stage_totals_ms": {
+        "pdf.formulas": 32505.33,
+        "model.initialize": 28278.53,
+        "pdf.layout": 15230.46,
+        "pdf.ocr_recognition": 3676.42,
+        "pdf.table_recognition": 2658.54,
+        "pdf.ocr_detection": 2505.69,
+        "pdf.cleanup": 1234.62,
+        "pdf.render": 841.1,
+        "pdf.text_fill": 609.84,
+        "pdf.prepare": 338.57,
+        "pdf.formula_numbers": 241.86,
+        "pdf.image_assets": 101.19,
+        "pdf.native_tables": 55.79,
+        "pdf.table_orientation": 46.45,
+        "pdf.geometry": 1.39,
+        "pdf.seals": 0.16
+      },
+      "max_peak_rss_mb": 3943.46
+    },
+    "basic_ocr": {
+      "cases_ok": 10,
+      "cases_error": 0,
+      "total_pages": 12,
+      "total_wall_ms": 46391.68,
+      "avg_ms_per_page_all": 3865.97,
+      "avg_ms_per_page_warm": 3865.97,
+      "pages_per_minute_warm": 15.52,
+      "mean_text_similarity": 0.982,
+      "mean_cer": 0.018,
+      "key_term_recall": "66/70",
+      "key_term_recall_ratio": 0.9429,
+      "mean_table_f1": 1.0,
+      "mean_formula_token_sim": 0.8044,
+      "total_order_inversions": 0,
+      "total_bbox_violations": 0,
+      "stage_totals_ms": {
+        "pdf.layout": 16253.15,
+        "pdf.ocr_recognition": 12730.97,
+        "pdf.formulas": 5945.25,
+        "pdf.table_recognition": 5240.85,
+        "pdf.ocr_detection": 3179.47,
+        "pdf.cleanup": 1305.46,
+        "pdf.render": 788.9,
+        "pdf.formula_numbers": 252.7,
+        "pdf.image_assets": 102.64,
+        "pdf.text_fill": 100.59,
+        "pdf.table_orientation": 12.92,
+        "pdf.geometry": 1.06,
+        "pdf.prepare": 0.96,
+        "pdf.seals": 0.1
+      },
+      "max_peak_rss_mb": 3943.46
+    }
+  },
+  "page_range_check": {
+    "case_id": "04_multipage_reading_order",
+    "mode": "basic_auto",
+    "page_range": "2",
+    "wall_ms": 1594.96,
+    "pages_returned": 1,
+    "page_indices": [
+      1
+    ],
+    "has_p2_marker": true,
+    "has_p3_marker": false,
+    "bbox_violations": 0
+  },
+  "runs": [
+    {
+      "case_id": "01_en_two_col_academic",
+      "mode": "flash",
+      "tier": "flash",
+      "parse_mode_requested": "auto",
+      "input": "inputs/01_en_two_col_academic.pdf",
+      "input_bytes": 68977,
+      "category": "pdf_two_column",
+      "is_cold_tier_call": true,
+      "error": null,
+      "wall_ms": 3749.92,
+      "ms_per_page": 3749.92,
+      "pages_per_minute": 16.0,
+      "rss_before_mb": 46.96,
+      "rss_after_mb": 130.65,
+      "peak_rss_mb": 130.45,
+      "image_asset_count": 2,
+      "image_asset_bytes": 20612,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.017309,
+          "duration_ms": 17.309,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 7.5e-05,
+          "duration_ms": 0.075,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.002034,
+          "duration_ms": 2.034,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 1.962422,
+        "speed_pages_per_s": 0.51
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 17,
+        "block_types": {
+          "equation": 1,
+          "header": 1,
+          "paragraph_title": 6,
+          "table": 1,
+          "text": 8
+        },
+        "ref_len": 1855,
+        "hyp_len": 1859,
+        "edit_distance": 86,
+        "cer": 0.0464,
+        "text_similarity": 0.9536,
+        "key_terms": {
+          "found": 8,
+          "total": 8,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 5,
+          "found_in_title_blocks": 5,
+          "found_in_full_text": 5
+        },
+        "table": {
+          "expected_cells": 15,
+          "predicted_cells": 15,
+          "matched_cells": 15,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "has_tbody": [
+            false
+          ]
+        },
+        "formula": {
+          "expected_count": 1,
+          "predicted_nonempty_count": 0,
+          "predicted_empty_count": 1,
+          "exact_matches": 0,
+          "mean_token_similarity": 0.0,
+          "items": [
+            {
+              "expected": "L(\\theta) = \\sum \\log p(y_i | x_i, c_i) + \\lambda \\|\\theta\\|^2",
+              "predicted": "",
+              "token_similarity": 0.0,
+              "exact_match": false
+            }
+          ]
+        },
+        "reading_order": {
+          "anchors_found": 4,
+          "anchors_total": 4,
+          "pairs_compared": 6,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "flash",
+          "parse_mode": "txt"
+        }
+      }
+    },
+    {
+      "case_id": "02_zh_en_bilingual",
+      "mode": "flash",
+      "tier": "flash",
+      "parse_mode_requested": "auto",
+      "input": "inputs/02_zh_en_bilingual.pdf",
+      "input_bytes": 386602,
+      "category": "pdf_bilingual",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 830.4,
+      "ms_per_page": 830.4,
+      "pages_per_minute": 72.25,
+      "rss_before_mb": 130.71,
+      "rss_after_mb": 149.29,
+      "peak_rss_mb": 149.08,
+      "image_asset_count": 0,
+      "image_asset_bytes": 0,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.410825,
+          "duration_ms": 410.825,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 4.3e-05,
+          "duration_ms": 0.043,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.003752,
+          "duration_ms": 3.752,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 0.391902,
+        "speed_pages_per_s": 2.552
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 11,
+        "block_types": {
+          "header": 1,
+          "list": 1,
+          "paragraph_title": 4,
+          "text": 5
+        },
+        "ref_len": 621,
+        "hyp_len": 623,
+        "edit_distance": 35,
+        "cer": 0.0564,
+        "text_similarity": 0.9436,
+        "key_terms": {
+          "found": 12,
+          "total": 12,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 4,
+          "found_in_title_blocks": 4,
+          "found_in_full_text": 4
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "flash",
+          "parse_mode": "txt"
+        }
+      }
+    },
+    {
+      "case_id": "03_scanned_en_zh_raster",
+      "mode": "flash",
+      "tier": "flash",
+      "parse_mode_requested": "auto",
+      "input": "inputs/03_scanned_en_zh_raster.pdf",
+      "input_bytes": 146687,
+      "category": "pdf_scanned_raster",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 5991.89,
+      "ms_per_page": 5991.89,
+      "pages_per_minute": 10.01,
+      "rss_before_mb": 149.29,
+      "rss_after_mb": 1027.51,
+      "peak_rss_mb": 1027.13,
+      "image_asset_count": 1,
+      "image_asset_bytes": 22528,
+      "stages": [
+        {
+          "stage": "model.initialize",
+          "elapsed_s": 0.259549,
+          "duration_ms": 259.549,
+          "pid": 168589
+        },
+        {
+          "stage": "model.initialize",
+          "elapsed_s": 1.12658,
+          "duration_ms": 1126.58,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 1.856929,
+          "duration_ms": 1856.929,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.1593,
+          "duration_ms": 159.3,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 1.199978,
+          "duration_ms": 1199.978,
+          "pid": 168589
+        },
+        {
+          "stage": "model.initialize",
+          "elapsed_s": 0.286989,
+          "duration_ms": 286.989,
+          "pid": 168589
+        },
+        {
+          "stage": "model.initialize",
+          "elapsed_s": 0.289465,
+          "duration_ms": 289.465,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_orientation",
+          "elapsed_s": 0.293219,
+          "duration_ms": 293.219,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.233755,
+          "duration_ms": 233.755,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 1.472988,
+          "duration_ms": 1472.988,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.002731,
+          "duration_ms": 2.731,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 0.08216,
+          "duration_ms": 82.16,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 9.5e-05,
+          "duration_ms": 0.095,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.117679,
+          "duration_ms": 117.679,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 4.005494,
+        "speed_pages_per_s": 0.25
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 9,
+        "block_types": {
+          "doc_title": 1,
+          "paragraph_title": 3,
+          "table": 1,
+          "text": 4
+        },
+        "ref_len": 455,
+        "hyp_len": 374,
+        "edit_distance": 91,
+        "cer": 0.2,
+        "text_similarity": 0.8,
+        "key_terms": {
+          "found": 6,
+          "total": 8,
+          "recall": 0.75,
+          "missing": [
+            "413.15",
+            "MiB"
+          ]
+        },
+        "headings": {
+          "expected": 4,
+          "found_in_title_blocks": 4,
+          "found_in_full_text": 4
+        },
+        "table": {
+          "expected_cells": 12,
+          "predicted_cells": 0,
+          "matched_cells": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "has_tbody": [
+            false
+          ]
+        },
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "flash",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "04_multipage_reading_order",
+      "mode": "flash",
+      "tier": "flash",
+      "parse_mode_requested": "auto",
+      "input": "inputs/04_multipage_reading_order.pdf",
+      "input_bytes": 55701,
+      "category": "pdf_multipage",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 433.41,
+      "ms_per_page": 144.47,
+      "pages_per_minute": 415.31,
+      "rss_before_mb": 1027.51,
+      "rss_after_mb": 1034.5,
+      "peak_rss_mb": 1034.13,
+      "image_asset_count": 1,
+      "image_asset_bytes": 21960,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.021543,
+          "duration_ms": 21.543,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 0.001963,
+          "duration_ms": 1.963,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.001854,
+          "duration_ms": 1.854,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 3,
+        "cost_s": 0.391905,
+        "speed_pages_per_s": 7.655
+      },
+      "metrics": {
+        "pages_expected": 3,
+        "pages_returned": 3,
+        "page_indices": [
+          0,
+          1,
+          2
+        ],
+        "block_count": 21,
+        "block_types": {
+          "list": 1,
+          "page_number": 3,
+          "paragraph_title": 7,
+          "table": 1,
+          "text": 9
+        },
+        "ref_len": 2075,
+        "hyp_len": 2078,
+        "edit_distance": 5,
+        "cer": 0.0024,
+        "text_similarity": 0.9976,
+        "key_terms": {
+          "found": 6,
+          "total": 6,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 7,
+          "found_in_title_blocks": 7,
+          "found_in_full_text": 7
+        },
+        "table": {
+          "expected_cells": 15,
+          "predicted_cells": 15,
+          "matched_cells": 15,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "has_tbody": [
+            false
+          ]
+        },
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 6,
+          "anchors_total": 6,
+          "pairs_compared": 15,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "flash",
+          "parse_mode": "txt"
+        }
+      }
+    },
+    {
+      "case_id": "05_img_clean_printed",
+      "mode": "flash",
+      "tier": "flash",
+      "parse_mode_requested": "auto",
+      "input": "inputs/05_img_clean_printed.png",
+      "input_bytes": 28280,
+      "category": "image_clean_en",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 2663.9,
+      "ms_per_page": 2663.9,
+      "pages_per_minute": 22.52,
+      "rss_before_mb": 1034.5,
+      "rss_after_mb": 1159.12,
+      "peak_rss_mb": 1158.81,
+      "image_asset_count": 0,
+      "image_asset_bytes": 0,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.000808,
+          "duration_ms": 0.808,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.049359,
+          "duration_ms": 49.359,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 1.427171,
+          "duration_ms": 1427.171,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.24603,
+          "duration_ms": 246.03,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 0.624974,
+          "duration_ms": 624.974,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.001837,
+          "duration_ms": 1.837,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 1.7e-05,
+          "duration_ms": 0.017,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 5.5e-05,
+          "duration_ms": 0.055,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.109614,
+          "duration_ms": 109.614,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 2.354376,
+        "speed_pages_per_s": 0.425
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 4,
+        "block_types": {
+          "code": 1,
+          "paragraph_title": 1,
+          "text": 2
+        },
+        "ref_len": 477,
+        "hyp_len": 477,
+        "edit_distance": 0,
+        "cer": 0.0,
+        "text_similarity": 1.0,
+        "key_terms": {
+          "found": 8,
+          "total": 8,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "flash",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "06_img_math_block",
+      "mode": "flash",
+      "tier": "flash",
+      "parse_mode_requested": "auto",
+      "input": "inputs/06_img_math_block.png",
+      "input_bytes": 21568,
+      "category": "image_math_formulas",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 1524.04,
+      "ms_per_page": 1524.04,
+      "pages_per_minute": 39.37,
+      "rss_before_mb": 1159.12,
+      "rss_after_mb": 1160.76,
+      "peak_rss_mb": 1160.43,
+      "image_asset_count": 4,
+      "image_asset_bytes": 15896,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.000766,
+          "duration_ms": 0.766,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.057382,
+          "duration_ms": 57.382,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 0.962626,
+          "duration_ms": 962.626,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.119435,
+          "duration_ms": 119.435,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 0.201413,
+          "duration_ms": 201.413,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.001453,
+          "duration_ms": 1.453,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 0.012201,
+          "duration_ms": 12.201,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 0.000128,
+          "duration_ms": 0.128,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.112499,
+          "duration_ms": 112.499,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 1.361595,
+        "speed_pages_per_s": 0.734
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 9,
+        "block_types": {
+          "equation": 4,
+          "paragraph_title": 1,
+          "text": 4
+        },
+        "ref_len": 86,
+        "hyp_len": 86,
+        "edit_distance": 0,
+        "cer": 0.0,
+        "text_similarity": 1.0,
+        "key_terms": {
+          "found": 4,
+          "total": 4,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": {
+          "expected_count": 4,
+          "predicted_nonempty_count": 0,
+          "predicted_empty_count": 4,
+          "exact_matches": 0,
+          "mean_token_similarity": 0.0,
+          "items": [
+            {
+              "expected": "x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}",
+              "predicted": "",
+              "token_similarity": 0.0,
+              "exact_match": false
+            },
+            {
+              "expected": "\\mathcal{L}(\\theta) = \\sum_{i=1}^{N} \\log p(y_i \\mid x_i) + \\lambda \\|\\theta\\|_2^2",
+              "predicted": "",
+              "token_similarity": 0.0,
+              "exact_match": false
+            },
+            {
+              "expected": "I = \\int_{0}^{\\infty} e^{-x^2} \\, dx = \\frac{\\sqrt{\\pi}}{2}",
+              "predicted": "",
+              "token_similarity": 0.0,
+              "exact_match": false
+            },
+            {
+              "expected": "A = \\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}",
+              "predicted": "",
+              "token_similarity": 0.0,
+              "exact_match": false
+            }
+          ]
+        },
+        "reading_order": {
+          "anchors_found": 4,
+          "anchors_total": 4,
+          "pairs_compared": 6,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "flash",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "07_img_table_grid",
+      "mode": "flash",
+      "tier": "flash",
+      "parse_mode_requested": "auto",
+      "input": "inputs/07_img_table_grid.png",
+      "input_bytes": 23602,
+      "category": "image_table",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 3082.1,
+      "ms_per_page": 3082.1,
+      "pages_per_minute": 19.47,
+      "rss_before_mb": 1160.76,
+      "rss_after_mb": 1248.7,
+      "peak_rss_mb": 1248.43,
+      "image_asset_count": 1,
+      "image_asset_bytes": 26374,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.000751,
+          "duration_ms": 0.751,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.015059,
+          "duration_ms": 15.059,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 1.835677,
+          "duration_ms": 1835.677,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_orientation",
+          "elapsed_s": 0.003502,
+          "duration_ms": 3.502,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.075149,
+          "duration_ms": 75.149,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 0.300647,
+          "duration_ms": 300.647,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.002064,
+          "duration_ms": 2.064,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 0.018649,
+          "duration_ms": 18.649,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 6.4e-05,
+          "duration_ms": 0.064,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.107316,
+          "duration_ms": 107.316,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 2.939314,
+        "speed_pages_per_s": 0.34
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 3,
+        "block_types": {
+          "paragraph_title": 1,
+          "table": 1,
+          "text": 1
+        },
+        "ref_len": 338,
+        "hyp_len": 113,
+        "edit_distance": 225,
+        "cer": 0.6657,
+        "text_similarity": 0.3343,
+        "key_terms": {
+          "found": 0,
+          "total": 7,
+          "recall": 0.0,
+          "missing": [
+            "MinerU Flash",
+            "MinerU Basic",
+            "MinerU Standard",
+            "PaddleOCR-VL",
+            "Azure Layout",
+            "rect/poly",
+            "inches"
+          ]
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": {
+          "expected_cells": 24,
+          "predicted_cells": 0,
+          "matched_cells": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "has_tbody": [
+            false
+          ]
+        },
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 2,
+          "anchors_total": 2,
+          "pairs_compared": 1,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "flash",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "08_img_bilingual_para",
+      "mode": "flash",
+      "tier": "flash",
+      "parse_mode_requested": "auto",
+      "input": "inputs/08_img_bilingual_para.png",
+      "input_bytes": 30846,
+      "category": "image_bilingual",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 1748.08,
+      "ms_per_page": 1748.08,
+      "pages_per_minute": 34.32,
+      "rss_before_mb": 1248.7,
+      "rss_after_mb": 1267.46,
+      "peak_rss_mb": 1267.18,
+      "image_asset_count": 0,
+      "image_asset_bytes": 0,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.000773,
+          "duration_ms": 0.773,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.013853,
+          "duration_ms": 13.853,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 0.951548,
+          "duration_ms": 951.548,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.181697,
+          "duration_ms": 181.697,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 0.450478,
+          "duration_ms": 450.478,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.001777,
+          "duration_ms": 1.777,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 1.3e-05,
+          "duration_ms": 0.013,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 5e-05,
+          "duration_ms": 0.05,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.112896,
+          "duration_ms": 112.896,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 1.604028,
+        "speed_pages_per_s": 0.623
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 3,
+        "block_types": {
+          "paragraph_title": 1,
+          "text": 2
+        },
+        "ref_len": 193,
+        "hyp_len": 191,
+        "edit_distance": 3,
+        "cer": 0.0155,
+        "text_similarity": 0.9845,
+        "key_terms": {
+          "found": 7,
+          "total": 9,
+          "recall": 0.7778,
+          "missing": [
+            "ONNX Runtime 1.32.0",
+            "「；」"
+          ]
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "flash",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "09_img_rotated_90",
+      "mode": "flash",
+      "tier": "flash",
+      "parse_mode_requested": "auto",
+      "input": "inputs/09_img_rotated_90.png",
+      "input_bytes": 24607,
+      "category": "image_rotated_stress",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 2381.22,
+      "ms_per_page": 2381.22,
+      "pages_per_minute": 25.2,
+      "rss_before_mb": 1267.46,
+      "rss_after_mb": 1267.65,
+      "peak_rss_mb": 1267.3,
+      "image_asset_count": 0,
+      "image_asset_bytes": 0,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.000844,
+          "duration_ms": 0.844,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.01464,
+          "duration_ms": 14.64,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 1.546577,
+          "duration_ms": 1546.577,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.255196,
+          "duration_ms": 255.196,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 0.406952,
+          "duration_ms": 406.952,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.001616,
+          "duration_ms": 1.616,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 1.5e-05,
+          "duration_ms": 0.015,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 0.000333,
+          "duration_ms": 0.333,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.109265,
+          "duration_ms": 109.265,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 2.238864,
+        "speed_pages_per_s": 0.447
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 3,
+        "block_types": {
+          "paragraph_title": 1,
+          "text": 2
+        },
+        "ref_len": 229,
+        "hyp_len": 229,
+        "edit_distance": 1,
+        "cer": 0.0044,
+        "text_similarity": 0.9956,
+        "key_terms": {
+          "found": 4,
+          "total": 4,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "flash",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "10_img_low_contrast_small",
+      "mode": "flash",
+      "tier": "flash",
+      "parse_mode_requested": "auto",
+      "input": "inputs/10_img_low_contrast_small.jpg",
+      "input_bytes": 18934,
+      "category": "image_low_contrast_stress",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 1731.64,
+      "ms_per_page": 1731.64,
+      "pages_per_minute": 34.65,
+      "rss_before_mb": 1267.65,
+      "rss_after_mb": 1268.59,
+      "peak_rss_mb": 1268.18,
+      "image_asset_count": 0,
+      "image_asset_bytes": 0,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.000761,
+          "duration_ms": 0.761,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.008488,
+          "duration_ms": 8.488,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 0.909343,
+          "duration_ms": 909.343,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.14388,
+          "duration_ms": 143.88,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 0.517921,
+          "duration_ms": 517.921,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.001443,
+          "duration_ms": 1.443,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 1.4e-05,
+          "duration_ms": 0.014,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 4.5e-05,
+          "duration_ms": 0.045,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.10672,
+          "duration_ms": 106.72,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 1.584935,
+        "speed_pages_per_s": 0.631
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 3,
+        "block_types": {
+          "paragraph_title": 1,
+          "text": 2
+        },
+        "ref_len": 372,
+        "hyp_len": 372,
+        "edit_distance": 0,
+        "cer": 0.0,
+        "text_similarity": 1.0,
+        "key_terms": {
+          "found": 4,
+          "total": 4,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "flash",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "01_en_two_col_academic",
+      "mode": "basic_auto",
+      "tier": "basic",
+      "parse_mode_requested": "auto",
+      "input": "inputs/01_en_two_col_academic.pdf",
+      "input_bytes": 68977,
+      "category": "pdf_two_column",
+      "is_cold_tier_call": true,
+      "error": null,
+      "wall_ms": 30800.69,
+      "ms_per_page": 30800.69,
+      "pages_per_minute": 1.95,
+      "rss_before_mb": 1268.59,
+      "rss_after_mb": 2975.76,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 2,
+      "image_asset_bytes": 20650,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.016312,
+          "duration_ms": 16.312,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.094808,
+          "duration_ms": 94.808,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 1.053663,
+          "duration_ms": 1053.663,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_orientation",
+          "elapsed_s": 0.027561,
+          "duration_ms": 27.561,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.native_tables",
+          "elapsed_s": 0.031534,
+          "duration_ms": 31.534,
+          "pid": 168589
+        },
+        {
+          "stage": "model.initialize",
+          "elapsed_s": 28.14097,
+          "duration_ms": 28140.97,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formulas",
+          "elapsed_s": 28.831569,
+          "duration_ms": 28831.569,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 3.7e-05,
+          "duration_ms": 0.037,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.030754,
+          "duration_ms": 30.754,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.448823,
+          "duration_ms": 448.823,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.055638,
+          "duration_ms": 55.638,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 1.7e-05,
+          "duration_ms": 0.017,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 0.025291,
+          "duration_ms": 25.291,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 7.6e-05,
+          "duration_ms": 0.076,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.151077,
+          "duration_ms": 151.077,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 30.617949,
+        "speed_pages_per_s": 0.033
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 16,
+        "block_types": {
+          "doc_title": 1,
+          "equation": 1,
+          "footer": 1,
+          "paragraph_title": 4,
+          "table": 1,
+          "text": 8
+        },
+        "ref_len": 1855,
+        "hyp_len": 1859,
+        "edit_distance": 4,
+        "cer": 0.0022,
+        "text_similarity": 0.9978,
+        "key_terms": {
+          "found": 8,
+          "total": 8,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 5,
+          "found_in_title_blocks": 5,
+          "found_in_full_text": 5
+        },
+        "table": {
+          "expected_cells": 15,
+          "predicted_cells": 15,
+          "matched_cells": 15,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "has_tbody": [
+            true
+          ]
+        },
+        "formula": {
+          "expected_count": 1,
+          "predicted_nonempty_count": 1,
+          "predicted_empty_count": 0,
+          "exact_matches": 0,
+          "mean_token_similarity": 0.7778,
+          "items": [
+            {
+              "expected": "L(\\theta) = \\sum \\log p(y_i | x_i, c_i) + \\lambda \\|\\theta\\|^2",
+              "predicted": "L ( \\theta ) = \\sum \\log p ( y _ { i } | x _ { i } , c _ { i } ) + \\lambda \\| \\theta \\| ^ { 2 }",
+              "token_similarity": 0.7778,
+              "exact_match": false
+            }
+          ]
+        },
+        "reading_order": {
+          "anchors_found": 4,
+          "anchors_total": 4,
+          "pairs_compared": 6,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "txt"
+        }
+      }
+    },
+    {
+      "case_id": "02_zh_en_bilingual",
+      "mode": "basic_auto",
+      "tier": "basic",
+      "parse_mode_requested": "auto",
+      "input": "inputs/02_zh_en_bilingual.pdf",
+      "input_bytes": 386602,
+      "category": "pdf_bilingual",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 3762.61,
+      "ms_per_page": 3762.61,
+      "pages_per_minute": 15.95,
+      "rss_before_mb": 2975.76,
+      "rss_after_mb": 2976.7,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 0,
+      "image_asset_bytes": 0,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.294761,
+          "duration_ms": 294.761,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.130841,
+          "duration_ms": 130.841,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 1.0869,
+          "duration_ms": 1086.9,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.native_tables",
+          "elapsed_s": 3.9e-05,
+          "duration_ms": 0.039,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formulas",
+          "elapsed_s": 1.16545,
+          "duration_ms": 1165.45,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 4.5e-05,
+          "duration_ms": 0.045,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.033589,
+          "duration_ms": 33.589,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.413656,
+          "duration_ms": 413.656,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.45346,
+          "duration_ms": 453.46,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 1.3e-05,
+          "duration_ms": 0.013,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 1.7e-05,
+          "duration_ms": 0.017,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 6.3e-05,
+          "duration_ms": 0.063,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.145294,
+          "duration_ms": 145.294,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 3.298575,
+        "speed_pages_per_s": 0.303
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 13,
+        "block_types": {
+          "doc_title": 1,
+          "footer": 1,
+          "paragraph_title": 3,
+          "text": 8
+        },
+        "ref_len": 621,
+        "hyp_len": 679,
+        "edit_distance": 67,
+        "cer": 0.1079,
+        "text_similarity": 0.8921,
+        "key_terms": {
+          "found": 12,
+          "total": 12,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 4,
+          "found_in_title_blocks": 4,
+          "found_in_full_text": 4
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "txt"
+        }
+      }
+    },
+    {
+      "case_id": "03_scanned_en_zh_raster",
+      "mode": "basic_auto",
+      "tier": "basic",
+      "parse_mode_requested": "auto",
+      "input": "inputs/03_scanned_en_zh_raster.pdf",
+      "input_bytes": 146687,
+      "category": "pdf_scanned_raster",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 3814.46,
+      "ms_per_page": 3814.46,
+      "pages_per_minute": 15.73,
+      "rss_before_mb": 2976.7,
+      "rss_after_mb": 3125.71,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 1,
+      "image_asset_bytes": 22528,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.001276,
+          "duration_ms": 1.276,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.131382,
+          "duration_ms": 131.382,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 1.358336,
+          "duration_ms": 1358.336,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_orientation",
+          "elapsed_s": 0.003328,
+          "duration_ms": 3.328,
+          "pid": 168589
+        },
+        {
+          "stage": "model.initialize",
+          "elapsed_s": 0.137557,
+          "duration_ms": 137.557,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 1.059451,
+          "duration_ms": 1059.451,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.034218,
+          "duration_ms": 34.218,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.22865,
+          "duration_ms": 228.65,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 0.830497,
+          "duration_ms": 830.497,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.002932,
+          "duration_ms": 2.932,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 1.2e-05,
+          "duration_ms": 0.012,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 0.023708,
+          "duration_ms": 23.708,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 6.8e-05,
+          "duration_ms": 0.068,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.115497,
+          "duration_ms": 115.497,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 3.686921,
+        "speed_pages_per_s": 0.271
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 9,
+        "block_types": {
+          "doc_title": 1,
+          "paragraph_title": 3,
+          "table": 1,
+          "text": 4
+        },
+        "ref_len": 455,
+        "hyp_len": 458,
+        "edit_distance": 7,
+        "cer": 0.0154,
+        "text_similarity": 0.9846,
+        "key_terms": {
+          "found": 8,
+          "total": 8,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 4,
+          "found_in_title_blocks": 4,
+          "found_in_full_text": 4
+        },
+        "table": {
+          "expected_cells": 12,
+          "predicted_cells": 12,
+          "matched_cells": 12,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "has_tbody": [
+            false
+          ]
+        },
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "04_multipage_reading_order",
+      "mode": "basic_auto",
+      "tier": "basic",
+      "parse_mode_requested": "auto",
+      "input": "inputs/04_multipage_reading_order.pdf",
+      "input_bytes": 55701,
+      "category": "pdf_multipage",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 5165.54,
+      "ms_per_page": 1721.85,
+      "pages_per_minute": 34.85,
+      "rss_before_mb": 3125.71,
+      "rss_after_mb": 3146.37,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 1,
+      "image_asset_bytes": 22830,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.021337,
+          "duration_ms": 21.337,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.340486,
+          "duration_ms": 340.486,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 3.812934,
+          "duration_ms": 3812.934,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_orientation",
+          "elapsed_s": 0.012025,
+          "duration_ms": 12.025,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.native_tables",
+          "elapsed_s": 0.024224,
+          "duration_ms": 24.224,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 6.8e-05,
+          "duration_ms": 0.068,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.099869,
+          "duration_ms": 99.869,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.577069,
+          "duration_ms": 577.069,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.089187,
+          "duration_ms": 89.187,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 1.6e-05,
+          "duration_ms": 0.016,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 0.023633,
+          "duration_ms": 23.633,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 8.1e-05,
+          "duration_ms": 0.081,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.112186,
+          "duration_ms": 112.186,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 3,
+        "cost_s": 5.015022,
+        "speed_pages_per_s": 0.598
+      },
+      "metrics": {
+        "pages_expected": 3,
+        "pages_returned": 3,
+        "page_indices": [
+          0,
+          1,
+          2
+        ],
+        "block_count": 23,
+        "block_types": {
+          "doc_title": 1,
+          "page_number": 3,
+          "paragraph_title": 6,
+          "table": 1,
+          "text": 12
+        },
+        "ref_len": 2075,
+        "hyp_len": 2078,
+        "edit_distance": 5,
+        "cer": 0.0024,
+        "text_similarity": 0.9976,
+        "key_terms": {
+          "found": 6,
+          "total": 6,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 7,
+          "found_in_title_blocks": 7,
+          "found_in_full_text": 7
+        },
+        "table": {
+          "expected_cells": 15,
+          "predicted_cells": 15,
+          "matched_cells": 15,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "has_tbody": [
+            true
+          ]
+        },
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 6,
+          "anchors_total": 6,
+          "pairs_compared": 15,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "txt"
+        }
+      }
+    },
+    {
+      "case_id": "05_img_clean_printed",
+      "mode": "basic_auto",
+      "tier": "basic",
+      "parse_mode_requested": "auto",
+      "input": "inputs/05_img_clean_printed.png",
+      "input_bytes": 28280,
+      "category": "image_clean_en",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 2008.12,
+      "ms_per_page": 2008.12,
+      "pages_per_minute": 29.88,
+      "rss_before_mb": 3146.37,
+      "rss_after_mb": 3146.37,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 0,
+      "image_asset_bytes": 0,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.000771,
+          "duration_ms": 0.771,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.013481,
+          "duration_ms": 13.481,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 0.943479,
+          "duration_ms": 943.479,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 1.2e-05,
+          "duration_ms": 0.012,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.00574,
+          "duration_ms": 5.74,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.23034,
+          "duration_ms": 230.34,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 0.63019,
+          "duration_ms": 630.19,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.001718,
+          "duration_ms": 1.718,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 1e-05,
+          "duration_ms": 0.01,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 1.6e-05,
+          "duration_ms": 0.016,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 4.9e-05,
+          "duration_ms": 0.049,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.113352,
+          "duration_ms": 113.352,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 1.830497,
+        "speed_pages_per_s": 0.546
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 4,
+        "block_types": {
+          "code": 1,
+          "paragraph_title": 1,
+          "text": 2
+        },
+        "ref_len": 477,
+        "hyp_len": 477,
+        "edit_distance": 0,
+        "cer": 0.0,
+        "text_similarity": 1.0,
+        "key_terms": {
+          "found": 8,
+          "total": 8,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "06_img_math_block",
+      "mode": "basic_auto",
+      "tier": "basic",
+      "parse_mode_requested": "auto",
+      "input": "inputs/06_img_math_block.png",
+      "input_bytes": 21568,
+      "category": "image_math_formulas",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 4988.5,
+      "ms_per_page": 4988.5,
+      "pages_per_minute": 12.03,
+      "rss_before_mb": 3146.37,
+      "rss_after_mb": 3146.37,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 4,
+      "image_asset_bytes": 15896,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.000824,
+          "duration_ms": 0.824,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.056329,
+          "duration_ms": 56.329,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 1.907269,
+          "duration_ms": 1907.269,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formulas",
+          "elapsed_s": 2.508314,
+          "duration_ms": 2508.314,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 2.4e-05,
+          "duration_ms": 0.024,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.011698,
+          "duration_ms": 11.698,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.067438,
+          "duration_ms": 67.438,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 0.241983,
+          "duration_ms": 241.983,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.001594,
+          "duration_ms": 1.594,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 1.2e-05,
+          "duration_ms": 0.012,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 0.011506,
+          "duration_ms": 11.506,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 6.6e-05,
+          "duration_ms": 0.066,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.118148,
+          "duration_ms": 118.148,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 4.816067,
+        "speed_pages_per_s": 0.208
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 9,
+        "block_types": {
+          "equation": 4,
+          "paragraph_title": 1,
+          "text": 4
+        },
+        "ref_len": 86,
+        "hyp_len": 86,
+        "edit_distance": 0,
+        "cer": 0.0,
+        "text_similarity": 1.0,
+        "key_terms": {
+          "found": 4,
+          "total": 4,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": {
+          "expected_count": 4,
+          "predicted_nonempty_count": 4,
+          "predicted_empty_count": 0,
+          "exact_matches": 2,
+          "mean_token_similarity": 0.831,
+          "items": [
+            {
+              "expected": "x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}",
+              "predicted": "x = { \\frac { - b \\pm { \\sqrt { b ^ { 2 } - 4 a c } } } { 2 a } }",
+              "token_similarity": 0.6071,
+              "exact_match": false
+            },
+            {
+              "expected": "\\mathcal{L}(\\theta) = \\sum_{i=1}^{N} \\log p(y_i \\mid x_i) + \\lambda \\|\\theta\\|_2^2",
+              "predicted": "\\mathcal { L } ( \\theta ) = \\sum _ { i = 1 } ^ { N } \\operatorname { l o g } p ( y _ { i } \\mid x _ { i } ) + \\lambda \\| \\theta \\| _ { 2 } ^ { 2 } ,",
+              "token_similarity": 0.717,
+              "exact_match": false
+            },
+            {
+              "expected": "I = \\int_{0}^{\\infty} e^{-x^2} \\, dx = \\frac{\\sqrt{\\pi}}{2}",
+              "predicted": "I = \\int_{0}^{\\infty} e^{-x^2}   dx = \\frac{\\sqrt{\\pi}}{2}",
+              "token_similarity": 1.0,
+              "exact_match": true
+            },
+            {
+              "expected": "A = \\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}",
+              "predicted": "A = \\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}",
+              "token_similarity": 1.0,
+              "exact_match": true
+            }
+          ]
+        },
+        "reading_order": {
+          "anchors_found": 4,
+          "anchors_total": 4,
+          "pairs_compared": 6,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "07_img_table_grid",
+      "mode": "basic_auto",
+      "tier": "basic",
+      "parse_mode_requested": "auto",
+      "input": "inputs/07_img_table_grid.png",
+      "input_bytes": 23602,
+      "category": "image_table",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 3902.74,
+      "ms_per_page": 3902.74,
+      "pages_per_minute": 15.37,
+      "rss_before_mb": 3146.37,
+      "rss_after_mb": 3153.55,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 1,
+      "image_asset_bytes": 26374,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.001037,
+          "duration_ms": 1.037,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.016492,
+          "duration_ms": 16.492,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 1.825499,
+          "duration_ms": 1825.499,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_orientation",
+          "elapsed_s": 0.00354,
+          "duration_ms": 3.54,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 1.598874,
+          "duration_ms": 1598.874,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.008198,
+          "duration_ms": 8.198,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.040534,
+          "duration_ms": 40.534,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 0.2255,
+          "duration_ms": 225.5,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.000989,
+          "duration_ms": 0.989,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 1e-05,
+          "duration_ms": 0.01,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 0.016957,
+          "duration_ms": 16.957,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 6.8e-05,
+          "duration_ms": 0.068,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.117847,
+          "duration_ms": 117.847,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 3.744624,
+        "speed_pages_per_s": 0.267
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 3,
+        "block_types": {
+          "paragraph_title": 1,
+          "table": 1,
+          "text": 1
+        },
+        "ref_len": 338,
+        "hyp_len": 338,
+        "edit_distance": 0,
+        "cer": 0.0,
+        "text_similarity": 1.0,
+        "key_terms": {
+          "found": 7,
+          "total": 7,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": {
+          "expected_cells": 24,
+          "predicted_cells": 24,
+          "matched_cells": 24,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "has_tbody": [
+            false
+          ]
+        },
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 2,
+          "anchors_total": 2,
+          "pairs_compared": 1,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "08_img_bilingual_para",
+      "mode": "basic_auto",
+      "tier": "basic",
+      "parse_mode_requested": "auto",
+      "input": "inputs/08_img_bilingual_para.png",
+      "input_bytes": 30846,
+      "category": "image_bilingual",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 2241.45,
+      "ms_per_page": 2241.45,
+      "pages_per_minute": 26.77,
+      "rss_before_mb": 3153.55,
+      "rss_after_mb": 3186.02,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 0,
+      "image_asset_bytes": 0,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.000754,
+          "duration_ms": 0.754,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.026471,
+          "duration_ms": 26.471,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 0.943631,
+          "duration_ms": 943.631,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 1.1e-05,
+          "duration_ms": 0.011,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.005935,
+          "duration_ms": 5.935,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.188083,
+          "duration_ms": 188.083,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 0.901149,
+          "duration_ms": 901.149,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.001639,
+          "duration_ms": 1.639,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 5.2e-05,
+          "duration_ms": 0.052,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 1.7e-05,
+          "duration_ms": 0.017,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 5e-05,
+          "duration_ms": 0.05,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.136105,
+          "duration_ms": 136.105,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 2.073145,
+        "speed_pages_per_s": 0.482
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 3,
+        "block_types": {
+          "paragraph_title": 1,
+          "text": 2
+        },
+        "ref_len": 193,
+        "hyp_len": 191,
+        "edit_distance": 3,
+        "cer": 0.0155,
+        "text_similarity": 0.9845,
+        "key_terms": {
+          "found": 7,
+          "total": 9,
+          "recall": 0.7778,
+          "missing": [
+            "ONNX Runtime 1.32.0",
+            "「；」"
+          ]
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "09_img_rotated_90",
+      "mode": "basic_auto",
+      "tier": "basic",
+      "parse_mode_requested": "auto",
+      "input": "inputs/09_img_rotated_90.png",
+      "input_bytes": 24607,
+      "category": "image_rotated_stress",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 2163.06,
+      "ms_per_page": 2163.06,
+      "pages_per_minute": 27.74,
+      "rss_before_mb": 3186.02,
+      "rss_after_mb": 3186.56,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 0,
+      "image_asset_bytes": 0,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.000786,
+          "duration_ms": 0.786,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.022722,
+          "duration_ms": 22.722,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 1.366024,
+          "duration_ms": 1366.024,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 1.5e-05,
+          "duration_ms": 0.015,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.008865,
+          "duration_ms": 8.865,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.173795,
+          "duration_ms": 173.795,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 0.387695,
+          "duration_ms": 387.695,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.001155,
+          "duration_ms": 1.155,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 9e-06,
+          "duration_ms": 0.009,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 1.5e-05,
+          "duration_ms": 0.015,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 0.00081,
+          "duration_ms": 0.81,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.116495,
+          "duration_ms": 116.495,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 1.972181,
+        "speed_pages_per_s": 0.507
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 3,
+        "block_types": {
+          "paragraph_title": 1,
+          "text": 2
+        },
+        "ref_len": 229,
+        "hyp_len": 229,
+        "edit_distance": 1,
+        "cer": 0.0044,
+        "text_similarity": 0.9956,
+        "key_terms": {
+          "found": 4,
+          "total": 4,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "10_img_low_contrast_small",
+      "mode": "basic_auto",
+      "tier": "basic",
+      "parse_mode_requested": "auto",
+      "input": "inputs/10_img_low_contrast_small.jpg",
+      "input_bytes": 18934,
+      "category": "image_low_contrast_stress",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 1687.1,
+      "ms_per_page": 1687.1,
+      "pages_per_minute": 35.56,
+      "rss_before_mb": 3186.56,
+      "rss_after_mb": 3186.56,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 0,
+      "image_asset_bytes": 0,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.000706,
+          "duration_ms": 0.706,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.008093,
+          "duration_ms": 8.093,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 0.93273,
+          "duration_ms": 932.73,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 1.2e-05,
+          "duration_ms": 0.012,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.002994,
+          "duration_ms": 2.994,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.137297,
+          "duration_ms": 137.297,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 0.459396,
+          "duration_ms": 459.396,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.00153,
+          "duration_ms": 1.53,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 1e-05,
+          "duration_ms": 0.01,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 1.6e-05,
+          "duration_ms": 0.016,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 4.7e-05,
+          "duration_ms": 0.047,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.108607,
+          "duration_ms": 108.607,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 1.546845,
+        "speed_pages_per_s": 0.646
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 3,
+        "block_types": {
+          "paragraph_title": 1,
+          "text": 2
+        },
+        "ref_len": 372,
+        "hyp_len": 372,
+        "edit_distance": 0,
+        "cer": 0.0,
+        "text_similarity": 1.0,
+        "key_terms": {
+          "found": 4,
+          "total": 4,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "01_en_two_col_academic",
+      "mode": "basic_ocr",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/01_en_two_col_academic.pdf",
+      "input_bytes": 68977,
+      "category": "pdf_two_column",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 7956.38,
+      "ms_per_page": 7956.38,
+      "pages_per_minute": 7.54,
+      "rss_before_mb": 3186.56,
+      "rss_after_mb": 3195.16,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 2,
+      "image_asset_bytes": 20650,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 7.3e-05,
+          "duration_ms": 0.073,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.047922,
+          "duration_ms": 47.922,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 1.852703,
+          "duration_ms": 1852.703,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_orientation",
+          "elapsed_s": 0.002035,
+          "duration_ms": 2.035,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formulas",
+          "elapsed_s": 0.852933,
+          "duration_ms": 852.933,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 1.329398,
+          "duration_ms": 1329.398,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.052054,
+          "duration_ms": 52.054,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.509313,
+          "duration_ms": 509.313,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 3.132966,
+          "duration_ms": 3132.966,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.0109,
+          "duration_ms": 10.9,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 1.4e-05,
+          "duration_ms": 0.014,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 0.017472,
+          "duration_ms": 17.472,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 6.4e-05,
+          "duration_ms": 0.064,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.118718,
+          "duration_ms": 118.718,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 7.822476,
+        "speed_pages_per_s": 0.128
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 16,
+        "block_types": {
+          "doc_title": 1,
+          "equation": 1,
+          "footer": 1,
+          "paragraph_title": 4,
+          "table": 1,
+          "text": 8
+        },
+        "ref_len": 1855,
+        "hyp_len": 1857,
+        "edit_distance": 4,
+        "cer": 0.0022,
+        "text_similarity": 0.9978,
+        "key_terms": {
+          "found": 8,
+          "total": 8,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 5,
+          "found_in_title_blocks": 5,
+          "found_in_full_text": 5
+        },
+        "table": {
+          "expected_cells": 15,
+          "predicted_cells": 15,
+          "matched_cells": 15,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "has_tbody": [
+            false
+          ]
+        },
+        "formula": {
+          "expected_count": 1,
+          "predicted_nonempty_count": 1,
+          "predicted_empty_count": 0,
+          "exact_matches": 0,
+          "mean_token_similarity": 0.7778,
+          "items": [
+            {
+              "expected": "L(\\theta) = \\sum \\log p(y_i | x_i, c_i) + \\lambda \\|\\theta\\|^2",
+              "predicted": "L ( \\theta ) = \\sum \\log p ( y _ { i } | x _ { i } , c _ { i } ) + \\lambda \\| \\theta \\| ^ { 2 }",
+              "token_similarity": 0.7778,
+              "exact_match": false
+            }
+          ]
+        },
+        "reading_order": {
+          "anchors_found": 4,
+          "anchors_total": 4,
+          "pairs_compared": 6,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "02_zh_en_bilingual",
+      "mode": "basic_ocr",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/02_zh_en_bilingual.pdf",
+      "input_bytes": 386602,
+      "category": "pdf_bilingual",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 5450.7,
+      "ms_per_page": 5450.7,
+      "pages_per_minute": 11.01,
+      "rss_before_mb": 3195.16,
+      "rss_after_mb": 3199.05,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 0,
+      "image_asset_bytes": 0,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 8.9e-05,
+          "duration_ms": 0.089,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.150369,
+          "duration_ms": 150.369,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 1.794741,
+          "duration_ms": 1794.741,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formulas",
+          "elapsed_s": 1.212335,
+          "duration_ms": 1212.335,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 2.6e-05,
+          "duration_ms": 0.026,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.030783,
+          "duration_ms": 30.783,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.36084,
+          "duration_ms": 360.84,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 1.659677,
+          "duration_ms": 1659.677,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.056827,
+          "duration_ms": 56.827,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 1.2e-05,
+          "duration_ms": 0.012,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 1.8e-05,
+          "duration_ms": 0.018,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 6.3e-05,
+          "duration_ms": 0.063,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.142946,
+          "duration_ms": 142.946,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 5.28032,
+        "speed_pages_per_s": 0.189
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 13,
+        "block_types": {
+          "doc_title": 1,
+          "footer": 1,
+          "paragraph_title": 3,
+          "text": 8
+        },
+        "ref_len": 621,
+        "hyp_len": 674,
+        "edit_distance": 85,
+        "cer": 0.1369,
+        "text_similarity": 0.8631,
+        "key_terms": {
+          "found": 10,
+          "total": 12,
+          "recall": 0.8333,
+          "missing": [
+            "O(n log n)",
+            "「；」"
+          ]
+        },
+        "headings": {
+          "expected": 4,
+          "found_in_title_blocks": 4,
+          "found_in_full_text": 4
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "03_scanned_en_zh_raster",
+      "mode": "basic_ocr",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/03_scanned_en_zh_raster.pdf",
+      "input_bytes": 146687,
+      "category": "pdf_scanned_raster",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 3442.3,
+      "ms_per_page": 3442.3,
+      "pages_per_minute": 17.43,
+      "rss_before_mb": 3199.05,
+      "rss_after_mb": 3210.16,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 1,
+      "image_asset_bytes": 22528,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 7.4e-05,
+          "duration_ms": 0.074,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.135291,
+          "duration_ms": 135.291,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 1.144507,
+          "duration_ms": 1144.507,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_orientation",
+          "elapsed_s": 0.003595,
+          "duration_ms": 3.595,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 1.001693,
+          "duration_ms": 1001.693,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.032449,
+          "duration_ms": 32.449,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.203317,
+          "duration_ms": 203.317,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 0.753506,
+          "duration_ms": 753.506,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.003419,
+          "duration_ms": 3.419,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 1e-05,
+          "duration_ms": 0.01,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 0.021666,
+          "duration_ms": 21.666,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 6.6e-05,
+          "duration_ms": 0.066,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.116806,
+          "duration_ms": 116.806,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 3.313451,
+        "speed_pages_per_s": 0.302
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 9,
+        "block_types": {
+          "doc_title": 1,
+          "paragraph_title": 3,
+          "table": 1,
+          "text": 4
+        },
+        "ref_len": 455,
+        "hyp_len": 458,
+        "edit_distance": 7,
+        "cer": 0.0154,
+        "text_similarity": 0.9846,
+        "key_terms": {
+          "found": 8,
+          "total": 8,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 4,
+          "found_in_title_blocks": 4,
+          "found_in_full_text": 4
+        },
+        "table": {
+          "expected_cells": 12,
+          "predicted_cells": 12,
+          "matched_cells": 12,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "has_tbody": [
+            false
+          ]
+        },
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "04_multipage_reading_order",
+      "mode": "basic_ocr",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/04_multipage_reading_order.pdf",
+      "input_bytes": 55701,
+      "category": "pdf_multipage",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 11277.89,
+      "ms_per_page": 3759.3,
+      "pages_per_minute": 15.96,
+      "rss_before_mb": 3210.16,
+      "rss_after_mb": 3280.37,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 1,
+      "image_asset_bytes": 22830,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 8.8e-05,
+          "duration_ms": 0.088,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.334378,
+          "duration_ms": 334.378,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 4.153653,
+          "duration_ms": 4153.653,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_orientation",
+          "elapsed_s": 0.004009,
+          "duration_ms": 4.009,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 1.181885,
+          "duration_ms": 1181.885,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.097658,
+          "duration_ms": 97.658,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 1.050549,
+          "duration_ms": 1050.549,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 4.126639,
+          "duration_ms": 4126.639,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.01914,
+          "duration_ms": 19.14,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 1.5e-05,
+          "duration_ms": 0.015,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 0.033985,
+          "duration_ms": 33.985,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 0.000104,
+          "duration_ms": 0.104,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.208763,
+          "duration_ms": 208.763,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 3,
+        "cost_s": 11.044821,
+        "speed_pages_per_s": 0.272
+      },
+      "metrics": {
+        "pages_expected": 3,
+        "pages_returned": 3,
+        "page_indices": [
+          0,
+          1,
+          2
+        ],
+        "block_count": 23,
+        "block_types": {
+          "doc_title": 1,
+          "page_number": 3,
+          "paragraph_title": 6,
+          "table": 1,
+          "text": 12
+        },
+        "ref_len": 2075,
+        "hyp_len": 2084,
+        "edit_distance": 11,
+        "cer": 0.0053,
+        "text_similarity": 0.9947,
+        "key_terms": {
+          "found": 6,
+          "total": 6,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 7,
+          "found_in_title_blocks": 7,
+          "found_in_full_text": 7
+        },
+        "table": {
+          "expected_cells": 15,
+          "predicted_cells": 15,
+          "matched_cells": 15,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "has_tbody": [
+            false
+          ]
+        },
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 6,
+          "anchors_total": 6,
+          "pairs_compared": 15,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "05_img_clean_printed",
+      "mode": "basic_ocr",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/05_img_clean_printed.png",
+      "input_bytes": 28280,
+      "category": "image_clean_en",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 2755.72,
+      "ms_per_page": 2755.72,
+      "pages_per_minute": 21.77,
+      "rss_before_mb": 3280.37,
+      "rss_after_mb": 3280.38,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 0,
+      "image_asset_bytes": 0,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 8.3e-05,
+          "duration_ms": 0.083,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.014435,
+          "duration_ms": 14.435,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 1.118164,
+          "duration_ms": 1118.164,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 1.5e-05,
+          "duration_ms": 0.015,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.007017,
+          "duration_ms": 7.017,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.403224,
+          "duration_ms": 403.224,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 1.004121,
+          "duration_ms": 1004.121,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.001904,
+          "duration_ms": 1.904,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 8e-06,
+          "duration_ms": 0.008,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 1.3e-05,
+          "duration_ms": 0.013,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 5.5e-05,
+          "duration_ms": 0.055,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.131473,
+          "duration_ms": 131.473,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 2.555086,
+        "speed_pages_per_s": 0.391
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 4,
+        "block_types": {
+          "code": 1,
+          "paragraph_title": 1,
+          "text": 2
+        },
+        "ref_len": 477,
+        "hyp_len": 477,
+        "edit_distance": 0,
+        "cer": 0.0,
+        "text_similarity": 1.0,
+        "key_terms": {
+          "found": 8,
+          "total": 8,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "06_img_math_block",
+      "mode": "basic_ocr",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/06_img_math_block.png",
+      "input_bytes": 21568,
+      "category": "image_math_formulas",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 5415.6,
+      "ms_per_page": 5415.6,
+      "pages_per_minute": 11.08,
+      "rss_before_mb": 3280.38,
+      "rss_after_mb": 3503.13,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 4,
+      "image_asset_bytes": 15896,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 7.4e-05,
+          "duration_ms": 0.074,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.054492,
+          "duration_ms": 54.492,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 0.993755,
+          "duration_ms": 993.755,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formulas",
+          "elapsed_s": 3.879993,
+          "duration_ms": 3879.993,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 2.4e-05,
+          "duration_ms": 0.024,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.01179,
+          "duration_ms": 11.79,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.052353,
+          "duration_ms": 52.353,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 0.230123,
+          "duration_ms": 230.123,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.001731,
+          "duration_ms": 1.731,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 1.2e-05,
+          "duration_ms": 0.012,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 0.013093,
+          "duration_ms": 13.093,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 9.9e-05,
+          "duration_ms": 0.099,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.116815,
+          "duration_ms": 116.815,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 5.245194,
+        "speed_pages_per_s": 0.191
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 9,
+        "block_types": {
+          "equation": 4,
+          "paragraph_title": 1,
+          "text": 4
+        },
+        "ref_len": 86,
+        "hyp_len": 86,
+        "edit_distance": 0,
+        "cer": 0.0,
+        "text_similarity": 1.0,
+        "key_terms": {
+          "found": 4,
+          "total": 4,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": {
+          "expected_count": 4,
+          "predicted_nonempty_count": 4,
+          "predicted_empty_count": 0,
+          "exact_matches": 2,
+          "mean_token_similarity": 0.831,
+          "items": [
+            {
+              "expected": "x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}",
+              "predicted": "x = { \\frac { - b \\pm { \\sqrt { b ^ { 2 } - 4 a c } } } { 2 a } }",
+              "token_similarity": 0.6071,
+              "exact_match": false
+            },
+            {
+              "expected": "\\mathcal{L}(\\theta) = \\sum_{i=1}^{N} \\log p(y_i \\mid x_i) + \\lambda \\|\\theta\\|_2^2",
+              "predicted": "\\mathcal { L } ( \\theta ) = \\sum _ { i = 1 } ^ { N } \\operatorname { l o g } p ( y _ { i } \\mid x _ { i } ) + \\lambda \\| \\theta \\| _ { 2 } ^ { 2 } ,",
+              "token_similarity": 0.717,
+              "exact_match": false
+            },
+            {
+              "expected": "I = \\int_{0}^{\\infty} e^{-x^2} \\, dx = \\frac{\\sqrt{\\pi}}{2}",
+              "predicted": "I = \\int_{0}^{\\infty} e^{-x^2}   dx = \\frac{\\sqrt{\\pi}}{2}",
+              "token_similarity": 1.0,
+              "exact_match": true
+            },
+            {
+              "expected": "A = \\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}",
+              "predicted": "A = \\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}",
+              "token_similarity": 1.0,
+              "exact_match": true
+            }
+          ]
+        },
+        "reading_order": {
+          "anchors_found": 4,
+          "anchors_total": 4,
+          "pairs_compared": 6,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "07_img_table_grid",
+      "mode": "basic_ocr",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/07_img_table_grid.png",
+      "input_bytes": 23602,
+      "category": "image_table",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 3342.7,
+      "ms_per_page": 3342.7,
+      "pages_per_minute": 17.95,
+      "rss_before_mb": 3503.13,
+      "rss_after_mb": 3519.88,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 1,
+      "image_asset_bytes": 26374,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 8.5e-05,
+          "duration_ms": 0.085,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.016878,
+          "duration_ms": 16.878,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 0.937763,
+          "duration_ms": 937.763,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_orientation",
+          "elapsed_s": 0.003277,
+          "duration_ms": 3.277,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 1.727768,
+          "duration_ms": 1727.768,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.006106,
+          "duration_ms": 6.106,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.114261,
+          "duration_ms": 114.261,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 0.363092,
+          "duration_ms": 363.092,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.001245,
+          "duration_ms": 1.245,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 1e-05,
+          "duration_ms": 0.01,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 0.016267,
+          "duration_ms": 16.267,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 6.3e-05,
+          "duration_ms": 0.063,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.114818,
+          "duration_ms": 114.818,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 3.195876,
+        "speed_pages_per_s": 0.313
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 3,
+        "block_types": {
+          "paragraph_title": 1,
+          "table": 1,
+          "text": 1
+        },
+        "ref_len": 338,
+        "hyp_len": 338,
+        "edit_distance": 0,
+        "cer": 0.0,
+        "text_similarity": 1.0,
+        "key_terms": {
+          "found": 7,
+          "total": 7,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": {
+          "expected_cells": 24,
+          "predicted_cells": 24,
+          "matched_cells": 24,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "has_tbody": [
+            false
+          ]
+        },
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 2,
+          "anchors_total": 2,
+          "pairs_compared": 1,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "08_img_bilingual_para",
+      "mode": "basic_ocr",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/08_img_bilingual_para.png",
+      "input_bytes": 30846,
+      "category": "image_bilingual",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 2445.07,
+      "ms_per_page": 2445.07,
+      "pages_per_minute": 24.54,
+      "rss_before_mb": 3519.88,
+      "rss_after_mb": 3519.88,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 0,
+      "image_asset_bytes": 0,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.000123,
+          "duration_ms": 0.123,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.013686,
+          "duration_ms": 13.686,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 1.530641,
+          "duration_ms": 1530.641,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 1.2e-05,
+          "duration_ms": 0.012,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.00604,
+          "duration_ms": 6.04,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.209305,
+          "duration_ms": 209.305,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 0.511277,
+          "duration_ms": 511.277,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.001744,
+          "duration_ms": 1.744,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 1.1e-05,
+          "duration_ms": 0.011,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 1.5e-05,
+          "duration_ms": 0.015,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 5.2e-05,
+          "duration_ms": 0.052,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.112013,
+          "duration_ms": 112.013,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 2.279591,
+        "speed_pages_per_s": 0.439
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 3,
+        "block_types": {
+          "paragraph_title": 1,
+          "text": 2
+        },
+        "ref_len": 193,
+        "hyp_len": 191,
+        "edit_distance": 3,
+        "cer": 0.0155,
+        "text_similarity": 0.9845,
+        "key_terms": {
+          "found": 7,
+          "total": 9,
+          "recall": 0.7778,
+          "missing": [
+            "ONNX Runtime 1.32.0",
+            "「；」"
+          ]
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "09_img_rotated_90",
+      "mode": "basic_ocr",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/09_img_rotated_90.png",
+      "input_bytes": 24607,
+      "category": "image_rotated_stress",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 1728.37,
+      "ms_per_page": 1728.37,
+      "pages_per_minute": 34.71,
+      "rss_before_mb": 3519.88,
+      "rss_after_mb": 3519.88,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 0,
+      "image_asset_bytes": 0,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.00013,
+          "duration_ms": 0.13,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.013152,
+          "duration_ms": 13.152,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 0.970101,
+          "duration_ms": 970.101,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 1.2e-05,
+          "duration_ms": 0.012,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.005555,
+          "duration_ms": 5.555,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.169271,
+          "duration_ms": 169.271,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 0.413579,
+          "duration_ms": 413.579,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.001588,
+          "duration_ms": 1.588,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 1e-05,
+          "duration_ms": 0.01,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 5.3e-05,
+          "duration_ms": 0.053,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 0.00046,
+          "duration_ms": 0.46,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.113038,
+          "duration_ms": 113.038,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 1.58002,
+        "speed_pages_per_s": 0.633
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 3,
+        "block_types": {
+          "paragraph_title": 1,
+          "text": 2
+        },
+        "ref_len": 229,
+        "hyp_len": 229,
+        "edit_distance": 1,
+        "cer": 0.0044,
+        "text_similarity": 0.9956,
+        "key_terms": {
+          "found": 4,
+          "total": 4,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "ocr"
+        }
+      }
+    },
+    {
+      "case_id": "10_img_low_contrast_small",
+      "mode": "basic_ocr",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/10_img_low_contrast_small.jpg",
+      "input_bytes": 18934,
+      "category": "image_low_contrast_stress",
+      "is_cold_tier_call": false,
+      "error": null,
+      "wall_ms": 2576.95,
+      "ms_per_page": 2576.95,
+      "pages_per_minute": 23.28,
+      "rss_before_mb": 3519.88,
+      "rss_after_mb": 3519.88,
+      "peak_rss_mb": 3943.46,
+      "image_asset_count": 0,
+      "image_asset_bytes": 0,
+      "stages": [
+        {
+          "stage": "pdf.prepare",
+          "elapsed_s": 0.000156,
+          "duration_ms": 0.156,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.render",
+          "elapsed_s": 0.008298,
+          "duration_ms": 8.298,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.layout",
+          "elapsed_s": 1.757135,
+          "duration_ms": 1757.135,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.table_recognition",
+          "elapsed_s": 1.2e-05,
+          "duration_ms": 0.012,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.formula_numbers",
+          "elapsed_s": 0.003235,
+          "duration_ms": 3.235,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_detection",
+          "elapsed_s": 0.107048,
+          "duration_ms": 107.048,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.ocr_recognition",
+          "elapsed_s": 0.535983,
+          "duration_ms": 535.983,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.text_fill",
+          "elapsed_s": 0.002089,
+          "duration_ms": 2.089,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.seals",
+          "elapsed_s": 9e-06,
+          "duration_ms": 0.009,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.image_assets",
+          "elapsed_s": 5.6e-05,
+          "duration_ms": 0.056,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.geometry",
+          "elapsed_s": 4.8e-05,
+          "duration_ms": 0.048,
+          "pid": 168589
+        },
+        {
+          "stage": "pdf.cleanup",
+          "elapsed_s": 0.130062,
+          "duration_ms": 130.062,
+          "pid": 168589
+        }
+      ],
+      "infer_summary": {
+        "file_suffix": "pdf",
+        "pages": 1,
+        "cost_s": 2.419275,
+        "speed_pages_per_s": 0.413
+      },
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 3,
+        "block_types": {
+          "paragraph_title": 1,
+          "text": 2
+        },
+        "ref_len": 372,
+        "hyp_len": 372,
+        "edit_distance": 0,
+        "cer": 0.0,
+        "text_similarity": 1.0,
+        "key_terms": {
+          "found": 4,
+          "total": 4,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "2.0",
+        "mineru_ext": {
+          "tier": "basic",
+          "parse_mode": "ocr"
+        }
+      }
+    }
+  ]
+}

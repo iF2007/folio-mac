@@ -1,0 +1,288 @@
+{
+  "metadata": {
+    "file_suffix": "pdf",
+    "producer": {
+      "name": "mineru",
+      "version": "4.5.3"
+    },
+    "document": {
+      "title": "02_zh_en_bilingual.html",
+      "authors": [],
+      "keywords": [],
+      "languages": [
+        "zh-CN"
+      ],
+      "identifiers": [],
+      "created_at": "2026-12-26T14:40:01+00:00",
+      "modified_at": "2026-12-26T14:40:01+00:00",
+      "creator_application": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+      "producer_application": "Skia/PDF m158",
+      "page_count": 1,
+      "page_count_kind": "physical"
+    }
+  },
+  "extensions": {
+    "mineru": {
+      "tier": "flash",
+      "parse_mode": "txt"
+    },
+    "docvortex_layout": {
+      "version": 1,
+      "pages": [
+        {
+          "page_idx": 0,
+          "width_pt": 612,
+          "height_pt": 792
+        }
+      ]
+    }
+  },
+  "schema_version": "2.0",
+  "schema": "docvortex.middle",
+  "pages": [
+    {
+      "page_idx": 0,
+      "blocks": [
+        {
+          "type": "header",
+          "index": 0,
+          "bbox": [
+            0.077,
+            0.095,
+            0.556,
+            0.108
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "MinerU 4.5.3 合成校验样例 | 语言:简体中文 / English | 许可:CC0-1.0",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "paragraph_title",
+          "index": 1,
+          "bbox": [
+            0.07783323799083436,
+            0.05838652331419666,
+            0.4677547878689236,
+            0.07771686592487374
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "本地文档解析与中英混排基准说明",
+              "styles": []
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "paragraph_title",
+          "index": 2,
+          "bbox": [
+            0.07838944827809054,
+            0.1390159683998185,
+            0.2665901184082031,
+            0.1529668942846433
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "1. 版面分析与检索分块",
+              "styles": []
+            }
+          ],
+          "level": 3
+        },
+        {
+          "type": "text",
+          "index": 3,
+          "bbox": [
+            0.0777274861055262,
+            0.1670046719637784,
+            0.906402587890625,
+            0.20260604704269256
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "在离线研读场景中，文档解析器需要同时处理中文标点（如逗号「，」、句号「。」、分号「；」）以及英文专业术语。版面模型 PP-DocLayoutV4 会输出归一化坐标 bbox ∈ [0, 1]，并与 SQLite FTS5 全文索引及 jieba 分词模块衔接。",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "index": 4,
+          "bbox": [
+            0.07769383324517144,
+            0.2199959803109217,
+            0.9112936780343648,
+            0.25538928099352903
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "对于长度超过 128 个字符的长段落，重排引擎保留原始段落层级与阅读顺序；搜索耗时通常保持在 O(n log n) 级别以内，便于在 16 GB 统一内存设备上稳定运行。",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "paragraph_title",
+          "index": 5,
+          "bbox": [
+            0.07786341897802415,
+            0.2791529954081834,
+            0.266815559536803,
+            0.2930312493834833
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "2. 数学符号与量化参数",
+              "styles": []
+            }
+          ],
+          "level": 3
+        },
+        {
+          "type": "text",
+          "index": 6,
+          "bbox": [
+            0.07776113896588095,
+            0.30810315681226325,
+            0.9064854640586704,
+            0.3425104931147412
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "当文本包含行内符号（如正则参数 λ = 0.01、权重向量 θ，以及条件概率 p(y | x)）时，解析输出应区分普通文本与公式片段。在本地推理模式下，推荐使用 Q8_0 量化以平衡精度与显存占用。",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "list",
+          "index": 7,
+          "bbox": [
+            0.08823529411764706,
+            0.36145470359108667,
+            0.6499797347324346,
+            0.4140148740826231
+          ],
+          "content": [
+            {
+              "type": "text",
+              "index": 0,
+              "bbox": [
+                0.08823529411764706,
+                0.36145470359108667,
+                0.5734400531045751,
+                0.3735350021208175
+              ],
+              "content": [
+                {
+                  "type": "text",
+                  "content": "预览档（flash）：调用 DocVortex 快速提取原生文本层与表格框架。",
+                  "styles": []
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "index": 1,
+              "bbox": [
+                0.08823529411764706,
+                0.38134106722745026,
+                0.6499797347324346,
+                0.3935728362112334
+              ],
+              "content": [
+                {
+                  "type": "text",
+                  "content": "基础档（basic）：通过 ONNX Runtime 依次执行版面检测、OCR 与公式识别。",
+                  "styles": []
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "index": 2,
+              "bbox": [
+                0.08823529411764706,
+                0.40217440056078363,
+                0.623206194709329,
+                0.4140148740826231
+              ],
+              "content": [
+                {
+                  "type": "text",
+                  "content": "标准档（standard）：在局部不确定区域引入 1.2B 视觉语言模型进行校验。",
+                  "styles": []
+                }
+              ]
+            }
+          ],
+          "sub_type": "text"
+        },
+        {
+          "type": "paragraph_title",
+          "index": 8,
+          "bbox": [
+            0.07763797784942428,
+            0.439336025353634,
+            0.24769288106681475,
+            0.4530836548468079
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "3. 标点与引用一致性",
+              "styles": []
+            }
+          ],
+          "level": 3
+        },
+        {
+          "type": "text",
+          "index": 9,
+          "bbox": [
+            0.0778452680001851,
+            0.467181080519551,
+            0.8893548304738562,
+            0.5025483719026199
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "学术摘要经常混用半角括号与全角引号，例如「双向高亮（Bidirectional Highlight）」。若 OCR 将「。」误识别为「.」，或丢失「；」后的英文缩写 API，将直接影响引用定位与术语召回率。",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "index": 10,
+          "bbox": [
+            0.401,
+            0.932,
+            0.598,
+            0.943
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "第 1 页—中英混排合成测试文档",
+              "styles": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "is_full_document": true
+}

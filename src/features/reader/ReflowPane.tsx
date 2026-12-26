@@ -1,10 +1,17 @@
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { Image as ImageIcon, Languages, Sparkles } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import type { NormalizedRect, ParsedBlockRow, TranslateBlockResult } from '@/lib/ipc'
-import { estimateBlockHeightPx, renderLatexAsync, renderLatexCached, sanitizeHtml } from '@/lib/markdown'
+import { parseBboxOrDefault } from '@/lib/bbox'
+import type { ParsedBlockRow, TranslateBlockResult } from '@/lib/ipc'
+import {
+  estimateBlockHeightPx,
+  renderLatexAsync,
+  renderLatexCached,
+  sanitizeHtml,
+  tokenizeInlineMath,
+} from '@/lib/markdown'
 import { cn } from '@/lib/utils'
 
 interface ReflowPaneProps {
@@ -23,29 +30,48 @@ interface ReflowPaneProps {
   onRequestTranslateVisible?: (blocks: ParsedBlockRow[]) => void
 }
 
-function parseBbox(raw: string): NormalizedRect {
-  try {
-    const v = JSON.parse(raw) as Partial<NormalizedRect>
-    if (
-      typeof v.x0 === 'number' &&
-      typeof v.y0 === 'number' &&
-      typeof v.x1 === 'number' &&
-      typeof v.y1 === 'number'
-    ) {
-      return { x0: v.x0, y0: v.y0, x1: v.x1, y1: v.y1 }
-    }
-  } catch {
-    // ignore malformed bbox json
+export function resolveBlockImageUrl(bookId: string, imagePath: string): string {
+  const rel = imagePath.replace(/^\/+/, '')
+  return `folio://localhost/${encodeURIComponent(bookId)}/${rel}`
+}
+
+function RichText({ text }: { text: string }) {
+  const parts = useMemo(() => tokenizeInlineMath(text), [text])
+  if (parts.length === 1 && parts[0].type === 'text') {
+    return <>{text}</>
   }
-  return { x0: 0.06, y0: 0.06, x1: 0.94, y1: 0.14 }
+  return (
+    <>
+      {parts.map((part, idx) => {
+        if (part.type === 'text') return <span key={idx}>{part.value}</span>
+        const rendered = renderLatexCached(part.latex, part.display)
+        if (!rendered.ok) {
+          return (
+            <code key={idx} className="font-mono text-[0.9em] text-amber-text">
+              {part.display ? `$$${part.latex}$$` : `$${part.latex}$`}
+            </code>
+          )
+        }
+        return (
+          <span
+            key={idx}
+            dangerouslySetInnerHTML={{ __html: rendered.html }}
+            className={part.display ? 'my-2 block overflow-x-auto' : 'inline'}
+          />
+        )
+      })}
+    </>
+  )
 }
 
 function FormulaBlock({
+  bookId,
   latex,
   pageIdx,
   imagePath,
   onUpgradeAdvanced,
 }: {
+  bookId: string
   latex: string
   pageIdx: number
   imagePath?: string | null
@@ -56,9 +82,13 @@ function FormulaBlock({
 
   useEffect(() => {
     let alive = true
-    renderLatexAsync(latex, true).then((res) => {
-      if (alive) setRendered(res)
-    })
+    renderLatexAsync(latex, true)
+      .then((res) => {
+        if (alive) setRendered(res)
+      })
+      .catch(() => {
+        if (alive) setRendered(renderLatexCached(latex, true))
+      })
     return () => {
       alive = false
     }
@@ -70,11 +100,11 @@ function FormulaBlock({
         <p className="text-ink">
           {rendered.ok
             ? `第 ${pageIdx + 1} 页公式原图预览。`
-            : `第 ${pageIdx + 1} 页公式解析失败，已显示原图。可点击「用 Advanced 重排」。`}
+            : `第 ${pageIdx + 1} 页公式解析失败，已显示原图。可点击「升档重排」。`}
         </p>
         {imagePath ? (
           <img
-            src={`folio://localhost/${imagePath.replace(/^\/+/, '')}`}
+            src={resolveBlockImageUrl(bookId, imagePath)}
             alt={`第 ${pageIdx + 1} 页公式原图`}
             className="max-h-40 rounded border border-hairline bg-white object-contain p-1"
           />
@@ -86,11 +116,11 @@ function FormulaBlock({
         <div className="flex items-center gap-2">
           <Button size="sm" variant="secondary" onClick={() => onUpgradeAdvanced(pageIdx)}>
             <Sparkles className="h-3 w-3" aria-hidden="true" />
-            用 Advanced 重排
+            升档重排
           </Button>
           {rendered.ok && (
             <Button size="sm" variant="ghost" onClick={() => setShowOriginalImage(false)}>
-              返回公式渲染
+              返回公式
             </Button>
           )}
         </div>
@@ -139,34 +169,41 @@ export function ReflowPane({
     estimateSize: (idx) => {
       const b = blocks[idx]
       if (!b) return 72
-      const base = estimateBlockHeightPx(parseBbox(b.bbox_json), b.block_type)
+      const base = estimateBlockHeightPx(parseBboxOrDefault(b.bbox_json), b.block_type)
       return bilingualEnabled && translations[b.id] ? Math.round(base * 1.75) : base
     },
     overscan: 6,
   })
 
+  const virtualItems = virtualizer.getVirtualItems()
+  const visibleRangeKey = virtualItems.map((it) => it.index).join(',')
+
+  // Trigger bilingual translate whenever the visible virtualized range changes.
   useEffect(() => {
     if (!bilingualEnabled) {
       requestedTranslateRef.current.clear()
       return
     }
-    if (!onRequestTranslateVisible) return
-    const items = virtualizer.getVirtualItems()
-    const visible = items
-      .map((it) => blocks[it.index])
-      .filter(
-        (b): b is ParsedBlockRow =>
-          Boolean(b) &&
-          !translations[b.id] &&
-          !requestedTranslateRef.current.has(b.id) &&
-          b.text.trim().length > 0,
-      )
-      .slice(0, 6)
-    if (visible.length > 0) {
-      for (const b of visible) requestedTranslateRef.current.add(b.id)
-      onRequestTranslateVisible(visible)
-    }
-  }, [bilingualEnabled, blocks, onRequestTranslateVisible, translations, virtualizer])
+    if (!onRequestTranslateVisible || !visibleRangeKey) return
+    const timer = setTimeout(() => {
+      const indices = visibleRangeKey.split(',').map((s) => Number.parseInt(s, 10))
+      const visible = indices
+        .map((i) => blocks[i])
+        .filter(
+          (b): b is ParsedBlockRow =>
+            Boolean(b) &&
+            !translations[b.id] &&
+            !requestedTranslateRef.current.has(b.id) &&
+            b.text.trim().length > 0,
+        )
+        .slice(0, 6)
+      if (visible.length > 0) {
+        for (const b of visible) requestedTranslateRef.current.add(b.id)
+        onRequestTranslateVisible(visible)
+      }
+    }, 120)
+    return () => clearTimeout(timer)
+  }, [bilingualEnabled, blocks, onRequestTranslateVisible, translations, visibleRangeKey])
 
   // Auto-scroll to active block when jumping from citation or original highlight
   useEffect(() => {
@@ -179,11 +216,14 @@ export function ReflowPane({
 
   if (blocks.length === 0) {
     return (
-      <div className="flex h-full items-center justify-center p-8 text-center">
+      <div
+        className="flex h-full items-center justify-center p-8 text-center"
+        data-testid="reflow-empty-page"
+      >
         <div className="max-w-sm space-y-2">
           <p className="text-sm font-medium text-ink">当前页尚未生成重排内容</p>
           <p className="text-xs text-ink-secondary">
-            可在上方点击「重解析当前页」，或前往「设置 → 服务与模型」确认 MinerU 4.5.3 状态。
+            可在工具栏「⋯」中点击「重排当前页」，或前往「设置 → 预设与概览」确认 MinerU 4.5.3 状态。
           </p>
         </div>
       </div>
@@ -198,10 +238,7 @@ export function ReflowPane({
       className="folio-scroll h-full overflow-y-auto bg-canvas px-6 py-6"
     >
       <div
-        className={cn(
-          'relative mx-auto',
-          fontFamily === 'serif' ? 'font-serif' : 'font-sans',
-        )}
+        className={cn('relative mx-auto', fontFamily === 'serif' ? 'font-serif' : 'font-sans')}
         style={{
           height: `${virtualizer.getTotalSize()}px`,
           maxWidth: `${measureCh}ch`,
@@ -209,8 +246,9 @@ export function ReflowPane({
           lineHeight,
         }}
       >
-        {virtualizer.getVirtualItems().map((vRow) => {
+        {virtualItems.map((vRow) => {
           const block = blocks[vRow.index]
+          if (!block) return null
           const isActive = block.id === activeBlockId
           const tr = bilingualEnabled ? translations[block.id] : undefined
 
@@ -241,18 +279,21 @@ export function ReflowPane({
                 className={cn(
                   'rounded-md border px-3 py-2 transition-colors cursor-pointer',
                   isActive
-                    ? 'border-amber-highlight/70 bg-amber-soft'
+                    ? 'folio-active-pulse border-amber-highlight/70 bg-amber-soft'
                     : 'border-transparent hover:border-hairline hover:bg-surface/60',
                 )}
               >
                 {block.block_type === 'doc_title' ? (
                   <h1 className="text-[1.45em] font-semibold tracking-tight text-ink">
-                    {block.text}
+                    <RichText text={block.text} />
                   </h1>
                 ) : block.block_type === 'paragraph_title' ? (
-                  <h2 className="text-[1.18em] font-semibold text-ink">{block.text}</h2>
+                  <h2 className="text-[1.18em] font-semibold text-ink">
+                    <RichText text={block.text} />
+                  </h2>
                 ) : block.block_type === 'equation' && block.latex ? (
                   <FormulaBlock
+                    bookId={bookId}
                     latex={block.latex}
                     pageIdx={block.page_idx}
                     imagePath={block.image_path}
@@ -266,7 +307,7 @@ export function ReflowPane({
                 ) : block.block_type === 'image' && block.image_path ? (
                   <figure className="space-y-1.5">
                     <img
-                      src={`folio://localhost/${block.image_path.replace(/^\/+/, '')}`}
+                      src={resolveBlockImageUrl(bookId, block.image_path)}
                       alt={block.text || `第 ${block.page_idx + 1} 页插图`}
                       className="max-h-96 rounded border border-hairline object-contain"
                     />
@@ -275,14 +316,16 @@ export function ReflowPane({
                     )}
                   </figure>
                 ) : (
-                  <p className="text-ink whitespace-pre-wrap">{block.text}</p>
+                  <p className="whitespace-pre-wrap text-ink">
+                    <RichText text={block.text} />
+                  </p>
                 )}
 
                 {bilingualEnabled && tr && (
                   <div
                     data-testid={`translation-block-${block.id}`}
                     className={cn(
-                      'mt-2 rounded border-l-2 pl-3 py-1 text-[0.94em] transition-colors',
+                      'mt-2 rounded border-l-2 py-1 pl-3 text-[0.94em] transition-colors',
                       isActive
                         ? 'border-amber-highlight bg-amber-soft/70 text-ink'
                         : 'border-accent-blue/60 bg-surface/60 text-ink-secondary',
@@ -291,9 +334,7 @@ export function ReflowPane({
                     <div className="mb-0.5 flex items-center gap-1.5 text-[10px] text-ink-muted">
                       <Languages className="h-3 w-3" aria-hidden="true" />
                       <span>{tr.from_cache ? '缓存译文' : '实时译文'}</span>
-                      {tr.shield_fallback && (
-                        <Badge tone="amber">公式保护已回退原文</Badge>
-                      )}
+                      {tr.shield_fallback && <Badge tone="amber">公式保护已回退原文</Badge>}
                     </div>
                     <p className="whitespace-pre-wrap">{tr.translated_text}</p>
                   </div>

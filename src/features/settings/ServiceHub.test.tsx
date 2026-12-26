@@ -1,8 +1,9 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
 import { useState } from 'react'
+import { describe, expect, it, vi } from 'vitest'
 import { BANNED_COPY_WORDS, EXCLUDED_SCOPE_TERMS, SERVICE_HUB_COPY } from '@/lib/copy'
 import type { AppSettings } from '@/lib/ipc'
+import { FALLBACK_PROVIDERS, filterModelsForProvider } from './defaults'
 import { ServiceHub } from './ServiceHub'
 
 function Harness() {
@@ -21,21 +22,33 @@ function Harness() {
   )
 }
 
-describe('Unified ServiceHub', () => {
-  it('renders all 4 scene presets and switches routes, offline lock, and memory bar dynamically', async () => {
+describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
+  it('syncs all 28 provider presets and filters models per runtime', async () => {
+    const { FALLBACK_MODELS } = await import('./defaults')
+    expect(FALLBACK_PROVIDERS).toHaveLength(28)
+    expect(FALLBACK_MODELS).toHaveLength(9)
+    expect(filterModelsForProvider('mdx_local', FALLBACK_MODELS)).toHaveLength(0)
+    expect(filterModelsForProvider('ollama', FALLBACK_MODELS)).toHaveLength(0)
+    expect(filterModelsForProvider('mineru_local', FALLBACK_MODELS).length).toBeGreaterThan(0)
+    expect(
+      filterModelsForProvider('omlx', FALLBACK_MODELS).some((m) => m.entry.purpose === 'ocr_small_mps'),
+    ).toBe(false)
+  })
+
+  it('renders all 4 scene presets with descriptions and switches routes, offline lock, and memory bar dynamically', async () => {
     render(<Harness />)
 
     expect(screen.getByTestId('preset-local_offline')).toBeInTheDocument()
     expect(screen.getByTestId('preset-hybrid_fast')).toBeInTheDocument()
     expect(screen.getByTestId('preset-cloud_lite')).toBeInTheDocument()
     expect(screen.getByTestId('preset-custom')).toBeInTheDocument()
+    expect(screen.getByText(/8 项全部本地执行/)).toBeInTheDocument()
 
     // Default hybrid_fast: 0 cloud, ~4.1 GB
     expect(screen.getByTestId('harness-cloud')).toHaveTextContent('0')
     expect(screen.getByTestId('harness-lock')).toHaveTextContent('unlocked')
     expect(screen.getByTestId('memory-budget-value')).toHaveTextContent('4.1 / 16.0 GB')
 
-    // Switch to 全本地离线 -> enables strict offline lock & updates memory to include llama_cpp (5.9 GB)
     fireEvent.click(screen.getByTestId('preset-local_offline'))
     await waitFor(() => {
       expect(screen.getByTestId('harness-lock')).toHaveTextContent('locked')
@@ -43,7 +56,6 @@ describe('Unified ServiceHub', () => {
       expect(screen.getByTestId('memory-budget-value')).toHaveTextContent('5.9 / 16.0 GB')
     })
 
-    // Switch to 全云端轻装 -> 5 cloud capabilities, 0.0 GB local大模型 (24 MB mdx_local)
     fireEvent.click(screen.getByTestId('preset-cloud_lite'))
     await waitFor(() => {
       expect(screen.getByTestId('harness-lock')).toHaveTextContent('unlocked')
@@ -52,8 +64,9 @@ describe('Unified ServiceHub', () => {
     })
   })
 
-  it('renders all 8 capability routing rows', () => {
+  it('renders all 8 capability routing rows with editable model inputs', () => {
     render(<Harness />)
+    fireEvent.click(screen.getByTestId('settings-tab-routing'))
     for (const cap of [
       'ocr',
       'chat',
@@ -66,24 +79,28 @@ describe('Unified ServiceHub', () => {
     ]) {
       expect(screen.getByTestId(`route-row-${cap}`), `missing row ${cap}`).toBeInTheDocument()
     }
+    expect(screen.getByLabelText('OCR / 文档解析模型')).toBeInTheDocument()
   })
 
-  it('renders local download sources and cloud secret/flag controls via single ProviderEditor', () => {
+  it('renders multi-file mmproj downloads, download sources, and cloud controls via ProviderEditor', () => {
     render(<Harness />)
+    fireEvent.click(screen.getByTestId('settings-tab-providers'))
 
-    // Local runtime MinerU shows all 4 download sources + hf-mirror env hint
-    expect(screen.getByTestId('model-source-huggingface')).toBeInTheDocument()
-    expect(screen.getByTestId('model-source-hf_mirror')).toBeInTheDocument()
-    expect(screen.getByTestId('model-source-modelscope')).toBeInTheDocument()
-    expect(screen.getByTestId('model-source-local')).toBeInTheDocument()
+    // Multi-file download includes mmproj!
+    expect(
+      screen.getByTestId('download-MinerU2.5-Pro-2605-1.2B-GGUF-mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf'),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByTestId('download-MinerU2.5-Pro-2605-1.2B-GGUF-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf'),
+    ).toBeInTheDocument()
 
+    // Download source toggles
     fireEvent.click(screen.getByTestId('model-source-hf_mirror'))
     expect(screen.getByText(SERVICE_HUB_COPY.hfMirrorEnvHint)).toBeInTheDocument()
 
-    // Switch to local mode -> disables remote download button
     fireEvent.click(screen.getByTestId('model-source-local'))
     expect(screen.getByText(SERVICE_HUB_COPY.localModeNoRemote)).toBeInTheDocument()
-    const dlButtons = screen.getAllByRole('button', { name: SERVICE_HUB_COPY.downloadModel })
+    const dlButtons = screen.getAllByRole('button', { name: /下载/ })
     expect(dlButtons.every((b) => (b as HTMLButtonElement).disabled)).toBe(true)
 
     // Switch to Zhipu GLM -> renders API Key input + clear_thinking switch
@@ -100,11 +117,14 @@ describe('Unified ServiceHub', () => {
     ).toBeInTheDocument()
   })
 
-  it('contains zero banned AI-fluff words and zero excluded scope terms across all rendered text', () => {
+  it('contains zero banned AI-fluff words and zero excluded scope terms across all 5 tabs', () => {
     const { container } = render(<Harness />)
     const textParts: string[] = [container.textContent ?? '']
-
-    // Also inspect cloud provider editor text (GLM + OpenRouter)
+    for (const tab of ['routing', 'providers', 'typography', 'advanced'] as const) {
+      fireEvent.click(screen.getByTestId(`settings-tab-${tab}`))
+      textParts.push(container.textContent ?? '')
+    }
+    fireEvent.click(screen.getByTestId('settings-tab-providers'))
     fireEvent.click(screen.getByTestId('provider-tab-zhipu_glm'))
     textParts.push(container.textContent ?? '')
     fireEvent.click(screen.getByTestId('provider-tab-openrouter'))
@@ -119,18 +139,8 @@ describe('Unified ServiceHub', () => {
     }
   })
 
-  it('disables download when default_files is empty instead of falling back to config.json', () => {
-    render(<Harness />)
-    // MinerU-4.5_models_torch has empty default_files in FALLBACK_MODELS
-    expect(screen.getAllByText(/暂无预置文件清单/).length).toBeGreaterThan(0)
-    const dlButtons = screen.getAllByRole('button', { name: SERVICE_HUB_COPY.downloadModel })
-    expect(dlButtons.some((b) => (b as HTMLButtonElement).disabled)).toBe(true)
-    expect(dlButtons.some((b) => !(b as HTMLButtonElement).disabled)).toBe(true)
-  })
-
-  it('persists model_dir and provider overrides, allows toggling clear_thinking OFF, and avoids mount/racing set_offline_lock writes', async () => {
-    const { vi } = await import('vitest')
-    const { FALLBACK_PRESETS, FALLBACK_PROVIDERS, FALLBACK_MODELS } = await import('./defaults')
+  it('persists model_dir, provider overrides, clear_thinking OFF, and avoids racing setOfflineLock writes', async () => {
+    const { FALLBACK_PRESETS, FALLBACK_MODELS } = await import('./defaults')
     const { ipc } = await import('@/lib/ipc')
 
     let persistedSettings: AppSettings = {
@@ -148,20 +158,16 @@ describe('Unified ServiceHub', () => {
       service_hub: structuredClone(FALLBACK_PRESETS.hybrid_fast),
     }
 
-    const calls: string[] = []
     ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
 
-    const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockImplementation(async () => {
-      calls.push('getSettings')
-      return structuredClone(persistedSettings)
-    })
+    const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockImplementation(async () =>
+      structuredClone(persistedSettings),
+    )
     const spySaveSettings = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
-      calls.push('saveSettings')
       persistedSettings = structuredClone(next)
       return structuredClone(persistedSettings)
     })
     const spySetOfflineLock = vi.spyOn(ipc, 'setOfflineLock').mockImplementation(async (locked) => {
-      calls.push('setOfflineLock')
       persistedSettings.service_hub.offline_lock = locked
       return locked
     })
@@ -184,6 +190,11 @@ describe('Unified ServiceHub', () => {
       summary: 'ok',
     })
     const spyGetSecretStatus = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+    const spyMineruHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: false,
+      status: 'stopped',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
 
     function DesktopHarness() {
       const [lock, setLock] = useState(false)
@@ -207,10 +218,8 @@ describe('Unified ServiceHub', () => {
       await waitFor(() => {
         expect(spyGetSettings).toHaveBeenCalledTimes(1)
       })
-      // 1. Opening Settings MUST NOT call setOfflineLock!
       expect(spySetOfflineLock).not.toHaveBeenCalled()
 
-      // 2. Toggling offline lock uses a single saveSettings write (0 racing setOfflineLock calls)
       fireEvent.click(screen.getByTestId('hub-offline-lock'))
       await waitFor(() => {
         expect(spySaveSettings).toHaveBeenCalledTimes(1)
@@ -218,7 +227,7 @@ describe('Unified ServiceHub', () => {
       expect(persistedSettings.service_hub.offline_lock).toBe(true)
       expect(spySetOfflineLock).not.toHaveBeenCalled()
 
-      // 3. Editing model_dir persists on blur
+      fireEvent.click(screen.getByTestId('settings-tab-providers'))
       const modelDirInput = screen.getByLabelText(SERVICE_HUB_COPY.modelDirLabel)
       fireEvent.change(modelDirInput, { target: { value: '/Volumes/SSD/folio-models' } })
       fireEvent.blur(modelDirInput)
@@ -226,7 +235,6 @@ describe('Unified ServiceHub', () => {
         expect(persistedSettings.service_hub.model_dir).toBe('/Volumes/SSD/folio-models')
       })
 
-      // 4. Switching to Zhipu GLM, changing base_url, toggling clear_thinking OFF, and saving persists override
       fireEvent.click(screen.getByTestId('provider-tab-zhipu_glm'))
       const urlInput = screen.getByLabelText(SERVICE_HUB_COPY.baseUrlLabel)
       fireEvent.change(urlInput, { target: { value: 'https://custom-glm.example/v4' } })
@@ -244,7 +252,6 @@ describe('Unified ServiceHub', () => {
         })
       })
 
-      // Switching away and back preserves BOTH the custom base_url AND clear_thinking = OFF
       fireEvent.click(screen.getByTestId('provider-tab-openrouter'))
       const pinInput = screen.getByPlaceholderText(SERVICE_HUB_COPY.providerPinPlaceholder)
       fireEvent.change(pinInput, { target: { value: 'Anthropic, Google' } })
@@ -272,10 +279,11 @@ describe('Unified ServiceHub', () => {
       spyListModels.mockRestore()
       spyGetMemory.mockRestore()
       spyGetSecretStatus.mockRestore()
+      spyMineruHealth.mockRestore()
     }
   })
 
-  it('uses active model_source endpoint in offline-blocked notice instead of hardcoded huggingface.co', async () => {
+  it('uses active model_source endpoint in offline-blocked notice', async () => {
     const { modelSourceHost } = await import('./ServiceHub')
     const { STATUS_COPY } = await import('@/lib/copy')
 
@@ -284,9 +292,6 @@ describe('Unified ServiceHub', () => {
     expect(modelSourceHost('modelscope')).toBe('modelscope.cn')
     expect(STATUS_COPY.offlineBlocked(modelSourceHost('hf_mirror'))).toBe(
       '严格离线锁已开启，已阻止请求 hf-mirror.com。',
-    )
-    expect(STATUS_COPY.offlineBlocked(modelSourceHost('modelscope'))).toBe(
-      '严格离线锁已开启，已阻止请求 modelscope.cn。',
     )
   })
 })

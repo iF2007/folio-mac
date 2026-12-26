@@ -1,0 +1,47 @@
+{
+  "case_id": "08_img_bilingual_para",
+  "input": "inputs/08_img_bilingual_para.png",
+  "license": "CC0-1.0 (self-authored synthetic)",
+  "pages": 1,
+  "language": [
+    "zh",
+    "en"
+  ],
+  "has_text_layer": false,
+  "category": "image_bilingual",
+  "expected_text": "双语段落与标点识别样例 本测试图片基于 MinerU 4.5.3 与 ONNX Runtime 1.32.0 评估中文识别质量。常见全角标点包括逗号「，」、句号「。」和分号「；」，并混合出现英文版本号（如 Q8_0、v2.0）与括号注记。 在 16 GB 内存设备上，「本地优先」策略先执行快速预览，再按需触发高精度重排；所有推理产物均保留 normalized bbox 坐标，确保原文与重排视图严格同步。",
+  "expected_headings": [
+    "双语段落与标点识别样例"
+  ],
+  "expected_key_terms": [
+    "MinerU 4.5.3",
+    "ONNX Runtime 1.32.0",
+    "Q8_0",
+    "v2.0",
+    "normalized bbox",
+    "「本地优先」",
+    "「，」",
+    "「。」",
+    "「；」"
+  ],
+  "expected_reading_order": [
+    "双语段落与标点识别样例",
+    "MinerU 4.5.3",
+    "normalized bbox"
+  ],
+  "expected_table_cells": [],
+  "expected_latex": [],
+  "min_text_similarity": 0.9,
+  "bbox_invariants": {
+    "min_blocks": 2,
+    "range": [
+      0.0,
+      1.0
+    ],
+    "require_positive_area": true
+  },
+  "image_size_px": [
+    1056,
+    656
+  ]
+}

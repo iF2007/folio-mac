@@ -177,7 +177,10 @@ pub enum ProtocolUtilError {
 
 /// Safely resolve a relative URI path under `root_dir`, rejecting absolute paths,
 /// leading `/`, null bytes, backslashes, `..` traversal, and symlinks escaping `root_dir`.
-pub fn resolve_safe_path(root_dir: &Path, relative_path: &str) -> Result<PathBuf, ProtocolUtilError> {
+pub fn resolve_safe_path(
+    root_dir: &Path,
+    relative_path: &str,
+) -> Result<PathBuf, ProtocolUtilError> {
     if relative_path.is_empty()
         || relative_path.starts_with('/')
         || relative_path.contains('\0')

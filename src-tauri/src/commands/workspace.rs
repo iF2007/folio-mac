@@ -1,24 +1,29 @@
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use folio_core::{
-    build_llm_gateway, compare_backends, export_library_backup, handle_mcp_jsonrpc,
-    hybrid_retrieve, parse_mineru_profile_stages, persist_parsed_document, provider_presets,
-    restore_library_backup, tokenize_for_fts, translate_blocks_cached, unix_now_ms,
-    validate_citations, validate_doc_id, BackendBenchmarkReport, BackupManifest,
-    BenchmarkComparison, BookRecord, CapabilityId, ChatMessage, ChatRequest, ChatRole,
-    CitationCandidate, ConversationRecord, DictionaryRecord, DocumentParser, ExcerptRecord,
-    McpServerConfig, MdxDictionary, MessageRecord, MinerUV1Driver, OcrRequest, ParseMode,
+    build_llm_gateway, compare_backends, enqueue_flash_then_refine, export_library_backup,
+    handle_mcp_jsonrpc, hybrid_retrieve, parse_mineru_profile_stages, persist_parsed_document,
+    provider_presets, restore_library_backup_staged, start_mcp_http_server, tokenize_for_fts,
+    translate_blocks_cached, unix_now_ms, validate_citations, validate_doc_id, AppSettings,
+    BackendBenchmarkReport, BackupManifest, BenchmarkComparison, BookRecord, CapabilityId,
+    ChatMessage, ChatRequest, ChatRole, CitationCandidate, ConversationRecord, DbHandle,
+    DictionaryRecord, DocumentParser, EmbeddingSpace, ExcerptRecord, McpServerConfig,
+    MdxDictionary, MessageRecord, MinerUV1Driver, OcrRequest, OverrideLlmGateway, ParseMode,
     ParseSnapshotRecord, ParseTier, ParsedBlockRow, PdfPageInfo, PdfTocEntry, ProviderProfile,
-    RouteTargetKind, SnapshotMeta, StageTiming, StructuredDocApiDriver, StructuredOcrKind,
-    ThinkingMode, TranslateBlockInput, TranslateBlockResult,
+    RouteTargetKind, SnapshotMeta, StageTiming, StreamEvent, StructuredDocApiDriver,
+    StructuredOcrKind, ThinkingMode, TileRequest, TranslateBlockInput, TranslateBlockResult,
+    VisionLlmOcrDriver,
 };
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{Emitter, State};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::{get_settings, AppState};
+use super::{get_settings, AppState, SETTINGS_DB_KEY};
+
+const MAX_REPARSE_FILE_BYTES: u64 = 200 * 1024 * 1024; // 200 MiB cap for HTTP upload
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CompanionReply {
@@ -30,6 +35,14 @@ pub struct CompanionReply {
     pub valid_refs: Vec<u32>,
     pub invalid_refs: Vec<u32>,
     pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CompanionStreamEventPayload {
+    pub conversation_id: String,
+    pub kind: String,
+    pub text: Option<String>,
+    pub finish_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,7 +89,8 @@ pub fn get_native_pdf_available(state: State<'_, AppState>) -> bool {
 
 #[tauri::command]
 pub async fn list_books(state: State<'_, AppState>) -> Result<Vec<BookRecord>, String> {
-    state.db.list_books().await.map_err(|e| e.to_string())
+    let db = state.db_handle().await?;
+    db.list_books().await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -84,6 +98,7 @@ pub async fn import_book(
     state: State<'_, AppState>,
     file_path: String,
 ) -> Result<BookRecord, String> {
+    let db = state.db_handle().await?;
     let src = PathBuf::from(&file_path);
     if !src.is_file() {
         return Err("未找到指定文档文件。".to_string());
@@ -97,10 +112,13 @@ pub async fn import_book(
         return Err(format!("不支持的文档格式：.{ext}（仅支持 PDF 与 EPUB）。"));
     }
 
-    let bytes = tokio::fs::read(&src)
-        .await
-        .map_err(|e| format!("读取文档失败：{e}"))?;
-    let file_sha256 = folio_core::sha256_hex(&bytes);
+    // Stream-hash in 64 KiB chunks so huge PDFs never load wholly into RAM.
+    let src_for_hash = src.clone();
+    let file_sha256 =
+        tokio::task::spawn_blocking(move || folio_core::sha256_file_hex(&src_for_hash))
+            .await
+            .map_err(|e| format!("哈希任务失败：{e}"))?
+            .map_err(|e| format!("读取文档失败：{e}"))?;
     let book_id = format!("bk_{}", &file_sha256[..16]);
     validate_doc_id(&book_id).map_err(|e| e.to_string())?;
     let dest_dir = state.asset_root.join(&book_id);
@@ -108,9 +126,15 @@ pub async fn import_book(
         .await
         .map_err(|e| format!("创建书库目录失败：{e}"))?;
     let dest_file = dest_dir.join(format!("source.{ext}"));
-    tokio::fs::write(&dest_file, &bytes)
-        .await
-        .map_err(|e| format!("写入书库文件失败：{e}"))?;
+    let same_file = matches!(
+        (std::fs::canonicalize(&src), std::fs::canonicalize(&dest_file)),
+        (Ok(a), Ok(b)) if a == b
+    );
+    if !same_file {
+        tokio::fs::copy(&src, &dest_file)
+            .await
+            .map_err(|e| format!("复制书库文件失败：{e}"))?;
+    }
 
     let mut page_count = 0_u32;
     if ext == "pdf" && state.pdf_backend.is_available() {
@@ -125,44 +149,74 @@ pub async fn import_book(
         .unwrap_or("未命名文档")
         .to_string();
     let settings = get_settings(state.clone()).await?;
+    let ocr_provider = settings
+        .service_hub
+        .routes
+        .iter()
+        .find(|r| r.capability == CapabilityId::Ocr)
+        .and_then(|r| r.provider_id.clone())
+        .unwrap_or_else(|| "mineru_local".to_string());
     let now = unix_now_ms();
     let record = BookRecord {
-        id: book_id,
+        id: book_id.clone(),
         title,
         authors_json: "[]".to_string(),
         file_path: dest_file.to_string_lossy().into_owned(),
         file_sha256,
-        file_format: ext,
+        file_format: ext.clone(),
         page_count,
         last_page_idx: 0,
         parse_tier: "flash".to_string(),
         parse_mode: format!("{:?}", settings.service_hub.default_parse_mode).to_lowercase(),
-        engine_id: Some("mineru_local".to_string()),
+        engine_id: Some(ocr_provider.clone()),
         added_at: now,
         updated_at: now,
     };
-    state
-        .db
-        .upsert_book(record.clone())
+    db.upsert_book(record.clone())
         .await
         .map_err(|e| e.to_string())?;
+
+    // Schedule non-blocking flash pre-index job (gracefully reports if MinerU isn't running).
+    if ext == "pdf" {
+        let handles = enqueue_flash_then_refine(
+            &state.scheduler,
+            &book_id,
+            1,
+            &[0],
+            settings.service_hub.default_parse_tier,
+            &ocr_provider,
+        );
+        let scheduler = state.scheduler.clone();
+        let mineru = Arc::clone(&state.mineru);
+        let http = state.http.clone();
+        tokio::spawn(async move {
+            let health = mineru.lock().await.check_health(&http).await;
+            if !health.reachable {
+                for h in handles {
+                    scheduler.mark_failed(
+                        &h.id,
+                        "MinerU 本地服务未运行，请在「设置」启动或切换 OCR 引擎。",
+                    );
+                }
+            }
+        });
+    }
+
     Ok(record)
 }
 
 #[tauri::command]
 pub async fn delete_book(state: State<'_, AppState>, book_id: String) -> Result<bool, String> {
     validate_doc_id(&book_id).map_err(|e| e.to_string())?;
+    let db = state.db_handle().await?;
+    state.scheduler.cancel_book(&book_id);
     state.pdf_backend.close_document(&book_id);
     state.tile_cache.invalidate_doc(&book_id);
     let dir = state.asset_root.join(&book_id);
     if dir.is_dir() {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
-    state
-        .db
-        .delete_book(book_id)
-        .await
-        .map_err(|e| e.to_string())
+    db.delete_book(book_id).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -172,9 +226,8 @@ pub async fn update_book_progress(
     last_page_idx: u32,
 ) -> Result<(), String> {
     validate_doc_id(&book_id).map_err(|e| e.to_string())?;
-    state
-        .db
-        .update_book_progress(book_id, last_page_idx)
+    let db = state.db_handle().await?;
+    db.update_book_progress(book_id, last_page_idx)
         .await
         .map_err(|e| e.to_string())
 }
@@ -186,9 +239,8 @@ pub async fn get_book_blocks(
     page_idx: Option<u32>,
 ) -> Result<Vec<ParsedBlockRow>, String> {
     validate_doc_id(&book_id).map_err(|e| e.to_string())?;
-    state
-        .db
-        .list_book_blocks(book_id, page_idx)
+    let db = state.db_handle().await?;
+    db.list_book_blocks(book_id, page_idx)
         .await
         .map_err(|e| e.to_string())
 }
@@ -200,9 +252,8 @@ pub async fn list_page_snapshots(
     page_idx: u32,
 ) -> Result<Vec<SnapshotMeta>, String> {
     validate_doc_id(&book_id).map_err(|e| e.to_string())?;
-    state
-        .db
-        .list_page_snapshots_for_page(book_id, page_idx)
+    let db = state.db_handle().await?;
+    db.list_page_snapshots_for_page(book_id, page_idx)
         .await
         .map_err(|e| e.to_string())
 }
@@ -216,12 +267,51 @@ pub async fn get_snapshot_payload(
     engine_id: String,
 ) -> Result<Option<String>, String> {
     validate_doc_id(&book_id).map_err(|e| e.to_string())?;
-    let snap: Option<ParseSnapshotRecord> = state
-        .db
+    let db = state.db_handle().await?;
+    let snap: Option<ParseSnapshotRecord> = db
         .get_parse_snapshot(book_id, page_idx, tier, engine_id)
         .await
         .map_err(|e| e.to_string())?;
     Ok(snap.map(|s| String::from_utf8_lossy(&s.payload_json).into_owned()))
+}
+
+fn validate_safe_rel_image_path(rel: &str) -> Option<PathBuf> {
+    let norm = rel.strip_prefix("./").unwrap_or(rel);
+    if !norm.starts_with("images/") || norm.contains('\\') || norm.contains('\0') {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for comp in Path::new(norm).components() {
+        match comp {
+            Component::Normal(part) => clean.push(part),
+            _ => return None,
+        }
+    }
+    (!clean.as_os_str().is_empty()).then_some(clean)
+}
+
+async fn persist_extracted_images(
+    asset_root: &Path,
+    book_id: &str,
+    images: &HashMap<String, Vec<u8>>,
+) -> Result<(), String> {
+    let book_dir = asset_root.join(book_id);
+    for (rel_name, bytes) in images {
+        let Some(safe_rel) = validate_safe_rel_image_path(rel_name) else {
+            tracing::warn!(book_id, path = %rel_name, "跳过非法 MinerU ZIP 图片路径");
+            continue;
+        };
+        let target = book_dir.join(safe_rel);
+        if let Some(parent) = target.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| format!("创建图片切片目录失败：{e}"))?;
+        }
+        tokio::fs::write(&target, bytes)
+            .await
+            .map_err(|e| format!("写入图片切片失败：{e}"))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -234,8 +324,8 @@ pub async fn reparse_page(
     provider_id: Option<String>,
 ) -> Result<ReparsePageResult, String> {
     validate_doc_id(&book_id).map_err(|e| e.to_string())?;
-    let book = state
-        .db
+    let db = state.db_handle().await?;
+    let book = db
         .get_book(book_id.clone())
         .await
         .map_err(|e| e.to_string())?
@@ -251,109 +341,190 @@ pub async fn reparse_page(
         .unwrap_or_else(|| "mineru_local".to_string());
     let (profile, api_key, base_override) =
         resolve_provider_and_key(&state, &chosen_provider).await?;
-    let file_bytes = tokio::fs::read(&book.file_path)
+
+    let meta = tokio::fs::metadata(&book.file_path)
         .await
-        .map_err(|e| format!("读取原文文件失败：{e}"))?;
+        .map_err(|e| format!("读取原文元数据失败：{e}"))?;
+    if meta.len() > MAX_REPARSE_FILE_BYTES {
+        return Err("文档体积超过 200 MiB 上传上限，请先拆分或使用本地页级渲染。".to_string());
+    }
 
     let mode = parse_mode.unwrap_or(settings.service_hub.default_parse_mode);
-    let req = OcrRequest {
-        doc_id: book_id.clone(),
-        file_name: format!("source.{}", book.file_format),
-        file_bytes,
-        mime_type: if book.file_format == "pdf" {
-            "application/pdf".to_string()
-        } else {
-            "application/octet-stream".to_string()
-        },
-        tier,
-        parse_mode: mode,
-        page_range: Some(format!("{}", page_idx + 1)),
-        dpi: Some(settings.service_hub.memory_budget.pdf_render_dpi),
-        model_override: ocr_route.and_then(|r| r.model_id.clone()),
-        version_override: None,
-    };
+    let model_override = ocr_route
+        .and_then(|r| r.model_id.clone())
+        .or_else(|| profile.default_models.first().cloned());
+    let base_url = base_override
+        .clone()
+        .unwrap_or_else(|| profile.base_url.clone());
 
-    let base_url = base_override.unwrap_or_else(|| profile.base_url.clone());
-    let parsed = match chosen_provider.as_str() {
-        "mineru_local" => {
-            let drv = MinerUV1Driver::local(base_url, api_key);
-            drv.parse(req, &state.http, CancellationToken::new())
+    let (mut parsed, raw_snapshot_bytes) = match chosen_provider.as_str() {
+        "mineru_local" | "mineru_cloud" => {
+            let file_bytes = tokio::fs::read(&book.file_path)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("读取原文文件失败：{e}"))?;
+            let req = OcrRequest {
+                doc_id: book_id.clone(),
+                file_name: format!("source.{}", book.file_format),
+                file_bytes,
+                mime_type: if book.file_format == "pdf" {
+                    "application/pdf".to_string()
+                } else {
+                    "application/octet-stream".to_string()
+                },
+                tier,
+                parse_mode: mode,
+                page_range: Some(format!("{}", page_idx + 1)),
+                dpi: Some(settings.service_hub.memory_budget.pdf_render_dpi),
+                model_override: ocr_route.and_then(|r| r.model_id.clone()),
+                version_override: None,
+            };
+            let drv = if chosen_provider == "mineru_cloud" {
+                let key = api_key.ok_or_else(|| "未配置 MinerU 云端 API Key。".to_string())?;
+                let mut d = MinerUV1Driver::cloud(key);
+                if let Some(ov) = base_override.filter(|s| !s.trim().is_empty()) {
+                    d.base_url = ov.trim_end_matches('/').to_string();
+                }
+                d
+            } else {
+                MinerUV1Driver::local(base_url, api_key)
+            };
+            let (doc, extracted) = drv
+                .parse_with_assets(req, &state.http, CancellationToken::new())
+                .await
+                .map_err(|e| e.to_string())?;
+            persist_extracted_images(&state.asset_root, &book_id, &extracted.images).await?;
+            (doc, extracted.middle_json)
         }
-        "mineru_cloud" => {
-            let key = api_key.ok_or_else(|| "未配置 MinerU 云端 API Key。".to_string())?;
-            let drv = MinerUV1Driver::cloud(key);
-            drv.parse(req, &state.http, CancellationToken::new())
+        "paddleocr_vl" | "textin" | "llamaparse" | "mistral_ocr" | "reducto"
+        | "azure_doc_intel" => {
+            let file_bytes = tokio::fs::read(&book.file_path)
                 .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("读取原文文件失败：{e}"))?;
+            let req = OcrRequest {
+                doc_id: book_id.clone(),
+                file_name: format!("source.{}", book.file_format),
+                file_bytes,
+                mime_type: if book.file_format == "pdf" {
+                    "application/pdf".to_string()
+                } else {
+                    "application/octet-stream".to_string()
+                },
+                tier,
+                parse_mode: mode,
+                page_range: Some(format!("{}", page_idx + 1)),
+                dpi: Some(settings.service_hub.memory_budget.pdf_render_dpi),
+                model_override: ocr_route.and_then(|r| r.model_id.clone()),
+                version_override: None,
+            };
+            let kind = match chosen_provider.as_str() {
+                "paddleocr_vl" => StructuredOcrKind::PaddleOcrVl,
+                "textin" => StructuredOcrKind::TextInXParse,
+                "llamaparse" => StructuredOcrKind::LlamaParseV2,
+                "mistral_ocr" => StructuredOcrKind::MistralOcr41,
+                "reducto" => StructuredOcrKind::Reducto,
+                _ => StructuredOcrKind::AzureDocIntelV4,
+            };
+            let app_id = if kind == StructuredOcrKind::TextInXParse {
+                state.secrets.get_key("textin_app_id").await.ok().flatten()
+            } else {
+                None
+            };
+            let drv = StructuredDocApiDriver::new(kind, base_url, api_key, app_id);
+            let doc = drv
+                .parse(req, &state.http, CancellationToken::new())
+                .await
+                .map_err(|e| e.to_string())?;
+            let raw = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
+            (doc, raw)
         }
-        "paddleocr_vl" => {
-            let drv = StructuredDocApiDriver::new(StructuredOcrKind::PaddleOcrVl, base_url, api_key, None);
-            drv.parse(req, &state.http, CancellationToken::new())
+        _ if profile.capabilities.contains(&CapabilityId::VisionQa)
+            || profile.capabilities.contains(&CapabilityId::Ocr) =>
+        {
+            let model = model_override
+                .ok_or_else(|| format!("供应商 {chosen_provider} 未配置视觉 OCR 模型 ID。"))?;
+            let (img_bytes, file_name, mime) = if book.file_format == "pdf" {
+                if !state.pdf_backend.is_available() {
+                    return Err(
+                        "使用视觉 LLM 进行页级 PDF 解析需要原生 PDF 渲染桥接（macOS）。"
+                            .to_string(),
+                    );
+                }
+                ensure_pdf_open(&state, &book_id).await?;
+                let tile = state
+                    .pdf_backend
+                    .render_tile(&TileRequest::full_page(
+                        book_id.clone(),
+                        page_idx,
+                        2.0,
+                        false,
+                    ))
+                    .map_err(|e| format!("渲染 PDF 页面失败：{e}"))?;
+                (
+                    tile.png_bytes,
+                    format!("page_{page_idx}.png"),
+                    "image/png".to_string(),
+                )
+            } else {
+                let bytes = tokio::fs::read(&book.file_path)
+                    .await
+                    .map_err(|e| format!("读取原文文件失败：{e}"))?;
+                (
+                    bytes,
+                    format!("source.{}", book.file_format),
+                    format!("image/{}", book.file_format),
+                )
+            };
+            let gw = build_llm_gateway(profile, api_key, base_override);
+            let drv = VisionLlmOcrDriver::new(gw, model, chosen_provider.clone());
+            let req = OcrRequest {
+                doc_id: book_id.clone(),
+                file_name,
+                file_bytes: img_bytes,
+                mime_type: mime,
+                tier,
+                parse_mode: ParseMode::Ocr,
+                page_range: Some(format!("{}", page_idx + 1)),
+                dpi: Some(settings.service_hub.memory_budget.pdf_render_dpi),
+                model_override: None,
+                version_override: None,
+            };
+            let doc = drv
+                .parse(req, &state.http, CancellationToken::new())
                 .await
-                .map_err(|e| e.to_string())?
-        }
-        "textin" => {
-            let drv = StructuredDocApiDriver::new(StructuredOcrKind::TextInXParse, base_url, api_key, None);
-            drv.parse(req, &state.http, CancellationToken::new())
-                .await
-                .map_err(|e| e.to_string())?
-        }
-        "llamaparse" => {
-            let drv = StructuredDocApiDriver::new(StructuredOcrKind::LlamaParseV2, base_url, api_key, None);
-            drv.parse(req, &state.http, CancellationToken::new())
-                .await
-                .map_err(|e| e.to_string())?
-        }
-        "mistral_ocr" => {
-            let drv = StructuredDocApiDriver::new(StructuredOcrKind::MistralOcr41, base_url, api_key, None);
-            drv.parse(req, &state.http, CancellationToken::new())
-                .await
-                .map_err(|e| e.to_string())?
-        }
-        "reducto" => {
-            let drv = StructuredDocApiDriver::new(StructuredOcrKind::Reducto, base_url, api_key, None);
-            drv.parse(req, &state.http, CancellationToken::new())
-                .await
-                .map_err(|e| e.to_string())?
-        }
-        "azure_doc_intel" => {
-            let drv = StructuredDocApiDriver::new(StructuredOcrKind::AzureDocIntelV4, base_url, api_key, None);
-            drv.parse(req, &state.http, CancellationToken::new())
-                .await
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            let raw = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
+            (doc, raw)
         }
         _ => {
-            return Err(format!("暂不支持直接使用 {chosen_provider} 作为页级 PDF 解析引擎。"));
+            return Err(format!(
+                "暂不支持直接使用 {chosen_provider} 作为页级 PDF 解析引擎。"
+            ));
         }
     };
 
-    let raw_json = serde_json::to_vec(&parsed).map_err(|e| e.to_string())?;
-    persist_parsed_document(&state.db, &parsed, &raw_json)
+    // Align single-page extraction results to the requested `page_idx` so snapshots
+    // and blocks always index under the actual page (not 0 or `u32::MAX`).
+    if parsed.pages.len() == 1 {
+        let p = &mut parsed.pages[0];
+        p.page_idx = page_idx;
+        for blk in &mut p.blocks {
+            blk.page_idx = page_idx;
+        }
+    }
+    parsed.tier = tier;
+
+    persist_parsed_document(&db, &parsed, &raw_snapshot_bytes)
         .await
         .map_err(|e| e.to_string())?;
 
-    // Ensure FTS5 tokenized_text is populated for Chinese recall.
-    let mut rows = state
-        .db
+    let rows = db
         .list_book_blocks(book_id.clone(), Some(page_idx))
         .await
         .map_err(|e| e.to_string())?;
-    for row in &mut rows {
-        if row.tokenized_text.trim().is_empty() && !row.text.trim().is_empty() {
-            row.tokenized_text = tokenize_for_fts(&row.text);
-        }
-    }
-    let _ = state
-        .db
-        .replace_page_blocks(book_id.clone(), page_idx, rows.clone())
-        .await;
 
     let tier_str = format!("{tier:?}").to_lowercase();
     let mode_str = format!("{mode:?}").to_lowercase();
-    let _ = state
-        .db
+    let _ = db
         .update_book_parse_meta(
             book_id.clone(),
             tier_str,
@@ -363,8 +534,7 @@ pub async fn reparse_page(
         )
         .await;
 
-    let snapshots = state
-        .db
+    let snapshots = db
         .list_page_snapshots_for_page(book_id, page_idx)
         .await
         .map_err(|e| e.to_string())?;
@@ -411,8 +581,8 @@ async fn ensure_pdf_open(state: &State<'_, AppState>, book_id: &str) -> Result<(
     if state.pdf_backend.page_count(book_id).is_ok() {
         return Ok(());
     }
-    let book = state
-        .db
+    let db = state.db_handle().await?;
+    let book = db
         .get_book(book_id.to_string())
         .await
         .map_err(|e| e.to_string())?
@@ -432,15 +602,14 @@ pub async fn index_page_blocks(
     mut blocks: Vec<ParsedBlockRow>,
 ) -> Result<usize, String> {
     validate_doc_id(&book_id).map_err(|e| e.to_string())?;
+    let db = state.db_handle().await?;
     for b in &mut blocks {
         if b.tokenized_text.trim().is_empty() && !b.text.trim().is_empty() {
             b.tokenized_text = tokenize_for_fts(&b.text);
         }
     }
     let n = blocks.len();
-    state
-        .db
-        .replace_page_blocks(book_id, page_idx, blocks)
+    db.replace_page_blocks(book_id, page_idx, blocks)
         .await
         .map_err(|e| e.to_string())?;
     Ok(n)
@@ -481,9 +650,7 @@ pub async fn test_provider_connection(
 ) -> Result<Vec<String>, String> {
     let (profile, api_key, base_override) = resolve_provider_and_key(&state, &provider_id).await?;
     let gw = build_llm_gateway(profile, api_key, base_override);
-    gw.list_models(&state.http)
-        .await
-        .map_err(|e| e.to_string())
+    gw.list_models(&state.http).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -491,9 +658,8 @@ pub async fn list_conversations(
     state: State<'_, AppState>,
     book_id: Option<String>,
 ) -> Result<Vec<ConversationRecord>, String> {
-    state
-        .db
-        .list_conversations(book_id)
+    let db = state.db_handle().await?;
+    db.list_conversations(book_id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -503,9 +669,8 @@ pub async fn list_messages(
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<Vec<MessageRecord>, String> {
-    state
-        .db
-        .list_messages(conversation_id)
+    let db = state.db_handle().await?;
+    db.list_messages(conversation_id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -515,9 +680,8 @@ pub async fn delete_conversation(
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<bool, String> {
-    state
-        .db
-        .delete_conversation(conversation_id)
+    let db = state.db_handle().await?;
+    db.delete_conversation(conversation_id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -526,27 +690,76 @@ pub async fn delete_conversation(
 pub async fn list_embedding_spaces(
     state: State<'_, AppState>,
 ) -> Result<Vec<EmbeddingSpaceSummary>, String> {
-    let rows = state
-        .db
+    let db = state.db_handle().await?;
+    let rows = db
         .list_embedding_spaces()
         .await
         .map_err(|e| e.to_string())?;
     Ok(rows
         .into_iter()
-        .map(|(model_id, dim, space_version, count)| EmbeddingSpaceSummary {
-            model_id,
+        .map(
+            |(model_id, dim, space_version, count)| EmbeddingSpaceSummary {
+                model_id,
+                dim,
+                space_version,
+                count,
+            },
+        )
+        .collect())
+}
+
+async fn try_embed_query(
+    state: &State<'_, AppState>,
+    db: &DbHandle,
+    settings: &AppSettings,
+    query: &str,
+) -> Option<(Vec<f32>, EmbeddingSpace)> {
+    let emb_route = settings.service_hub.routes.iter().find(|r| {
+        r.capability == CapabilityId::Embedding
+            && r.enabled
+            && r.target != RouteTargetKind::Disabled
+    })?;
+    let emb_provider_id = emb_route.provider_id.as_deref()?;
+    let emb_model_id = emb_route.model_id.as_deref()?;
+    let spaces = db.list_embedding_spaces().await.ok()?;
+    let (_, dim, space_version, _) = spaces
+        .into_iter()
+        .find(|(m, _, _, cnt)| m == emb_model_id && *cnt > 0)?;
+    let (profile, api_key, base_override) = resolve_provider_and_key(state, emb_provider_id)
+        .await
+        .ok()?;
+    let gw = build_llm_gateway(profile, api_key, base_override);
+    let vecs = gw
+        .embed(emb_model_id, &[query.to_string()], &state.http)
+        .await
+        .map_err(|e| tracing::warn!(error = %e, "查询向量化失败，回退至 FTS5/trigram 检索"))
+        .ok()?;
+    let q_vec = vecs.into_iter().next()?;
+    if q_vec.len() as u32 != dim {
+        tracing::warn!(
+            actual = q_vec.len(),
+            expected = dim,
+            "查询向量维度与索引不一致，回退至 FTS5/trigram 检索"
+        );
+        return None;
+    }
+    Some((
+        q_vec,
+        EmbeddingSpace {
+            model_id: emb_model_id.to_string(),
             dim,
             space_version,
-            count,
-        })
-        .collect())
+        },
+    ))
 }
 
 #[tauri::command]
 pub async fn ask_companion(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     args: AskCompanionArgs,
 ) -> Result<CompanionReply, String> {
+    let db = state.db_handle().await?;
     let settings = get_settings(state.clone()).await?;
     let has_image = args
         .image_base64
@@ -583,29 +796,38 @@ pub async fn ask_companion(
         .or_else(|| profile.default_models.first().cloned())
         .ok_or_else(|| "未选择可用模型，请前往「设置 → 服务与模型」配置。".to_string())?;
 
-    let retrieval_query = match args.selected_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let retrieval_query = match args
+        .selected_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(sel) if args.question.chars().count() < 24 => {
-            format!("{} {}", args.question, sel.chars().take(120).collect::<String>())
+            format!(
+                "{} {}",
+                args.question,
+                sel.chars().take(120).collect::<String>()
+            )
         }
         _ => args.question.clone(),
     };
-    let citations = hybrid_retrieve(
-        &state.db,
-        args.book_id.clone(),
-        &retrieval_query,
-        None,
-        6,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let query_emb = try_embed_query(&state, &db, &settings, &retrieval_query).await;
+    let emb_ref = query_emb.as_ref().map(|(v, sp)| (v.as_slice(), sp));
+    let citations = hybrid_retrieve(&db, args.book_id.clone(), &retrieval_query, emb_ref, 6)
+        .await
+        .map_err(|e| e.to_string())?;
 
     let mut context_lines = Vec::new();
     for c in &citations {
-        context_lines.push(format!("[{}] (第 {} 页) {}", c.ref_id, c.page_idx + 1, c.snippet));
+        context_lines.push(format!(
+            "[{}] (第 {} 页) {}",
+            c.ref_id,
+            c.page_idx + 1,
+            c.snippet
+        ));
     }
     let system_prompt = if context_lines.is_empty() {
-        "你是学术阅读伴读助手。回答简明准确；当前未检索到相关原文片段，请明确说明。"
-            .to_string()
+        "你是学术阅读伴读助手。回答简明准确；当前未检索到相关原文片段，请明确说明。".to_string()
     } else {
         format!(
             "你是学术阅读伴读助手。仅依据下列原文片段回答，并在句末使用 [n] 标注对应引用编号（禁止编造编号）：\n\n{}",
@@ -613,30 +835,96 @@ pub async fn ask_companion(
         )
     };
 
-    let user_prompt = match args.selected_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let conv_id = args
+        .conversation_id
+        .clone()
+        .unwrap_or_else(|| format!("conv_{}", folio_core::new_uuid()));
+    let existing_conv = db
+        .get_conversation(conv_id.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut messages = vec![ChatMessage::text(ChatRole::System, system_prompt)];
+    if existing_conv.is_some() {
+        if let Ok(history) = db.list_messages(conv_id.clone()).await {
+            let start = history.len().saturating_sub(12);
+            for m in &history[start..] {
+                let role = match m.role.as_str() {
+                    "assistant" => ChatRole::Assistant,
+                    "system" => ChatRole::System,
+                    _ => ChatRole::User,
+                };
+                messages.push(ChatMessage::text(role, m.content.clone()));
+            }
+        }
+    }
+
+    let user_prompt = match args
+        .selected_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(sel) => format!("选中原文：\n{sel}\n\n问题：{}", args.question),
         None => args.question.clone(),
     };
     let user_msg = match (args.image_base64, args.image_media_type) {
-        (Some(img), Some(mt)) if !img.is_empty() => ChatMessage::user_with_image(user_prompt, mt, img),
+        (Some(img), Some(mt)) if !img.is_empty() => {
+            ChatMessage::user_with_image(user_prompt, mt, img)
+        }
         _ => ChatMessage::text(ChatRole::User, user_prompt),
     };
+    messages.push(user_msg);
 
-    let mut req = ChatRequest::simple(
-        model_id.clone(),
-        vec![ChatMessage::text(ChatRole::System, system_prompt), user_msg],
-    );
+    let mut req = ChatRequest::simple(model_id.clone(), messages);
     req.thinking = args.thinking_mode.unwrap_or(ThinkingMode::Default);
     if let Some(ov) = settings.service_hub.provider_overrides.get(&provider_id) {
         req.clear_thinking = ov.clear_thinking_enabled;
         req.provider_pin = ov.provider_pin.clone();
     }
 
+    // Stream deltas over Tauri event `companion-stream` while returning accumulated reply.
+    let (tx, mut rx) = mpsc::channel::<StreamEvent>(64);
+    let conv_for_evt = conv_id.clone();
+    let app_for_evt = app.clone();
+    let forwarder = tokio::spawn(async move {
+        while let Some(evt) = rx.recv().await {
+            let payload = match evt {
+                StreamEvent::Delta { text } => CompanionStreamEventPayload {
+                    conversation_id: conv_for_evt.clone(),
+                    kind: "delta".into(),
+                    text: Some(text),
+                    finish_reason: None,
+                },
+                StreamEvent::ReasoningDelta { text } => CompanionStreamEventPayload {
+                    conversation_id: conv_for_evt.clone(),
+                    kind: "reasoning_delta".into(),
+                    text: Some(text),
+                    finish_reason: None,
+                },
+                StreamEvent::Done { finish_reason } => CompanionStreamEventPayload {
+                    conversation_id: conv_for_evt.clone(),
+                    kind: "done".into(),
+                    text: None,
+                    finish_reason,
+                },
+                StreamEvent::Error { message } => CompanionStreamEventPayload {
+                    conversation_id: conv_for_evt.clone(),
+                    kind: "error".into(),
+                    text: Some(message),
+                    finish_reason: None,
+                },
+            };
+            let _ = app_for_evt.emit("companion-stream", payload);
+        }
+    });
+
     let gw = build_llm_gateway(profile, api_key, base_override);
-    let resp = gw
-        .complete(req, &state.http, CancellationToken::new())
-        .await
-        .map_err(|e| e.to_string())?;
+    let resp_res = gw
+        .stream_chat(req, &state.http, tx, CancellationToken::new())
+        .await;
+    let _ = forwarder.await;
+    let resp = resp_res.map_err(|e| e.to_string())?;
 
     let allowed: HashSet<u32> = citations.iter().map(|c| c.ref_id).collect();
     let validated = if settings.service_hub.citation_validation_enabled {
@@ -650,25 +938,23 @@ pub async fn ask_companion(
     };
 
     let now = unix_now_ms();
-    let conv_id = args
-        .conversation_id
-        .unwrap_or_else(|| format!("conv_{}", folio_core::new_uuid()));
-    state
-        .db
-        .upsert_conversation(ConversationRecord {
-            id: conv_id.clone(),
-            book_id: args.book_id,
-            title: args.question.chars().take(40).collect(),
-            provider_id: Some(provider_id),
-            model_id: Some(resp.model.clone()),
-            created_at: now,
-            updated_at: now,
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+    let (title, created_at) = match existing_conv {
+        Some(prev) => (prev.title, prev.created_at),
+        None => (args.question.chars().take(40).collect(), now),
+    };
+    db.upsert_conversation(ConversationRecord {
+        id: conv_id.clone(),
+        book_id: args.book_id,
+        title,
+        provider_id: Some(provider_id),
+        model_id: Some(resp.model.clone()),
+        created_at,
+        updated_at: now,
+    })
+    .await
+    .map_err(|e| e.to_string())?;
 
-    let _ = state
-        .db
+    let _ = db
         .insert_message(MessageRecord {
             id: format!("msg_{}", folio_core::new_uuid()),
             conversation_id: conv_id.clone(),
@@ -682,8 +968,7 @@ pub async fn ask_companion(
 
     let reply_id = format!("msg_{}", folio_core::new_uuid());
     let citations_json = serde_json::to_string(&citations).unwrap_or_else(|_| "[]".into());
-    let _ = state
-        .db
+    let _ = db
         .insert_message(MessageRecord {
             id: reply_id.clone(),
             conversation_id: conv_id.clone(),
@@ -718,6 +1003,7 @@ pub async fn translate_blocks(
     target_lang: String,
     glossary_hash: Option<String>,
 ) -> Result<Vec<TranslateBlockResult>, String> {
+    let db = state.db_handle().await?;
     let settings = get_settings(state.clone()).await?;
     let tr_route = settings
         .service_hub
@@ -741,11 +1027,17 @@ pub async fn translate_blocks(
         .and_then(|r| r.model_id.clone())
         .or_else(|| profile.default_models.first().cloned())
         .ok_or_else(|| "未配置翻译模型，请前往「设置 → 服务与模型」设置。".to_string())?;
-    let gw = build_llm_gateway(profile, api_key, base_override);
+    let inner_gw = build_llm_gateway(profile, api_key, base_override);
+    let ov = settings.service_hub.provider_overrides.get(&provider_id);
+    let gw = OverrideLlmGateway {
+        inner: inner_gw,
+        clear_thinking: ov.and_then(|o| o.clear_thinking_enabled),
+        provider_pin: ov.and_then(|o| o.provider_pin.clone()),
+    };
 
     translate_blocks_cached(
-        &state.db,
-        gw.as_ref(),
+        &db,
+        &gw,
         &state.http,
         book_id.as_deref(),
         &model_id,
@@ -767,11 +1059,8 @@ pub async fn list_excerpts(
     state: State<'_, AppState>,
     book_id: Option<String>,
 ) -> Result<Vec<ExcerptRecord>, String> {
-    state
-        .db
-        .list_excerpts(book_id)
-        .await
-        .map_err(|e| e.to_string())
+    let db = state.db_handle().await?;
+    db.list_excerpts(book_id).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -780,6 +1069,7 @@ pub async fn save_excerpt(
     excerpt: ExcerptRecord,
 ) -> Result<ExcerptRecord, String> {
     validate_doc_id(&excerpt.book_id).map_err(|e| e.to_string())?;
+    let db = state.db_handle().await?;
     let mut rec = excerpt;
     let now = unix_now_ms();
     if rec.id.is_empty() {
@@ -787,9 +1077,7 @@ pub async fn save_excerpt(
         rec.created_at = now;
     }
     rec.updated_at = now;
-    state
-        .db
-        .upsert_excerpt(rec.clone())
+    db.upsert_excerpt(rec.clone())
         .await
         .map_err(|e| e.to_string())?;
     Ok(rec)
@@ -800,9 +1088,8 @@ pub async fn delete_excerpt(
     state: State<'_, AppState>,
     excerpt_id: String,
 ) -> Result<bool, String> {
-    state
-        .db
-        .delete_excerpt(excerpt_id)
+    let db = state.db_handle().await?;
+    db.delete_excerpt(excerpt_id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -812,11 +1099,8 @@ pub async fn export_excerpts_markdown(
     state: State<'_, AppState>,
     book_id: Option<String>,
 ) -> Result<String, String> {
-    let items = state
-        .db
-        .list_excerpts(book_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    let db = state.db_handle().await?;
+    let items = db.list_excerpts(book_id).await.map_err(|e| e.to_string())?;
     let mut out = String::from("# Folio 摘录导出\n\n");
     for exc in items {
         out.push_str(&format!(
@@ -838,11 +1122,8 @@ pub async fn export_excerpts_markdown(
 pub async fn list_dictionaries(
     state: State<'_, AppState>,
 ) -> Result<Vec<DictionaryRecord>, String> {
-    state
-        .db
-        .list_dictionaries()
-        .await
-        .map_err(|e| e.to_string())
+    let db = state.db_handle().await?;
+    db.list_dictionaries().await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -850,6 +1131,7 @@ pub async fn add_dictionary(
     state: State<'_, AppState>,
     file_path: String,
 ) -> Result<DictionaryRecord, String> {
+    let db = state.db_handle().await?;
     let p = PathBuf::from(&file_path);
     let ext = p
         .extension()
@@ -873,14 +1155,11 @@ pub async fn add_dictionary(
         priority: 0,
         added_at: unix_now_ms(),
     };
-    state
-        .db
-        .upsert_dictionary(rec.clone())
+    db.upsert_dictionary(rec.clone())
         .await
         .map_err(|e| e.to_string())?;
-    if let Ok(mut cache) = state.dict_cache.lock() {
-        cache.insert(file_path, dict);
-    }
+    let mut cache = state.dict_cache.lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(file_path, dict);
     Ok(rec)
 }
 
@@ -889,16 +1168,14 @@ pub async fn remove_dictionary(
     state: State<'_, AppState>,
     dict_id: String,
 ) -> Result<bool, String> {
-    if let Ok(dicts) = state.db.list_dictionaries().await {
+    let db = state.db_handle().await?;
+    if let Ok(dicts) = db.list_dictionaries().await {
         if let Some(target) = dicts.into_iter().find(|d| d.id == dict_id) {
-            if let Ok(mut cache) = state.dict_cache.lock() {
-                cache.remove(&target.file_path);
-            }
+            let mut cache = state.dict_cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.remove(&target.file_path);
         }
     }
-    state
-        .db
-        .delete_dictionary(dict_id)
+    db.delete_dictionary(dict_id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -908,17 +1185,11 @@ pub async fn lookup_word(
     state: State<'_, AppState>,
     word: String,
 ) -> Result<Option<DictLookupHit>, String> {
-    let dicts = state
-        .db
-        .list_dictionaries()
-        .await
-        .map_err(|e| e.to_string())?;
+    let db = state.db_handle().await?;
+    let dicts = db.list_dictionaries().await.map_err(|e| e.to_string())?;
     for d in dicts.into_iter().filter(|d| d.enabled) {
         let loaded = {
-            let mut cache = state
-                .dict_cache
-                .lock()
-                .map_err(|_| "词典缓存锁异常。".to_string())?;
+            let mut cache = state.dict_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(hit) = cache.get(&d.file_path) {
                 Arc::clone(hit)
             } else {
@@ -957,29 +1228,159 @@ pub fn compare_benchmark_reports(
 }
 
 #[tauri::command]
-pub fn export_backup(state: State<'_, AppState>, output_path: String) -> Result<BackupManifest, String> {
+pub fn export_backup(
+    state: State<'_, AppState>,
+    output_path: String,
+) -> Result<BackupManifest, String> {
     let db_path = state.data_dir.join("folio.db");
     export_library_backup(&db_path, &state.asset_root, Path::new(&output_path))
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn restore_backup(state: State<'_, AppState>, zip_path: String) -> Result<BackupManifest, String> {
-    restore_library_backup(Path::new(&zip_path), &state.data_dir)
-        .map_err(|e| e.to_string())
+pub async fn restore_backup(
+    state: State<'_, AppState>,
+    zip_path: String,
+) -> Result<BackupManifest, String> {
+    let stage_dir = state
+        .data_dir
+        .join(format!(".restore_stage_{}", folio_core::new_uuid()));
+    let manifest =
+        restore_library_backup_staged(Path::new(&zip_path), &stage_dir).map_err(|e| {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            e.to_string()
+        })?;
+
+    // Pause MCP listener before swapping the SQLite DB handle.
+    let prev_mcp = state.mcp_server.lock().await.take();
+    drop(prev_mcp);
+
+    let db_path = state.data_dir.join("folio.db");
+    let pre_backup = state.data_dir.join("folio.db.pre_restore");
+    let staged_db = stage_dir.join("folio.db");
+    let staged_lib = stage_dir.join("library");
+
+    let mut db_guard = state.db.write().await;
+    if let Some(old_db) = db_guard.take() {
+        let _ = old_db
+            .call(|conn| {
+                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+                Ok(())
+            })
+            .await;
+        drop(old_db);
+    }
+
+    if staged_db.is_file() {
+        if db_path.is_file() {
+            let _ = std::fs::rename(&db_path, &pre_backup);
+        }
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = state.data_dir.join(format!("folio.db{suffix}"));
+            if sidecar.exists() {
+                let _ = std::fs::remove_file(&sidecar);
+            }
+        }
+        if let Err(err) = std::fs::rename(&staged_db, &db_path) {
+            if pre_backup.is_file() {
+                let _ = std::fs::rename(&pre_backup, &db_path);
+            }
+            if let Ok(reopened) = DbHandle::open(&db_path) {
+                state.secrets.replace_db(reopened.clone()).await;
+                *db_guard = Some(reopened);
+            }
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(format!("替换数据库失败：{err}"));
+        }
+    }
+
+    let reopened = match DbHandle::open(&db_path) {
+        Ok(handle) => {
+            let _ = std::fs::remove_file(&pre_backup);
+            handle
+        }
+        Err(err) => {
+            if pre_backup.is_file() {
+                let _ = std::fs::rename(&pre_backup, &db_path);
+            }
+            if let Ok(old) = DbHandle::open(&db_path) {
+                state.secrets.replace_db(old.clone()).await;
+                *db_guard = Some(old);
+            }
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(format!("打开恢复后的数据库失败，已回滚：{err}"));
+        }
+    };
+
+    if staged_lib.is_dir() {
+        if let Err(err) = move_dir_contents(&staged_lib, &state.asset_root) {
+            state.secrets.replace_db(reopened.clone()).await;
+            *db_guard = Some(reopened);
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(format!("恢复书库文件失败：{err}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&stage_dir);
+
+    // Sync offline lock state from restored DB, update SecretVault handle, and clear caches.
+    if let Ok(Some(raw)) = reopened.get_setting(SETTINGS_DB_KEY.to_string()).await {
+        if let Ok(restored_settings) = serde_json::from_str::<AppSettings>(&raw) {
+            state
+                .http
+                .set_offline_lock(restored_settings.service_hub.offline_lock);
+        }
+    }
+    state.secrets.replace_db(reopened.clone()).await;
+    *db_guard = Some(reopened);
+    drop(db_guard);
+
+    state
+        .dict_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    state.tile_cache.clear();
+    if let Ok(db) = state.db_handle().await {
+        if let Ok(list) = db.list_books().await {
+            for b in list {
+                state.pdf_backend.close_document(&b.id);
+            }
+        }
+    }
+
+    Ok(manifest)
+}
+
+fn move_dir_contents(src: &Path, dst: &Path) -> Result<(), std::io::Error> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let meta = std::fs::symlink_metadata(&from)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            move_dir_contents(&from, &to)?;
+        } else {
+            if to.exists() {
+                std::fs::remove_file(&to)?;
+            }
+            std::fs::rename(&from, &to)?;
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
 pub fn get_mcp_config(state: State<'_, AppState>) -> Result<McpServerConfig, String> {
-    let cfg = state
-        .mcp_config
-        .lock()
-        .map_err(|_| "MCP 配置锁异常。".to_string())?;
+    let cfg = state.mcp_config.lock().unwrap_or_else(|e| e.into_inner());
     Ok(cfg.clone())
 }
 
 #[tauri::command]
-pub fn set_mcp_config(
+pub async fn set_mcp_config(
     state: State<'_, AppState>,
     config: McpServerConfig,
 ) -> Result<McpServerConfig, String> {
@@ -990,10 +1391,21 @@ pub fn set_mcp_config(
         read_only: true,
         ..config
     };
-    let mut guard = state
-        .mcp_config
-        .lock()
-        .map_err(|_| "MCP 配置锁异常。".to_string())?;
+
+    let mut srv_guard = state.mcp_server.lock().await;
+    // Always stop previous listener before toggling or rebinding.
+    if let Some(prev) = srv_guard.take() {
+        prev.stop();
+    }
+    if enforced.enabled {
+        let db = state.db_handle().await?;
+        let handle = start_mcp_http_server(db, enforced.clone())
+            .await
+            .map_err(|e| format!("启动本机只读 MCP 监听失败：{e}"))?;
+        *srv_guard = Some(handle);
+    }
+
+    let mut guard = state.mcp_config.lock().unwrap_or_else(|e| e.into_inner());
     *guard = enforced.clone();
     Ok(enforced)
 }
@@ -1003,10 +1415,32 @@ pub async fn mcp_handle_request(
     state: State<'_, AppState>,
     request: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    let db = state.db_handle().await?;
     let cfg = state
         .mcp_config
         .lock()
-        .map_err(|_| "MCP 配置锁异常。".to_string())?
+        .unwrap_or_else(|e| e.into_inner())
         .clone();
-    Ok(handle_mcp_jsonrpc(&state.db, &cfg, &request).await)
+    Ok(handle_mcp_jsonrpc(&db, &cfg, &request).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_safe_rel_image_path_blocks_traversal_and_non_images() {
+        assert_eq!(
+            validate_safe_rel_image_path("images/page_0_eq_1.webp"),
+            Some(PathBuf::from("images/page_0_eq_1.webp"))
+        );
+        assert_eq!(
+            validate_safe_rel_image_path("./images/fig.png"),
+            Some(PathBuf::from("images/fig.png"))
+        );
+        assert!(validate_safe_rel_image_path("images/../secret.txt").is_none());
+        assert!(validate_safe_rel_image_path("/images/abs.png").is_none());
+        assert!(validate_safe_rel_image_path("other/file.png").is_none());
+        assert!(validate_safe_rel_image_path("images\\win.png").is_none());
+    }
 }

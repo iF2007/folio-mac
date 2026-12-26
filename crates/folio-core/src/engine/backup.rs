@@ -40,6 +40,22 @@ pub struct BackupManifest {
     pub file_count: usize,
 }
 
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Export a clean SQLite backup snapshot + library assets into a `.zip` archive.
 ///
 /// Explicitly strips ALL rows from `secrets` and never includes `master.dek` or
@@ -49,10 +65,18 @@ pub fn export_library_backup(
     asset_root: &Path,
     output_zip: &Path,
 ) -> Result<BackupManifest, BackupError> {
-    let tmp_db = output_zip.with_extension("folio_backup_tmp.db");
-    if tmp_db.exists() {
-        let _ = std::fs::remove_file(&tmp_db);
+    if let Some(parent) = output_zip.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
     }
+    let tmp_name = format!(".folio_backup_{}.db", uuid::Uuid::new_v4());
+    let tmp_db = output_zip
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| p.join(&tmp_name))
+        .unwrap_or_else(|| PathBuf::from(&tmp_name));
+    let _tmp_guard = TempFileGuard(tmp_db.clone());
 
     // Create a consistent SQLite snapshot via VACUUM INTO, then delete secrets rows.
     let src_conn = Connection::open(db_path)?;
@@ -61,15 +85,10 @@ pub fn export_library_backup(
     drop(src_conn);
 
     let snap_conn = Connection::open(&tmp_db)?;
-    let _ = snap_conn.execute("DELETE FROM secrets;", []);
+    snap_conn.execute("DELETE FROM secrets;", [])?;
     snap_conn.execute_batch("VACUUM;")?;
     drop(snap_conn);
 
-    if let Some(parent) = output_zip.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
     let out_file = File::create(output_zip)?;
     let mut zip = ZipWriter::new(out_file);
     let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
@@ -80,7 +99,6 @@ pub fn export_library_backup(
     let mut snap_file = File::open(&tmp_db)?;
     std::io::copy(&mut snap_file, &mut zip)?;
     file_count += 1;
-    let _ = std::fs::remove_file(&tmp_db);
 
     if asset_root.is_dir() {
         let mut stack = vec![asset_root.to_path_buf()];
@@ -97,7 +115,10 @@ pub fn export_library_backup(
                     continue;
                 }
                 let file_name = entry.file_name().to_string_lossy().to_string();
-                if file_name == "master.dek" || file_name.ends_with(".dek") || file_name.ends_with(".part") {
+                if file_name == "master.dek"
+                    || file_name.ends_with(".dek")
+                    || file_name.ends_with(".part")
+                {
                     continue;
                 }
                 let rel = path
@@ -131,9 +152,12 @@ pub fn export_library_backup(
     Ok(manifest)
 }
 
-/// Restore a backup archive into `target_dir`, refusing zip-slip, symlinks, `.dek`
-/// files, oversized payloads, and invalid manifests. Strips `secrets` rows on restore.
-pub fn restore_library_backup(zip_path: &Path, target_dir: &Path) -> Result<BackupManifest, BackupError> {
+/// Extract and validate a backup archive into a clean staging directory without touching
+/// any live SQLite WAL database files. Strips `secrets` rows and propagates errors loudly.
+pub fn restore_library_backup_staged(
+    zip_path: &Path,
+    stage_dir: &Path,
+) -> Result<BackupManifest, BackupError> {
     let file = File::open(zip_path)?;
     let mut archive = ZipArchive::new(file).map_err(|e| BackupError::Zip(e.to_string()))?;
     if archive.len() > MAX_BACKUP_ENTRIES {
@@ -154,7 +178,7 @@ pub fn restore_library_backup(zip_path: &Path, target_dir: &Path) -> Result<Back
         parsed
     };
 
-    std::fs::create_dir_all(target_dir)?;
+    std::fs::create_dir_all(stage_dir)?;
     let mut total_bytes = 0_u64;
 
     for i in 0..archive.len() {
@@ -165,7 +189,11 @@ pub fn restore_library_backup(zip_path: &Path, target_dir: &Path) -> Result<Back
             .name()
             .map_err(|e| BackupError::Zip(e.to_string()))?
             .into_owned();
-        if entry.is_symlink() {
+        if entry.is_symlink()
+            || entry
+                .unix_mode()
+                .is_some_and(|mode| (mode & 0o170000) == 0o120000)
+        {
             return Err(BackupError::PathTraversal(name));
         }
         if name == "manifest.json" || name.ends_with('/') {
@@ -179,7 +207,7 @@ pub fn restore_library_backup(zip_path: &Path, target_dir: &Path) -> Result<Back
             continue;
         }
 
-        let out_path = target_dir.join(&rel);
+        let out_path = stage_dir.join(&rel);
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -199,13 +227,73 @@ pub fn restore_library_backup(zip_path: &Path, target_dir: &Path) -> Result<Back
         }
     }
 
-    let restored_db = target_dir.join("folio.db");
+    let restored_db = stage_dir.join("folio.db");
     if restored_db.is_file() {
         let conn = Connection::open(&restored_db)?;
-        let _ = conn.execute("DELETE FROM secrets;", []);
+        conn.execute("DELETE FROM secrets;", [])?;
+        conn.execute_batch("VACUUM;")?;
     }
 
     Ok(manifest)
+}
+
+/// Restore a backup archive into `target_dir` by extracting and validating into a sibling
+/// staging directory first, then moving `folio.db` and `library/*` into place.
+/// Callers holding a live WAL `DbHandle` should close/checkpoint it before calling this
+/// (or use [`restore_library_backup_staged`] directly for controlled swaps).
+pub fn restore_library_backup(
+    zip_path: &Path,
+    target_dir: &Path,
+) -> Result<BackupManifest, BackupError> {
+    std::fs::create_dir_all(target_dir)?;
+    let stage_dir = target_dir.join(format!(".restore_stage_{}", uuid::Uuid::new_v4()));
+    let _stage_guard = TempDirGuard(stage_dir.clone());
+    let manifest = restore_library_backup_staged(zip_path, &stage_dir)?;
+
+    let staged_db = stage_dir.join("folio.db");
+    if staged_db.is_file() {
+        // Remove stale WAL/SHM sidecars if replacing an inactive DB file.
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = target_dir.join(format!("folio.db{suffix}"));
+            if sidecar.exists() {
+                let _ = std::fs::remove_file(&sidecar);
+            }
+        }
+        std::fs::rename(&staged_db, target_dir.join("folio.db"))?;
+    }
+
+    let staged_lib = stage_dir.join("library");
+    if staged_lib.is_dir() {
+        let dest_lib = target_dir.join("library");
+        copy_dir_atomic(&staged_lib, &dest_lib)?;
+    }
+
+    Ok(manifest)
+}
+
+fn copy_dir_atomic(src: &Path, dst: &Path) -> Result<(), BackupError> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let meta = std::fs::symlink_metadata(&from)?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            copy_dir_atomic(&from, &to)?;
+        } else {
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if to.exists() {
+                std::fs::remove_file(&to)?;
+            }
+            std::fs::rename(&from, &to)?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_relative_backup_path(name: &str) -> Result<PathBuf, BackupError> {
@@ -267,7 +355,11 @@ mod tests {
             .unwrap();
         assert_eq!(secret_count, 0, "backup must strip all secrets rows");
         let theme: String = conn
-            .query_row("SELECT value_json FROM settings WHERE key='theme'", [], |r| r.get(0))
+            .query_row(
+                "SELECT value_json FROM settings WHERE key='theme'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(theme, "\"dark\"");
 
@@ -284,5 +376,50 @@ mod tests {
             validate_relative_backup_path("/abs/path"),
             Err(BackupError::PathTraversal(_))
         ));
+    }
+
+    #[test]
+    fn restore_rejects_unix_mode_symlink_and_propagates_secrets_delete_error() {
+        use std::io::Cursor;
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("backup_sym_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let manifest = BackupManifest {
+            schema_version: 1,
+            app: "folio-mac".into(),
+            created_at_ms: 1,
+            secrets_stripped: true,
+            file_count: 1,
+        };
+        let mut sym_zip = Vec::new();
+        {
+            let mut zw = ZipWriter::new(Cursor::new(&mut sym_zip));
+            zw.start_file("manifest.json", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(&serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+            zw.add_symlink("library/evil", "/etc/passwd", SimpleFileOptions::default())
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        let sym_path = root.join("sym.zip");
+        std::fs::write(&sym_path, &sym_zip).unwrap();
+        let err = restore_library_backup_staged(&sym_path, &root.join("stage1")).unwrap_err();
+        assert!(matches!(err, BackupError::PathTraversal(_)));
+
+        // DB without `secrets` table must fail loudly rather than claiming secrets_stripped=true.
+        let bad_db = root.join("bad.db");
+        {
+            let conn = Connection::open(&bad_db).unwrap();
+            conn.execute("CREATE TABLE other (id INTEGER)", []).unwrap();
+        }
+        let export_err =
+            export_library_backup(&bad_db, &root.join("assets"), &root.join("bad.zip"))
+                .unwrap_err();
+        assert!(matches!(export_err, BackupError::Sqlite(_)));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,0 +1,42 @@
+{
+  "case_id": "10_img_low_contrast_small",
+  "input": "inputs/10_img_low_contrast_small.jpg",
+  "license": "CC0-1.0 (self-authored synthetic)",
+  "pages": 1,
+  "language": [
+    "en"
+  ],
+  "has_text_layer": false,
+  "category": "image_low_contrast_stress",
+  "jpeg_quality": 75,
+  "expected_text": "Low-Contrast Small Font Stress Case This degraded paragraph uses small 9 pt typography with muted gray ink on a light gray background, compressed with JPEG quality 75 to approximate faded photocopies and aging textbook scans. Expected identifier: LOW-CONTRAST-75. Target metrics measure character error rate floor and graceful degradation rather than exact reconstruction.",
+  "expected_headings": [
+    "Low-Contrast Small Font Stress Case"
+  ],
+  "expected_key_terms": [
+    "9 pt",
+    "JPEG quality 75",
+    "LOW-CONTRAST-75",
+    "character error rate"
+  ],
+  "expected_reading_order": [
+    "Low-Contrast Small Font Stress Case",
+    "JPEG quality 75",
+    "LOW-CONTRAST-75"
+  ],
+  "expected_table_cells": [],
+  "expected_latex": [],
+  "min_text_similarity": 0.5,
+  "bbox_invariants": {
+    "min_blocks": 1,
+    "range": [
+      0.0,
+      1.0
+    ],
+    "require_positive_area": true
+  },
+  "image_size_px": [
+    837,
+    379
+  ]
+}

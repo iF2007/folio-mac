@@ -1,14 +1,15 @@
 /**
- * Centralized Simplified Chinese UI copy adhering strictly to plan §1.4:
+ * Centralized Simplified Chinese UI copy adhering strictly to Quiet Atelier guidelines:
  * - Concise verb+object actions (2-6 chars)
  * - Factual descriptions with numbers
  * - Zero defensive/apologetic/AI-fluff phrasing
  * - Zero excluded modules
  */
 
-import type { CapabilityId, ModelSource, PresetId } from './ipc'
+import type { CapabilityId, ModelSource, ParseMode, ParseTier, PresetId, ViewMode } from './ipc'
 
 export type NavSection = 'library' | 'reader' | 'excerpts' | 'settings'
+export type ServiceHubTab = 'overview' | 'routing' | 'providers' | 'typography' | 'advanced'
 
 export const APP_TITLE = 'Folio'
 
@@ -25,14 +26,41 @@ export const THEME_LABELS = {
   system: '跟随系统',
 } as const
 
+export const FONT_LABELS = {
+  sans: '无衬线',
+  serif: '衬线',
+} as const
+
+export const VIEW_MODE_LABELS: Record<ViewMode, string> = {
+  original: '原版',
+  split: '分屏',
+  pip: '画中画',
+  reflow: '重排',
+}
+
+export const TIER_META: Record<ParseTier, { short: string; label: string; note: string }> = {
+  flash: { short: '预览', label: 'flash · 预览', note: '极速建索引，公式保留原图。' },
+  basic: { short: '基础', label: 'basic · 基础', note: '本地小模型解析文字与表格。' },
+  standard: { short: '标准', label: 'standard · 标准', note: '小模型 + 1.2B VLM 精排公式。' },
+  advanced: { short: '精排', label: 'advanced · 精排', note: '全量 VLM 解析复杂版面。' },
+}
+
+export const MODE_META: Record<ParseMode, { label: string; note: string }> = {
+  auto: { label: 'auto · 自动', note: '有文本层优先直读，扫描页走 OCR。' },
+  txt: { label: 'txt · 文本', note: '仅提取 PDF 内嵌文本层。' },
+  ocr: { label: 'ocr · 强制识别', note: '忽略内嵌文本层，逐页图像识别。' },
+}
+
+export const PREVIEW_MODE_NOTICE = '浏览器预览模式：桌面安全库未连接，数据仅保存在内存。'
+
 export const STATUS_COPY = {
-  activeCloudBadge: (count: number) => `当前 ${count} 项使用云端`,
-  offlineLockOn: '严格离线锁已开启',
-  offlineLockOff: '严格离线锁已关闭',
+  activeCloudBadge: (count: number) => `云端 ${count} 项`,
+  offlineLockOn: '离线锁已开',
+  offlineLockOff: '离线锁已关',
   offlineLockToggle: '切换严格离线锁',
   offlineBlocked: (host: string) => `严格离线锁已开启，已阻止请求 ${host}。`,
   baselineBadge: 'M1 Pro 16GB',
-  desktopDisconnected: '当前在浏览器预览模式运行，桌面安全库未连接。',
+  desktopDisconnected: PREVIEW_MODE_NOTICE,
 } as const
 
 export const SECTION_EMPTY_STATES: Record<
@@ -41,12 +69,12 @@ export const SECTION_EMPTY_STATES: Record<
 > = {
   library: {
     heading: '书库',
-    description: '尚未导入文档。支持 PDF 与 EPUB；导入后先以 flash 建索引，再优先精排当前页。',
-    actionLabel: '打开设置',
+    description: '尚未导入文档。拖入 PDF / EPUB 或点击导入；导入后先以预览档建索引，再精排当前页。',
+    actionLabel: '导入文档',
     details: [
-      '默认解析档：MinerU 4.5.3（standard / auto）',
+      '默认解析档：MinerU 4.5.3（标准 / auto）',
       '滑动窗口：16 页 · 并发窗口：1',
-      '默认下载源：huggingface（可在设置切换 hf-mirror / ModelScope / 本地）',
+      '默认下载源：Hugging Face（支持切换 HF-Mirror / ModelScope / 本地）',
     ],
   },
   reader: {
@@ -55,27 +83,27 @@ export const SECTION_EMPTY_STATES: Record<
     actionLabel: '打开书库',
     details: [
       '默认排版：无衬线 · 16 px · 行高 1.75 · 栏宽 68 ch',
-      '预载策略：前后 2 页，原版暗色反相关',
-      '快捷键：Cmd+O 导入 · Cmd+F 搜索 · Cmd+\\ 切换分屏',
+      '预载策略：前后 2 页，原版暗色反相默认关闭',
+      '快捷键：Cmd+O 导入 · Cmd+F 搜索 · Cmd+\\ 切分屏 · Cmd+L 伴读',
     ],
   },
   excerpts: {
     heading: '摘录',
-    description: '尚无摘录记录。在阅读视图中划词或框选后保存，条目将绑定精确页码与归一化坐标。',
+    description: '尚无摘录记录。在阅读视图中划词并点击「摘录」，条目将绑定页码与归一化坐标。',
     actionLabel: '前往阅读',
     details: [
-      '高亮色：琥珀金（专用于五方联动高亮）',
-      '导出格式：Markdown + 图片切片',
+      '高亮色：琥珀金（五方联动高亮专用）',
+      '导出格式：Markdown（含引用与备注）',
       '本地存储：SQLite WAL + FTS5 检索',
     ],
   },
   settings: {
     heading: '服务与模型',
-    description: '全部 8 项能力均支持本地与云端自由组合。默认绝不静默上传文档至云端。',
+    description: '8 项能力均支持本地与云端独立切换，统一收纳于预设、路由、引擎与排版分页。',
     actionLabel: '查看预设',
     details: [
       '本地小模型：PyTorch MPS（412 MB）+ llama.cpp Metal Q8_0（--parallel 2）',
-      '内存上限：应用安全线 8.5 GB / 16 GB 统一内存，VLM 空闲 90 秒卸载',
+      '内存安全线：8.5 GB / 16 GB 统一内存，VLM 空闲 90 秒卸载',
       '密钥托管：AES-256-GCM 密文存储，单主密钥（DEK）隔离',
     ],
   },
@@ -83,7 +111,7 @@ export const SECTION_EMPTY_STATES: Record<
 
 export const SERVICE_HUB_COPY = {
   heading: '服务与模型',
-  subtitle: '全部 8 项能力收敛于同一入口，本地与云端可独立切换。默认绝不静默上传云端。',
+  subtitle: '8 项能力统一管理，本地与云端按需组合。',
   presetsTitle: '场景预设',
   routingTitle: '能力路由矩阵（8 项）',
   poolTitle: '引擎与供应商池',
@@ -94,6 +122,7 @@ export const SERVICE_HUB_COPY = {
   saveKey: '保存密钥',
   deleteKey: '删除密钥',
   downloadModel: '下载模型',
+  cancelDownload: '取消下载',
   testConnection: '测试连接',
   enableOfflineLock: '开启离线锁',
   disableOfflineLock: '关闭离线锁',
@@ -114,11 +143,11 @@ export const SERVICE_HUB_COPY = {
   apiKeyPlaceholder: '输入 API Key（仅加密写入本地安全库）',
   baseUrlLabel: '接口地址',
   protocolLabel: '协议',
-  memoryNote: '应用安全线 8.5 GB / 16.0 GB；VLM 空闲 90 秒卸载，翻译空闲 180 秒卸载。',
+  memoryNote: '安全线 8.5 GB / 16.0 GB；VLM 空闲 90 秒卸载，翻译空闲 180 秒卸载。',
   memoryWarning: '当前峰值超过 8.5 GB 安全线，将触发互斥卸载。',
   localModeNoRemote: '当前为本地离线模式，拒绝发起网络下载。',
   hfMirrorEnvHint: '自动注入 HF_ENDPOINT=https://hf-mirror.com 与 HF_HUB_DISABLE_XET=1。',
-  previewModeHint: '当前在浏览器预览模式运行，配置仅保存在内存，桌面端将持久化至 SQLite。',
+  previewModeHint: PREVIEW_MODE_NOTICE,
 } as const
 
 export const PRESET_META: ReadonlyArray<{
@@ -127,7 +156,7 @@ export const PRESET_META: ReadonlyArray<{
   description: string
 }> = [
   { id: 'local_offline', label: '全本地离线', description: '8 项全部本地执行，强制开启严格离线锁。' },
-  { id: 'hybrid_fast', label: '混合极速', description: '本地 MinerU + 本地向量 + 本地词典，问答按需接入云端。' },
+  { id: 'hybrid_fast', label: '混合极速', description: '本地 MinerU + 向量 + 词典，问答按需接入云端。' },
   { id: 'cloud_lite', label: '全云端轻装', description: '零本地大模型常驻，仅保留 24 MB 本地词典。' },
   { id: 'custom', label: '自定义组合', description: '单项能力独立覆写，保持其余路由不变。' },
 ]
@@ -144,15 +173,23 @@ export const MODEL_SOURCE_META: ReadonlyArray<{
 ]
 
 export const CAPABILITY_META: Record<CapabilityId, { label: string; note: string }> = {
-  ocr: { label: 'OCR / 文档解析', note: '支持本地 MinerU 4.5.3 与中美结构化解析服务。' },
+  ocr: { label: 'OCR / 文档解析', note: '本地 MinerU 4.5.3 与中美结构化解析服务。' },
   chat: { label: '伴读主问答', note: '默认不自动回退云端，引用编号执行硬校验。' },
-  vision_qa: { label: '视觉框选问答', note: '可跟随主问答模型，或独立指定多模态模型。' },
+  vision_qa: { label: '视觉框选问答', note: '可跟随主问答模型，或指定多模态模型。' },
   translation: { label: '交错双语翻译', note: '默认开启 LaTeX 占位符保护，预取后 1 页。' },
   embedding: { label: '语义向量', note: '关闭后退回纯 FTS5 BM25 关键词检索。' },
   reranker: { label: '语义重排', note: '默认关闭，使用 RRF 融合排序。' },
-  dictionary: { label: '快速查词', note: '先查本地 .mdx 词典，未命中不自动发云端请求。' },
-  postprocess: { label: '文档后处理', note: '默认关闭，标题定级与跨页表格合并按需开启。' },
+  dictionary: { label: '快速查词', note: '先查本地 .mdx 词典，未命中不自动发请求。' },
+  postprocess: { label: '文档后处理', note: '默认关闭，标题定级与跨页合并按需开启。' },
 }
+
+export const SERVICE_HUB_TABS: ReadonlyArray<{ id: ServiceHubTab; label: string }> = [
+  { id: 'overview', label: '预设与概览' },
+  { id: 'routing', label: '能力路由' },
+  { id: 'providers', label: '引擎与供应商' },
+  { id: 'typography', label: '阅读与排版' },
+  { id: 'advanced', label: '高级与工具' },
+]
 
 export const BANNED_COPY_WORDS = [
   '赋能',

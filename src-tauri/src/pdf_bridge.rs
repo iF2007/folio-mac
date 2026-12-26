@@ -197,7 +197,9 @@ impl NativePdfBackend for MacOsPdfBridge {
             )
         };
         if ptr.is_null() || out_w <= 0 || out_h <= 0 || out_len <= 0 {
-            return Err(PdfNativeError::RenderFailed("CoreGraphics 瓦片渲染失败".into()));
+            return Err(PdfNativeError::RenderFailed(
+                "CoreGraphics 瓦片渲染失败".into(),
+            ));
         }
         let rgba = Self::read_owned_bytes(ptr, out_len);
         let png_bytes = folio_core::encode_png_rgba(&rgba, out_w as u32, out_h as u32)?;

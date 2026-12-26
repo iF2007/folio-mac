@@ -1,0 +1,50 @@
+{
+  "case_id": "02_zh_en_bilingual",
+  "input": "inputs/02_zh_en_bilingual.pdf",
+  "license": "CC0-1.0 (self-authored synthetic)",
+  "pages": 1,
+  "language": [
+    "zh",
+    "en"
+  ],
+  "has_text_layer": true,
+  "category": "pdf_bilingual",
+  "expected_text": "本地文档解析与中英混排基准说明 MinerU 4.5.3 合成校验样例 语言：简体中文 / English 许可：CC0-1.0 1. 版面分析与检索分块 在离线研读场景中，文档解析器需要同时处理中文标点（如逗号「，」、句号「。」、分号「；」）以及英文专业术语。版面模型 PP-DocLayoutV4 会输出归一化坐标 bbox ∈ [0, 1]，并与 SQLite FTS5 全文索引及 jieba 分词模块衔接。 对于长度超过 128 个字符的长段落，重排引擎保留原始段落层级与阅读顺序；搜索耗时通常保持在 O(n log n) 级别以内，便于在 16 GB 统一内存设备上稳定运行。 2. 数学符号与量化参数 当文本包含行内符号（如正则参数 λ = 0.01、权重向量 θ，以及条件概率 p(y | x)）时，解析输出应区分普通文本与公式片段。在本地推理模式下，推荐使用 Q8_0 量化以平衡精度与显存占用。 预览档（flash）：调用 DocVortex 快速提取原生文本层与表格框架。 基础档（basic）：通过 ONNX Runtime 依次执行版面检测、OCR 与公式识别。 标准档（standard）：在局部不确定区域引入 1.2B 视觉语言模型进行校验。 3. 标点与引用一致性 学术摘要经常混用半角括号与全角引号，例如「双向高亮（Bidirectional Highlight）」。若 OCR 将「。」误识别为「.」，或丢失「；」后的英文缩写 API，将直接影响引用定位与术语召回率。 第 1 页 — 中英混排合成测试文档",
+  "expected_headings": [
+    "本地文档解析与中英混排基准说明",
+    "1. 版面分析与检索分块",
+    "2. 数学符号与量化参数",
+    "3. 标点与引用一致性"
+  ],
+  "expected_key_terms": [
+    "PP-DocLayoutV4",
+    "SQLite FTS5",
+    "jieba",
+    "O(n log n)",
+    "Q8_0",
+    "DocVortex",
+    "ONNX Runtime",
+    "Bidirectional Highlight",
+    "API",
+    "「，」",
+    "「。」",
+    "「；」"
+  ],
+  "expected_reading_order": [
+    "1. 版面分析与检索分块",
+    "2. 数学符号与量化参数",
+    "3. 标点与引用一致性"
+  ],
+  "expected_table_cells": [],
+  "expected_latex": [],
+  "min_text_similarity": 0.9,
+  "bbox_invariants": {
+    "min_blocks": 6,
+    "range": [
+      0.0,
+      1.0
+    ],
+    "require_positive_area": true
+  },
+  "embedded_text_chars": 607
+}

@@ -19,11 +19,11 @@ pub use core::protocol_util::{
     guess_mime_type, parse_range_header, plan_protocol_response, resolve_safe_path, ByteRange,
     ProtocolUtilError, RangeParseError, RangeResponsePlan, MAX_PROTOCOL_CHUNK_BYTES,
 };
+#[cfg(target_os = "macos")]
+pub use core::secrets::KeychainDekStore;
 pub use core::secrets::{
     DekStore, FileDekStore, InMemoryDekStore, KeyStatus, SecretError, SecretVault,
 };
-#[cfg(target_os = "macos")]
-pub use core::secrets::KeychainDekStore;
 pub use core::types::{
     AppSettings, BlockType, CapabilityId, CapabilityRoute, DocumentBlock, FallbackPolicy,
     InlineSpan, MemoryBudget, ModelSource, NormalizedRect, ParseMode, ParseTier, ParsedDocument,
@@ -32,8 +32,8 @@ pub use core::types::{
     ViewMode,
 };
 pub use engine::backup::{
-    export_library_backup, restore_library_backup, BackupError, BackupManifest,
-    MAX_BACKUP_ENTRIES, MAX_BACKUP_ENTRY_BYTES, MAX_BACKUP_TOTAL_BYTES,
+    export_library_backup, restore_library_backup, restore_library_backup_staged, BackupError,
+    BackupManifest, MAX_BACKUP_ENTRIES, MAX_BACKUP_ENTRY_BYTES, MAX_BACKUP_TOTAL_BYTES,
 };
 pub use engine::bench::{
     compare_backends, pages_per_minute, parse_mineru_profile_stages, BackendBenchmarkReport,
@@ -41,14 +41,14 @@ pub use engine::bench::{
 };
 pub use engine::dict::{adler32, DictEntry, DictError, MdxDictionary, MAX_LINK_DEPTH};
 pub use engine::mcp::{
-    handle_mcp_jsonrpc, is_loopback_bind_addr, mcp_tools_list, McpServerConfig,
-    DEFAULT_MCP_BIND_ADDR, MCP_PROTOCOL_VERSION,
+    handle_mcp_jsonrpc, is_loopback_bind_addr, mcp_tools_list, start_mcp_http_server,
+    McpServerConfig, McpServerHandle, DEFAULT_MCP_BIND_ADDR, MCP_PROTOCOL_VERSION,
 };
 pub use engine::memory_guard::{
     classify_pressure, parse_vm_stat, sample_system_pressure, ActivationPlan, EvictionAction,
     LoadedModel, MemoryBudgetReport, MemoryGuard, MemoryPressureLevel, ModelRole, VmStatSnapshot,
-    DEFAULT_APP_SAFE_LIMIT_MB, DEFAULT_TOTAL_UNIFIED_MEMORY_MB, DEFAULT_TRANSLATOR_IDLE_UNLOAD_SECS,
-    DEFAULT_VLM_IDLE_UNLOAD_SECS,
+    DEFAULT_APP_SAFE_LIMIT_MB, DEFAULT_TOTAL_UNIFIED_MEMORY_MB,
+    DEFAULT_TRANSLATOR_IDLE_UNLOAD_SECS, DEFAULT_VLM_IDLE_UNLOAD_SECS,
 };
 pub use engine::pdf_native::{
     dark_filter_preserve_images, encode_png_rgba, normalize_pdf_rect_to_top_left, parse_tile_query,
@@ -74,8 +74,8 @@ pub use engine::translate::{
 pub use providers::llm::{
     build_llm_gateway, build_openai_chat_payload, is_glm_rejecting_thinking_disabled,
     parse_openai_chat_response, parse_rerank_response, AnthropicDriver, ChatMessage, ChatRequest,
-    ChatResponse, ChatRole, ContentPart, LlmError, LlmGateway, OpenAiCompatDriver, RerankItem,
-    StreamEvent, ThinkingMode, VisionLlmOcrDriver,
+    ChatResponse, ChatRole, ContentPart, LlmError, LlmGateway, OpenAiCompatDriver,
+    OverrideLlmGateway, RerankItem, StreamEvent, ThinkingMode, VisionLlmOcrDriver,
 };
 pub use providers::mineru::{
     build_llama_vlm_args, build_mineru_api_args, build_mineru_env, BlueGreenEnvManager, EnvSlot,
@@ -99,6 +99,23 @@ pub use providers::ocr::{
 pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(bytes))
+}
+
+/// Stream-hash a file in 64 KiB chunks so large PDFs are never loaded entirely into RAM.
+pub fn sha256_file_hex(path: &std::path::Path) -> std::io::Result<String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
 }
 
 pub fn new_uuid() -> String {

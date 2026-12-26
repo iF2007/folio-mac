@@ -1,0 +1,67 @@
+{
+  "case_id": "03_scanned_en_zh_raster",
+  "input": "inputs/03_scanned_en_zh_raster.pdf",
+  "license": "CC0-1.0 (self-authored synthetic)",
+  "pages": 1,
+  "language": [
+    "zh",
+    "en"
+  ],
+  "has_text_layer": false,
+  "category": "pdf_scanned_raster",
+  "expected_text": "扫描版中英文测试页 Scanned OCR Sample No embedded text layer Rasterized at 150 DPI 2026-12-26 1. 扫描文档说明 本页在生成时已完整栅格化为纯图像，不含任何可复制的 PDF 文本层。解析引擎必须依赖光学字符识别提取中英文内容与数字指标。 Offline study tools process scanned handouts locally so private course notes stay on the laptop. Peak memory stays below the 8704 MB budget for a 16 GB machine. 2. 关键参数表 Metric Value Unit ONNX Pack Size 413.15 MiB Safe Limit 8704 MB Scan Density 150 DPI 3. 校验句 预期读取编号：SCAN-2026-03；精度评估采用归一化字符错误率（CER）与关键词召回率。",
+  "expected_headings": [
+    "扫描版中英文测试页 Scanned OCR Sample",
+    "1. 扫描文档说明",
+    "2. 关键参数表",
+    "3. 校验句"
+  ],
+  "expected_key_terms": [
+    "Scanned OCR Sample",
+    "150 DPI",
+    "8704 MB",
+    "413.15",
+    "MiB",
+    "SCAN-2026-03",
+    "CER",
+    "光学字符识别"
+  ],
+  "expected_reading_order": [
+    "1. 扫描文档说明",
+    "2. 关键参数表",
+    "3. 校验句"
+  ],
+  "expected_table_cells": [
+    [
+      "Metric",
+      "Value",
+      "Unit"
+    ],
+    [
+      "ONNX Pack Size",
+      "413.15",
+      "MiB"
+    ],
+    [
+      "Safe Limit",
+      "8704",
+      "MB"
+    ],
+    [
+      "Scan Density",
+      "150",
+      "DPI"
+    ]
+  ],
+  "expected_latex": [],
+  "min_text_similarity": 0.85,
+  "bbox_invariants": {
+    "min_blocks": 6,
+    "range": [
+      0.0,
+      1.0
+    ],
+    "require_positive_area": true
+  },
+  "embedded_text_chars": 0
+}

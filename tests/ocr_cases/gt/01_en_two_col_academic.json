@@ -1,0 +1,75 @@
+{
+  "case_id": "01_en_two_col_academic",
+  "input": "inputs/01_en_two_col_academic.pdf",
+  "license": "CC0-1.0 (self-authored synthetic)",
+  "pages": 1,
+  "language": [
+    "en"
+  ],
+  "has_text_layer": true,
+  "category": "pdf_two_column",
+  "expected_text": "Attention and Optimization in Local Study Systems Folio Lab Synthetic OCR Verification Draft 2026-12-26 Abstract. Local-first document readers pair fast PDF rendering with structured layout parsing so learners can search, translate, and cross-reference dense academic pages without uploading private notes. This synthetic benchmark sheet tests two-column reading order, display equation recognition, bordered table extraction, captions, and footer separation. 1. Introduction Modern desktop study workbenches need deterministic reading order across multi-column PDFs. Every reflowed paragraph must retain its normalized page coordinates so bidirectional highlighting links source pages directly to extracted blocks. Two-column scientific layouts expose naive text extractors that read horizontally across gutters. Accurate layout analysis must finish the left column before advancing to the right column heading. 2. Core Formulation Given page tokens and surrounding context vectors, the regularized objective balances log-likelihood against weight decay: Here the scalar coefficient lambda controls regularization strength while context features align equations with nearby prose. 3. Parsing Tier Comparison To keep memory usage bounded on 16 GB laptops, parsing pipelines separate lightweight CPU layout extraction from optional vision-language refinement. Table 1 summarizes the four execution tiers used by the reader. Tier Backend VLM flash DocVortex None basic ONNX/Torch None standard Small+VLM 1.2B advanced Full VLM 1.2B Table 1. Synthetic tier comparison summarizing layout backends and optional VLM size. 4. Layout Summary Lightweight parsers preserve formula bounding boxes as cropped images when math recognition is unavailable, allowing safe fallback without silently fabricating LaTeX symbols. Page 1 — Synthetic Two-Column Academic Fixture",
+  "expected_headings": [
+    "Attention and Optimization in Local Study Systems",
+    "1. Introduction",
+    "2. Core Formulation",
+    "3. Parsing Tier Comparison",
+    "4. Layout Summary"
+  ],
+  "expected_key_terms": [
+    "bidirectional highlighting",
+    "DocVortex",
+    "ONNX/Torch",
+    "Small+VLM",
+    "Full VLM",
+    "1.2B",
+    "lambda",
+    "Table 1"
+  ],
+  "expected_reading_order": [
+    "1. Introduction",
+    "2. Core Formulation",
+    "3. Parsing Tier Comparison",
+    "4. Layout Summary"
+  ],
+  "expected_table_cells": [
+    [
+      "Tier",
+      "Backend",
+      "VLM"
+    ],
+    [
+      "flash",
+      "DocVortex",
+      "None"
+    ],
+    [
+      "basic",
+      "ONNX/Torch",
+      "None"
+    ],
+    [
+      "standard",
+      "Small+VLM",
+      "1.2B"
+    ],
+    [
+      "advanced",
+      "Full VLM",
+      "1.2B"
+    ]
+  ],
+  "expected_latex": [
+    "L(\\theta) = \\sum \\log p(y_i | x_i, c_i) + \\lambda \\|\\theta\\|^2"
+  ],
+  "min_text_similarity": 0.9,
+  "bbox_invariants": {
+    "min_blocks": 8,
+    "range": [
+      0.0,
+      1.0
+    ],
+    "require_positive_area": true
+  },
+  "embedded_text_chars": 1638
+}

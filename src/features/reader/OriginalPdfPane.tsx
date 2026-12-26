@@ -1,4 +1,6 @@
+import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { useEffect, useRef, useState } from 'react'
+import { parseBbox } from '@/lib/bbox'
 import type { NormalizedRect, ParsedBlockRow } from '@/lib/ipc'
 import { cn } from '@/lib/utils'
 
@@ -11,31 +13,48 @@ interface OriginalPdfPaneProps {
   fileUrl: string | null
   blocks: ParsedBlockRow[]
   activeBlockId: string | null
+  regionSelectMode?: boolean
+  onExitRegionSelect?: () => void
   onSelectBlock: (block: ParsedBlockRow) => void
   onRegionSelect?: (rect: NormalizedRect, pageIdx: number, cropBase64?: string) => void
 }
 
-function parseBbox(raw: string): NormalizedRect | null {
+async function fetchNativeCropBase64(
+  bookId: string,
+  pageIdx: number,
+  rect: NormalizedRect,
+): Promise<string | undefined> {
   try {
-    const v = JSON.parse(raw) as Partial<NormalizedRect>
-    if (
-      typeof v.x0 === 'number' &&
-      typeof v.y0 === 'number' &&
-      typeof v.x1 === 'number' &&
-      typeof v.y1 === 'number'
-    ) {
-      return { x0: v.x0, y0: v.y0, x1: v.x1, y1: v.y1 }
-    }
+    const w = Math.max(0.01, rect.x1 - rect.x0)
+    const h = Math.max(0.01, rect.y1 - rect.y0)
+    const url =
+      `folio://tile/${encodeURIComponent(bookId)}/${pageIdx}` +
+      `?x=${rect.x0.toFixed(4)}&y=${rect.y0.toFixed(4)}&w=${w.toFixed(4)}&h=${h.toFixed(4)}&scale=2`
+    const resp = await fetch(url)
+    if (!resp.ok) return undefined
+    const blob = await resp.blob()
+    return await new Promise<string | undefined>((resolve) => {
+      const reader = new FileReader()
+      reader.onloadend = () => {
+        if (typeof reader.result !== 'string') {
+          resolve(undefined)
+          return
+        }
+        const commaIdx = reader.result.indexOf(',')
+        resolve(commaIdx >= 0 ? reader.result.slice(commaIdx + 1) : undefined)
+      }
+      reader.onerror = () => resolve(undefined)
+      reader.readAsDataURL(blob)
+    })
   } catch {
-    return null
+    return undefined
   }
-  return null
 }
 
 /**
  * Dual-backend original PDF pane:
- * - macOS: zero-copy `folio://tile/<doc_id>/<page_idx>?scale=...&dark=...` (Swift CoreGraphics/PDFKit)
- * - Linux / browser preview: `pdfjs-dist` canvas fallback + normalized amber bbox overlay
+ * - macOS: zero-copy `folio://tile/<doc_id>/<page_idx>?scale=...&dark=...`
+ * - Linux / browser preview: `pdfjs-dist` canvas fallback with bundled worker + amber bbox overlay
  */
 export function OriginalPdfPane({
   bookId,
@@ -46,27 +65,122 @@ export function OriginalPdfPane({
   fileUrl,
   blocks,
   activeBlockId,
+  regionSelectMode = false,
+  onExitRegionSelect,
   onSelectBlock,
   onRegionSelect,
 }: OriginalPdfPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const [pdfError, setPdfError] = useState<string | null>(null)
+  const [pdfLoading, setPdfLoading] = useState(false)
+  const [altHeld, setAltHeld] = useState(false)
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null)
   const [dragRect, setDragRect] = useState<NormalizedRect | null>(null)
+  const dragRectRef = useRef<NormalizedRect | null>(null)
+  dragRectRef.current = dragRect
 
   const pageBlocks = blocks.filter((b) => b.page_idx === pageIdx)
+  const crosshairActive = regionSelectMode || altHeld
 
-  // Linux / non-macOS `pdfjs-dist` fallback renderer with proper cancellation/cleanup
+  // Track Alt/Option modifier for subtle cursor hint & Escape to cancel selection mode
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Alt') setAltHeld(true)
+      if (e.key === 'Escape') {
+        if (dragStart) {
+          setDragStart(null)
+          setDragRect(null)
+        } else if (regionSelectMode) {
+          onExitRegionSelect?.()
+        }
+      }
+    }
+    function onKeyUp(e: KeyboardEvent) {
+      if (e.key === 'Alt') setAltHeld(false)
+    }
+    function onBlur() {
+      setAltHeld(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [dragStart, regionSelectMode, onExitRegionSelect])
+
+  // Global mouse tracking while dragging so releasing outside the page never leaves dragStart stuck
+  useEffect(() => {
+    if (!dragStart) return
+    const toNorm = (clientX: number, clientY: number): { x: number; y: number } | null => {
+      const el = containerRef.current
+      if (!el) return null
+      const rect = el.getBoundingClientRect()
+      if (rect.width <= 0 || rect.height <= 0) return null
+      return {
+        x: Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)),
+        y: Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)),
+      }
+    }
+
+    function onMove(e: MouseEvent) {
+      if (!dragStart) return
+      const pt = toNorm(e.clientX, e.clientY)
+      if (!pt) return
+      setDragRect({
+        x0: Math.min(dragStart.x, pt.x),
+        y0: Math.min(dragStart.y, pt.y),
+        x1: Math.max(dragStart.x, pt.x),
+        y1: Math.max(dragStart.y, pt.y),
+      })
+    }
+
+    function onUp() {
+      const finalRect = dragRectRef.current
+      setDragStart(null)
+      setDragRect(null)
+      if (
+        finalRect &&
+        finalRect.x1 - finalRect.x0 > 0.02 &&
+        finalRect.y1 - finalRect.y0 > 0.02 &&
+        onRegionSelect
+      ) {
+        if (nativePdfAvailable) {
+          void fetchNativeCropBase64(bookId, pageIdx, finalRect).then((crop) => {
+            onRegionSelect(finalRect, pageIdx, crop)
+            onExitRegionSelect?.()
+          })
+        } else {
+          const crop = cropCanvasRegionBase64(finalRect)
+          onRegionSelect(finalRect, pageIdx, crop)
+          onExitRegionSelect?.()
+        }
+      }
+    }
+
+    window.addEventListener('mousemove', onMove)
+    window.addEventListener('mouseup', onUp)
+    return () => {
+      window.removeEventListener('mousemove', onMove)
+      window.removeEventListener('mouseup', onUp)
+    }
+  }, [dragStart, nativePdfAvailable, bookId, pageIdx, onRegionSelect, onExitRegionSelect])
+
+  // Linux / non-macOS `pdfjs-dist` fallback renderer with explicit Vite-bundled workerSrc
   useEffect(() => {
     if (nativePdfAvailable || !fileUrl) return
     let cancelled = false
     let loadingTask: { promise: Promise<any>; destroy: () => Promise<void> } | null = null
     let renderTask: { promise: Promise<void>; cancel: () => void } | null = null
     setPdfError(null)
+    setPdfLoading(true)
     ;(async () => {
       try {
         const pdfjs = await import('pdfjs-dist')
+        pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl
         loadingTask = pdfjs.getDocument({ url: fileUrl })
         const doc = await loadingTask.promise
         if (cancelled) return
@@ -80,8 +194,10 @@ export function OriginalPdfPane({
         canvas.height = Math.ceil(viewport.height)
         renderTask = page.render({ canvas, canvasContext: ctx, viewport })
         await renderTask?.promise
+        if (!cancelled) setPdfLoading(false)
       } catch (err: unknown) {
         if (!cancelled) {
+          setPdfLoading(false)
           const msg = err instanceof Error ? err.message : 'PDF 预览渲染失败。'
           if (!msg.toLowerCase().includes('cancel')) {
             setPdfError(msg)
@@ -101,17 +217,6 @@ export function OriginalPdfPane({
       }
     }
   }, [nativePdfAvailable, fileUrl, pageIdx, scale])
-
-  function toNorm(clientX: number, clientY: number): { x: number; y: number } | null {
-    const el = containerRef.current
-    if (!el) return null
-    const rect = el.getBoundingClientRect()
-    if (rect.width <= 0 || rect.height <= 0) return null
-    return {
-      x: Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)),
-      y: Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)),
-    }
-  }
 
   function cropCanvasRegionBase64(r: NormalizedRect): string | undefined {
     const canvas = canvasRef.current
@@ -135,38 +240,34 @@ export function OriginalPdfPane({
   }
 
   return (
-    <div className="folio-scroll flex h-full w-full items-start justify-center overflow-auto bg-canvas p-5">
+    <div className="folio-scroll relative flex h-full w-full items-start justify-center overflow-auto bg-canvas p-5">
+      {crosshairActive && (
+        <div
+          role="status"
+          className="pointer-events-none fixed bottom-6 left-1/2 z-30 -translate-x-1/2 rounded-full border border-accent-blue/40 bg-surface-elevated px-3 py-1 text-[11px] font-medium text-accent-blue shadow-lg"
+        >
+          拖曳框选区域提问，Esc 取消
+        </div>
+      )}
+
       <div
         ref={containerRef}
         data-testid="original-pdf-surface"
         onMouseDown={(e) => {
-          if (!onRegionSelect || e.button !== 0 || !e.altKey) return
-          const pt = toNorm(e.clientX, e.clientY)
-          if (pt) {
-            setDragStart(pt)
-            setDragRect(null)
-          }
-        }}
-        onMouseMove={(e) => {
-          if (!dragStart) return
-          const pt = toNorm(e.clientX, e.clientY)
-          if (!pt) return
-          setDragRect({
-            x0: Math.min(dragStart.x, pt.x),
-            y0: Math.min(dragStart.y, pt.y),
-            x1: Math.max(dragStart.x, pt.x),
-            y1: Math.max(dragStart.y, pt.y),
+          if (!onRegionSelect || e.button !== 0 || !(regionSelectMode || e.altKey)) return
+          const rect = e.currentTarget.getBoundingClientRect()
+          if (rect.width <= 0 || rect.height <= 0) return
+          e.preventDefault()
+          setDragStart({
+            x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
+            y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
           })
-        }}
-        onMouseUp={() => {
-          if (dragRect && dragRect.x1 - dragRect.x0 > 0.02 && dragRect.y1 - dragRect.y0 > 0.02) {
-            const crop = !nativePdfAvailable ? cropCanvasRegionBase64(dragRect) : undefined
-            onRegionSelect?.(dragRect, pageIdx, crop)
-          }
-          setDragStart(null)
           setDragRect(null)
         }}
-        className="relative inline-block overflow-hidden rounded border border-hairline bg-surface shadow-lg select-none"
+        className={cn(
+          'relative inline-block overflow-hidden rounded border border-hairline bg-surface shadow-lg select-none',
+          crosshairActive && 'cursor-crosshair',
+        )}
       >
         {nativePdfAvailable ? (
           <img
@@ -177,54 +278,65 @@ export function OriginalPdfPane({
           />
         ) : fileUrl ? (
           pdfError ? (
-            <div className="flex h-96 w-72 items-center justify-center p-4 text-center text-xs text-amber-highlight">
+            <div className="flex h-96 w-72 items-center justify-center p-4 text-center text-xs text-amber-text">
               {pdfError}
             </div>
           ) : (
-            <canvas
-              ref={canvasRef}
-              className={cn(
-                'block max-w-full',
-                darkInvert && 'invert-[0.9] hue-rotate-180',
+            <div className="relative">
+              {pdfLoading && (
+                <div className="absolute inset-0 flex items-center justify-center bg-surface/80 text-xs text-ink-muted">
+                  正在渲染第 {pageIdx + 1} 页…
+                </div>
               )}
-            />
+              <canvas
+                ref={canvasRef}
+                className={cn(
+                  'block max-w-full',
+                  darkInvert && 'invert-[0.9] hue-rotate-180',
+                )}
+              />
+            </div>
           )
         ) : (
           <div
-            className="flex h-[560px] w-[420px] flex-col justify-between p-6 text-xs text-ink-muted"
+            className="flex h-[520px] w-[390px] flex-col justify-between p-6 text-xs text-ink-muted"
             aria-label={`第 ${pageIdx + 1} 页占位`}
           >
-            <span>原版页面 #{pageIdx + 1}（按住 Option 拖曳可框选截图提问）</span>
-            <span className="tabular-nums">渲染倍率 {scale.toFixed(1)}×</span>
+            <div className="space-y-1">
+              <p className="font-medium text-ink-secondary">原版页面 · 第 {pageIdx + 1} 页</p>
+              <p className="text-[11px]">按住 Option 拖曳或从「⋯ → 框选截图」提问</p>
+            </div>
+            <span className="tabular-nums">渲染倍率 {Math.round(scale * 100)}%</span>
           </div>
         )}
 
         {/* Normalized amber bbox bidirectional overlay */}
-        {pageBlocks.map((block) => {
-          const rect = parseBbox(block.bbox_json)
-          if (!rect) return null
-          const isActive = block.id === activeBlockId
-          return (
-            <button
-              key={block.id}
-              type="button"
-              aria-label={`定位块 ${block.block_index + 1}`}
-              onClick={() => onSelectBlock(block)}
-              style={{
-                left: `${rect.x0 * 100}%`,
-                top: `${rect.y0 * 100}%`,
-                width: `${(rect.x1 - rect.x0) * 100}%`,
-                height: `${(rect.y1 - rect.y0) * 100}%`,
-              }}
-              className={cn(
-                'absolute rounded-sm border transition-colors cursor-pointer',
-                isActive
-                  ? 'border-amber-highlight bg-amber-highlight/20'
-                  : 'border-transparent hover:border-amber-highlight/50 hover:bg-amber-highlight/10',
-              )}
-            />
-          )
-        })}
+        {!crosshairActive &&
+          pageBlocks.map((block) => {
+            const rect = parseBbox(block.bbox_json)
+            if (!rect) return null
+            const isActive = block.id === activeBlockId
+            return (
+              <button
+                key={block.id}
+                type="button"
+                aria-label={`定位块 ${block.block_index + 1}`}
+                onClick={() => onSelectBlock(block)}
+                style={{
+                  left: `${rect.x0 * 100}%`,
+                  top: `${rect.y0 * 100}%`,
+                  width: `${(rect.x1 - rect.x0) * 100}%`,
+                  height: `${(rect.y1 - rect.y0) * 100}%`,
+                }}
+                className={cn(
+                  'absolute rounded-sm border transition-colors cursor-pointer',
+                  isActive
+                    ? 'border-amber-highlight bg-amber-highlight/20'
+                    : 'border-transparent hover:border-amber-highlight/50 hover:bg-amber-highlight/10',
+                )}
+              />
+            )
+          })}
 
         {/* Active drag region box for visual Q&A */}
         {dragRect && (

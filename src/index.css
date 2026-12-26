@@ -13,15 +13,19 @@
   --color-ink-secondary: var(--folio-ink-secondary);
   --color-ink-muted: var(--folio-ink-muted);
   --color-amber-highlight: var(--folio-amber);
+  --color-amber-text: var(--folio-amber-text);
   --color-amber-soft: var(--folio-amber-soft);
   --color-accent-blue: var(--folio-blue);
+  --color-accent-blue-btn: var(--folio-blue-btn);
   --color-accent-blue-soft: var(--folio-blue-soft);
   --color-status-ok: var(--folio-ok);
   --color-status-warn: var(--folio-warn);
+  --color-danger: var(--folio-danger);
+  --color-danger-btn: var(--folio-danger-btn);
 }
 
 :root {
-  color-scheme: dark light;
+  color-scheme: dark;
 
   /* Quiet Atelier — Obsidian Dark (default) */
   --folio-canvas: #0f1012;
@@ -30,45 +34,29 @@
   --folio-hairline: #292c33;
   --folio-ink: #f0efe9;
   --folio-ink-secondary: #b4b7c0;
-  --folio-ink-muted: #7c818c;
+  --folio-ink-muted: #8e939e;
 
-  /* Signature semantic tokens: Amber for 5-way highlights, Crisp Blue for focus/selection/streaming */
+  /* Signature semantic tokens: Amber strictly for 5-way sync highlights; Crisp Blue for focus/selection/streaming */
   --folio-amber: #d99b43;
+  --folio-amber-text: #d99b43;
   --folio-amber-soft: oklch(0.72 0.12 72 / 0.16);
   --folio-blue: #4f8ef7;
-  --folio-blue-soft: oklch(0.65 0.16 258 / 0.16);
+  --folio-blue-btn: #2860c8;
+  --folio-blue-soft: oklch(0.65 0.16 258 / 0.18);
 
   --folio-ok: #4cb782;
   --folio-warn: #d99b43;
+  --folio-danger: #f28b92;
+  --folio-danger-btn: #b8323c;
 
   --folio-scrollbar-track: #17181b;
-  --folio-scrollbar-thumb: #3c404a;
+  --folio-scrollbar-thumb: #596070;
 
   accent-color: var(--folio-blue);
   scrollbar-color: var(--folio-scrollbar-thumb) var(--folio-scrollbar-track);
 }
 
-:root[data-theme="dark"],
-:root:has(> head > meta[name="color-scheme"][content="dark"]) {
-  color-scheme: dark;
-  --folio-canvas: #0f1012;
-  --folio-surface: #17181b;
-  --folio-surface-elevated: #1f2127;
-  --folio-hairline: #292c33;
-  --folio-ink: #f0efe9;
-  --folio-ink-secondary: #b4b7c0;
-  --folio-ink-muted: #7c818c;
-  --folio-amber: #d99b43;
-  --folio-amber-soft: oklch(0.72 0.12 72 / 0.16);
-  --folio-blue: #4f8ef7;
-  --folio-blue-soft: oklch(0.65 0.16 258 / 0.16);
-  --folio-ok: #4cb782;
-  --folio-warn: #d99b43;
-  --folio-scrollbar-track: #17181b;
-  --folio-scrollbar-thumb: #3c404a;
-}
-
-/* Warm Paper Light */
+/* Warm Paper Light (explicit override or system preference when meta allows light) */
 :root[data-theme="light"],
 :root:has(> head > meta[name="color-scheme"][content="light"]) {
   color-scheme: light;
@@ -78,15 +66,19 @@
   --folio-hairline: #e2ddd3;
   --folio-ink: #1d1c1a;
   --folio-ink-secondary: #53504a;
-  --folio-ink-muted: #7d786f;
+  --folio-ink-muted: #635e56;
   --folio-amber: #b87414;
-  --folio-amber-soft: oklch(0.72 0.14 70 / 0.18);
-  --folio-blue: #2563eb;
-  --folio-blue-soft: oklch(0.55 0.2 260 / 0.12);
-  --folio-ok: #1f7a4c;
-  --folio-warn: #b87414;
+  --folio-amber-text: #8f5608;
+  --folio-amber-soft: oklch(0.72 0.14 70 / 0.15);
+  --folio-blue: #1d56d8;
+  --folio-blue-btn: #1d56d8;
+  --folio-blue-soft: oklch(0.55 0.2 260 / 0.11);
+  --folio-ok: #1b6f44;
+  --folio-warn: #8f5608;
+  --folio-danger: #b4232c;
+  --folio-danger-btn: #b4232c;
   --folio-scrollbar-track: #f2efe9;
-  --folio-scrollbar-thumb: #c6bfb2;
+  --folio-scrollbar-thumb: #8a8377;
 }
 
 @media (prefers-color-scheme: light) {
@@ -98,15 +90,19 @@
     --folio-hairline: #e2ddd3;
     --folio-ink: #1d1c1a;
     --folio-ink-secondary: #53504a;
-    --folio-ink-muted: #7d786f;
+    --folio-ink-muted: #635e56;
     --folio-amber: #b87414;
-    --folio-amber-soft: oklch(0.72 0.14 70 / 0.18);
-    --folio-blue: #2563eb;
-    --folio-blue-soft: oklch(0.55 0.2 260 / 0.12);
-    --folio-ok: #1f7a4c;
-    --folio-warn: #b87414;
+    --folio-amber-text: #8f5608;
+    --folio-amber-soft: oklch(0.72 0.14 70 / 0.15);
+    --folio-blue: #1d56d8;
+    --folio-blue-btn: #1d56d8;
+    --folio-blue-soft: oklch(0.55 0.2 260 / 0.11);
+    --folio-ok: #1b6f44;
+    --folio-warn: #8f5608;
+    --folio-danger: #b4232c;
+    --folio-danger-btn: #b4232c;
     --folio-scrollbar-track: #f2efe9;
-    --folio-scrollbar-thumb: #c6bfb2;
+    --folio-scrollbar-thumb: #8a8377;
   }
 }
 
@@ -140,8 +136,155 @@ body,
 
 [data-tauri-drag-region] button,
 [data-tauri-drag-region] a,
-[data-tauri-drag-region] [role="switch"] {
+[data-tauri-drag-region] input,
+[data-tauri-drag-region] select,
+[data-tauri-drag-region] textarea,
+[data-tauri-drag-region] [role="switch"],
+[data-tauri-drag-region] [role="tab"],
+[data-tauri-drag-region] [role="combobox"] {
   -webkit-app-region: no-drag;
+}
+
+/* Prevent scroll chaining behind modal dialogs */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Theme-aware typography for Companion replies & local .mdx dictionary popovers */
+.folio-prose {
+  color: var(--folio-ink-secondary);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.folio-prose > :first-child {
+  margin-top: 0;
+}
+.folio-prose > :last-child {
+  margin-bottom: 0;
+}
+.folio-prose p,
+.folio-prose ul,
+.folio-prose ol,
+.folio-prose blockquote,
+.folio-prose pre,
+.folio-prose table {
+  margin-block: 0.55em;
+}
+.folio-prose h1,
+.folio-prose h2,
+.folio-prose h3,
+.folio-prose h4 {
+  color: var(--folio-ink);
+  font-weight: 600;
+  line-height: 1.35;
+  margin-block: 0.85em 0.35em;
+}
+.folio-prose h1 { font-size: 1.2em; }
+.folio-prose h2 { font-size: 1.1em; }
+.folio-prose h3 { font-size: 1.02em; }
+.folio-prose strong,
+.folio-prose b {
+  color: var(--folio-ink);
+  font-weight: 600;
+}
+.folio-prose a {
+  color: var(--folio-blue);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.folio-prose ul {
+  list-style: disc;
+  padding-inline-start: 1.35em;
+}
+.folio-prose ol {
+  list-style: decimal;
+  padding-inline-start: 1.35em;
+}
+.folio-prose li {
+  margin-block: 0.2em;
+}
+.folio-prose blockquote {
+  border-inline-start: 2px solid var(--folio-amber);
+  padding-inline-start: 0.75em;
+  color: var(--folio-ink-muted);
+}
+.folio-prose code {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  border-radius: 0.25rem;
+  background-color: var(--folio-surface);
+  border: 1px solid var(--folio-hairline);
+  padding: 0.08em 0.32em;
+  color: var(--folio-ink);
+}
+.folio-prose pre {
+  overflow-x: auto;
+  border-radius: 0.45rem;
+  border: 1px solid var(--folio-hairline);
+  background-color: var(--folio-canvas);
+  padding: 0.65rem 0.75rem;
+}
+.folio-prose pre code {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-size: 0.85em;
+}
+.folio-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9em;
+}
+.folio-prose th,
+.folio-prose td {
+  border: 1px solid var(--folio-hairline);
+  padding: 0.32rem 0.5rem;
+  text-align: left;
+}
+.folio-prose th {
+  background-color: var(--folio-surface);
+  color: var(--folio-ink);
+  font-weight: 600;
+}
+.folio-prose hr {
+  border: 0;
+  border-top: 1px solid var(--folio-hairline);
+  margin-block: 0.75em;
+}
+.folio-prose .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-block: 0.35em;
+}
+
+@keyframes folio-pulse-amber {
+  0% { box-shadow: 0 0 0 0 oklch(0.72 0.14 70 / 0.45); }
+  100% { box-shadow: 0 0 0 6px oklch(0.72 0.14 70 / 0); }
+}
+
+.folio-active-pulse {
+  animation: folio-pulse-amber 650ms ease-out 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .folio-active-pulse {
+    animation: none;
+  }
+}
+
+/* Native underline indicator on active WAI-ARIA tab */
+.folio-tab-underline {
+  position: relative;
+}
+.folio-tab-underline[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 2px solid var(--folio-blue);
 }
 
 @supports not (scrollbar-color: auto) {

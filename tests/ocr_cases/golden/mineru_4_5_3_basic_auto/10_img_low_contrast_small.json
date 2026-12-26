@@ -1,0 +1,122 @@
+{
+  "metadata": {
+    "file_suffix": "pdf",
+    "producer": {
+      "name": "mineru",
+      "version": "4.5.3"
+    },
+    "document": {
+      "authors": [],
+      "keywords": [],
+      "languages": [],
+      "identifiers": []
+    }
+  },
+  "extensions": {
+    "mineru": {
+      "tier": "basic",
+      "parse_mode": "ocr"
+    },
+    "docvortex_layout": {
+      "version": 1,
+      "pages": [
+        {
+          "page_idx": 0,
+          "width_pt": 301,
+          "height_pt": 136
+        }
+      ]
+    },
+    "mineru_single_page_image_plan": {
+      "algorithm_version": "image-pagination-v9",
+      "cuts": [
+        0,
+        379
+      ],
+      "diagnostics": [],
+      "height_px": 379,
+      "normalized_sha256": "4368745db2ec4d48580bc49bc5be21bad63a8b73e6a7241c1530a578525a521c",
+      "options": {
+        "dpi": 200.0,
+        "encoding": "auto",
+        "max_analysis_pixels": 8000000,
+        "max_candidates": 20000,
+        "max_page_height_px": 3400,
+        "max_pages": 1000,
+        "max_search_edges": 2000000,
+        "max_source_pixels": 320000000,
+        "mode": "auto",
+        "target_aspect_ratio": 1.4142135623730951
+      },
+      "pixel_encoding": "passthrough_jpeg",
+      "schema_version": 1,
+      "source_mode": "RGB",
+      "source_orientation": 1,
+      "source_sha256": "60e9f879391cf065731d4fedfcd96b8763127c21295590033874e4d17e4ca2f2",
+      "status": "not_needed",
+      "width_px": 837
+    }
+  },
+  "schema_version": "2.0",
+  "schema": "docvortex.middle",
+  "pages": [
+    {
+      "page_idx": 0,
+      "blocks": [
+        {
+          "type": "paragraph_title",
+          "index": 0,
+          "bbox": [
+            0.063,
+            0.142,
+            0.511,
+            0.205
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Low-Contrast Small Font Stress Case",
+              "styles": []
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "text",
+          "index": 1,
+          "bbox": [
+            0.062,
+            0.247,
+            0.869,
+            0.376
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "This degraded paragraph uses small 9 pt typography with muted gray ink on a light gray background, compressed with JPEG quality 75 to approximate faded photocopies and aging textbook scans.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "index": 2,
+          "bbox": [
+            0.062,
+            0.413,
+            0.903,
+            0.539
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Expected identifier: LOW-CONTRAST-75. Target metrics measure character error rate floor and graceful degradation rather than exact reconstruction.",
+              "styles": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "is_full_document": true
+}

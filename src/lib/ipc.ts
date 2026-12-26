@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import type { ThemeMode } from './theme'
 
 export type CapabilityId =
@@ -81,13 +82,13 @@ export interface ServiceHubConfig {
 }
 
 export interface ReaderTypography {
-  font_family: string
+  font_family: 'sans' | 'serif'
   font_size_px: number
   line_height: number
   measure_ch: number
   preload_pages: number
   original_dark_invert: boolean
-  view_mode: 'split' | 'reflow' | 'original' | 'pip'
+  view_mode: ViewMode
 }
 
 export interface AppSettings {
@@ -193,6 +194,13 @@ export interface MinerUHealthStatus {
   endpoint: string
 }
 
+export interface CompanionStreamEvent {
+  conversation_id: string
+  kind: 'delta' | 'reasoning_delta' | 'done' | 'error'
+  text?: string | null
+  finish_reason?: string | null
+}
+
 export function isTauriRuntime(): boolean {
   return (
     typeof window !== 'undefined' &&
@@ -201,248 +209,122 @@ export function isTauriRuntime(): boolean {
   )
 }
 
-function assertTauri(): void {
+function invokeTauri<T>(command: string, args?: Record<string, unknown>): Promise<T> {
   if (!isTauriRuntime()) {
-    throw new Error('当前在浏览器预览模式运行，桌面安全库未连接。')
+    return Promise.reject(new Error('当前在浏览器预览模式运行，桌面安全库未连接。'))
   }
+  return invoke<T>(command, args)
 }
 
 export const ipc = {
-  async getAppInfo(): Promise<AppInfo> {
-    assertTauri()
-    return invoke<AppInfo>('get_app_info')
-  },
-  async getSettings(): Promise<AppSettings> {
-    assertTauri()
-    return invoke<AppSettings>('get_settings')
-  },
-  async saveSettings(settings: AppSettings): Promise<AppSettings> {
-    assertTauri()
-    return invoke<AppSettings>('save_settings', { settings })
-  },
-  async setOfflineLock(locked: boolean): Promise<boolean> {
-    assertTauri()
-    return invoke<boolean>('set_offline_lock', { locked })
-  },
-  async getPresets(): Promise<PresetBundle> {
-    assertTauri()
-    return invoke<PresetBundle>('get_presets')
-  },
-  async listProviders(): Promise<ProviderProfile[]> {
-    assertTauri()
-    return invoke<ProviderProfile[]>('list_providers')
-  },
-  async getSecretStatus(keyIds: string[]): Promise<KeyStatus[]> {
-    assertTauri()
-    return invoke<KeyStatus[]>('get_secret_status', { keyIds })
-  },
-  async setSecret(keyId: string, value: string): Promise<KeyStatus> {
-    assertTauri()
-    return invoke<KeyStatus>('set_secret', { keyId, value })
-  },
-  async deleteSecret(keyId: string): Promise<boolean> {
-    assertTauri()
-    return invoke<boolean>('delete_secret', { keyId })
-  },
-  async getMemoryBudget(): Promise<MemoryBudgetReport> {
-    assertTauri()
-    return invoke<MemoryBudgetReport>('get_memory_budget')
-  },
-  async listModelCatalog(): Promise<ModelCatalogStatus[]> {
-    assertTauri()
-    return invoke<ModelCatalogStatus[]>('list_model_catalog')
-  },
-  async setModelSource(source: ModelSource): Promise<ServiceHubConfig> {
-    assertTauri()
-    return invoke<ServiceHubConfig>('set_model_source', { source })
-  },
-  async downloadModel(modelId: string, filename: string): Promise<DownloadOutcome> {
-    assertTauri()
-    return invoke<DownloadOutcome>('download_model', { modelId, filename })
-  },
-  async listParseJobs(): Promise<JobSnapshot[]> {
-    assertTauri()
-    return invoke<JobSnapshot[]>('list_parse_jobs')
-  },
-  async cancelParseJob(jobId: string): Promise<boolean> {
-    assertTauri()
-    return invoke<boolean>('cancel_parse_job', { jobId })
-  },
-  async updateViewportPriority(bookId: string, visiblePages: number[]): Promise<void> {
-    assertTauri()
-    return invoke<void>('update_viewport_priority', { bookId, visiblePages })
-  },
-  async checkMineruHealth(): Promise<MinerUHealthStatus> {
-    assertTauri()
-    return invoke<MinerUHealthStatus>('check_mineru_health')
-  },
-  async getNativePdfAvailable(): Promise<boolean> {
-    assertTauri()
-    return invoke<boolean>('get_native_pdf_available')
-  },
-  async listBooks(): Promise<BookRecord[]> {
-    assertTauri()
-    return invoke<BookRecord[]>('list_books')
-  },
-  async importBook(filePath: string): Promise<BookRecord> {
-    assertTauri()
-    return invoke<BookRecord>('import_book', { filePath })
-  },
-  async deleteBook(bookId: string): Promise<boolean> {
-    assertTauri()
-    return invoke<boolean>('delete_book', { bookId })
-  },
-  async updateBookProgress(bookId: string, lastPageIdx: number): Promise<void> {
-    assertTauri()
-    return invoke<void>('update_book_progress', { bookId, lastPageIdx })
-  },
-  async getBookBlocks(bookId: string, pageIdx?: number | null): Promise<ParsedBlockRow[]> {
-    assertTauri()
-    return invoke<ParsedBlockRow[]>('get_book_blocks', { bookId, pageIdx: pageIdx ?? null })
-  },
-  async listPageSnapshots(bookId: string, pageIdx: number): Promise<SnapshotMeta[]> {
-    assertTauri()
-    return invoke<SnapshotMeta[]>('list_page_snapshots', { bookId, pageIdx })
-  },
-  async getSnapshotPayload(
-    bookId: string,
-    pageIdx: number,
-    tier: string,
-    engineId: string,
-  ): Promise<string | null> {
-    assertTauri()
-    return invoke<string | null>('get_snapshot_payload', { bookId, pageIdx, tier, engineId })
-  },
-  async getPdfPageInfo(bookId: string, pageIdx: number): Promise<PdfPageInfo> {
-    assertTauri()
-    return invoke<PdfPageInfo>('get_pdf_page_info', { bookId, pageIdx })
-  },
-  async getBookToc(bookId: string): Promise<PdfTocEntry[]> {
-    assertTauri()
-    return invoke<PdfTocEntry[]>('get_book_toc', { bookId })
-  },
-  async indexPageBlocks(bookId: string, pageIdx: number, blocks: ParsedBlockRow[]): Promise<number> {
-    assertTauri()
-    return invoke<number>('index_page_blocks', { bookId, pageIdx, blocks })
-  },
-  async testProviderConnection(providerId: string): Promise<string[]> {
-    assertTauri()
-    return invoke<string[]>('test_provider_connection', { providerId })
-  },
-  async listConversations(bookId?: string | null): Promise<ConversationRecord[]> {
-    assertTauri()
-    return invoke<ConversationRecord[]>('list_conversations', { bookId: bookId ?? null })
-  },
-  async listMessages(conversationId: string): Promise<MessageRecord[]> {
-    assertTauri()
-    return invoke<MessageRecord[]>('list_messages', { conversationId })
-  },
-  async deleteConversation(conversationId: string): Promise<boolean> {
-    assertTauri()
-    return invoke<boolean>('delete_conversation', { conversationId })
-  },
-  async listEmbeddingSpaces(): Promise<EmbeddingSpaceSummary[]> {
-    assertTauri()
-    return invoke<EmbeddingSpaceSummary[]>('list_embedding_spaces')
-  },
-  async askCompanion(args: AskCompanionArgs): Promise<CompanionReply> {
-    assertTauri()
-    return invoke<CompanionReply>('ask_companion', { args })
-  },
-  async translateBlocks(
+  getAppInfo: () => invokeTauri<AppInfo>('get_app_info'),
+  getSettings: () => invokeTauri<AppSettings>('get_settings'),
+  saveSettings: (settings: AppSettings) => invokeTauri<AppSettings>('save_settings', { settings }),
+  setOfflineLock: (locked: boolean) => invokeTauri<boolean>('set_offline_lock', { locked }),
+  getPresets: () => invokeTauri<PresetBundle>('get_presets'),
+  listProviders: () => invokeTauri<ProviderProfile[]>('list_providers'),
+  getSecretStatus: (keyIds: string[]) => invokeTauri<KeyStatus[]>('get_secret_status', { keyIds }),
+  setSecret: (keyId: string, value: string) => invokeTauri<KeyStatus>('set_secret', { keyId, value }),
+  deleteSecret: (keyId: string) => invokeTauri<boolean>('delete_secret', { keyId }),
+  getMemoryBudget: () => invokeTauri<MemoryBudgetReport>('get_memory_budget'),
+  listModelCatalog: () => invokeTauri<ModelCatalogStatus[]>('list_model_catalog'),
+  setModelSource: (source: ModelSource) => invokeTauri<ServiceHubConfig>('set_model_source', { source }),
+  downloadModel: (modelId: string, filename: string) =>
+    invokeTauri<DownloadOutcome>('download_model', { modelId, filename }),
+  cancelModelDownload: (modelId: string, filename: string) =>
+    invokeTauri<boolean>('cancel_model_download', { modelId, filename }),
+  listParseJobs: () => invokeTauri<JobSnapshot[]>('list_parse_jobs'),
+  cancelParseJob: (jobId: string) => invokeTauri<boolean>('cancel_parse_job', { jobId }),
+  updateViewportPriority: (bookId: string, visiblePages: number[]) =>
+    invokeTauri<void>('update_viewport_priority', { bookId, visiblePages }),
+  checkMineruHealth: () => invokeTauri<MinerUHealthStatus>('check_mineru_health'),
+  startMineru: () => invokeTauri<MinerUHealthStatus>('start_mineru'),
+  stopMineru: () => invokeTauri<void>('stop_mineru'),
+  getNativePdfAvailable: () => invokeTauri<boolean>('get_native_pdf_available'),
+  listBooks: () => invokeTauri<BookRecord[]>('list_books'),
+  importBook: (filePath: string) => invokeTauri<BookRecord>('import_book', { filePath }),
+  deleteBook: (bookId: string) => invokeTauri<boolean>('delete_book', { bookId }),
+  updateBookProgress: (bookId: string, lastPageIdx: number) =>
+    invokeTauri<void>('update_book_progress', { bookId, lastPageIdx }),
+  getBookBlocks: (bookId: string, pageIdx?: number | null) =>
+    invokeTauri<ParsedBlockRow[]>('get_book_blocks', { bookId, pageIdx: pageIdx ?? null }),
+  listPageSnapshots: (bookId: string, pageIdx: number) =>
+    invokeTauri<SnapshotMeta[]>('list_page_snapshots', { bookId, pageIdx }),
+  getSnapshotPayload: (bookId: string, pageIdx: number, tier: string, engineId: string) =>
+    invokeTauri<string | null>('get_snapshot_payload', { bookId, pageIdx, tier, engineId }),
+  getPdfPageInfo: (bookId: string, pageIdx: number) =>
+    invokeTauri<PdfPageInfo>('get_pdf_page_info', { bookId, pageIdx }),
+  getBookToc: (bookId: string) => invokeTauri<PdfTocEntry[]>('get_book_toc', { bookId }),
+  indexPageBlocks: (bookId: string, pageIdx: number, blocks: ParsedBlockRow[]) =>
+    invokeTauri<number>('index_page_blocks', { bookId, pageIdx, blocks }),
+  testProviderConnection: (providerId: string) =>
+    invokeTauri<string[]>('test_provider_connection', { providerId }),
+  listConversations: (bookId?: string | null) =>
+    invokeTauri<ConversationRecord[]>('list_conversations', { bookId: bookId ?? null }),
+  listMessages: (conversationId: string) =>
+    invokeTauri<MessageRecord[]>('list_messages', { conversationId }),
+  deleteConversation: (conversationId: string) =>
+    invokeTauri<boolean>('delete_conversation', { conversationId }),
+  listEmbeddingSpaces: () => invokeTauri<EmbeddingSpaceSummary[]>('list_embedding_spaces'),
+  askCompanion: (args: AskCompanionArgs) => invokeTauri<CompanionReply>('ask_companion', { args }),
+  translateBlocks: (
     bookId: string | null,
     blocks: TranslateBlockInput[],
     sourceLang: string,
     targetLang: string,
     glossaryHash?: string | null,
-  ): Promise<TranslateBlockResult[]> {
-    assertTauri()
-    return invoke<TranslateBlockResult[]>('translate_blocks', {
+  ) =>
+    invokeTauri<TranslateBlockResult[]>('translate_blocks', {
       bookId,
       blocks,
       sourceLang,
       targetLang,
       glossaryHash: glossaryHash ?? null,
-    })
-  },
-  async listExcerpts(bookId?: string | null): Promise<ExcerptRecord[]> {
-    assertTauri()
-    return invoke<ExcerptRecord[]>('list_excerpts', { bookId: bookId ?? null })
-  },
-  async saveExcerpt(excerpt: ExcerptRecord): Promise<ExcerptRecord> {
-    assertTauri()
-    return invoke<ExcerptRecord>('save_excerpt', { excerpt })
-  },
-  async deleteExcerpt(excerptId: string): Promise<boolean> {
-    assertTauri()
-    return invoke<boolean>('delete_excerpt', { excerptId })
-  },
-  async exportExcerptsMarkdown(bookId?: string | null): Promise<string> {
-    assertTauri()
-    return invoke<string>('export_excerpts_markdown', { bookId: bookId ?? null })
-  },
-  async listDictionaries(): Promise<DictionaryRecord[]> {
-    assertTauri()
-    return invoke<DictionaryRecord[]>('list_dictionaries')
-  },
-  async addDictionary(filePath: string): Promise<DictionaryRecord> {
-    assertTauri()
-    return invoke<DictionaryRecord>('add_dictionary', { filePath })
-  },
-  async removeDictionary(dictId: string): Promise<boolean> {
-    assertTauri()
-    return invoke<boolean>('remove_dictionary', { dictId })
-  },
-  async lookupWord(word: string): Promise<DictLookupHit | null> {
-    assertTauri()
-    return invoke<DictLookupHit | null>('lookup_word', { word })
-  },
-  async reparsePage(
+    }),
+  listExcerpts: (bookId?: string | null) =>
+    invokeTauri<ExcerptRecord[]>('list_excerpts', { bookId: bookId ?? null }),
+  saveExcerpt: (excerpt: ExcerptRecord) => invokeTauri<ExcerptRecord>('save_excerpt', { excerpt }),
+  deleteExcerpt: (excerptId: string) => invokeTauri<boolean>('delete_excerpt', { excerptId }),
+  exportExcerptsMarkdown: (bookId?: string | null) =>
+    invokeTauri<string>('export_excerpts_markdown', { bookId: bookId ?? null }),
+  listDictionaries: () => invokeTauri<DictionaryRecord[]>('list_dictionaries'),
+  addDictionary: (filePath: string) => invokeTauri<DictionaryRecord>('add_dictionary', { filePath }),
+  removeDictionary: (dictId: string) => invokeTauri<boolean>('remove_dictionary', { dictId }),
+  lookupWord: (word: string) => invokeTauri<DictLookupHit | null>('lookup_word', { word }),
+  reparsePage: (
     bookId: string,
     pageIdx: number,
     tier: ParseTier,
     parseMode?: ParseMode | null,
     providerId?: string | null,
-  ): Promise<ReparsePageResult> {
-    assertTauri()
-    return invoke<ReparsePageResult>('reparse_page', {
+  ) =>
+    invokeTauri<ReparsePageResult>('reparse_page', {
       bookId,
       pageIdx,
       tier,
       parseMode: parseMode ?? null,
       providerId: providerId ?? null,
-    })
-  },
-  async parseBenchmarkLog(rawLog: string): Promise<StageTiming[]> {
-    assertTauri()
-    return invoke<StageTiming[]>('parse_benchmark_log', { rawLog })
-  },
-  async compareBenchmarkReports(
-    reports: BackendBenchmarkReport[],
-    safeLimitMb?: number | null,
-  ): Promise<BenchmarkComparison> {
-    assertTauri()
-    return invoke<BenchmarkComparison>('compare_benchmark_reports', {
+    }),
+  parseBenchmarkLog: (rawLog: string) => invokeTauri<StageTiming[]>('parse_benchmark_log', { rawLog }),
+  compareBenchmarkReports: (reports: BackendBenchmarkReport[], safeLimitMb?: number | null) =>
+    invokeTauri<BenchmarkComparison>('compare_benchmark_reports', {
       reports,
       safeLimitMb: safeLimitMb ?? null,
-    })
-  },
-  async exportBackup(outputPath: string): Promise<BackupManifest> {
-    assertTauri()
-    return invoke<BackupManifest>('export_backup', { outputPath })
-  },
-  async restoreBackup(zipPath: string): Promise<BackupManifest> {
-    assertTauri()
-    return invoke<BackupManifest>('restore_backup', { zipPath })
-  },
-  async getMcpConfig(): Promise<McpServerConfig> {
-    assertTauri()
-    return invoke<McpServerConfig>('get_mcp_config')
-  },
-  async setMcpConfig(config: McpServerConfig): Promise<McpServerConfig> {
-    assertTauri()
-    return invoke<McpServerConfig>('set_mcp_config', { config })
-  },
+    }),
+  exportBackup: (outputPath: string) => invokeTauri<BackupManifest>('export_backup', { outputPath }),
+  restoreBackup: (zipPath: string) => invokeTauri<BackupManifest>('restore_backup', { zipPath }),
+  getMcpConfig: () => invokeTauri<McpServerConfig>('get_mcp_config'),
+  setMcpConfig: (config: McpServerConfig) => invokeTauri<McpServerConfig>('set_mcp_config', { config }),
+}
+
+/** Subscribe to `"companion-stream"` events emitted by Tauri `ask_companion`. */
+export async function listenCompanionStream(
+  handler: (event: CompanionStreamEvent) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {}
+  return listen<CompanionStreamEvent>('companion-stream', (evt) => {
+    handler(evt.payload)
+  })
 }
 
 export interface NormalizedRect {
@@ -480,6 +362,8 @@ export interface ParsedBlockRow {
   content_html?: string | null
   latex?: string | null
   image_path?: string | null
+  level?: number | null
+  rotation_deg?: number
 }
 
 export interface SnapshotMeta {

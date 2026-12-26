@@ -1,0 +1,354 @@
+{
+  "metadata": {
+    "file_suffix": "pdf",
+    "producer": {
+      "name": "mineru",
+      "version": "4.5.3"
+    },
+    "document": {
+      "title": "01_en_two_col_academic.html",
+      "authors": [],
+      "keywords": [],
+      "languages": [
+        "en"
+      ],
+      "identifiers": [],
+      "created_at": "2026-12-26T14:39:59+00:00",
+      "modified_at": "2026-12-26T14:39:59+00:00",
+      "creator_application": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36",
+      "producer_application": "Skia/PDF m158",
+      "page_count": 1,
+      "page_count_kind": "physical"
+    }
+  },
+  "extensions": {
+    "mineru": {
+      "tier": "flash",
+      "parse_mode": "txt"
+    },
+    "docvortex_layout": {
+      "version": 1,
+      "pages": [
+        {
+          "page_idx": 0,
+          "width_pt": 612,
+          "height_pt": 792
+        }
+      ]
+    }
+  },
+  "schema_version": "2.0",
+  "schema": "docvortex.middle",
+  "pages": [
+    {
+      "page_idx": 0,
+      "blocks": [
+        {
+          "type": "header",
+          "index": 0,
+          "bbox": [
+            0.303,
+            0.081,
+            0.698,
+            0.094
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Folio Lab · Synthetic OCR Verification Draft · 2026-12-26",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "paragraph_title",
+          "index": 1,
+          "bbox": [
+            0.17398513843810637,
+            0.05190153796263416,
+            0.8261125352647569,
+            0.07154738300978536
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Attention and Optimization in Local Study Systems",
+              "styles": []
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "text",
+          "index": 2,
+          "bbox": [
+            0.086,
+            0.127,
+            0.902,
+            0.174
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Abstract.",
+              "styles": [
+                "bold"
+              ]
+            },
+            {
+              "type": "text",
+              "content": " Local-first document readers pair fast PDF rendering with structured layout parsing so learners can search, translate, and cross-reference dense academic pages without uploading private notes. This synthetic benchmark sheet tests two-column reading order, display equation recognition, bordered table extraction, captions, and footer separation.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "paragraph_title",
+          "index": 3,
+          "bbox": [
+            0.06730830747317644,
+            0.20758542147549716,
+            0.1897873597986558,
+            0.21792795200540563
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "1. Introduction",
+              "styles": []
+            }
+          ],
+          "level": 3
+        },
+        {
+          "type": "text",
+          "index": 4,
+          "bbox": [
+            0.0661764705882353,
+            0.23241062356968117,
+            0.4840771045560151,
+            0.31929624923551925
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Modern desktop study workbenches need deterministic reading order across multi-column PDFs. Every reflowed paragraph must retain its normalized page coordinates so bidirectional highlighting links source pages directly to extracted blocks.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "index": 5,
+          "bbox": [
+            0.06634313919964958,
+            0.33738253815005526,
+            0.48417548883974165,
+            0.40807196106573546
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Two-column scientific layouts expose naive text extractors that read horizontally across gutters. Accurate layout analysis must finish the left column before advancing to the right column heading.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "paragraph_title",
+          "index": 6,
+          "bbox": [
+            0.06680527232051675,
+            0.42822939940173216,
+            0.2347164029389425,
+            0.4385719299316406
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "2. Core Formulation",
+              "styles": []
+            }
+          ],
+          "level": 3
+        },
+        {
+          "type": "text",
+          "index": 7,
+          "bbox": [
+            0.06650980157789842,
+            0.4540015326605903,
+            0.48418411554074753,
+            0.5037159004596748
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Given page tokens and surrounding context vectors, the regularized objective balances log-likelihood against weight decay:",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "equation",
+          "index": 8,
+          "bbox": [
+            0.125,
+            0.523,
+            0.424,
+            0.558
+          ],
+          "image_path": "images/page_0_equation_8.webp",
+          "content": ""
+        },
+        {
+          "type": "text",
+          "index": 9,
+          "bbox": [
+            0.06644313787323197,
+            0.5779128797126539,
+            0.48421064389297386,
+            0.6277303214025016
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Here the scalar coefficient lambda controls regularization strength while context features align equations with nearby prose.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "paragraph_title",
+          "index": 10,
+          "bbox": [
+            0.5173594655554279,
+            0.20758542147549716,
+            0.7490690642712163,
+            0.22073225541548294
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "3. Parsing Tier Comparison",
+              "styles": []
+            }
+          ],
+          "level": 3
+        },
+        {
+          "type": "text",
+          "index": 11,
+          "bbox": [
+            0.5172129113689746,
+            0.23241062356968117,
+            0.9344362745098039,
+            0.30201135500512943
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "To keep memory usage bounded on 16 GB laptops, parsing pipelines separate lightweight CPU layout extraction from optional vision-language refinement. Table 1 summarizes the four execution tiers used by the reader.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "table",
+          "index": 12,
+          "bbox": [
+            0.5171568627450981,
+            0.3143939393939394,
+            0.9344362745098039,
+            0.4621212121212121
+          ],
+          "content": [
+            {
+              "type": "table_body",
+              "index": 12,
+              "bbox": [
+                0.5171568627450981,
+                0.3143939393939394,
+                0.9344362745098039,
+                0.4621212121212121
+              ],
+              "image_path": "images/page_0_table_12.webp",
+              "content": "<table><tr><th rowspan=\"1\" colspan=\"1\" scope=\"col\">Tier</th><th rowspan=\"1\" colspan=\"1\" scope=\"col\">Backend</th><th rowspan=\"1\" colspan=\"1\" scope=\"col\">VLM</th></tr><tr><td rowspan=\"1\" colspan=\"1\">flash</td><td rowspan=\"1\" colspan=\"1\">DocVortex</td><td rowspan=\"1\" colspan=\"1\">None</td></tr><tr><td rowspan=\"1\" colspan=\"1\">basic</td><td rowspan=\"1\" colspan=\"1\">ONNX/Torch</td><td rowspan=\"1\" colspan=\"1\">None</td></tr><tr><td rowspan=\"1\" colspan=\"1\">standard</td><td rowspan=\"1\" colspan=\"1\">Small+VLM</td><td rowspan=\"1\" colspan=\"1\">1.2B</td></tr><tr><td rowspan=\"1\" colspan=\"1\">advanced</td><td rowspan=\"1\" colspan=\"1\">Full VLM</td><td rowspan=\"1\" colspan=\"1\">1.2B</td></tr></table>"
+            }
+          ]
+        },
+        {
+          "type": "paragraph_title",
+          "index": 13,
+          "bbox": [
+            0.517,
+            0.471,
+            0.934,
+            0.498
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Table 1. Synthetic tier comparison summarizing layout backends and optional VLM size.",
+              "styles": []
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "paragraph_title",
+          "index": 14,
+          "bbox": [
+            0.5172157038271038,
+            0.518580234411991,
+            0.6825490714677798,
+            0.5312827909835661
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "4. Layout Summary",
+              "styles": []
+            }
+          ],
+          "level": 3
+        },
+        {
+          "type": "text",
+          "index": 15,
+          "bbox": [
+            0.5174295762005974,
+            0.5428750009247751,
+            0.9344362745098039,
+            0.61261741561119
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Lightweight parsers preserve formula bounding boxes as cropped images when math recognition is unavailable, allowing safe fallback without silently fabricating LaTeX symbols.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "index": 16,
+          "bbox": [
+            0.348,
+            0.939,
+            0.652,
+            0.951
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Page 1 — Synthetic Two-Column Academic Fixture",
+              "styles": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "is_full_document": true
+}

@@ -1,0 +1,47 @@
+{
+  "case_id": "06_img_math_block",
+  "input": "inputs/06_img_math_block.png",
+  "license": "CC0-1.0 (self-authored synthetic)",
+  "pages": 1,
+  "language": [
+    "en"
+  ],
+  "has_text_layer": false,
+  "category": "image_math_formulas",
+  "expected_text": "Mathematical Formula Recognition Benchmark Equation 1 Equation 2 Equation 3 Equation 4",
+  "expected_headings": [
+    "Mathematical Formula Recognition Benchmark"
+  ],
+  "expected_key_terms": [
+    "Equation 1",
+    "Equation 2",
+    "Equation 3",
+    "Equation 4"
+  ],
+  "expected_reading_order": [
+    "Equation 1",
+    "Equation 2",
+    "Equation 3",
+    "Equation 4"
+  ],
+  "expected_table_cells": [],
+  "expected_latex": [
+    "x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}",
+    "\\mathcal{L}(\\theta) = \\sum_{i=1}^{N} \\log p(y_i \\mid x_i) + \\lambda \\|\\theta\\|_2^2",
+    "I = \\int_{0}^{\\infty} e^{-x^2} \\, dx = \\frac{\\sqrt{\\pi}}{2}",
+    "A = \\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}"
+  ],
+  "min_text_similarity": 0.6,
+  "bbox_invariants": {
+    "min_blocks": 4,
+    "range": [
+      0.0,
+      1.0
+    ],
+    "require_positive_area": true
+  },
+  "image_size_px": [
+    1226,
+    1153
+  ]
+}

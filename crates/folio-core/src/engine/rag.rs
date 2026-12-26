@@ -64,7 +64,8 @@ pub struct CitationValidationResult {
 }
 
 /// Hard-validate `[n]` citation markers so no hallucinated or out-of-range citation
-/// links ever reach the reader UI.
+/// links ever reach the reader UI, while preserving code spans, math spans, and
+/// variable indexing brackets (`arr[0]`, `dp[1]`).
 pub fn validate_citations(text: &str, allowed_ids: &HashSet<u32>) -> CitationValidationResult {
     let mut sanitized = String::with_capacity(text.len());
     let mut valid_refs = Vec::new();
@@ -72,10 +73,22 @@ pub fn validate_citations(text: &str, allowed_ids: &HashSet<u32>) -> CitationVal
     let mut seen_valid = HashSet::new();
     let mut seen_invalid = HashSet::new();
 
+    let protected = compute_protected_ranges(text);
+    let mut prot_idx = 0usize;
+
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'[' {
+        while prot_idx < protected.len() && protected[prot_idx].1 <= i {
+            prot_idx += 1;
+        }
+        if prot_idx < protected.len() && i >= protected[prot_idx].0 && i < protected[prot_idx].1 {
+            let end = protected[prot_idx].1;
+            sanitized.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'[' && !is_code_index_prefix(bytes, i) {
             let mut j = i + 1;
             while j < bytes.len() && bytes[j].is_ascii_digit() {
                 j += 1;
@@ -106,6 +119,135 @@ pub fn validate_citations(text: &str, allowed_ids: &HashSet<u32>) -> CitationVal
         valid_refs,
         invalid_refs,
     }
+}
+
+fn is_code_index_prefix(bytes: &[u8], bracket_pos: usize) -> bool {
+    if bracket_pos == 0 {
+        return false;
+    }
+    let prev = bytes[bracket_pos - 1];
+    if !(prev.is_ascii_alphanumeric() || prev == b'_') {
+        return false;
+    }
+    let mut start = bracket_pos - 1;
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    let ident = &bytes[start..bracket_pos];
+    // Preserve lowercase code identifiers (`arr[0]`, `dp[1]`, `vec_a[2]`) and mixed/numeric
+    // names (`myArr[1]`, `v2[0]`), while still stripping TitleCase prose like `Theorem[99]`.
+    ident[0].is_ascii_lowercase()
+        || ident[0] == b'_'
+        || ident.iter().any(|&b| b == b'_' || b.is_ascii_digit())
+}
+
+fn compute_protected_ranges(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Fenced code blocks: ``` ... ``` (or EOF)
+        if bytes[i] == b'`' && text[i..].starts_with("```") {
+            let start = i;
+            let after_open = i + 3;
+            if let Some(rel) = text[after_open..].find("```") {
+                let end = after_open + rel + 3;
+                ranges.push((start, end));
+                i = end;
+                continue;
+            }
+            ranges.push((start, bytes.len()));
+            break;
+        }
+        // Inline code spans: matching run of backticks
+        if bytes[i] == b'`' {
+            let start = i;
+            let mut ticks = 0;
+            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            let needle = &text[start..start + ticks];
+            let mut search = start + ticks;
+            let mut matched_end = None;
+            while let Some(rel) = text[search..].find(needle) {
+                let pos = search + rel;
+                let before_ok = pos == 0 || bytes[pos - 1] != b'`';
+                let after_ok = pos + ticks >= bytes.len() || bytes[pos + ticks] != b'`';
+                if before_ok && after_ok {
+                    matched_end = Some(pos + ticks);
+                    break;
+                }
+                search = pos + 1;
+            }
+            if let Some(end) = matched_end {
+                ranges.push((start, end));
+                i = end;
+                continue;
+            }
+            i = start + ticks;
+            continue;
+        }
+        // Escaped delimiters stay literal
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'$' => {
+                    i += 2;
+                    continue;
+                }
+                b'[' => {
+                    if let Some(rel) = text[i + 2..].find("\\]") {
+                        let end = i + 2 + rel + 2;
+                        ranges.push((i, end));
+                        i = end;
+                        continue;
+                    }
+                }
+                b'(' => {
+                    if let Some(rel) = text[i + 2..].find("\\)") {
+                        let end = i + 2 + rel + 2;
+                        ranges.push((i, end));
+                        i = end;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Display math: $$ ... $$
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+            if let Some(rel) = text[i + 2..].find("$$") {
+                let end = i + 2 + rel + 2;
+                ranges.push((i, end));
+                i = end;
+                continue;
+            }
+        }
+        // Inline math: $ ... $
+        if bytes[i] == b'$' && i + 1 < bytes.len() && !bytes[i + 1].is_ascii_whitespace() {
+            let mut j = i + 1;
+            let mut end_opt = None;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                if bytes[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'$' {
+                    if j > i + 1 && !bytes[j - 1].is_ascii_whitespace() {
+                        end_opt = Some(j + 1);
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = end_opt {
+                ranges.push((i, end));
+                i = end;
+                continue;
+            }
+        }
+        i += text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+    }
+    ranges
 }
 
 /// Encode an `f32` vector into compact little-endian IEEE 754 `f16` bytes + sign-bit binary blob.
@@ -257,8 +399,7 @@ pub async fn hybrid_retrieve(
     if !fts_query.is_empty() {
         let fts_hits = db
             .search_blocks_fts(book_id.clone(), fts_query, top_k * 3)
-            .await
-            .unwrap_or_default();
+            .await?;
         lists.push(fts_hits);
     }
 
@@ -267,8 +408,7 @@ pub async fn hybrid_retrieve(
         let tri_q = format!("\"{}\"", trimmed.replace('"', ""));
         let tri_hits = db
             .search_blocks_trigram(book_id.clone(), tri_q, top_k * 3)
-            .await
-            .unwrap_or_default();
+            .await?;
         lists.push(tri_hits);
     }
 
@@ -338,7 +478,14 @@ pub fn f32_to_f16_bits(val: f32) -> u16 {
             sign | 0x7c00
         }
     } else {
-        sign | ((exp as u16) << 10) | ((mant + 0x1000) >> 13) as u16
+        let exp_bits = (exp as u16) << 10;
+        let mant_rounded = ((mant + 0x1000) >> 13) as u16;
+        let combined = exp_bits + mant_rounded;
+        if combined >= 0x7c00 {
+            sign | 0x7c00
+        } else {
+            sign | combined
+        }
     }
 }
 
@@ -414,7 +561,8 @@ mod tests {
             ),
         ];
 
-        let hits = search_vectors_two_stage(&[0.95, 0.05, 0.0, 0.0], &entries, &space, 2, 1).unwrap();
+        let hits =
+            search_vectors_two_stage(&[0.95, 0.05, 0.0, 0.0], &entries, &space, 2, 1).unwrap();
         assert_eq!(hits[0].block_id, "blk1");
 
         let wrong_space = EmbeddingSpace {
@@ -435,6 +583,45 @@ mod tests {
         assert_eq!(res.sanitized_text, "结论如前所述[1]，另见与[3]以及。");
         assert_eq!(res.valid_refs, vec![1, 3]);
         assert_eq!(res.invalid_refs, vec![2, 99]);
+    }
+
+    #[test]
+    fn validate_citations_preserves_code_math_and_index_brackets() {
+        let allowed: HashSet<u32> = [1].into_iter().collect();
+        let text = concat!(
+            "读取 arr[0] 和 dp[1] 以及 vec_a[2]，参考 `nums[9]` 与公式 $a[2]+b[5]$，",
+            "还有 $$c[8]$$ 和 ```rs\nlet v = x[7];\n```，但 Theorem[9] 与结论[2] 与见 [4] 须剥离[1]。"
+        );
+        let res = validate_citations(text, &allowed);
+        assert!(res.sanitized_text.contains("arr[0]"));
+        assert!(res.sanitized_text.contains("dp[1]"));
+        assert!(res.sanitized_text.contains("vec_a[2]"));
+        assert!(res.sanitized_text.contains("`nums[9]`"));
+        assert!(res.sanitized_text.contains("$a[2]+b[5]$"));
+        assert!(res.sanitized_text.contains("$$c[8]$$"));
+        assert!(res.sanitized_text.contains("x[7]"));
+        assert!(!res.sanitized_text.contains("Theorem[9]"));
+        assert!(!res.sanitized_text.contains("结论[2]"));
+        assert!(!res.sanitized_text.contains("[4]"));
+        assert!(res.sanitized_text.contains("须剥离[1]。"));
+        assert_eq!(res.valid_refs, vec![1]);
+        assert_eq!(res.invalid_refs, vec![9, 2, 4]);
+    }
+
+    #[test]
+    fn f32_to_f16_bits_carries_exponent_and_overflows_to_inf() {
+        // exp_f16=15 (unbiased 0), mant=0x007f_f800 -> rounds up across mantissa into 2.0 (0x4000)
+        let almost_two = f32::from_bits((127_u32 << 23) | 0x007f_f800);
+        assert_eq!(f32_to_f16_bits(almost_two), 0x4000);
+        assert_eq!(f16_bits_to_f32(f32_to_f16_bits(almost_two)), 2.0);
+
+        // Max normal f16 is 65504.0 (0x7bff); 65536.0 or 65520.0 overflows to +inf (0x7c00)
+        let overflow_pos = f32::from_bits(((127 + 15) << 23) | 0x007f_f000);
+        assert_eq!(f32_to_f16_bits(overflow_pos), 0x7c00);
+        assert_eq!(f32_to_f16_bits(-overflow_pos), 0xfc00);
+        assert_eq!(f32_to_f16_bits(65504.0), 0x7bff);
+        assert_eq!(f32_to_f16_bits(f32::NAN) & 0x7c00, 0x7c00);
+        assert_ne!(f32_to_f16_bits(f32::NAN) & 0x03ff, 0);
     }
 
     #[test]

@@ -3,7 +3,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::types::{CapabilityId, ProviderKind, ProviderProfile, RouteTargetKind, ServiceHubConfig};
+use crate::core::types::{
+    CapabilityId, ProviderKind, ProviderProfile, RouteTargetKind, ServiceHubConfig,
+};
 
 pub const DEFAULT_TOTAL_UNIFIED_MEMORY_MB: u32 = 16_384;
 pub const DEFAULT_APP_SAFE_LIMIT_MB: u32 = 8_704; // 8.5 GiB ceiling on 16GB M1 Pro
@@ -34,7 +36,9 @@ impl ModelRole {
     pub fn default_idle_timeout(self, vlm_idle_secs: u64) -> Option<Duration> {
         match self {
             Self::Vlm => Some(Duration::from_secs(vlm_idle_secs)),
-            Self::Translator | Self::Chat => Some(Duration::from_secs(DEFAULT_TRANSLATOR_IDLE_UNLOAD_SECS)),
+            Self::Translator | Self::Chat => {
+                Some(Duration::from_secs(DEFAULT_TRANSLATOR_IDLE_UNLOAD_SECS))
+            }
             Self::Embedding => Some(Duration::from_secs(DEFAULT_EMBEDDING_IDLE_UNLOAD_SECS)),
             Self::SmallOcr | Self::Dictionary => None,
         }
@@ -368,7 +372,11 @@ impl MemoryGuard {
     }
 
     /// Respond to a system memory pressure event.
-    pub fn handle_pressure(&mut self, level: MemoryPressureLevel, now: Instant) -> Vec<EvictionAction> {
+    pub fn handle_pressure(
+        &mut self,
+        level: MemoryPressureLevel,
+        now: Instant,
+    ) -> Vec<EvictionAction> {
         self.pressure = level;
         match level {
             MemoryPressureLevel::Normal => Vec::new(),
@@ -435,20 +443,23 @@ impl MemoryGuard {
         // Rule A: Mutual-exclusion policy on <= 16 GB devices.
         // Never keep VLM + large Chat + large Translator loaded simultaneously.
         if self.total_unified_memory_mb <= DEFAULT_TOTAL_UNIFIED_MEMORY_MB {
-            let mut has_vlm = role == ModelRole::Vlm
-                || self.loaded.values().any(|m| m.role == ModelRole::Vlm);
-            let mut has_large_chat = (role == ModelRole::Chat && required_mb >= LARGE_MODEL_THRESHOLD_MB)
-                || self
-                    .loaded
-                    .values()
-                    .any(|m| m.role == ModelRole::Chat && m.footprint_mb >= LARGE_MODEL_THRESHOLD_MB);
-            let mut has_large_trans = (role == ModelRole::Translator && required_mb >= LARGE_MODEL_THRESHOLD_MB)
+            let mut has_vlm =
+                role == ModelRole::Vlm || self.loaded.values().any(|m| m.role == ModelRole::Vlm);
+            let mut has_large_chat = (role == ModelRole::Chat
+                && required_mb >= LARGE_MODEL_THRESHOLD_MB)
+                || self.loaded.values().any(|m| {
+                    m.role == ModelRole::Chat && m.footprint_mb >= LARGE_MODEL_THRESHOLD_MB
+                });
+            let mut has_large_trans = (role == ModelRole::Translator
+                && required_mb >= LARGE_MODEL_THRESHOLD_MB)
                 || self.loaded.values().any(|m| {
                     m.role == ModelRole::Translator && m.footprint_mb >= LARGE_MODEL_THRESHOLD_MB
                 });
 
             if (has_vlm as u8) + (has_large_chat as u8) + (has_large_trans as u8) >= 3
-                || (has_vlm && (role == ModelRole::Chat || role == ModelRole::Translator) && required_mb >= LARGE_MODEL_THRESHOLD_MB)
+                || (has_vlm
+                    && (role == ModelRole::Chat || role == ModelRole::Translator)
+                    && required_mb >= LARGE_MODEL_THRESHOLD_MB)
                 || (role == ModelRole::Vlm && (has_large_chat || has_large_trans))
             {
                 let mut conflicts: Vec<&LoadedModel> = candidates
@@ -482,7 +493,8 @@ impl MemoryGuard {
                             model_id: c.model_id.clone(),
                             role: c.role,
                             freed_mb: c.footprint_mb,
-                            reason: "16 GB 互斥策略：避免同时常驻 VLM、大聊天与大翻译模型。".to_string(),
+                            reason: "16 GB 互斥策略：避免同时常驻 VLM、大聊天与大翻译模型。"
+                                .to_string(),
                         });
                         match c.role {
                             ModelRole::Vlm => has_vlm = false,
@@ -777,8 +789,12 @@ mod tests {
         assert_eq!(report.naive_sum_mb, 6_080);
         assert_eq!(report.peak_active_mb, 6_080);
         assert!(!report.over_safe_limit);
-        assert!(report.active_local_providers.contains(&"mineru_local".to_string()));
-        assert!(report.active_local_providers.contains(&"llama_cpp".to_string()));
+        assert!(report
+            .active_local_providers
+            .contains(&"mineru_local".to_string()));
+        assert!(report
+            .active_local_providers
+            .contains(&"llama_cpp".to_string()));
 
         let cloud_cfg = scene_preset_config(PresetId::CloudLite);
         let cloud_report = guard.calculate_budget_report(&cloud_cfg, &providers);
@@ -839,9 +855,19 @@ mod tests {
         let mut guard = MemoryGuard::new_m1_pro_16gb();
         let t0 = Instant::now();
         guard.mark_used("chat-8b", ModelRole::Chat, 4_800, t0);
-        guard.mark_used("translator-7b", ModelRole::Translator, 4_100, t0 + Duration::from_secs(1));
+        guard.mark_used(
+            "translator-7b",
+            ModelRole::Translator,
+            4_100,
+            t0 + Duration::from_secs(1),
+        );
 
-        let plan = guard.plan_activation("mineru-vlm-q8", ModelRole::Vlm, 1_200, t0 + Duration::from_secs(2));
+        let plan = guard.plan_activation(
+            "mineru-vlm-q8",
+            ModelRole::Vlm,
+            1_200,
+            t0 + Duration::from_secs(2),
+        );
         assert!(!plan.allowed_immediately);
         assert!(!plan.evictions.is_empty());
         assert!(plan.projected_used_mb <= guard.app_safe_limit_mb);
@@ -856,7 +882,8 @@ mod tests {
         guard.mark_used("mineru-vlm-q8", ModelRole::Vlm, 1_200, t0);
         guard.mark_used("hy-mt2-1.8b", ModelRole::Translator, 1_900, t0);
 
-        let evicted = guard.handle_pressure(MemoryPressureLevel::Critical, t0 + Duration::from_secs(5));
+        let evicted =
+            guard.handle_pressure(MemoryPressureLevel::Critical, t0 + Duration::from_secs(5));
         assert_eq!(evicted.len(), 2);
         assert_eq!(evicted[0].model_id, "hy-mt2-1.8b"); // largest first
         assert_eq!(guard.pressure_level(), MemoryPressureLevel::Critical);
@@ -884,7 +911,10 @@ Pages occupied by compressor:             210000.
         assert_eq!(snap.compressed_pages, 210_000);
         // (52428 + 180000 + 12000) * 16384 / 1048576 = 3819 MB
         assert_eq!(snap.available_mb(), 3_819);
-        assert_eq!(classify_pressure(&snap, 16_384), MemoryPressureLevel::Normal);
+        assert_eq!(
+            classify_pressure(&snap, 16_384),
+            MemoryPressureLevel::Normal
+        );
 
         let low = VmStatSnapshot {
             free_pages: 20_000,
@@ -892,7 +922,10 @@ Pages occupied by compressor:             210000.
             speculative_pages: 0,
             ..snap
         };
-        assert_eq!(classify_pressure(&low, 16_384), MemoryPressureLevel::Critical);
+        assert_eq!(
+            classify_pressure(&low, 16_384),
+            MemoryPressureLevel::Critical
+        );
     }
 
     #[test]
@@ -918,6 +951,9 @@ Pages wired down:                          .
         };
         assert_eq!(huge.available_mb(), u32::MAX);
         assert_eq!(huge.pressure_used_mb(), u32::MAX);
-        assert_eq!(classify_pressure(&huge, 16_384), MemoryPressureLevel::Normal);
+        assert_eq!(
+            classify_pressure(&huge, 16_384),
+            MemoryPressureLevel::Normal
+        );
     }
 }

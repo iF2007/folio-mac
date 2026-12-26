@@ -64,14 +64,12 @@ hex = "0.4.3"
 base64 = "0.23.1"
 
 thiserror = "2.0.24"
-anyhow = "1.0.105"
 tracing = "0.1.45"
-
-# Keyring v4 core (replaces deprecated v3 `apple-native` feature flag)
-keyring-core = "1.1.1"
 
 [dev-dependencies]
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Keyring v4 core (replaces deprecated v3 `apple-native` feature flag)
+keyring-core = "1.1.1"
 # Use `keychain` (NOT `protected`) so ad-hoc/dev builds do not hit -34018 entitlement errors
 apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }

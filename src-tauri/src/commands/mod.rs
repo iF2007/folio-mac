@@ -9,10 +9,10 @@ use folio_core::{
     active_cloud_count, default_app_settings, download_verified_file, find_model_entry,
     list_model_catalog_status, provider_presets, resolve_download_url, resolve_model_target_path,
     sample_system_pressure, scene_preset_config, validate_model_filename, AppSettings, DbHandle,
-    DownloadOutcome, HttpClient, JobSnapshot, KeyStatus, McpServerConfig, MdxDictionary,
-    MemoryBudgetReport, MemoryGuard, MinerUHealthStatus, MinerUManager, ModelCatalogStatus,
-    ModelSource, NativePdfBackend, PresetId, PriorityScheduler, ProviderProfile, SecretVault,
-    ServiceHubConfig, TileCache,
+    DownloadOutcome, HttpClient, JobSnapshot, KeyStatus, McpServerConfig, McpServerHandle,
+    MdxDictionary, MemoryBudgetReport, MemoryGuard, MinerUHealthStatus, MinerUManager,
+    ModelCatalogStatus, ModelSource, NativePdfBackend, PresetId, PriorityScheduler,
+    ProviderProfile, SecretVault, ServiceHubConfig, TileCache,
 };
 use serde::Serialize;
 use tauri::State;
@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 pub const SETTINGS_DB_KEY: &str = "app_settings_v1";
 
 pub struct AppState {
-    pub db: DbHandle,
+    pub db: Arc<tokio::sync::RwLock<Option<DbHandle>>>,
     pub http: HttpClient,
     pub secrets: Arc<SecretVault>,
     pub data_dir: PathBuf,
@@ -33,6 +33,35 @@ pub struct AppState {
     pub tile_cache: Arc<TileCache>,
     pub dict_cache: Arc<Mutex<HashMap<String, Arc<MdxDictionary>>>>,
     pub mcp_config: Arc<Mutex<McpServerConfig>>,
+    pub mcp_server: Arc<tokio::sync::Mutex<Option<McpServerHandle>>>,
+    pub download_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
+}
+
+impl AppState {
+    pub async fn db_handle(&self) -> Result<DbHandle, String> {
+        self.db
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| "数据库正在恢复切换中，请稍后重试。".to_string())
+    }
+}
+
+fn download_key(model_id: &str, filename: &str) -> String {
+    serde_json::json!([model_id, filename]).to_string()
+}
+
+struct DownloadTokenGuard {
+    tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    key: String,
+}
+
+impl Drop for DownloadTokenGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.tokens.lock() {
+            map.remove(&self.key);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -64,8 +93,8 @@ fn expand_model_dir(raw: &str) -> PathBuf {
 
 #[tauri::command]
 pub async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
-    match state
-        .db
+    let db = state.db_handle().await?;
+    match db
         .get_setting(SETTINGS_DB_KEY.to_string())
         .await
         .map_err(|e| e.to_string())?
@@ -80,14 +109,13 @@ pub async fn save_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
+    let db = state.db_handle().await?;
     let target_lock = settings.service_hub.offline_lock;
     if target_lock {
         state.http.set_offline_lock(true);
     }
     let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
-    state
-        .db
-        .set_setting(SETTINGS_DB_KEY.to_string(), json)
+    db.set_setting(SETTINGS_DB_KEY.to_string(), json)
         .await
         .map_err(|e| e.to_string())?;
     if !target_lock {
@@ -97,19 +125,15 @@ pub async fn save_settings(
 }
 
 #[tauri::command]
-pub async fn set_offline_lock(
-    state: State<'_, AppState>,
-    locked: bool,
-) -> Result<bool, String> {
+pub async fn set_offline_lock(state: State<'_, AppState>, locked: bool) -> Result<bool, String> {
+    let db = state.db_handle().await?;
     if locked {
         state.http.set_offline_lock(true);
     }
     let mut settings = get_settings(state.clone()).await?;
     settings.service_hub.offline_lock = locked;
     let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
-    state
-        .db
-        .set_setting(SETTINGS_DB_KEY.to_string(), json)
+    db.set_setting(SETTINGS_DB_KEY.to_string(), json)
         .await
         .map_err(|e| e.to_string())?;
     if !locked {
@@ -169,10 +193,7 @@ pub async fn set_secret(
 }
 
 #[tauri::command]
-pub async fn delete_secret(
-    state: State<'_, AppState>,
-    key_id: String,
-) -> Result<bool, String> {
+pub async fn delete_secret(state: State<'_, AppState>, key_id: String) -> Result<bool, String> {
     state
         .secrets
         .delete_key(key_id.trim())
@@ -198,11 +219,9 @@ pub async fn get_app_info(state: State<'_, AppState>) -> Result<AppInfo, String>
 pub async fn get_memory_budget(state: State<'_, AppState>) -> Result<MemoryBudgetReport, String> {
     let settings = get_settings(state.clone()).await?;
     let providers = provider_presets();
-    let pressure = sample_system_pressure(settings.service_hub.memory_budget.total_unified_memory_mb);
-    let mut guard = state
-        .memory_guard
-        .lock()
-        .map_err(|_| "内存预算状态锁异常。".to_string())?;
+    let pressure =
+        sample_system_pressure(settings.service_hub.memory_budget.total_unified_memory_mb);
+    let mut guard = state.memory_guard.lock().unwrap_or_else(|e| e.into_inner());
     guard.set_pressure_level(pressure);
     Ok(guard.calculate_budget_report(&settings.service_hub, &providers))
 }
@@ -213,7 +232,10 @@ pub async fn list_model_catalog(
 ) -> Result<Vec<ModelCatalogStatus>, String> {
     let settings = get_settings(state.clone()).await?;
     let dir = expand_model_dir(&settings.service_hub.model_dir);
-    Ok(list_model_catalog_status(&dir, settings.service_hub.model_source))
+    Ok(list_model_catalog_status(
+        &dir,
+        settings.service_hub.model_source,
+    ))
 }
 
 #[tauri::command]
@@ -235,18 +257,30 @@ pub async fn download_model(
 ) -> Result<DownloadOutcome, String> {
     let _validated = validate_model_filename(&filename).map_err(|e| e.to_string())?;
     let settings = get_settings(state.clone()).await?;
-    let entry = find_model_entry(&model_id)
-        .ok_or_else(|| format!("未知模型标识：{model_id}。"))?;
+    let entry = find_model_entry(&model_id).ok_or_else(|| format!("未知模型标识：{model_id}。"))?;
     let url = resolve_download_url(&entry, &filename, settings.service_hub.model_source)
         .map_err(|e| e.to_string())?;
 
-    let spec = entry
-        .default_files
-        .iter()
-        .find(|f| f.filename == filename);
+    let spec = entry.default_files.iter().find(|f| f.filename == filename);
     let model_dir = expand_model_dir(&settings.service_hub.model_dir);
-    let target = resolve_model_target_path(&model_dir, &entry.id, &filename)
-        .map_err(|e| e.to_string())?;
+    let target =
+        resolve_model_target_path(&model_dir, &entry.id, &filename).map_err(|e| e.to_string())?;
+
+    let key = download_key(&model_id, &filename);
+    let cancel = CancellationToken::new();
+    {
+        let mut map = state
+            .download_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = map.insert(key.clone(), cancel.clone()) {
+            prev.cancel();
+        }
+    }
+    let _guard = DownloadTokenGuard {
+        tokens: Arc::clone(&state.download_tokens),
+        key,
+    };
 
     download_verified_file(
         &state.http,
@@ -255,10 +289,29 @@ pub async fn download_model(
         &target,
         spec.and_then(|s| s.size_bytes),
         spec.and_then(|s| s.sha256.as_deref()),
-        CancellationToken::new(),
+        cancel,
     )
     .await
     .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn cancel_model_download(
+    state: State<'_, AppState>,
+    model_id: String,
+    filename: String,
+) -> bool {
+    let key = download_key(&model_id, &filename);
+    let mut map = state
+        .download_tokens
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(token) = map.remove(&key) {
+        token.cancel();
+        true
+    } else {
+        false
+    }
 }
 
 #[tauri::command]
@@ -284,4 +337,51 @@ pub fn update_viewport_priority(
 pub async fn check_mineru_health(state: State<'_, AppState>) -> Result<MinerUHealthStatus, String> {
     let mgr = state.mineru.lock().await;
     Ok(mgr.check_health(&state.http).await)
+}
+
+#[tauri::command]
+pub async fn start_mineru(state: State<'_, AppState>) -> Result<MinerUHealthStatus, String> {
+    let mut mgr = state.mineru.lock().await;
+    mgr.start().map_err(|e| e.to_string())?;
+    Ok(mgr.check_health(&state.http).await)
+}
+
+#[tauri::command]
+pub async fn stop_mineru(state: State<'_, AppState>) -> Result<(), String> {
+    let mut mgr = state.mineru.lock().await;
+    mgr.stop().await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_model_dir_expands_tilde_prefix_only() {
+        let expanded = expand_model_dir("~/Library/Application Support/Folio/models");
+        if let Some(home) = std::env::var_os("HOME") {
+            assert_eq!(
+                expanded,
+                PathBuf::from(home).join("Library/Application Support/Folio/models")
+            );
+        }
+        assert_eq!(
+            expand_model_dir("/opt/models"),
+            PathBuf::from("/opt/models")
+        );
+        assert_eq!(
+            expand_model_dir("~other/models"),
+            PathBuf::from("~other/models")
+        );
+    }
+
+    #[test]
+    fn download_key_namespaces_model_and_filename() {
+        assert_eq!(
+            download_key("MinerU-4.5_models_onnx", "Table/unet.onnx"),
+            "[\"MinerU-4.5_models_onnx\",\"Table/unet.onnx\"]"
+        );
+        assert_ne!(download_key("a", "b::c"), download_key("a::b", "c"));
+    }
 }

@@ -1,4 +1,5 @@
 import type {
+  CapabilityId,
   CapabilityRoute,
   ModelCatalogStatus,
   PresetBundle,
@@ -8,7 +9,7 @@ import type {
 } from '@/lib/ipc'
 
 function route(
-  capability: CapabilityRoute['capability'],
+  capability: CapabilityId,
   enabled: boolean,
   target: CapabilityRoute['target'],
   provider_id: string | null = null,
@@ -72,6 +73,7 @@ export function createDefaultServiceHubConfig(preset: PresetId = 'hybrid_fast'):
       route('dictionary', true, 'local', 'mdx_local', null),
       route('postprocess', false, 'disabled', null, null),
     ]
+    base.memory_budget.estimated_active_mb = 6_080
   } else if (preset === 'cloud_lite') {
     base.offline_lock = false
     base.routes = [
@@ -84,6 +86,7 @@ export function createDefaultServiceHubConfig(preset: PresetId = 'hybrid_fast'):
       route('dictionary', true, 'local', 'mdx_local', null),
       route('postprocess', false, 'disabled', null, null),
     ]
+    base.memory_budget.estimated_active_mb = 24
   }
 
   return base
@@ -95,265 +98,161 @@ export const FALLBACK_PRESETS: PresetBundle = {
   cloud_lite: createDefaultServiceHubConfig('cloud_lite'),
 }
 
+function localPreset(
+  id: string,
+  name: string,
+  protocol: string,
+  base_url: string,
+  capabilities: CapabilityId[],
+  default_models: string[],
+  estimated_memory_mb: number,
+  notes: string,
+  secret_key_id: string | null = null,
+): ProviderProfile {
+  return {
+    id,
+    name,
+    kind: 'local',
+    region: 'local',
+    protocol,
+    base_url,
+    capabilities,
+    default_models,
+    secret_key_id,
+    requires_api_key: false,
+    estimated_memory_mb,
+    supports_clear_thinking: false,
+    rejects_thinking_disabled: false,
+    supports_provider_pin: false,
+    notes,
+  }
+}
+
+function cloudPreset(
+  id: string,
+  name: string,
+  region: 'cn' | 'us',
+  protocol: string,
+  base_url: string,
+  capabilities: CapabilityId[],
+  default_models: string[],
+  notes: string,
+  extra?: Partial<ProviderProfile>,
+): ProviderProfile {
+  return {
+    id,
+    name,
+    kind: 'cloud',
+    region,
+    protocol,
+    base_url,
+    capabilities,
+    default_models,
+    secret_key_id: id,
+    requires_api_key: true,
+    estimated_memory_mb: 0,
+    supports_clear_thinking: false,
+    rejects_thinking_disabled: false,
+    supports_provider_pin: false,
+    notes,
+    ...extra,
+  }
+}
+
+/** Synced 1:1 with `crates/folio-core/src/core/presets.rs` (28 providers). */
 export const FALLBACK_PROVIDERS: ProviderProfile[] = [
-  {
-    id: 'mineru_local',
-    name: 'MinerU 4.5.3（本地 MPS）',
-    kind: 'local',
-    region: 'local',
-    protocol: 'mineru_local_v1',
-    base_url: 'http://127.0.0.1:8000/v1',
-    capabilities: ['ocr'],
-    default_models: ['MinerU-4.5-standard', 'MinerU-4.5-basic', 'MinerU-4.5-flash', 'MinerU-4.5-advanced'],
-    secret_key_id: 'mineru_local_api_key',
-    requires_api_key: false,
-    estimated_memory_mb: 3900,
-    supports_clear_thinking: false,
-    rejects_thinking_disabled: false,
-    supports_provider_pin: false,
-    notes: 'MPS 小模型（412 MB）+ Q8_0 视觉模型，窗口 16 页，空闲 90 秒卸载。',
-  },
-  {
-    id: 'omlx',
-    name: 'oMLX（本地连续批处理）',
-    kind: 'local',
-    region: 'local',
-    protocol: 'openai_compat',
-    base_url: 'http://127.0.0.1:8088/v1',
-    capabilities: ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'],
-    default_models: ['embeddinggemma-2'],
-    requires_api_key: false,
-    estimated_memory_mb: 256,
-    supports_clear_thinking: false,
-    rejects_thinking_disabled: false,
-    supports_provider_pin: false,
-    notes: '支持 OpenAI / Anthropic 协议与 SSD KV 前缀缓存。',
-  },
-  {
-    id: 'llama_cpp',
-    name: 'llama.cpp（Metal）',
-    kind: 'local',
-    region: 'local',
-    protocol: 'openai_compat',
-    base_url: 'http://127.0.0.1:30000/v1',
-    capabilities: ['chat', 'vision_qa', 'translation', 'embedding', 'reranker'],
-    default_models: ['Hy-MT2-1.8B-Q8_0', 'Qwen3-Embedding-0.6B-Q8_0', 'Qwen3-Reranker-0.6B-Q8_0'],
-    requires_api_key: false,
-    estimated_memory_mb: 1900,
-    supports_clear_thinking: false,
-    rejects_thinking_disabled: false,
-    supports_provider_pin: false,
-    notes: 'Metal Q8_0，默认 --parallel 2，兼容标准 GGUF 权重。',
-  },
-  {
-    id: 'mlx_lm',
-    name: 'mlx-lm',
-    kind: 'local',
-    region: 'local',
-    protocol: 'openai_compat',
-    base_url: 'http://127.0.0.1:8081/v1',
-    capabilities: ['chat', 'translation', 'postprocess'],
-    default_models: ['Hy-MT3-7B-8bit'],
-    requires_api_key: false,
-    estimated_memory_mb: 4800,
-    supports_clear_thinking: false,
-    rejects_thinking_disabled: false,
-    supports_provider_pin: false,
-    notes: 'Apple Silicon MLX 8-bit 文本推理服务。',
-  },
-  {
-    id: 'mlx_vlm',
-    name: 'mlx-vlm',
-    kind: 'local',
-    region: 'local',
-    protocol: 'openai_compat',
-    base_url: 'http://127.0.0.1:8080/v1',
-    capabilities: ['ocr', 'vision_qa'],
-    default_models: ['MinerU2.5-Pro-2605-1.2B-8bit'],
-    requires_api_key: false,
-    estimated_memory_mb: 1800,
-    supports_clear_thinking: false,
-    rejects_thinking_disabled: false,
-    supports_provider_pin: false,
-    notes: '进阶 8-bit 视觉模型后端，约占 1.76 GB 内存。',
-  },
-  {
-    id: 'mdx_local',
-    name: '本地 .mdx 词典',
-    kind: 'local',
-    region: 'local',
-    protocol: 'local_mdx',
-    base_url: 'file://local-mdx',
-    capabilities: ['dictionary'],
-    default_models: [],
-    requires_api_key: false,
-    estimated_memory_mb: 24,
-    supports_clear_thinking: false,
-    rejects_thinking_disabled: false,
-    supports_provider_pin: false,
-    notes: 'memmap2 只读映射，支持 MDict v1.2 / v2.0 词库。',
-  },
-  {
-    id: 'deepseek',
-    name: 'DeepSeek',
-    kind: 'cloud',
-    region: 'cn',
-    protocol: 'openai_compat',
-    base_url: 'https://api.deepseek.com/v1',
-    capabilities: ['chat', 'translation', 'postprocess'],
-    default_models: ['deepseek-v4-pro', 'deepseek-v4-flash'],
-    secret_key_id: 'deepseek',
-    requires_api_key: true,
-    estimated_memory_mb: 0,
-    supports_clear_thinking: false,
-    rejects_thinking_disabled: false,
-    supports_provider_pin: false,
-    notes: '支持 reasoning_content 思考流；工作日高峰计费为离峰 2 倍。',
-  },
-  {
-    id: 'zhipu_glm',
-    name: '智谱 GLM（Z.ai）',
-    kind: 'cloud',
-    region: 'cn',
-    protocol: 'openai_compat',
-    base_url: 'https://open.bigmodel.cn/api/paas/v4',
-    capabilities: ['ocr', 'chat', 'vision_qa', 'translation', 'postprocess'],
-    default_models: ['glm-5.3', 'glm-5.3-flash', 'zai-org/glm-ocr'],
-    secret_key_id: 'zhipu_glm',
-    requires_api_key: true,
-    estimated_memory_mb: 0,
-    supports_clear_thinking: true,
-    rejects_thinking_disabled: true,
-    supports_provider_pin: false,
-    notes: '支持 clear_thinking 裁剪；GLM-5.3/5.4 不接受 thinking.type=disabled。',
-  },
-  {
-    id: 'openai',
-    name: 'OpenAI',
-    kind: 'cloud',
-    region: 'us',
-    protocol: 'openai_compat',
-    base_url: 'https://api.openai.com/v1',
-    capabilities: ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'],
-    default_models: ['gpt-5', 'text-embedding-3-small'],
-    secret_key_id: 'openai',
-    requires_api_key: true,
-    estimated_memory_mb: 0,
-    supports_clear_thinking: false,
-    rejects_thinking_disabled: false,
-    supports_provider_pin: false,
-    notes: '支持对话、视觉、reasoning_effort 与向量接口。',
-  },
-  {
-    id: 'anthropic',
-    name: 'Anthropic Claude',
-    kind: 'cloud',
-    region: 'us',
-    protocol: 'anthropic_messages',
-    base_url: 'https://api.anthropic.com',
-    capabilities: ['chat', 'vision_qa', 'translation', 'postprocess'],
-    default_models: ['claude-sonnet-4-5'],
-    secret_key_id: 'anthropic',
-    requires_api_key: true,
-    estimated_memory_mb: 0,
-    supports_clear_thinking: false,
-    rejects_thinking_disabled: false,
-    supports_provider_pin: false,
-    notes: '原生 Messages API（x-api-key，anthropic-version: 2023-06-01）。',
-  },
-  {
-    id: 'openrouter',
-    name: 'OpenRouter',
-    kind: 'cloud',
-    region: 'us',
-    protocol: 'openai_compat',
-    base_url: 'https://openrouter.ai/api/v1',
-    capabilities: ['chat', 'vision_qa', 'translation', 'postprocess'],
-    default_models: [],
-    secret_key_id: 'openrouter',
-    requires_api_key: true,
-    estimated_memory_mb: 0,
-    supports_clear_thinking: false,
-    rejects_thinking_disabled: false,
-    supports_provider_pin: true,
-    notes: '支持 provider 路由固定与 ZDR；已拦截 HTTP 200 content: null 异常响应。',
-  },
-  {
-    id: 'mineru_cloud',
-    name: 'MinerU Cloud（/api/v4）',
-    kind: 'cloud',
-    region: 'cn',
-    protocol: 'mineru_cloud_v4',
-    base_url: 'https://mineru.net/api/v4',
-    capabilities: ['ocr'],
-    default_models: ['vlm', 'pipeline'],
-    secret_key_id: 'mineru_cloud',
-    requires_api_key: true,
-    estimated_memory_mb: 0,
-    supports_clear_thinking: false,
-    rejects_thinking_disabled: false,
-    supports_provider_pin: false,
-    notes: 'JWT 鉴权，本地文件经 /file-urls/batch 预签名上传。',
-  },
+  // 7 local Apple Silicon runtimes
+  localPreset('mineru_local', 'MinerU 4.5.3（本地 MPS）', 'mineru_local_v1', 'http://127.0.0.1:8000/v1', ['ocr'], ['MinerU-4.5-standard', 'MinerU-4.5-basic', 'MinerU-4.5-flash', 'MinerU-4.5-advanced'], 3900, 'MPS 小模型（412 MB）+ Q8_0 视觉模型，窗口 16 页，空闲 90 秒卸载。', 'mineru_local_api_key'),
+  localPreset('omlx', 'oMLX（本地连续批处理）', 'openai_compat', 'http://127.0.0.1:8088/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], ['embeddinggemma-2'], 256, '支持 OpenAI / Anthropic 协议与 SSD KV 前缀缓存。'),
+  localPreset('llama_cpp', 'llama.cpp（Metal）', 'openai_compat', 'http://127.0.0.1:30000/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'reranker'], ['Hy-MT2-1.8B-Q8_0', 'Qwen3-Embedding-0.6B-Q8_0', 'Qwen3-Reranker-0.6B-Q8_0'], 1900, 'Metal Q8_0，默认 --parallel 2，兼容标准 GGUF 权重。'),
+  localPreset('mlx_lm', 'mlx-lm', 'openai_compat', 'http://127.0.0.1:8081/v1', ['chat', 'translation', 'postprocess'], ['Hy-MT3-7B-8bit'], 4800, 'Apple Silicon MLX 8-bit 文本推理服务。'),
+  localPreset('mlx_vlm', 'mlx-vlm', 'openai_compat', 'http://127.0.0.1:8080/v1', ['ocr', 'vision_qa'], ['MinerU2.5-Pro-2605-1.2B-8bit'], 1800, '进阶 8-bit 视觉模型后端，约占 1.76 GB 内存。'),
+  localPreset('ollama', 'Ollama', 'ollama', 'http://127.0.0.1:11434/v1', ['chat', 'vision_qa', 'translation', 'embedding'], [], 0, '复用本机 Ollama 服务；无原生 /rerank 接口。'),
+  localPreset('mdx_local', '本地 .mdx 词典', 'local_mdx', 'file://local-mdx', ['dictionary'], [], 24, 'memmap2 只读映射，支持 MDict v1.2 / v2.0 词库。'),
+
+  // 7 CN cloud LLM/API providers
+  cloudPreset('deepseek', 'DeepSeek', 'cn', 'openai_compat', 'https://api.deepseek.com/v1', ['chat', 'translation', 'postprocess'], ['deepseek-v4-pro', 'deepseek-v4-flash'], '支持 reasoning_content 思考流；工作日高峰计费为离峰 2 倍。'),
+  cloudPreset('dashscope', '阿里云 Qwen / DashScope', 'cn', 'openai_compat', 'https://dashscope.aliyuncs.com/compatible-mode/v1', ['ocr', 'chat', 'vision_qa', 'translation', 'embedding', 'reranker', 'postprocess'], ['qwen-vl-ocr-2025-11-20', 'qwen3.7-text-embedding', 'text-embedding-v4', 'qwen3-rerank'], '重排接口使用复数路径 /compatible-api/v1/reranks。', { rerank_url: 'https://dashscope.aliyuncs.com/compatible-api/v1/reranks' }),
+  cloudPreset('zhipu_glm', '智谱 GLM（Z.ai）', 'cn', 'openai_compat', 'https://open.bigmodel.cn/api/paas/v4', ['ocr', 'chat', 'vision_qa', 'translation', 'postprocess'], ['glm-5.3', 'glm-5.3-flash', 'zai-org/glm-ocr'], '支持 clear_thinking 裁剪；GLM-5.3/5.4 不接受 thinking.type=disabled。', { supports_clear_thinking: true, rejects_thinking_disabled: true }),
+  cloudPreset('moonshot', 'Moonshot Kimi', 'cn', 'openai_compat', 'https://api.moonshot.cn/v1', ['chat', 'translation', 'postprocess'], ['kimi-k3', 'kimi-k2.6'], '长上下文对话与推理，支持 stream_options.include_usage。'),
+  cloudPreset('volc_ark', '火山引擎豆包（Ark）', 'cn', 'openai_compat', 'https://ark.cn-beijing.volces.com/api/v3', ['chat', 'vision_qa', 'translation', 'postprocess'], [], '需填写控制台部署的推理接入点 ID（ep-...）。'),
+  cloudPreset('minimax', 'MiniMax', 'cn', 'openai_compat', 'https://api.minimaxi.com/v1', ['chat', 'vision_qa', 'translation', 'postprocess'], ['MiniMax-M4', 'MiniMax-M4-Highspeed', 'MiniMax-M3.1-Flash'], 'M3/M4 支持视觉输入，推理内容通过 reasoning_content 返回。'),
+  cloudPreset('siliconflow', '硅基流动 SiliconFlow', 'cn', 'openai_compat', 'https://api.siliconflow.cn/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'reranker', 'postprocess'], ['Qwen/Qwen3-Reranker-0.6B', 'BAAI/bge-reranker-v2-m3'], '聚合对话、向量与重排（/v1/rerank）。', { rerank_url: 'https://api.siliconflow.cn/v1/rerank' }),
+
+  // 8 US cloud LLM/API providers
+  cloudPreset('openai', 'OpenAI', 'us', 'openai_compat', 'https://api.openai.com/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], ['gpt-5', 'text-embedding-3-small'], '支持对话、视觉、reasoning_effort 与向量接口。'),
+  cloudPreset('anthropic', 'Anthropic Claude', 'us', 'anthropic_messages', 'https://api.anthropic.com', ['chat', 'vision_qa', 'translation', 'postprocess'], ['claude-sonnet-4-5'], '原生 Messages API（x-api-key，anthropic-version: 2023-06-01）。'),
+  cloudPreset('gemini', 'Google Gemini', 'us', 'openai_compat', 'https://generativelanguage.googleapis.com/v1beta/openai/', ['chat', 'vision_qa', 'translation', 'postprocess'], ['gemini-2.5-flash', 'gemini-2.5-pro'], 'Base URL 需保留末尾 /v1beta/openai/；部分 OpenAI 参数兼容。'),
+  cloudPreset('xai', 'xAI Grok', 'us', 'openai_compat', 'https://api.x.ai/v1', ['chat', 'vision_qa', 'translation', 'postprocess'], ['grok-3'], 'OpenAI 兼容接口，支持视觉与推理。'),
+  cloudPreset('openrouter', 'OpenRouter', 'us', 'openai_compat', 'https://openrouter.ai/api/v1', ['chat', 'vision_qa', 'translation', 'postprocess'], [], '支持 provider 路由固定与 ZDR；已拦截 HTTP 200 content: null 异常响应。', { supports_provider_pin: true }),
+  cloudPreset('fireworks', 'Fireworks AI', 'us', 'openai_compat', 'https://api.fireworks.ai/inference/v1', ['chat', 'vision_qa', 'translation', 'postprocess'], [], '开放权重高速推理，OpenAI 兼容。'),
+  cloudPreset('together', 'Together AI', 'us', 'openai_compat', 'https://api.together.xyz/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], [], '开放权重推理与向量服务。'),
+  cloudPreset('mistral', 'Mistral AI', 'us', 'openai_compat', 'https://api.mistral.ai/v1', ['ocr', 'chat', 'translation', 'postprocess'], ['mistral-ocr-4-1', 'mistral-ocr-latest'], 'OCR 使用 mistral-ocr-4-1（美国区勿用 mistral-ocr-4 别名）。'),
+
+  // 6 dedicated structured OCR cloud presets
+  cloudPreset('mineru_cloud', 'MinerU Cloud（/api/v4）', 'cn', 'mineru_cloud_v4', 'https://mineru.net/api/v4', ['ocr'], ['vlm', 'pipeline'], 'JWT 鉴权，本地文件经 /file-urls/batch 预签名上传。'),
+  cloudPreset('paddleocr_vl', 'PaddleOCR-VL 1.8', 'cn', 'structured_ocr_api', 'https://paddleocr.aistudio-app.com/api/v2/ocr', ['ocr'], ['PaddleOCR-VL-1.6', 'PaddleOCR-VL-1.5'], '自建服务 /layout-parsing 支持 1.8；托管 API 当前列表最高 1.6。'),
+  cloudPreset('textin', '合合 TextIn xParse', 'cn', 'structured_ocr_api', 'https://api.textin.com/ai/service/v1/pdf_to_markdown', ['ocr'], ['auto', 'scan', 'parse'], '裸二进制请求体；DPI 仅支持 72 / 144 / 216。', { secret_key_id: 'textin_secret' }),
+  cloudPreset('llamaparse', 'LlamaParse v2', 'us', 'structured_ocr_api', 'https://api.cloud.llamaindex.ai', ['ocr'], ['agentic'], 'tier 必须同时指定 version；查询需携带 expand=markdown,items。'),
+  cloudPreset('reducto', 'Reducto Parse', 'us', 'structured_ocr_api', 'https://platform.reducto.ai', ['ocr'], ['r-1', 'r-1-mini'], '返回已归一化 [0,1] 坐标；大文档通过 result.url 拉取。'),
+  cloudPreset('azure_doc_intel', 'Azure Document Intelligence v4', 'us', 'structured_ocr_api', 'https://{resource}.cognitiveservices.azure.com', ['ocr'], ['prebuilt-layout'], 'api-version=2024-11-30；PDF 坐标单位为 inch，图片为 pixel。'),
 ]
 
+function modelStatus(
+  id: string,
+  display_name: string,
+  purpose: string,
+  hf_repo: string,
+  modelscope_repo: string | null,
+  file_count: number | null,
+  total_size_bytes: number | null,
+  default_files: ModelCatalogStatus['entry']['default_files'],
+  notes: string,
+): ModelCatalogStatus {
+  const slug = id.replace(/\//g, '--')
+  return {
+    entry: { id, display_name, purpose, hf_repo, modelscope_repo, file_count, total_size_bytes, default_files, notes },
+    installed: false,
+    local_path: `~/Library/Application Support/Folio/models/${slug}`,
+    resolved_sample_url: default_files[0]
+      ? `https://huggingface.co/${hf_repo}/resolve/main/${default_files[0].filename}`
+      : `https://huggingface.co/${hf_repo}/resolve/main/config.json`,
+    mirror_env: [['MINERU_MODEL_SOURCE', 'huggingface']],
+  }
+}
+
+/** Synced with `crates/folio-core/src/providers/model_hub.rs` (9 model entries). */
 export const FALLBACK_MODELS: ModelCatalogStatus[] = [
-  {
-    entry: {
-      id: 'MinerU-4.5_models_torch',
-      display_name: 'MinerU 4.5 小模型（PyTorch MPS）',
-      purpose: 'ocr_small_mps',
-      hf_repo: 'opendatalab/MinerU-4.5_models_torch',
-      modelscope_repo: 'OpenDataLab/MinerU-4.5_models_torch',
-      file_count: 15,
-      total_size_bytes: 411_642_191,
-      default_files: [],
-      notes: '15 个文件，411.6 MB（392.6 MiB）。',
-    },
-    installed: false,
-    local_path: '~/Library/Application Support/Folio/models/MinerU-4.5_models_torch',
-    resolved_sample_url: 'https://huggingface.co/opendatalab/MinerU-4.5_models_torch/resolve/main/config.json',
-    mirror_env: [['MINERU_MODEL_SOURCE', 'huggingface']],
-  },
-  {
-    entry: {
-      id: 'MinerU2.5-Pro-2605-1.2B-GGUF',
-      display_name: 'MinerU2.5-Pro 1.2B（GGUF Q8_0）',
-      purpose: 'ocr_vlm_gguf',
-      hf_repo: 'jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF',
-      modelscope_repo: 'jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF',
-      file_count: 2,
-      total_size_bytes: null,
-      default_files: [
-        { filename: 'MinerU2.5-Pro-2605-1.2B-Q8_0.gguf' },
-        { filename: 'mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf' },
-      ],
-      notes: 'llama.cpp Metal 默认视觉权重（--parallel 2）。',
-    },
-    installed: false,
-    local_path: '~/Library/Application Support/Folio/models/MinerU2.5-Pro-2605-1.2B-GGUF',
-    resolved_sample_url:
-      'https://huggingface.co/jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF/resolve/main/MinerU2.5-Pro-2605-1.2B-Q8_0.gguf',
-    mirror_env: [['MINERU_MODEL_SOURCE', 'huggingface']],
-  },
-  {
-    entry: {
-      id: 'google/embeddinggemma-2',
-      display_name: 'EmbeddingGemma 2（768d）',
-      purpose: 'embedding',
-      hf_repo: 'google/embeddinggemma-2',
-      modelscope_repo: null,
-      file_count: null,
-      total_size_bytes: null,
-      default_files: [],
-      notes: '740M 参数，768 维原生，纯文本约占 191 MB。',
-    },
-    installed: false,
-    local_path: '~/Library/Application Support/Folio/models/google--embeddinggemma-2',
-    resolved_sample_url: 'https://huggingface.co/google/embeddinggemma-2/resolve/main/config.json',
-    mirror_env: [['MINERU_MODEL_SOURCE', 'huggingface']],
-  },
+  modelStatus('MinerU-4.5_models_torch', 'MinerU 4.5 小模型（PyTorch MPS）', 'ocr_small_mps', 'opendatalab/MinerU-4.5_models_torch', 'OpenDataLab/MinerU-4.5_models_torch', 15, 411_642_191, [], '15 个文件，411.6 MB（392.6 MiB），16GB M1 Pro 默认小模型后端。'),
+  modelStatus('MinerU-4.5_models_onnx', 'MinerU 4.5 小模型（ONNX）', 'ocr_small_onnx', 'opendatalab/MinerU-4.5_models_onnx', 'OpenDataLab/MinerU-4.5_models_onnx', 15, 433_220_824, [], '15 个文件，433.2 MB（413.2 MiB），跨平台 CPU/WebGPU 回退后端。'),
+  modelStatus('MinerU2.5-Pro-2605-1.2B', 'MinerU2.5-Pro 1.2B（MLX / Safetensors）', 'ocr_vlm_mlx', 'opendatalab/MinerU2.5-Pro-2605-1.2B', 'OpenDataLab/MinerU2.5-Pro-2605-1.2B', null, null, [], '完整 safetensors 权重，用于进阶 mlx-vlm 8-bit 后端。'),
+  modelStatus('MinerU2.5-Pro-2605-1.2B-GGUF', 'MinerU2.5-Pro 1.2B（GGUF Q8_0）', 'ocr_vlm_gguf', 'jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF', 'jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF', 2, null, [{ filename: 'MinerU2.5-Pro-2605-1.2B-Q8_0.gguf' }, { filename: 'mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf' }], 'llama.cpp Metal 默认视觉权重（主模型 + mmproj，--parallel 2）。'),
+  modelStatus('google/embeddinggemma-2', 'EmbeddingGemma 2（768d）', 'embedding', 'google/embeddinggemma-2', null, null, null, [], '740M 参数，768 维原生（纯文本约占 191 MB）。'),
+  modelStatus('Qwen/Qwen3-Embedding-0.6B', 'Qwen3-Embedding-0.6B（1024d）', 'embedding', 'Qwen/Qwen3-Embedding-0.6B', 'Qwen/Qwen3-Embedding-0.6B', null, null, [], '32K 上下文，1024 维原生，支持多语言 MRL。'),
+  modelStatus('Qwen/Qwen3-Reranker-0.6B', 'Qwen3-Reranker-0.6B', 'reranker', 'Qwen/Qwen3-Reranker-0.6B', 'Qwen/Qwen3-Reranker-0.6B', null, null, [], '0.6B 可选重排模型，默认关闭（优先 RRF 融合）。'),
+  modelStatus('tencent/Hy-MT2-1.8B-GGUF', 'Hy-MT2 1.8B 翻译（GGUF）', 'translation', 'tencent/Hy-MT2-1.8B-GGUF', null, null, null, [], '仅使用标准 Q8_0 / Q4_K_M 量化；禁用 1.25Bit / 2Bit STQ 权重。'),
+  modelStatus('ggml-org/GLM-OCR-GGUF', 'GLM-OCR（GGUF Q8_0）', 'ocr_vlm_alt', 'ggml-org/GLM-OCR-GGUF', 'ggml-org/GLM-OCR-GGUF', 2, null, [{ filename: 'GLM-OCR-Q8_0.gguf' }, { filename: 'mmproj-GLM-OCR-Q8_0.gguf' }], '可选本地 GGUF 视觉 OCR 后端。'),
 ]
+
+const PROVIDER_MODEL_PURPOSES: Record<string, ReadonlyArray<string>> = {
+  mineru_local: ['ocr_small_mps', 'ocr_small_onnx', 'ocr_vlm_gguf', 'ocr_vlm_alt'],
+  llama_cpp: ['ocr_vlm_gguf', 'ocr_vlm_alt', 'translation', 'embedding', 'reranker'],
+  mlx_vlm: ['ocr_vlm_mlx'],
+  mlx_lm: ['translation'],
+  omlx: ['embedding', 'reranker'],
+  ollama: [],
+  mdx_local: [],
+}
+
+/** Return only the local model entries relevant to the selected provider runtime. */
+export function filterModelsForProvider(
+  providerId: string,
+  models: ReadonlyArray<ModelCatalogStatus>,
+): ModelCatalogStatus[] {
+  const allowed = PROVIDER_MODEL_PURPOSES[providerId]
+  if (!allowed) return []
+  return models.filter((m) => allowed.includes(m.entry.purpose))
+}
 
 export function computeActiveCloudCount(config: ServiceHubConfig): number {
   const chatIsCloud = config.routes.some(
@@ -411,8 +310,7 @@ export function computeDynamicMemoryMb(
     }
   }
 
-  const mutualExcluded =
-    (heavyOcr > 0 && heavyLlm > 0) || heavyLlmCount >= 2
+  const mutualExcluded = (heavyOcr > 0 && heavyLlm > 0) || heavyLlmCount >= 2
   const peakMb = mutualExcluded ? shared + Math.max(heavyOcr, heavyLlm) : naiveMb
   return { naiveMb, peakMb, mutualExcluded }
 }

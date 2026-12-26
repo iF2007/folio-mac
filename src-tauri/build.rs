@@ -47,7 +47,6 @@ fn compile_swift_bridge() {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=FolioPdfBridge");
-    println!("cargo:rustc-link-lib=framework=Accelerate");
     println!("cargo:rustc-link-lib=framework=CoreGraphics");
     println!("cargo:rustc-link-lib=framework=PDFKit");
     println!("cargo:rustc-link-lib=framework=Foundation");

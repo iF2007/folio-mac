@@ -1,0 +1,75 @@
+{
+  "case_id": "04_multipage_reading_order",
+  "input": "inputs/04_multipage_reading_order.pdf",
+  "license": "CC0-1.0 (self-authored synthetic)",
+  "pages": 3,
+  "language": [
+    "en"
+  ],
+  "has_text_layer": true,
+  "category": "pdf_multipage",
+  "expected_text": "Multi-Page Academic Handout: Local Indexing Architecture Course Note 04 Synthetic 3-Page Fixture CC0-1.0 1. Overview and Page Pipeline Interactive PDF reading separates immediate page viewing from background parsing. Page one renders first through the native viewer while the scheduler queues extraction jobs sequentially without blocking pointer input. This handout spans three pages to verify page_idx ordering (0, 1, 2), partial range queries such as page 2 extraction, per-page bounding box normalization, and linear latency scaling on CPU-only workers. 2. Paragraph Continuation Every block record carries a zero-based page index, a normalized rectangle inside [0, 1], a coarse block type, and cleaned text or LaTeX payload. When a discussion spans across a page break, both halves remain independently addressable for citation jumps. Page 1 of 3 3. Runtime Memory Budget Continuing from section two, the table below lists synthetic reference allocations designed to verify table parsing on an interior page without title blocks. Component Role Budget MB PDF Viewer Tile cache 320 ONNX Layout PP-DocLayoutV4 450 OCR Engine PP-OCRv6 small 280 SQLite FTS5 Search index 128 4. Partial Range Verification When a caller requests only page two, the parser must return a single-page output whose original page index maps cleanly back to slot 1 while keeping bounding boxes strictly positive and inside unit bounds. Marker token for page-two verification: MULTIPAGE-MARKER-P2. Page 2 of 3 5. Validation Checklist Before committing golden fixtures into the repository, run these automated assertions across every extracted document: Page count equals 3 for full parse and 1 for targeted page-range parse. Bounding boxes are finite floats with 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1. Section headings appear strictly in ascending numerical order from section 1 to section 6. 6. Conclusion Deterministic synthetic handouts allow fast regression checks after upgrading layout models, table splitters, or Rust schema normalizers. Final marker token: MULTIPAGE-MARKER-P3. Page 3 of 3",
+  "expected_headings": [
+    "Multi-Page Academic Handout: Local Indexing Architecture",
+    "1. Overview and Page Pipeline",
+    "2. Paragraph Continuation",
+    "3. Runtime Memory Budget",
+    "4. Partial Range Verification",
+    "5. Validation Checklist",
+    "6. Conclusion"
+  ],
+  "expected_key_terms": [
+    "page_idx",
+    "PP-DocLayoutV4",
+    "PP-OCRv6 small",
+    "MULTIPAGE-MARKER-P2",
+    "MULTIPAGE-MARKER-P3",
+    "SQLite FTS5"
+  ],
+  "expected_reading_order": [
+    "1. Overview and Page Pipeline",
+    "2. Paragraph Continuation",
+    "3. Runtime Memory Budget",
+    "4. Partial Range Verification",
+    "5. Validation Checklist",
+    "6. Conclusion"
+  ],
+  "expected_table_cells": [
+    [
+      "Component",
+      "Role",
+      "Budget MB"
+    ],
+    [
+      "PDF Viewer",
+      "Tile cache",
+      "320"
+    ],
+    [
+      "ONNX Layout",
+      "PP-DocLayoutV4",
+      "450"
+    ],
+    [
+      "OCR Engine",
+      "PP-OCRv6 small",
+      "280"
+    ],
+    [
+      "SQLite FTS5",
+      "Search index",
+      "128"
+    ]
+  ],
+  "expected_latex": [],
+  "min_text_similarity": 0.9,
+  "bbox_invariants": {
+    "min_blocks": 12,
+    "range": [
+      0.0,
+      1.0
+    ],
+    "require_positive_area": true
+  },
+  "embedded_text_chars": 1762
+}

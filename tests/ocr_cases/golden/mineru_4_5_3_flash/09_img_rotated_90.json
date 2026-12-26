@@ -1,0 +1,141 @@
+{
+  "metadata": {
+    "file_suffix": "pdf",
+    "producer": {
+      "name": "mineru",
+      "version": "4.5.3"
+    },
+    "document": {
+      "authors": [],
+      "keywords": [],
+      "languages": [],
+      "identifiers": []
+    }
+  },
+  "extensions": {
+    "mineru": {
+      "tier": "flash",
+      "parse_mode": "ocr"
+    },
+    "docvortex_layout": {
+      "version": 1,
+      "pages": [
+        {
+          "page_idx": 0,
+          "width_pt": 357,
+          "height_pt": 242
+        }
+      ]
+    },
+    "mineru_source_transforms": {
+      "0": [
+        [
+          0.0,
+          -1.0,
+          1.0
+        ],
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0
+        ]
+      ]
+    },
+    "mineru_single_page_image_plan": {
+      "algorithm_version": "image-pagination-v9",
+      "cuts": [
+        0,
+        991
+      ],
+      "diagnostics": [],
+      "height_px": 991,
+      "normalized_sha256": "871d90c3e5446fa06f0c05301f9a34138c111b4a476a59fb19a9f4dad0198763",
+      "options": {
+        "dpi": 200.0,
+        "encoding": "auto",
+        "max_analysis_pixels": 8000000,
+        "max_candidates": 20000,
+        "max_page_height_px": 3400,
+        "max_pages": 1000,
+        "max_search_edges": 2000000,
+        "max_source_pixels": 320000000,
+        "mode": "auto",
+        "target_aspect_ratio": 1.4142135623730951
+      },
+      "pixel_encoding": "flate_rgb",
+      "schema_version": 1,
+      "source_mode": "P",
+      "source_orientation": 1,
+      "source_sha256": "8c6eb622386ae4414aa90e308c56e7b19eea96f73b303cee0fe58b5ec7bb0514",
+      "status": "not_needed",
+      "width_px": 671
+    }
+  },
+  "schema_version": "2.0",
+  "schema": "docvortex.middle",
+  "pages": [
+    {
+      "page_idx": 0,
+      "blocks": [
+        {
+          "type": "paragraph_title",
+          "index": 0,
+          "bbox": [
+            0.068,
+            0.116,
+            0.613,
+            0.174
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Orientation Stress Test (90 deg)",
+              "styles": []
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "text",
+          "index": 1,
+          "bbox": [
+            0.066,
+            0.228,
+            0.857,
+            0.341
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "This synthetic image is rotated 90 degrees clockwise to test whether the OCR pipeline detects page orientation and produces upright reading order.",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "index": 2,
+          "bbox": [
+            0.066,
+            0.379,
+            0.911,
+            0.43
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "旋转校验文本:ROTATE-90-CHECK；预期关键词包含Orientation与upright。",
+              "styles": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "is_full_document": true
+}

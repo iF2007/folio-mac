@@ -127,10 +127,7 @@ pub fn build_mineru_env(cfg: &MinerULaunchConfig) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let render_threads = cfg.p_cores.clamp(1, 6);
 
-    env.insert(
-        "MINERU_HOME".into(),
-        cfg.mineru_home.display().to_string(),
-    );
+    env.insert("MINERU_HOME".into(), cfg.mineru_home.display().to_string());
     env.insert("MINERU_TELEMETRY_DISABLED".into(), "1".into());
     env.insert(
         "MINERU_PROCESSING_WINDOW_SIZE".into(),
@@ -285,9 +282,7 @@ impl BlueGreenEnvManager {
         std::fs::create_dir_all(&self.root_dir)?;
         let seq = SWAP_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let tmp_link = self
-            .root_dir
-            .join(format!(".current.swap.{pid}.{seq}.tmp"));
+        let tmp_link = self.root_dir.join(format!(".current.swap.{pid}.{seq}.tmp"));
         let res = std::os::unix::fs::symlink(slot.dir_name(), &tmp_link)
             .and_then(|()| std::fs::rename(&tmp_link, self.current_link()));
         if let Err(err) = res {
@@ -329,7 +324,9 @@ impl BlueGreenEnvManager {
     /// Instantly roll back `current` to the alternate slot if it exists.
     pub fn rollback(&self) -> Result<EnvSlot, MinerUError> {
         let Some(active) = self.active_slot() else {
-            return Err(MinerUError::BlueGreenSwapFailed("当前无活跃环境可回滚。".into()));
+            return Err(MinerUError::BlueGreenSwapFailed(
+                "当前无活跃环境可回滚。".into(),
+            ));
         };
         let target = active.other();
         let target_dir = self.slot_dir(target);
@@ -349,18 +346,34 @@ impl BlueGreenEnvManager {
 pub struct MinerUManager {
     config: MinerULaunchConfig,
     child: Option<Child>,
+    stderr_tail: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
 }
+
+const MAX_STDERR_TAIL_LINES: usize = 64;
+const MAX_STDERR_LINE_BYTES: usize = 512;
 
 impl MinerUManager {
     pub fn new(config: MinerULaunchConfig) -> Self {
         Self {
             config,
             child: None,
+            stderr_tail: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
         }
     }
 
     pub fn config(&self) -> &MinerULaunchConfig {
         &self.config
+    }
+
+    pub fn last_stderr_tail(&self) -> Vec<String> {
+        self.stderr_tail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -374,19 +387,45 @@ impl MinerUManager {
         if self.is_running() {
             return Ok(());
         }
+        self.stderr_tail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         let mut cmd = Command::new(&self.config.binary_path);
         cmd.args(build_mineru_api_args(&self.config))
             .envs(build_mineru_env(&self.config))
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let child = cmd
-            .spawn()
-            .map_err(|e| MinerUError::Spawn(format!("{}: {e}", self.config.binary_path.display())))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            MinerUError::Spawn(format!("{}: {e}", self.config.binary_path.display()))
+        })?;
+        if let Some(stderr) = child.stderr.take() {
+            let tail = std::sync::Arc::clone(&self.stderr_tail);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let truncated = if line.len() > MAX_STDERR_LINE_BYTES {
+                        let mut s: String = line.chars().take(MAX_STDERR_LINE_BYTES).collect();
+                        s.push('…');
+                        s
+                    } else {
+                        line
+                    };
+                    let mut guard = tail.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.len() >= MAX_STDERR_TAIL_LINES {
+                        guard.pop_front();
+                    }
+                    guard.push_back(truncated);
+                }
+            });
+        }
         self.child = Some(child);
         Ok(())
     }
 
+    /// Check MinerU 4.5.3 health endpoint (`/v1/health`, verified in `mineru/parser/api_server.py:1389,1444,2158`).
     pub async fn check_health(&self, http: &HttpClient) -> MinerUHealthStatus {
         let url = format!("{}/health", self.config.base_url().trim_end_matches('/'));
         let req = match http.request(reqwest::Method::GET, &url) {
@@ -456,9 +495,15 @@ impl MinerUManager {
                 return Ok(status);
             }
             if Instant::now() >= deadline {
+                let tail = self.last_stderr_tail();
+                let stderr_note = if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!("；stderr 尾部：{}", tail.join(" | "))
+                };
                 return Err(MinerUError::HealthTimeout(format!(
-                    "{}（最后状态：{}）",
-                    status.endpoint, status.status
+                    "{}（最后状态：{}{}）",
+                    status.endpoint, status.status, stderr_note
                 )));
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -512,16 +557,47 @@ mod tests {
         assert!(!args.contains(&"start".into()));
 
         let env = build_mineru_env(&cfg);
-        assert_eq!(env.get("MINERU_TELEMETRY_DISABLED").map(String::as_str), Some("1"));
-        assert_eq!(env.get("MINERU_PROCESSING_WINDOW_SIZE").map(String::as_str), Some("16"));
-        assert_eq!(env.get("MINERU_MAX_CONCURRENT_WINDOWS").map(String::as_str), Some("1"));
-        assert_eq!(env.get("MINERU_PDF_RENDER_THREADS").map(String::as_str), Some("6"));
-        assert_eq!(env.get("MINERU_CPU_NUM_THREADS").map(String::as_str), Some("4"));
-        assert_eq!(env.get("MINERU_PDF_RENDER_DPI").map(String::as_str), Some("168"));
-        assert_eq!(env.get("MINERU_PDF_AUTO_UPSCALE").map(String::as_str), Some("1"));
-        assert_eq!(env.get("PYTORCH_MPS_HIGH_WATERMARK_RATIO").map(String::as_str), Some("0.7"));
-        assert_eq!(env.get("PYTORCH_ENABLE_MPS_FALLBACK").map(String::as_str), Some("1"));
-        assert_eq!(env.get("HF_ENDPOINT").map(String::as_str), Some("https://hf-mirror.com"));
+        assert_eq!(
+            env.get("MINERU_TELEMETRY_DISABLED").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            env.get("MINERU_PROCESSING_WINDOW_SIZE").map(String::as_str),
+            Some("16")
+        );
+        assert_eq!(
+            env.get("MINERU_MAX_CONCURRENT_WINDOWS").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            env.get("MINERU_PDF_RENDER_THREADS").map(String::as_str),
+            Some("6")
+        );
+        assert_eq!(
+            env.get("MINERU_CPU_NUM_THREADS").map(String::as_str),
+            Some("4")
+        );
+        assert_eq!(
+            env.get("MINERU_PDF_RENDER_DPI").map(String::as_str),
+            Some("168")
+        );
+        assert_eq!(
+            env.get("MINERU_PDF_AUTO_UPSCALE").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            env.get("PYTORCH_MPS_HIGH_WATERMARK_RATIO")
+                .map(String::as_str),
+            Some("0.7")
+        );
+        assert_eq!(
+            env.get("PYTORCH_ENABLE_MPS_FALLBACK").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            env.get("HF_ENDPOINT").map(String::as_str),
+            Some("https://hf-mirror.com")
+        );
         assert_eq!(env.get("HF_HUB_DISABLE_XET").map(String::as_str), Some("1"));
     }
 
@@ -556,7 +632,9 @@ mod tests {
         assert_eq!(mgr.active_slot(), Some(EnvSlot::Blue));
 
         // Failed probe for green -> stays on blue!
-        let err = mgr.stage_and_swap(|_| Err("import mineru failed".into())).unwrap_err();
+        let err = mgr
+            .stage_and_swap(|_| Err("import mineru failed".into()))
+            .unwrap_err();
         assert!(matches!(err, MinerUError::BlueGreenSwapFailed(_)));
         assert_eq!(mgr.active_slot(), Some(EnvSlot::Blue));
 
@@ -570,6 +648,37 @@ mod tests {
         assert_eq!(rolled, EnvSlot::Blue);
         assert_eq!(mgr.active_slot(), Some(EnvSlot::Blue));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mineru_manager_captures_stderr_tail_on_crash() {
+        let mut cfg = MinerULaunchConfig::default_m1_pro_16gb(PathBuf::from("/tmp"), String::new());
+        cfg.binary_path = PathBuf::from("/bin/sh");
+        // Use a tiny shell script to emit stderr lines and exit immediately.
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("mineru_stderr_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let script = root.join("fake_mineru.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho 'missing model weights' >&2\nexit 1\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        cfg.binary_path = script;
+
+        let mut mgr = MinerUManager::new(cfg);
+        mgr.start().unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(mgr
+            .last_stderr_tail()
+            .iter()
+            .any(|l| l.contains("missing model weights")));
+        mgr.stop().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 }

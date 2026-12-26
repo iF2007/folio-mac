@@ -1,0 +1,122 @@
+{
+  "metadata": {
+    "file_suffix": "pdf",
+    "producer": {
+      "name": "mineru",
+      "version": "4.5.3"
+    },
+    "document": {
+      "authors": [],
+      "keywords": [],
+      "languages": [],
+      "identifiers": []
+    }
+  },
+  "extensions": {
+    "mineru": {
+      "tier": "flash",
+      "parse_mode": "ocr"
+    },
+    "docvortex_layout": {
+      "version": 1,
+      "pages": [
+        {
+          "page_idx": 0,
+          "width_pt": 380,
+          "height_pt": 236
+        }
+      ]
+    },
+    "mineru_single_page_image_plan": {
+      "algorithm_version": "image-pagination-v9",
+      "cuts": [
+        0,
+        656
+      ],
+      "diagnostics": [],
+      "height_px": 656,
+      "normalized_sha256": "a0cae9f4b897e99b7a84eff07bec8d4fe511cd84ac535b3fd2fd99af5a38cc6e",
+      "options": {
+        "dpi": 200.0,
+        "encoding": "auto",
+        "max_analysis_pixels": 8000000,
+        "max_candidates": 20000,
+        "max_page_height_px": 3400,
+        "max_pages": 1000,
+        "max_search_edges": 2000000,
+        "max_source_pixels": 320000000,
+        "mode": "auto",
+        "target_aspect_ratio": 1.4142135623730951
+      },
+      "pixel_encoding": "flate_rgb",
+      "schema_version": 1,
+      "source_mode": "P",
+      "source_orientation": 1,
+      "source_sha256": "472dc42b9fe3e4f632e65e904c458db5033c162ed97f9d5bc3fd542e05b7aa37",
+      "status": "not_needed",
+      "width_px": 1056
+    }
+  },
+  "schema_version": "2.0",
+  "schema": "docvortex.middle",
+  "pages": [
+    {
+      "page_idx": 0,
+      "blocks": [
+        {
+          "type": "paragraph_title",
+          "index": 0,
+          "bbox": [
+            0.062,
+            0.116,
+            0.43,
+            0.178
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "双语段落与标点识别样例",
+              "styles": []
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "text",
+          "index": 1,
+          "bbox": [
+            0.061,
+            0.225,
+            0.93,
+            0.403
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "本测试图片基于 MinerU 4.5.3 与 ONNX Runtime1.32.0 评估中文识别质量。常见全角标点包括逗号「，」、句号「。」和分号「;」，并混合出现英文版本号（如Q8_0、v2.0）与括号注记。",
+              "styles": []
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "index": 2,
+          "bbox": [
+            0.061,
+            0.449,
+            0.926,
+            0.565
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "在16GB内存设备上，「本地优先」策略先执行快速预览，再按需触发高精度重排；所有推理产物均保留normalized bbox坐标，确保原文与重排视图严格同步。",
+              "styles": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "is_full_document": true
+}

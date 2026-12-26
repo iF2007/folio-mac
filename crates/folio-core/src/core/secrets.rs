@@ -161,10 +161,17 @@ impl FileDekStore {
 }
 
 fn read_existing_dek(path: &Path) -> Result<[u8; DEK_LEN], SecretError> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(SecretError::DekStore(format!(
+            "拒绝读取符号链接主密钥文件: {}",
+            path.display()
+        )));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+        let mode = meta.permissions().mode() & 0o777;
         if (mode & 0o077) != 0 {
             let perms = std::fs::Permissions::from_mode(0o600);
             std::fs::set_permissions(path, perms)?;
@@ -323,7 +330,7 @@ impl DekStore for KeychainDekStore {
 ///
 /// Plaintext API keys are never logged or returned in `Debug` output.
 pub struct SecretVault {
-    db: DbHandle,
+    db: tokio::sync::RwLock<DbHandle>,
     dek: [u8; DEK_LEN],
 }
 
@@ -338,7 +345,19 @@ impl std::fmt::Debug for SecretVault {
 impl SecretVault {
     pub fn open(db: DbHandle, dek_store: &dyn DekStore) -> Result<Self, SecretError> {
         let dek = dek_store.load_or_create_dek()?;
-        Ok(Self { db, dek })
+        Ok(Self {
+            db: tokio::sync::RwLock::new(db),
+            dek,
+        })
+    }
+
+    pub async fn replace_db(&self, new_db: DbHandle) {
+        let mut guard = self.db.write().await;
+        *guard = new_db;
+    }
+
+    async fn db_handle(&self) -> DbHandle {
+        self.db.read().await.clone()
     }
 
     pub async fn set_key(&self, key_id: &str, plaintext: &str) -> Result<(), SecretError> {
@@ -350,7 +369,8 @@ impl SecretVault {
             return Err(SecretError::EmptySecret);
         }
         let (nonce, ciphertext) = encrypt_value(&self.dek, key_id, plaintext.as_bytes())?;
-        self.db
+        self.db_handle()
+            .await
             .put_secret(key_id.to_string(), nonce, ciphertext)
             .await?;
         Ok(())
@@ -358,7 +378,12 @@ impl SecretVault {
 
     pub async fn get_key(&self, key_id: &str) -> Result<Option<String>, SecretError> {
         let key_id = key_id.trim();
-        let Some((nonce, ciphertext)) = self.db.get_secret(key_id.to_string()).await? else {
+        let Some((nonce, ciphertext)) = self
+            .db_handle()
+            .await
+            .get_secret(key_id.to_string())
+            .await?
+        else {
             return Ok(None);
         };
         let plain = decrypt_value(&self.dek, key_id, &nonce, &ciphertext)?;
@@ -369,20 +394,29 @@ impl SecretVault {
 
     pub async fn delete_key(&self, key_id: &str) -> Result<bool, SecretError> {
         let key_id = key_id.trim();
-        Ok(self.db.delete_secret(key_id.to_string()).await?)
+        Ok(self
+            .db_handle()
+            .await
+            .delete_secret(key_id.to_string())
+            .await?)
     }
 
     pub async fn has_key(&self, key_id: &str) -> Result<bool, SecretError> {
         let key_id = key_id.trim();
-        Ok(self.db.get_secret(key_id.to_string()).await?.is_some())
+        Ok(self
+            .db_handle()
+            .await
+            .get_secret(key_id.to_string())
+            .await?
+            .is_some())
     }
 
     pub async fn list_key_ids(&self) -> Result<Vec<String>, SecretError> {
-        Ok(self.db.list_secret_ids().await?)
+        Ok(self.db_handle().await.list_secret_ids().await?)
     }
 
     pub async fn key_status(&self, key_ids: &[String]) -> Result<Vec<KeyStatus>, SecretError> {
-        let stored = self.db.list_secret_ids().await?;
+        let stored = self.db_handle().await.list_secret_ids().await?;
         let map: HashMap<String, bool> = stored.into_iter().map(|id| (id, true)).collect();
         Ok(key_ids
             .iter()
@@ -432,7 +466,9 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(!raw_blob.windows(api_key.len()).any(|w| w == api_key.as_bytes()));
+        assert!(!raw_blob
+            .windows(api_key.len())
+            .any(|w| w == api_key.as_bytes()));
 
         // Debug must redact DEK
         let dbg = format!("{vault:?}");
@@ -505,7 +541,10 @@ mod tests {
         let store = InMemoryDekStore::new_random();
         let vault = SecretVault::open(db.clone(), &store).unwrap();
 
-        vault.set_key("deepseek", "sk-deepseek-secret").await.unwrap();
+        vault
+            .set_key("deepseek", "sk-deepseek-secret")
+            .await
+            .unwrap();
 
         // Copy (nonce, ciphertext) from deepseek row into openai row.
         db.call(|conn| {
@@ -570,7 +609,11 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let parent_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
-            assert_eq!(parent_mode & 0o077, 0, "new DEK parent dir must be private (0700)");
+            assert_eq!(
+                parent_mode & 0o077,
+                0,
+                "new DEK parent dir must be private (0700)"
+            );
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "DEK file must have 0600 permissions");
         }
@@ -626,7 +669,11 @@ mod tests {
             let dek = h.join().unwrap().unwrap();
             unique.insert(dek);
         }
-        assert_eq!(unique.len(), 1, "all 16 threads must observe the exact same DEK");
+        assert_eq!(
+            unique.len(),
+            1,
+            "all 16 threads must observe the exact same DEK"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

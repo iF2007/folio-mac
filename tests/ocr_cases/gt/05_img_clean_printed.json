@@ -1,0 +1,45 @@
+{
+  "case_id": "05_img_clean_printed",
+  "input": "inputs/05_img_clean_printed.png",
+  "license": "CC0-1.0 (self-authored synthetic)",
+  "pages": 1,
+  "language": [
+    "en"
+  ],
+  "has_text_layer": false,
+  "category": "image_clean_en",
+  "expected_text": "Release Readiness Summary (v4.5.3) Clean printed English screenshot testing standalone PNG ingestion through the image-to-PDF adapter. Every decimal point, currency symbol, comma separator, and identifier must survive recognition without hallucination. Batch throughput reached 16,384 tokens per second with 99.42% checksum match across 15 local weight files totaling 433,220,824 bytes. build_date = 2026-12-26 pi_approx = 3.14159 unit_cost = $42.50 engine_id = mineru_onnx_cpu",
+  "expected_headings": [
+    "Release Readiness Summary (v4.5.3)"
+  ],
+  "expected_key_terms": [
+    "v4.5.3",
+    "16,384",
+    "99.42%",
+    "433,220,824",
+    "2026-12-26",
+    "3.14159",
+    "$42.50",
+    "mineru_onnx_cpu"
+  ],
+  "expected_reading_order": [
+    "Release Readiness Summary",
+    "16,384",
+    "mineru_onnx_cpu"
+  ],
+  "expected_table_cells": [],
+  "expected_latex": [],
+  "min_text_similarity": 0.9,
+  "bbox_invariants": {
+    "min_blocks": 3,
+    "range": [
+      0.0,
+      1.0
+    ],
+    "require_positive_area": true
+  },
+  "image_size_px": [
+    1040,
+    671
+  ]
+}

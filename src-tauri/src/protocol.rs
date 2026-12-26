@@ -3,9 +3,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use folio_core::{
-    guess_mime_type, parse_tile_query, plan_protocol_response, resolve_safe_path,
-    NativePdfBackend, PdfNativeError, ProtocolUtilError, RangeResponsePlan, TileCache,
-    MAX_PROTOCOL_CHUNK_BYTES,
+    guess_mime_type, parse_tile_query, plan_protocol_response, resolve_safe_path, NativePdfBackend,
+    PdfNativeError, ProtocolUtilError, RangeResponsePlan, TileCache, MAX_PROTOCOL_CHUNK_BYTES,
 };
 use tauri::http::{header, Method, Request, Response, StatusCode};
 
@@ -53,7 +52,10 @@ pub fn handle_folio_protocol(
     };
 
     let mime = guess_mime_type(&safe_path);
-    let range_val = request.headers().get(header::RANGE).and_then(|v| v.to_str().ok());
+    let range_val = request
+        .headers()
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok());
 
     match plan_protocol_response(range_val, total_size, MAX_PROTOCOL_CHUNK_BYTES) {
         RangeResponsePlan::NotSatisfiable { total_size } => Response::builder()
@@ -77,23 +79,24 @@ pub fn handle_folio_protocol(
                 }
                 buf
             };
-            Response::builder()
+            let mut builder = Response::builder()
                 .status(StatusCode::PARTIAL_CONTENT)
                 .header(header::CONTENT_TYPE, mime)
                 .header(header::ACCEPT_RANGES, "bytes")
-                .header(header::CONTENT_RANGE, range.content_range_header(total_size))
+                .header(
+                    header::CONTENT_RANGE,
+                    range.content_range_header(total_size),
+                )
                 .header(header::CONTENT_LENGTH, chunk_len.to_string())
-                .header("X-Content-Type-Options", "nosniff")
-                .body(body)
-                .unwrap_or_else(|_| plain_response(StatusCode::INTERNAL_SERVER_ERROR, "响应构建失败。"))
+                .header("X-Content-Type-Options", "nosniff");
+            if is_sandboxed_mime(mime) {
+                builder = builder.header("Content-Security-Policy", "sandbox");
+            }
+            builder.body(body).unwrap_or_else(|_| {
+                plain_response(StatusCode::INTERNAL_SERVER_ERROR, "响应构建失败。")
+            })
         }
         RangeResponsePlan::Full { total_size } => {
-            if !is_head && total_size > 64 * 1024 * 1024 {
-                return plain_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "文件超过 64 MiB，请使用 HTTP Range 分段读取。",
-                );
-            }
             let body = if is_head {
                 Vec::new()
             } else {
@@ -103,16 +106,28 @@ pub fn handle_folio_protocol(
                 }
                 buf
             };
-            Response::builder()
+            let mut builder = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, mime)
                 .header(header::ACCEPT_RANGES, "bytes")
                 .header(header::CONTENT_LENGTH, total_size.to_string())
-                .header("X-Content-Type-Options", "nosniff")
-                .body(body)
-                .unwrap_or_else(|_| plain_response(StatusCode::INTERNAL_SERVER_ERROR, "响应构建失败。"))
+                .header("X-Content-Type-Options", "nosniff");
+            if is_sandboxed_mime(mime) {
+                builder = builder.header("Content-Security-Policy", "sandbox");
+            }
+            builder.body(body).unwrap_or_else(|_| {
+                plain_response(StatusCode::INTERNAL_SERVER_ERROR, "响应构建失败。")
+            })
         }
     }
+}
+
+fn is_sandboxed_mime(mime: &str) -> bool {
+    let lower = mime.to_ascii_lowercase();
+    lower.contains("svg")
+        || lower.starts_with("text/html")
+        || lower.contains("javascript")
+        || lower.contains("ecmascript")
 }
 
 fn handle_tile_request(
@@ -151,7 +166,10 @@ fn handle_tile_request(
                 rendered
             }
             Err(PdfNativeError::UnsupportedPlatform) => {
-                return plain_response(StatusCode::NOT_IMPLEMENTED, "当前平台未启用原生 PDF 桥接。");
+                return plain_response(
+                    StatusCode::NOT_IMPLEMENTED,
+                    "当前平台未启用原生 PDF 桥接。",
+                );
             }
             Err(PdfNativeError::DocumentNotOpen(_)) => {
                 return plain_response(StatusCode::NOT_FOUND, "文档未打开。");
@@ -203,5 +221,85 @@ fn hex_val(b: u8) -> Option<u8> {
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use folio_core::FallbackPdfBackend;
+
+    #[test]
+    fn folio_protocol_sets_nosniff_and_sandbox_csp_for_active_content() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("proto_{}", folio_core::new_uuid()));
+        std::fs::create_dir_all(dir.join("bk1")).unwrap();
+        std::fs::write(dir.join("bk1/fig.svg"), b"<svg></svg>").unwrap();
+        std::fs::write(dir.join("bk1/page.html"), b"<html></html>").unwrap();
+        std::fs::write(dir.join("bk1/note.txt"), b"hello world").unwrap();
+
+        let backend = FallbackPdfBackend;
+        let cache = TileCache::default();
+
+        let svg_req = Request::builder()
+            .uri("folio://localhost/bk1/fig.svg")
+            .body(Vec::new())
+            .unwrap();
+        let svg_resp = handle_folio_protocol(&dir, &backend, &cache, svg_req);
+        assert_eq!(svg_resp.status(), StatusCode::OK);
+        assert_eq!(
+            svg_resp
+                .headers()
+                .get("X-Content-Type-Options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            svg_resp
+                .headers()
+                .get("Content-Security-Policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("sandbox")
+        );
+
+        let html_req = Request::builder()
+            .uri("folio://localhost/bk1/page.html")
+            .body(Vec::new())
+            .unwrap();
+        let html_resp = handle_folio_protocol(&dir, &backend, &cache, html_req);
+        assert_eq!(
+            html_resp
+                .headers()
+                .get("Content-Security-Policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("sandbox")
+        );
+
+        let txt_req = Request::builder()
+            .uri("folio://localhost/bk1/note.txt")
+            .header(header::RANGE, "bytes=0-4")
+            .body(Vec::new())
+            .unwrap();
+        let txt_resp = handle_folio_protocol(&dir, &backend, &cache, txt_req);
+        assert_eq!(txt_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(txt_resp.body(), b"hello");
+        assert!(txt_resp.headers().get("Content-Security-Policy").is_none());
+
+        let trav_req = Request::builder()
+            .uri("folio://localhost/%2e%2e/secret")
+            .body(Vec::new())
+            .unwrap();
+        let trav_resp = handle_folio_protocol(&dir, &backend, &cache, trav_req);
+        assert_eq!(trav_resp.status(), StatusCode::FORBIDDEN);
+
+        let tile_req = Request::builder()
+            .uri("folio://tile/bk1/0?x=0&y=0&w=1&h=1&scale=1")
+            .body(Vec::new())
+            .unwrap();
+        let tile_resp = handle_folio_protocol(&dir, &backend, &cache, tile_req);
+        assert_eq!(tile_resp.status(), StatusCode::NOT_IMPLEMENTED);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

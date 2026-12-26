@@ -1192,10 +1192,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "folio-core"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "aes-gcm",
- "anyhow",
  "apple-native-keyring-store",
  "async-trait",
  "base64 0.23.1",
@@ -1226,14 +1225,10 @@ dependencies = [
 
 [[package]]
 name = "folio-mac"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "apple-native-keyring-store",
- "cc",
- "dispatch2",
  "folio-core",
- "libc",
- "objc2",
  "serde",
  "serde_json",
  "tauri",

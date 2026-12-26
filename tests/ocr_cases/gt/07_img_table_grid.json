@@ -1,0 +1,80 @@
+{
+  "case_id": "07_img_table_grid",
+  "input": "inputs/07_img_table_grid.png",
+  "license": "CC0-1.0 (self-authored synthetic)",
+  "pages": 1,
+  "language": [
+    "en"
+  ],
+  "has_text_layer": false,
+  "category": "image_table",
+  "expected_text": "OCR Engine Adapter Matrix Engine Mode Format Status MinerU Flash DocVortex middle_json Local MinerU Basic ONNX CPU middle_json Local MinerU Standard Small+VLM middle_json VLM PaddleOCR-VL Cloud API rect/poly Remote Azure Layout Cloud v4 inches Remote Table 1. Structured 6x4 grid testing cell borders, header separation, and column order.",
+  "expected_headings": [
+    "OCR Engine Adapter Matrix"
+  ],
+  "expected_key_terms": [
+    "MinerU Flash",
+    "MinerU Basic",
+    "MinerU Standard",
+    "PaddleOCR-VL",
+    "Azure Layout",
+    "rect/poly",
+    "inches"
+  ],
+  "expected_reading_order": [
+    "OCR Engine Adapter Matrix",
+    "Table 1."
+  ],
+  "expected_table_cells": [
+    [
+      "Engine",
+      "Mode",
+      "Format",
+      "Status"
+    ],
+    [
+      "MinerU Flash",
+      "DocVortex",
+      "middle_json",
+      "Local"
+    ],
+    [
+      "MinerU Basic",
+      "ONNX CPU",
+      "middle_json",
+      "Local"
+    ],
+    [
+      "MinerU Standard",
+      "Small+VLM",
+      "middle_json",
+      "VLM"
+    ],
+    [
+      "PaddleOCR-VL",
+      "Cloud API",
+      "rect/poly",
+      "Remote"
+    ],
+    [
+      "Azure Layout",
+      "Cloud v4",
+      "inches",
+      "Remote"
+    ]
+  ],
+  "expected_latex": [],
+  "min_text_similarity": 0.9,
+  "bbox_invariants": {
+    "min_blocks": 2,
+    "range": [
+      0.0,
+      1.0
+    ],
+    "require_positive_area": true
+  },
+  "image_size_px": [
+    1090,
+    671
+  ]
+}

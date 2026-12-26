@@ -44,8 +44,7 @@ pub fn is_loopback_or_unix_url(url: &Url) -> bool {
 
     match url.host() {
         Some(url::Host::Domain(domain)) => {
-            domain.eq_ignore_ascii_case("localhost")
-                || domain.eq_ignore_ascii_case("localhost.")
+            domain.eq_ignore_ascii_case("localhost") || domain.eq_ignore_ascii_case("localhost.")
         }
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
@@ -480,10 +479,9 @@ mod tests {
     #[tokio::test]
     async fn offline_lock_ignores_http_proxy_for_loopback() {
         use std::sync::atomic::AtomicUsize;
-        use std::sync::Mutex;
 
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap();
+        static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = ENV_LOCK.lock().await;
 
         struct EnvRestore {
             saved: Vec<(&'static str, Option<String>)>,

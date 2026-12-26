@@ -1,0 +1,16 @@
+2026-12-26 14:42:09.492 | INFO     | mineru.utils.timing:stage_timer:23 - MinerU stage: name=pdf.prepare, elapsed_s=0.016312, pid=168589
+2026-12-26 14:42:09.587 | INFO     | mineru.utils.timing:stage_timer:23 - MinerU stage: name=pdf.render, elapsed_s=0.094808, pid=168589
+2026-12-26 14:42:10.650 | INFO     | mineru.utils.timing:stage_timer:23 - MinerU stage: name=pdf.layout, elapsed_s=1.053663, pid=168589
+2026-12-26 14:42:10.678 | INFO     | mineru.utils.timing:stage_timer:23 - MinerU stage: name=pdf.table_orientation, elapsed_s=0.027561, pid=168589
+2026-12-26 14:42:10.710 | INFO     | mineru.utils.timing:stage_timer:23 - MinerU stage: name=pdf.native_tables, elapsed_s=0.031534, pid=168589
+2026-12-26 14:42:38.852 | INFO     | mineru.utils.timing:stage_timer:23 - MinerU stage: name=model.initialize, elapsed_s=28.140970, pid=168589
+2026-12-26 14:42:39.542 | INFO     | mineru.utils.timing:stage_timer:23 - MinerU stage: name=pdf.formulas, elapsed_s=28.831569, pid=168589
+2026-12-26 14:42:39.543 | INFO     | mineru.utils.timing:stage_timer:23 - MinerU stage: name=pdf.table_recognition, elapsed_s=0.000037, pid=168589
+2026-12-26 14:42:39.574 | INFO     | mineru.utils.timing:stage_timer:23 - MinerU stage: name=pdf.formula_numbers, elapsed_s=0.030754, pid=168589
+2026-12-26 14:42:40.023 | INFO     | mineru.utils.timing:stage_timer:23 - MinerU stage: name=pdf.ocr_detection, elapsed_s=0.448823, pid=168589
+2026-12-26 14:42:40.079 | INFO     | mineru.utils.timing:stage_timer:23 - MinerU stage: name=pdf.text_fill, elapsed_s=0.055638, pid=168589
+2026-12-26 14:42:40.080 | INFO     | mineru.utils.timing:stage_timer:23 - MinerU stage: name=pdf.seals, elapsed_s=0.000017, pid=168589
+2026-12-26 14:42:40.106 | INFO     | mineru.utils.timing:stage_timer:23 - MinerU stage: name=pdf.image_assets, elapsed_s=0.025291, pid=168589
+2026-12-26 14:42:40.110 | INFO     | mineru.utils.timing:stage_timer:23 - MinerU stage: name=pdf.geometry, elapsed_s=0.000076, pid=168589
+2026-12-26 14:42:40.262 | INFO     | mineru.utils.timing:stage_timer:23 - MinerU stage: name=pdf.cleanup, elapsed_s=0.151077, pid=168589
+2026-12-26 14:42:40.262 | INFO     | mineru.backend.analyze:_log_infer_performance:27 - model_list infer finished, file_suffix=pdf, pages=1, cost=30.617949s, speed=0.033 page/s

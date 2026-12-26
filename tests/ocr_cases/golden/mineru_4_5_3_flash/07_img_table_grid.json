@@ -1,0 +1,129 @@
+{
+  "metadata": {
+    "file_suffix": "pdf",
+    "producer": {
+      "name": "mineru",
+      "version": "4.5.3"
+    },
+    "document": {
+      "authors": [],
+      "keywords": [],
+      "languages": [],
+      "identifiers": []
+    }
+  },
+  "extensions": {
+    "mineru": {
+      "tier": "flash",
+      "parse_mode": "ocr"
+    },
+    "docvortex_layout": {
+      "version": 1,
+      "pages": [
+        {
+          "page_idx": 0,
+          "width_pt": 392,
+          "height_pt": 242
+        }
+      ]
+    },
+    "mineru_single_page_image_plan": {
+      "algorithm_version": "image-pagination-v9",
+      "cuts": [
+        0,
+        671
+      ],
+      "diagnostics": [],
+      "height_px": 671,
+      "normalized_sha256": "d1928a8a818591b04f411c19bf0d5234d5e824c1c23e092351da088d0dfc3197",
+      "options": {
+        "dpi": 200.0,
+        "encoding": "auto",
+        "max_analysis_pixels": 8000000,
+        "max_candidates": 20000,
+        "max_page_height_px": 3400,
+        "max_pages": 1000,
+        "max_search_edges": 2000000,
+        "max_source_pixels": 320000000,
+        "mode": "auto",
+        "target_aspect_ratio": 1.4142135623730951
+      },
+      "pixel_encoding": "flate_rgb",
+      "schema_version": 1,
+      "source_mode": "P",
+      "source_orientation": 1,
+      "source_sha256": "343e2efe9c0457d156d905e24f5d1e9a7a0a8e17cd2706e17d68196d880faf44",
+      "status": "not_needed",
+      "width_px": 1090
+    }
+  },
+  "schema_version": "2.0",
+  "schema": "docvortex.middle",
+  "pages": [
+    {
+      "page_idx": 0,
+      "blocks": [
+        {
+          "type": "paragraph_title",
+          "index": 0,
+          "bbox": [
+            0.06,
+            0.113,
+            0.456,
+            0.168
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "OCR Engine Adapter Matrix",
+              "styles": []
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "table",
+          "index": 1,
+          "bbox": [
+            0.062,
+            0.207,
+            0.934,
+            0.814
+          ],
+          "content": [
+            {
+              "type": "table_body",
+              "index": 1,
+              "bbox": [
+                0.062,
+                0.207,
+                0.934,
+                0.814
+              ],
+              "image_path": "images/page_0_table_1.webp",
+              "content": "Engine                Mode             Format          Status\nMinerU Flash          DocVortex       middle_json      Local\nMinerU Basic          ONNX CPU        middle_json      Local\nMinerU Standard       Small+VLM       middle_json      VLM\nPaddleOCR-VL          Cloud API       rect/poly        Remote\nAzure Layout          Cloud v4        inches           Remote"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "index": 2,
+          "bbox": [
+            0.061,
+            0.847,
+            0.766,
+            0.887
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Table 1. Structured 6x4 grid testing cell borders, header separation, and column order.",
+              "styles": []
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "is_full_document": true
+}

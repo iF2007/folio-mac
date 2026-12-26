@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine;
+use futures_util::StreamExt;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 use zip::ZipArchive;
 
 use crate::core::http::{HttpClient, HttpError};
@@ -21,6 +23,75 @@ use crate::core::types::{
 pub const MAX_ZIP_ENTRIES: usize = 2_048;
 pub const MAX_ZIP_ENTRY_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB per file
 pub const MAX_ZIP_TOTAL_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB per archive
+pub const MAX_HTTP_JSON_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB JSON response cap
+pub const MAX_HTTP_ZIP_BYTES: u64 = MAX_ZIP_TOTAL_BYTES; // 128 MiB download cap
+
+fn same_origin(base: &str, target: &str) -> bool {
+    let (Ok(b), Ok(t)) = (Url::parse(base), Url::parse(target)) else {
+        return false;
+    };
+    b.scheme().eq_ignore_ascii_case(t.scheme())
+        && b.host_str().map(|h| h.to_ascii_lowercase())
+            == t.host_str().map(|h| h.to_ascii_lowercase())
+        && b.port_or_known_default() == t.port_or_known_default()
+}
+
+async fn send_cancellable(
+    builder: crate::core::http::HttpRequest,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response, OcrError> {
+    tokio::select! {
+        _ = cancel.cancelled() => Err(OcrError::Canceled),
+        res = builder.send() => Ok(res?),
+    }
+}
+
+async fn read_ok_bytes(
+    resp: reqwest::Response,
+    max_bytes: u64,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, OcrError> {
+    let status = resp.status();
+    if !status.is_success() {
+        let err_bytes = read_bounded_body(resp, 64 * 1024, cancel)
+            .await
+            .unwrap_or_default();
+        return Err(OcrError::HttpStatus {
+            status: status.as_u16(),
+            body: String::from_utf8_lossy(&err_bytes).into_owned(),
+        });
+    }
+    read_bounded_body(resp, max_bytes, cancel).await
+}
+
+async fn read_bounded_body(
+    resp: reqwest::Response,
+    max_bytes: u64,
+    cancel: &CancellationToken,
+) -> Result<Vec<u8>, OcrError> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes {
+            return Err(OcrError::InvalidInput(format!(
+                "响应大小 {cl} 字节超过上限 ({max_bytes} 字节)"
+            )));
+        }
+    }
+    let mut stream = resp.bytes_stream();
+    let mut out = Vec::new();
+    while let Some(chunk_res) = tokio::select! {
+        _ = cancel.cancelled() => return Err(OcrError::Canceled),
+        next = stream.next() => next,
+    } {
+        let chunk = chunk_res?;
+        if (out.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+            return Err(OcrError::InvalidInput(format!(
+                "响应体超过上限 ({max_bytes} 字节)"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
 
 #[derive(Debug, Error)]
 pub enum OcrError {
@@ -61,7 +132,11 @@ pub struct OcrRequest {
 }
 
 impl OcrRequest {
-    pub fn pdf(doc_id: impl Into<String>, file_name: impl Into<String>, file_bytes: Vec<u8>) -> Self {
+    pub fn pdf(
+        doc_id: impl Into<String>,
+        file_name: impl Into<String>,
+        file_bytes: Vec<u8>,
+    ) -> Self {
         Self {
             doc_id: doc_id.into(),
             file_name: file_name.into(),
@@ -195,7 +270,9 @@ pub fn extract_mineru_zip(zip_bytes: &[u8]) -> Result<ExtractedMinerUZip, OcrErr
         let norm_name = name.strip_prefix("./").unwrap_or(&name);
         if norm_name == "middle_json.json" {
             if middle_json.is_some() {
-                return Err(OcrError::Zip("ZIP 中包含重复的根目录 middle_json.json".into()));
+                return Err(OcrError::Zip(
+                    "ZIP 中包含重复的根目录 middle_json.json".into(),
+                ));
             }
             middle_json = Some(buf);
         } else if norm_name == "markdown.md" {
@@ -359,7 +436,10 @@ pub fn parse_docvortex_middle_json(
         .unwrap_or("2.0");
 
     let mineru_ext = root.get("extensions").and_then(|e| e.get("mineru"));
-    let tier = match mineru_ext.and_then(|m| m.get("tier")).and_then(|v| v.as_str()) {
+    let tier = match mineru_ext
+        .and_then(|m| m.get("tier"))
+        .and_then(|v| v.as_str())
+    {
         Some("flash") => ParseTier::Flash,
         Some("basic") => ParseTier::Basic,
         Some("advanced") => ParseTier::Advanced,
@@ -374,9 +454,9 @@ pub fn parse_docvortex_middle_json(
         _ => ParseMode::Auto,
     };
 
+    type PageLayoutMeta = (Option<f32>, Option<f32>, HashMap<String, f32>);
     // Map page_idx -> (width_pt, height_pt, image_rotations[str(block.index) -> deg])
-    let mut layout_map: HashMap<u32, (Option<f32>, Option<f32>, HashMap<String, f32>)> =
-        HashMap::new();
+    let mut layout_map: HashMap<u32, PageLayoutMeta> = HashMap::new();
     if let Some(layout_pages) = root
         .get("extensions")
         .and_then(|e| e.get("docvortex_layout"))
@@ -385,8 +465,14 @@ pub fn parse_docvortex_middle_json(
     {
         for lp in layout_pages {
             let p_idx = lp.get("page_idx").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let w = lp.get("width_pt").and_then(|v| v.as_f64()).map(|x| x as f32);
-            let h = lp.get("height_pt").and_then(|v| v.as_f64()).map(|x| x as f32);
+            let w = lp
+                .get("width_pt")
+                .and_then(|v| v.as_f64())
+                .map(|x| x as f32);
+            let h = lp
+                .get("height_pt")
+                .and_then(|v| v.as_f64())
+                .map(|x| x as f32);
             let mut rots = HashMap::new();
             if let Some(rot_obj) = lp.get("image_rotations").and_then(|v| v.as_object()) {
                 for (k, v) in rot_obj {
@@ -410,10 +496,11 @@ pub fn parse_docvortex_middle_json(
             .get("page_idx")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as u32;
-        let (width_pt, height_pt, rots) = layout_map
-            .get(&page_idx)
-            .cloned()
-            .unwrap_or((None, None, HashMap::new()));
+        let (width_pt, height_pt, rots) =
+            layout_map
+                .get(&page_idx)
+                .cloned()
+                .unwrap_or((None, None, HashMap::new()));
 
         let mut blocks = Vec::new();
         if let Some(raw_blocks) = raw_page.get("blocks").and_then(|v| v.as_array()) {
@@ -450,16 +537,21 @@ pub fn parse_docvortex_middle_json(
                                 // Keep image_path intact even when flash returns content: ""
                             }
                         }
-                        BlockType::Table | BlockType::Image | BlockType::Chart | BlockType::Code => {
+                        BlockType::Table
+                        | BlockType::Image
+                        | BlockType::Chart
+                        | BlockType::Code => {
                             if let Some(sub_arr) = content.as_array() {
                                 for sub in sub_arr {
-                                    let sub_ty = sub
-                                        .get("type")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("");
+                                    let sub_ty =
+                                        sub.get("type").and_then(|v| v.as_str()).unwrap_or("");
                                     if matches!(
                                         sub_ty,
-                                        "table_body" | "image_body" | "chart_body" | "code_body" | "algorithm_body"
+                                        "table_body"
+                                            | "image_body"
+                                            | "chart_body"
+                                            | "code_body"
+                                            | "algorithm_body"
                                     ) {
                                         if image_path.is_none() {
                                             image_path = sub
@@ -467,13 +559,17 @@ pub fn parse_docvortex_middle_json(
                                                 .and_then(|v| v.as_str())
                                                 .map(str::to_string);
                                         }
-                                        if let Some(html) = sub.get("content").and_then(|v| v.as_str()) {
+                                        if let Some(html) =
+                                            sub.get("content").and_then(|v| v.as_str())
+                                        {
                                             content_html = Some(html.to_string());
                                             if text.is_empty() {
                                                 text = strip_html_tags(html);
                                             }
                                         }
-                                    } else if let Some(s) = sub.get("content").and_then(|v| v.as_str()) {
+                                    } else if let Some(s) =
+                                        sub.get("content").and_then(|v| v.as_str())
+                                    {
                                         if !text.is_empty() {
                                             text.push('\n');
                                         }
@@ -543,21 +639,65 @@ pub fn parse_docvortex_middle_json(
 
 fn strip_html_tags(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for ch in html.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => {
-                in_tag = false;
-                if !out.ends_with(' ') && !out.is_empty() {
-                    out.push(' ');
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let next = bytes.get(i + 1).copied();
+            let looks_like_tag =
+                next.is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?'));
+            if looks_like_tag {
+                if let Some(gt_rel) = html[i + 1..].find('>') {
+                    if !out.ends_with(' ') && !out.is_empty() {
+                        out.push(' ');
+                    }
+                    i += 1 + gt_rel + 1;
+                    continue;
                 }
             }
-            _ if !in_tag => out.push(ch),
-            _ => {}
         }
+        let ch = html[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    let decoded = decode_html_entities(&out);
+    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let ent = &after[..semi];
+            let replacement = match ent {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "amp" => Some('&'),
+                "quot" => Some('"'),
+                "apos" | "#39" => Some('\''),
+                "nbsp" => Some(' '),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    u32::from_str_radix(&ent[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = replacement {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn map_mineru_cloud_error(code: &str, msg: &str) -> OcrError {
@@ -619,16 +759,42 @@ impl MinerUV1Driver {
         req
     }
 
+    fn apply_auth_if_same_origin(
+        &self,
+        target_url: &str,
+        req: crate::core::http::HttpRequest,
+    ) -> crate::core::http::HttpRequest {
+        if same_origin(&self.base_url, target_url) {
+            self.apply_auth(req)
+        } else {
+            req
+        }
+    }
+
     /// Cancel a running local MinerU 4.5.3 task via `POST /v1/tasks/{task_id}/cancel`.
     pub async fn cancel_task(&self, task_id: &str, http: &HttpClient) -> Result<(), OcrError> {
         let url = format!("{}/tasks/{task_id}/cancel", self.base_url);
-        let resp = self.apply_auth(http.request(Method::POST, &url)?).send().await?;
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(OcrError::HttpStatus { status, body });
-        }
+        let resp = self
+            .apply_auth(http.request(Method::POST, &url)?)
+            .send()
+            .await?;
+        read_ok_bytes(resp, MAX_HTTP_JSON_BYTES, &CancellationToken::new()).await?;
         Ok(())
+    }
+
+    /// Parse a document and retain the raw extracted ZIP bundle (`middle_json`, `markdown`, `images/*`)
+    /// so callers can persist cropped formula/table assets and raw snapshots cleanly.
+    pub async fn parse_with_assets(
+        &self,
+        req: OcrRequest,
+        http: &HttpClient,
+        cancel: CancellationToken,
+    ) -> Result<(ParsedDocument, ExtractedMinerUZip), OcrError> {
+        if self.cloud_mode {
+            self.parse_cloud(req, http, cancel).await
+        } else {
+            self.parse_local(req, http, cancel).await
+        }
     }
 
     async fn parse_local(
@@ -636,7 +802,7 @@ impl MinerUV1Driver {
         req: OcrRequest,
         http: &HttpClient,
         cancel: CancellationToken,
-    ) -> Result<ParsedDocument, OcrError> {
+    ) -> Result<(ParsedDocument, ExtractedMinerUZip), OcrError> {
         validate_mineru_filename(&req.file_name)?;
         let tier_str = match req.tier {
             ParseTier::Flash => "flash",
@@ -667,16 +833,14 @@ impl MinerUV1Driver {
             }]
         });
 
-        let resp = self
-            .apply_auth(http.request(Method::POST, &create_url)?.json(&create_body))
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(OcrError::HttpStatus { status, body });
-        }
-        let created: Value = resp.json().await?;
+        let resp = send_cancellable(
+            self.apply_auth(http.request(Method::POST, &create_url)?.json(&create_body)),
+            &cancel,
+        )
+        .await?;
+        let created_bytes = read_ok_bytes(resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
+        let created: Value =
+            serde_json::from_slice(&created_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
         let task_id = created
             .get("task_id")
             .and_then(|v| v.as_str())
@@ -699,20 +863,15 @@ impl MinerUV1Driver {
             .map(str::to_string)
             .unwrap_or_else(|| format!("{}/tasks/{task_id}/uploads/{file_id}", self.base_url));
 
-        // Step 2: PUT raw binary bytes to upload URL
-        let put_resp = self
-            .apply_auth(
-                http.request(Method::PUT, &upload_url)?
-                    .try_header("Content-Type", "application/octet-stream")?
-                    .body(req.file_bytes),
-            )
-            .send()
-            .await?;
-        if !put_resp.status().is_success() {
-            let status = put_resp.status().as_u16();
-            let body = put_resp.text().await.unwrap_or_default();
-            return Err(OcrError::HttpStatus { status, body });
-        }
+        // Step 2: PUT raw binary bytes to upload URL (only forward Authorization on same origin)
+        let put_req = self.apply_auth_if_same_origin(
+            &upload_url,
+            http.request(Method::PUT, &upload_url)?
+                .try_header("Content-Type", "application/octet-stream")?
+                .body(req.file_bytes),
+        );
+        let put_resp = send_cancellable(put_req, &cancel).await?;
+        read_ok_bytes(put_resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
 
         // Step 3: Poll GET /v1/tasks/{task_id}
         let poll_url = format!("{}/tasks/{task_id}", self.base_url);
@@ -725,13 +884,14 @@ impl MinerUV1Driver {
             if tokio::time::Instant::now() >= deadline {
                 return Err(OcrError::Timeout(task_id));
             }
-            let poll_resp = self.apply_auth(http.request(Method::GET, &poll_url)?).send().await?;
-            if !poll_resp.status().is_success() {
-                let status = poll_resp.status().as_u16();
-                let body = poll_resp.text().await.unwrap_or_default();
-                return Err(OcrError::HttpStatus { status, body });
-            }
-            let detail: Value = poll_resp.json().await?;
+            let poll_resp = send_cancellable(
+                self.apply_auth(http.request(Method::GET, &poll_url)?),
+                &cancel,
+            )
+            .await?;
+            let poll_bytes = read_ok_bytes(poll_resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
+            let detail: Value =
+                serde_json::from_slice(&poll_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
             let status = detail.get("status").and_then(|v| v.as_str()).unwrap_or("");
             match status {
                 "completed" | "partial" => {
@@ -745,10 +905,8 @@ impl MinerUV1Driver {
                             if s.starts_with("http://") || s.starts_with("https://") {
                                 s.to_string()
                             } else {
-                                let origin = self
-                                    .base_url
-                                    .strip_suffix("/v1")
-                                    .unwrap_or(&self.base_url);
+                                let origin =
+                                    self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url);
                                 format!("{origin}{s}")
                             }
                         })
@@ -782,19 +940,17 @@ impl MinerUV1Driver {
             }
         };
 
-        // Step 4: GET /v1/files/{file_id}/content ZIP -> extract -> parse middle_json.json
-        let zip_resp = self
-            .apply_auth(http.request(Method::GET, &result_url)?)
-            .send()
-            .await?;
-        if !zip_resp.status().is_success() {
-            let status = zip_resp.status().as_u16();
-            let body = zip_resp.text().await.unwrap_or_default();
-            return Err(OcrError::HttpStatus { status, body });
-        }
-        let zip_bytes = zip_resp.bytes().await?;
+        // Step 4: GET /v1/files/{file_id}/content ZIP -> bounded download -> extract
+        let zip_resp = send_cancellable(
+            self.apply_auth_if_same_origin(&result_url, http.request(Method::GET, &result_url)?),
+            &cancel,
+        )
+        .await?;
+        let zip_bytes = read_ok_bytes(zip_resp, MAX_HTTP_ZIP_BYTES, &cancel).await?;
         let extracted = extract_mineru_zip(&zip_bytes)?;
-        parse_docvortex_middle_json(&req.doc_id, &self.driver_id, &extracted.middle_json)
+        let doc =
+            parse_docvortex_middle_json(&req.doc_id, &self.driver_id, &extracted.middle_json)?;
+        Ok((doc, extracted))
     }
 
     async fn parse_cloud(
@@ -802,7 +958,7 @@ impl MinerUV1Driver {
         req: OcrRequest,
         http: &HttpClient,
         cancel: CancellationToken,
-    ) -> Result<ParsedDocument, OcrError> {
+    ) -> Result<(ParsedDocument, ExtractedMinerUZip), OcrError> {
         let model_version = req
             .model_override
             .clone()
@@ -819,18 +975,14 @@ impl MinerUV1Driver {
             }]
         });
 
-        let resp = self
-            .apply_auth(http.request(Method::POST, &batch_url)?.json(&body))
-            .send()
-            .await?;
-        let status = resp.status().as_u16();
-        let val: Value = resp.json().await?;
-        if status >= 400 {
-            return Err(OcrError::HttpStatus {
-                status,
-                body: val.to_string(),
-            });
-        }
+        let resp = send_cancellable(
+            self.apply_auth(http.request(Method::POST, &batch_url)?.json(&body)),
+            &cancel,
+        )
+        .await?;
+        let batch_bytes = read_ok_bytes(resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
+        let val: Value =
+            serde_json::from_slice(&batch_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
         let code_str = val
             .get("code")
             .map(|c| {
@@ -842,7 +994,10 @@ impl MinerUV1Driver {
             })
             .unwrap_or_default();
         if code_str != "0" {
-            let msg = val.get("msg").and_then(|v| v.as_str()).unwrap_or("云端错误");
+            let msg = val
+                .get("msg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("云端错误");
             return Err(map_mineru_cloud_error(&code_str, msg));
         }
 
@@ -863,17 +1018,13 @@ impl MinerUV1Driver {
             .to_string();
 
         // Presigned PUT MUST omit Authorization header
-        let put_resp = http
-            .request(Method::PUT, &presigned_url)?
-            .body(req.file_bytes)
-            .send()
-            .await?;
-        if !put_resp.status().is_success() {
-            return Err(OcrError::HttpStatus {
-                status: put_resp.status().as_u16(),
-                body: put_resp.text().await.unwrap_or_default(),
-            });
-        }
+        let put_resp = send_cancellable(
+            http.request(Method::PUT, &presigned_url)?
+                .body(req.file_bytes),
+            &cancel,
+        )
+        .await?;
+        read_ok_bytes(put_resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
 
         let poll_url = format!("{}/extract-results/batch/{batch_id}", self.base_url);
         let deadline = tokio::time::Instant::now() + self.timeout;
@@ -884,14 +1035,14 @@ impl MinerUV1Driver {
             if tokio::time::Instant::now() >= deadline {
                 return Err(OcrError::Timeout(batch_id));
             }
-            let pr = self.apply_auth(http.request(Method::GET, &poll_url)?).send().await?;
-            if !pr.status().is_success() {
-                return Err(OcrError::HttpStatus {
-                    status: pr.status().as_u16(),
-                    body: pr.text().await.unwrap_or_default(),
-                });
-            }
-            let pv: Value = pr.json().await?;
+            let pr = send_cancellable(
+                self.apply_auth(http.request(Method::GET, &poll_url)?),
+                &cancel,
+            )
+            .await?;
+            let poll_bytes = read_ok_bytes(pr, MAX_HTTP_JSON_BYTES, &cancel).await?;
+            let pv: Value =
+                serde_json::from_slice(&poll_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
             let entry = pv
                 .get("data")
                 .and_then(|d| d.get("extract_result"))
@@ -927,16 +1078,12 @@ impl MinerUV1Driver {
             }
         };
 
-        let zip_resp = http.get(&zip_url).await?;
-        if !zip_resp.status().is_success() {
-            return Err(OcrError::HttpStatus {
-                status: zip_resp.status().as_u16(),
-                body: zip_resp.text().await.unwrap_or_default(),
-            });
-        }
-        let zip_bytes = zip_resp.bytes().await?;
+        let zip_resp = send_cancellable(http.request(Method::GET, &zip_url)?, &cancel).await?;
+        let zip_bytes = read_ok_bytes(zip_resp, MAX_HTTP_ZIP_BYTES, &cancel).await?;
         let extracted = extract_mineru_zip(&zip_bytes)?;
-        parse_docvortex_middle_json(&req.doc_id, &self.driver_id, &extracted.middle_json)
+        let doc =
+            parse_docvortex_middle_json(&req.doc_id, &self.driver_id, &extracted.middle_json)?;
+        Ok((doc, extracted))
     }
 }
 
@@ -952,11 +1099,8 @@ impl DocumentParser for MinerUV1Driver {
         http: &HttpClient,
         cancel: CancellationToken,
     ) -> Result<ParsedDocument, OcrError> {
-        if self.cloud_mode {
-            self.parse_cloud(req, http, cancel).await
-        } else {
-            self.parse_local(req, http, cancel).await
-        }
+        let (doc, _) = self.parse_with_assets(req, http, cancel).await?;
+        Ok(doc)
     }
 }
 
@@ -1031,8 +1175,7 @@ pub fn validate_llamaparse_tier_version(
     tier: Option<&str>,
     version: Option<&str>,
 ) -> Result<(), OcrError> {
-    if tier.is_some_and(|t| !t.trim().is_empty())
-        && !version.is_some_and(|v| !v.trim().is_empty())
+    if tier.is_some_and(|t| !t.trim().is_empty()) && !version.is_some_and(|v| !v.trim().is_empty())
     {
         return Err(OcrError::InvalidInput(
             "LlamaParse v2 指定 tier 时必须同时提供 version".into(),
@@ -1046,7 +1189,9 @@ pub fn validate_llamaparse_tier_version(
 pub fn validate_mistral_ocr_model(model: &str) -> Result<String, OcrError> {
     let trimmed = model.trim();
     if trimmed.is_empty() {
-        return Err(OcrError::InvalidInput("Mistral OCR 模型名称不能为空".into()));
+        return Err(OcrError::InvalidInput(
+            "Mistral OCR 模型名称不能为空".into(),
+        ));
     }
     if trimmed.eq_ignore_ascii_case("mistral-ocr-4") {
         return Err(OcrError::InvalidInput(
@@ -1062,7 +1207,7 @@ fn aabb_from_flat_points(pts: &[f64], w: f64, h: f64) -> Result<NormalizedRect, 
     }
     let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
     let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for pair in pts.chunks_exact(2) {
+    for pair in pts.as_chunks::<2>().0 {
         min_x = min_x.min(pair[0]);
         max_x = max_x.max(pair[0]);
         min_y = min_y.min(pair[1]);
@@ -1111,7 +1256,8 @@ pub fn normalize_llamaparse_bbox(
 
 /// Normalize PaddleOCR-VL 1.8 self-hosted `/layout-parsing` JSON response.
 pub fn normalize_paddleocr_vl(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocument, OcrError> {
-    let root: Value = serde_json::from_slice(json_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+    let root: Value =
+        serde_json::from_slice(json_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
     let results = root
         .get("result")
         .and_then(|r| r.get("layoutParsingResults"))
@@ -1134,7 +1280,10 @@ pub fn normalize_paddleocr_vl(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedD
                     .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
                     .unwrap_or_default();
                 let bbox = aabb_from_flat_points(&coords, w, h)?;
-                let label = b.get("block_label").and_then(|v| v.as_str()).unwrap_or("text");
+                let label = b
+                    .get("block_label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("text");
                 let bt = parse_block_type(label);
                 let content = b
                     .get("block_content")
@@ -1180,8 +1329,12 @@ pub fn normalize_paddleocr_vl(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedD
 }
 
 /// Normalize TextIn xParse JSON response (supports both integer pixel quads and normalized v3 float quads).
-pub fn normalize_textin_xparse(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocument, OcrError> {
-    let root: Value = serde_json::from_slice(json_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+pub fn normalize_textin_xparse(
+    doc_id: &str,
+    json_bytes: &[u8],
+) -> Result<ParsedDocument, OcrError> {
+    let root: Value =
+        serde_json::from_slice(json_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
     let result = root
         .get("result")
         .ok_or_else(|| OcrError::Json("TextIn 缺少 result".into()))?;
@@ -1205,8 +1358,7 @@ pub fn normalize_textin_xparse(doc_id: &str, json_bytes: &[u8]) -> Result<Parsed
                 .get("position")
                 .or_else(|| d.get("coordinates"))
                 .and_then(|v| v.as_array());
-            let has_float_token = raw_pos
-                .is_some_and(|arr| arr.iter().any(|v| v.is_f64()));
+            let has_float_token = raw_pos.is_some_and(|arr| arr.iter().any(|v| v.is_f64()));
             let pos: Vec<f64> = raw_pos
                 .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
                 .unwrap_or_default();
@@ -1214,14 +1366,22 @@ pub fn normalize_textin_xparse(doc_id: &str, json_bytes: &[u8]) -> Result<Parsed
             // normalized v3 float quads (including slight overshoot like `1.01`) use `[0,1]` clamping.
             let is_normalized = has_float_token
                 && !pos.is_empty()
-                && pos.iter().all(|&v| v.is_finite() && (-0.5..=1.5).contains(&v));
+                && pos
+                    .iter()
+                    .all(|&v| v.is_finite() && (-0.5..=1.5).contains(&v));
             let bbox = if is_normalized {
                 aabb_from_flat_points(&pos, 1.0, 1.0)?
             } else {
-                let (w, h) = page_dims.get(&page_id_1based).copied().unwrap_or((1.0, 1.0));
+                let (w, h) = page_dims
+                    .get(&page_id_1based)
+                    .copied()
+                    .unwrap_or((1.0, 1.0));
                 aabb_from_flat_points(&pos, w, h)?
             };
-            let outline = d.get("outline_level").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let outline = d
+                .get("outline_level")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-1);
             let bt = if outline == 1 {
                 BlockType::DocTitle
             } else if outline > 1 {
@@ -1229,7 +1389,11 @@ pub fn normalize_textin_xparse(doc_id: &str, json_bytes: &[u8]) -> Result<Parsed
             } else {
                 BlockType::Text
             };
-            let text = d.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let text = d
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let block_idx = d
                 .get("paragraph_id")
                 .and_then(|v| v.as_u64())
@@ -1280,8 +1444,12 @@ pub fn normalize_textin_xparse(doc_id: &str, json_bytes: &[u8]) -> Result<Parsed
 }
 
 /// Normalize LlamaParse v2 `GET /api/v2/parse/{job_id}?expand=items` response.
-pub fn normalize_llamaparse_v2(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocument, OcrError> {
-    let root: Value = serde_json::from_slice(json_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+pub fn normalize_llamaparse_v2(
+    doc_id: &str,
+    json_bytes: &[u8],
+) -> Result<ParsedDocument, OcrError> {
+    let root: Value =
+        serde_json::from_slice(json_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
     // Critical: status lives under `.job.status` on GET!
     if let Some(status) = root
         .get("job")
@@ -1309,8 +1477,14 @@ pub fn normalize_llamaparse_v2(doc_id: &str, json_bytes: &[u8]) -> Result<Parsed
             .and_then(|v| v.as_u64())
             .map(|n| n.saturating_sub(1) as u32)
             .unwrap_or(pi as u32);
-        let pw = p.get("page_width").and_then(|v| v.as_f64()).unwrap_or(612.0);
-        let ph = p.get("page_height").and_then(|v| v.as_f64()).unwrap_or(792.0);
+        let pw = p
+            .get("page_width")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(612.0);
+        let ph = p
+            .get("page_height")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(792.0);
 
         let mut blocks = Vec::new();
         if let Some(items) = p.get("items").and_then(|v| v.as_array()) {
@@ -1324,7 +1498,8 @@ pub fn normalize_llamaparse_v2(doc_id: &str, json_bytes: &[u8]) -> Result<Parsed
                 let h = b.get("h").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let r = b.get("r").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let bbox = normalize_llamaparse_bbox(x, y, w, h, r, pw, ph)?;
-                let bt = parse_block_type(it.get("type").and_then(|v| v.as_str()).unwrap_or("text"));
+                let bt =
+                    parse_block_type(it.get("type").and_then(|v| v.as_str()).unwrap_or("text"));
                 let text = it
                     .get("value")
                     .or_else(|| it.get("md"))
@@ -1367,8 +1542,12 @@ pub fn normalize_llamaparse_v2(doc_id: &str, json_bytes: &[u8]) -> Result<Parsed
 }
 
 /// Normalize Mistral OCR 4.1 `/v1/ocr` JSON response (0-based pages, screenshot pixels).
-pub fn normalize_mistral_ocr_4_1(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocument, OcrError> {
-    let root: Value = serde_json::from_slice(json_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+pub fn normalize_mistral_ocr_4_1(
+    doc_id: &str,
+    json_bytes: &[u8],
+) -> Result<ParsedDocument, OcrError> {
+    let root: Value =
+        serde_json::from_slice(json_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
     let raw_pages = root
         .get("pages")
         .and_then(|v| v.as_array())
@@ -1378,16 +1557,28 @@ pub fn normalize_mistral_ocr_4_1(doc_id: &str, json_bytes: &[u8]) -> Result<Pars
     for (pi, p) in raw_pages.iter().enumerate() {
         let page_idx = p.get("index").and_then(|v| v.as_u64()).unwrap_or(pi as u64) as u32;
         let dims = p.get("dimensions");
-        let w = dims.and_then(|d| d.get("width")).and_then(|v| v.as_f64()).unwrap_or(1.0);
-        let h = dims.and_then(|d| d.get("height")).and_then(|v| v.as_f64()).unwrap_or(1.0);
+        let w = dims
+            .and_then(|d| d.get("width"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0);
+        let h = dims
+            .and_then(|d| d.get("height"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0);
 
         let mut blocks = Vec::new();
         if let Some(raw_blocks) = p.get("blocks").and_then(|v| v.as_array()) {
             for (bi, b) in raw_blocks.iter().enumerate() {
                 let x0 = b.get("top_left_x").and_then(|v| v.as_f64()).unwrap_or(0.0);
                 let y0 = b.get("top_left_y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let x1 = b.get("bottom_right_x").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let y1 = b.get("bottom_right_y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let x1 = b
+                    .get("bottom_right_x")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let y1 = b
+                    .get("bottom_right_y")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
                 let bbox = NormalizedRect::clamped(
                     (x0 / w) as f32,
                     (y0 / h) as f32,
@@ -1396,7 +1587,11 @@ pub fn normalize_mistral_ocr_4_1(doc_id: &str, json_bytes: &[u8]) -> Result<Pars
                 )
                 .map_err(|e| OcrError::Bbox(e.to_string()))?;
                 let bt = parse_block_type(b.get("type").and_then(|v| v.as_str()).unwrap_or("text"));
-                let content = b.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let content = b
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
                 blocks.push(DocumentBlock {
                     id: format!("{doc_id}-p{page_idx}-b{bi}"),
                     page_idx,
@@ -1404,12 +1599,12 @@ pub fn normalize_mistral_ocr_4_1(doc_id: &str, json_bytes: &[u8]) -> Result<Pars
                     block_type: bt,
                     bbox,
                     content_html: (bt == BlockType::Table).then(|| content.clone()),
+                    latex: (bt == BlockType::Equation).then(|| content.clone()),
                     text: if bt == BlockType::Table {
                         strip_html_tags(&content)
                     } else {
                         content
                     },
-                    latex: None,
                     image_path: None,
                     level: None,
                     rotation_deg: 0.0,
@@ -1436,8 +1631,12 @@ pub fn normalize_mistral_ocr_4_1(doc_id: &str, json_bytes: &[u8]) -> Result<Pars
 }
 
 /// Normalize Reducto `/parse` inline chunks JSON (`result.type == "full"`).
-pub fn normalize_reducto_parse(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocument, OcrError> {
-    let root: Value = serde_json::from_slice(json_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+pub fn normalize_reducto_parse(
+    doc_id: &str,
+    json_bytes: &[u8],
+) -> Result<ParsedDocument, OcrError> {
+    let root: Value =
+        serde_json::from_slice(json_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
     let chunks = root
         .get("result")
         .and_then(|r| r.get("chunks"))
@@ -1456,8 +1655,14 @@ pub fn normalize_reducto_parse(doc_id: &str, json_bytes: &[u8]) -> Result<Parsed
                 .ok_or_else(|| OcrError::Bbox("Reducto block 缺少 bbox".into()))?;
             let left = bbox_obj.get("left").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let top = bbox_obj.get("top").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let width = bbox_obj.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let height = bbox_obj.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let width = bbox_obj
+                .get("width")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let height = bbox_obj
+                .get("height")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
             let page_1 = bbox_obj.get("page").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
             let page_idx = page_1.saturating_sub(1);
             let bbox = NormalizedRect::clamped(
@@ -1468,7 +1673,11 @@ pub fn normalize_reducto_parse(doc_id: &str, json_bytes: &[u8]) -> Result<Parsed
             )
             .map_err(|e| OcrError::Bbox(e.to_string()))?;
             let bt = parse_block_type(b.get("type").and_then(|v| v.as_str()).unwrap_or("Text"));
-            let content = b.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let content = b
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let list = grouped.entry(page_idx).or_default();
             let bi = list.len() as u32;
             list.push(DocumentBlock {
@@ -1515,7 +1724,8 @@ pub fn normalize_reducto_parse(doc_id: &str, json_bytes: &[u8]) -> Result<Parsed
 /// Deduplicates table cell text that Azure emits in BOTH `tables[].cells[]` and `paragraphs[]`
 /// by checking span offset ranges!
 pub fn normalize_azure_v4(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocument, OcrError> {
-    let root: Value = serde_json::from_slice(json_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+    let root: Value =
+        serde_json::from_slice(json_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
     let ar = root
         .get("analyzeResult")
         .ok_or_else(|| OcrError::Json("Azure v4 缺少 analyzeResult".into()))?;
@@ -1633,7 +1843,9 @@ pub fn normalize_azure_v4(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocum
                 .and_then(|v| v.as_array())
                 .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
                 .unwrap_or_default();
-            let bbox = aabb_from_flat_points(&poly, w, h)?;
+            let Ok(bbox) = aabb_from_flat_points(&poly, w, h) else {
+                continue;
+            };
             let role = para.get("role").and_then(|v| v.as_str()).unwrap_or("text");
             let bt = parse_block_type(role);
             let content = para
@@ -1729,14 +1941,8 @@ impl DocumentParser for StructuredDocApiDriver {
                 if let Some(key) = &self.api_key {
                     builder = builder.bearer_auth(key);
                 }
-                let resp = builder.send().await?;
-                if !resp.status().is_success() {
-                    return Err(OcrError::HttpStatus {
-                        status: resp.status().as_u16(),
-                        body: resp.text().await.unwrap_or_default(),
-                    });
-                }
-                let bytes = resp.bytes().await?;
+                let resp = send_cancellable(builder, &cancel).await?;
+                let bytes = read_ok_bytes(resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
                 normalize_paddleocr_vl(&req.doc_id, &bytes)
             }
             StructuredOcrKind::TextInXParse => {
@@ -1760,14 +1966,8 @@ impl DocumentParser for StructuredDocApiDriver {
                 if let Some(secret) = &self.api_key {
                     builder = builder.try_header("x-ti-secret-code", secret)?;
                 }
-                let resp = builder.send().await?;
-                if !resp.status().is_success() {
-                    return Err(OcrError::HttpStatus {
-                        status: resp.status().as_u16(),
-                        body: resp.text().await.unwrap_or_default(),
-                    });
-                }
-                let bytes = resp.bytes().await?;
+                let resp = send_cancellable(builder, &cancel).await?;
+                let bytes = read_ok_bytes(resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
                 normalize_textin_xparse(&req.doc_id, &bytes)
             }
             StructuredOcrKind::LlamaParseV2 => {
@@ -1780,24 +1980,21 @@ impl DocumentParser for StructuredDocApiDriver {
                     .ok_or_else(|| OcrError::InvalidInput("缺少 LlamaParse API Key".into()))?;
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&req.file_bytes);
                 let submit_url = format!("{}/api/v2/parse", self.base_url);
-                let resp = http
-                    .request(Method::POST, &submit_url)?
-                    .bearer_auth(api_key)
-                    .json(&json!({
-                        "file_content_b64": b64,
-                        "file_name": req.file_name,
-                        "tier": tier,
-                        "version": version
-                    }))
-                    .send()
-                    .await?;
-                if !resp.status().is_success() {
-                    return Err(OcrError::HttpStatus {
-                        status: resp.status().as_u16(),
-                        body: resp.text().await.unwrap_or_default(),
-                    });
-                }
-                let created: Value = resp.json().await?;
+                let resp = send_cancellable(
+                    http.request(Method::POST, &submit_url)?
+                        .bearer_auth(api_key)
+                        .json(&json!({
+                            "file_content_b64": b64,
+                            "file_name": req.file_name,
+                            "tier": tier,
+                            "version": version
+                        })),
+                    &cancel,
+                )
+                .await?;
+                let created_bytes = read_ok_bytes(resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
+                let created: Value = serde_json::from_slice(&created_bytes)
+                    .map_err(|e| OcrError::Json(e.to_string()))?;
                 let job_id = created
                     .get("id")
                     .or_else(|| created.get("job_id"))
@@ -1817,20 +2014,14 @@ impl DocumentParser for StructuredDocApiDriver {
                     if tokio::time::Instant::now() >= deadline {
                         return Err(OcrError::Timeout(job_id));
                     }
-                    let pr = http
-                        .request(Method::GET, &poll_url)?
-                        .bearer_auth(api_key)
-                        .send()
-                        .await?;
-                    if !pr.status().is_success() {
-                        return Err(OcrError::HttpStatus {
-                            status: pr.status().as_u16(),
-                            body: pr.text().await.unwrap_or_default(),
-                        });
-                    }
-                    let bytes = pr.bytes().await?;
-                    let val: Value =
-                        serde_json::from_slice(&bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+                    let pr = send_cancellable(
+                        http.request(Method::GET, &poll_url)?.bearer_auth(api_key),
+                        &cancel,
+                    )
+                    .await?;
+                    let bytes = read_ok_bytes(pr, MAX_HTTP_JSON_BYTES, &cancel).await?;
+                    let val: Value = serde_json::from_slice(&bytes)
+                        .map_err(|e| OcrError::Json(e.to_string()))?;
                     let status = val
                         .get("job")
                         .and_then(|j| j.get("status"))
@@ -1875,19 +2066,14 @@ impl DocumentParser for StructuredDocApiDriver {
                     "include_image_base64": false,
                     "table_format": "html"
                 });
-                let resp = http
-                    .request(Method::POST, &url)?
-                    .bearer_auth(api_key)
-                    .json(&body)
-                    .send()
-                    .await?;
-                if !resp.status().is_success() {
-                    return Err(OcrError::HttpStatus {
-                        status: resp.status().as_u16(),
-                        body: resp.text().await.unwrap_or_default(),
-                    });
-                }
-                let bytes = resp.bytes().await?;
+                let resp = send_cancellable(
+                    http.request(Method::POST, &url)?
+                        .bearer_auth(api_key)
+                        .json(&body),
+                    &cancel,
+                )
+                .await?;
+                let bytes = read_ok_bytes(resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
                 normalize_mistral_ocr_4_1(&req.doc_id, &bytes)
             }
             StructuredOcrKind::Reducto => {
@@ -1902,22 +2088,17 @@ impl DocumentParser for StructuredDocApiDriver {
                     "settings": { "model": req.model_override.as_deref().unwrap_or("r-1") },
                     "formatting": { "table_output_format": "html" }
                 });
-                let resp = http
-                    .request(Method::POST, &url)?
-                    .bearer_auth(api_key)
-                    .json(&body)
-                    .send()
-                    .await?;
-                if !resp.status().is_success() {
-                    return Err(OcrError::HttpStatus {
-                        status: resp.status().as_u16(),
-                        body: resp.text().await.unwrap_or_default(),
-                    });
-                }
-                let bytes = resp.bytes().await?;
+                let resp = send_cancellable(
+                    http.request(Method::POST, &url)?
+                        .bearer_auth(api_key)
+                        .json(&body),
+                    &cancel,
+                )
+                .await?;
+                let bytes = read_ok_bytes(resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
                 let val: Value =
                     serde_json::from_slice(&bytes).map_err(|e| OcrError::Json(e.to_string()))?;
-                // Support Reducto `result.type == "url"` external JSON fetch.
+                // Support Reducto `result.type == "url"` external JSON fetch (no Authorization forwarded).
                 if val
                     .get("result")
                     .and_then(|r| r.get("type"))
@@ -1928,15 +2109,13 @@ impl DocumentParser for StructuredDocApiDriver {
                         .get("result")
                         .and_then(|r| r.get("url"))
                         .and_then(|v| v.as_str())
-                        .ok_or_else(|| OcrError::Json("result.type=url 但缺少 result.url".into()))?;
-                    let fetched = http.get(fetch_url).await?;
-                    if !fetched.status().is_success() {
-                        return Err(OcrError::HttpStatus {
-                            status: fetched.status().as_u16(),
-                            body: fetched.text().await.unwrap_or_default(),
-                        });
-                    }
-                    let fetched_bytes = fetched.bytes().await?;
+                        .ok_or_else(|| {
+                            OcrError::Json("result.type=url 但缺少 result.url".into())
+                        })?;
+                    let fetched =
+                        send_cancellable(http.request(Method::GET, fetch_url)?, &cancel).await?;
+                    let fetched_bytes =
+                        read_ok_bytes(fetched, MAX_HTTP_JSON_BYTES, &cancel).await?;
                     return normalize_reducto_parse(&req.doc_id, &fetched_bytes);
                 }
                 normalize_reducto_parse(&req.doc_id, &bytes)
@@ -1951,16 +2130,21 @@ impl DocumentParser for StructuredDocApiDriver {
                     "{}/documentintelligence/documentModels/prebuilt-layout:analyze?api-version=2024-11-30",
                     self.base_url
                 );
-                let resp = http
-                    .request(Method::POST, &url)?
-                    .try_header("Ocp-Apim-Subscription-Key", api_key)?
-                    .json(&json!({ "base64Source": b64 }))
-                    .send()
-                    .await?;
-                if !resp.status().is_success() {
+                let resp = send_cancellable(
+                    http.request(Method::POST, &url)?
+                        .try_header("Ocp-Apim-Subscription-Key", api_key)?
+                        .json(&json!({ "base64Source": b64 })),
+                    &cancel,
+                )
+                .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let err_bytes = read_bounded_body(resp, 64 * 1024, &cancel)
+                        .await
+                        .unwrap_or_default();
                     return Err(OcrError::HttpStatus {
-                        status: resp.status().as_u16(),
-                        body: resp.text().await.unwrap_or_default(),
+                        status: status.as_u16(),
+                        body: String::from_utf8_lossy(&err_bytes).into_owned(),
                     });
                 }
                 let op_loc = resp
@@ -1969,6 +2153,13 @@ impl DocumentParser for StructuredDocApiDriver {
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string)
                     .ok_or_else(|| OcrError::Json("Azure 缺少 Operation-Location 响应头".into()))?;
+                if !same_origin(&self.base_url, &op_loc) {
+                    return Err(OcrError::RemoteApi {
+                        code: "origin_mismatch".into(),
+                        message: "Azure Operation-Location 与配置端点不同源，已阻止转发订阅密钥。"
+                            .into(),
+                    });
+                }
 
                 let deadline = tokio::time::Instant::now() + self.timeout;
                 loop {
@@ -1978,20 +2169,15 @@ impl DocumentParser for StructuredDocApiDriver {
                     if tokio::time::Instant::now() >= deadline {
                         return Err(OcrError::Timeout(op_loc));
                     }
-                    let pr = http
-                        .request(Method::GET, &op_loc)?
-                        .try_header("Ocp-Apim-Subscription-Key", api_key)?
-                        .send()
-                        .await?;
-                    if !pr.status().is_success() {
-                        return Err(OcrError::HttpStatus {
-                            status: pr.status().as_u16(),
-                            body: pr.text().await.unwrap_or_default(),
-                        });
-                    }
-                    let bytes = pr.bytes().await?;
-                    let val: Value =
-                        serde_json::from_slice(&bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+                    let pr = send_cancellable(
+                        http.request(Method::GET, &op_loc)?
+                            .try_header("Ocp-Apim-Subscription-Key", api_key)?,
+                        &cancel,
+                    )
+                    .await?;
+                    let bytes = read_ok_bytes(pr, MAX_HTTP_JSON_BYTES, &cancel).await?;
+                    let val: Value = serde_json::from_slice(&bytes)
+                        .map_err(|e| OcrError::Json(e.to_string()))?;
                     match val.get("status").and_then(|v| v.as_str()).unwrap_or("") {
                         "succeeded" => return normalize_azure_v4(&req.doc_id, &bytes),
                         "failed" => {
@@ -2085,6 +2271,10 @@ fn token_overlap_score(a: &HashSet<String>, b: &HashSet<String>) -> f32 {
         return 0.0;
     }
     let inter = a.intersection(b).count() as f32;
+    if a.len().min(b.len()) < 2 {
+        let union = a.len() as f32 + b.len() as f32 - inter;
+        return inter / union.max(1.0);
+    }
     let denom = a.len().min(b.len()) as f32;
     inter / denom
 }
@@ -2109,15 +2299,16 @@ pub struct BboxAligner;
 
 impl BboxAligner {
     /// Returns the aligned `NormalizedRect` for each text snippet in reading order.
-    pub fn align_texts(texts: &[&str], native_lines: &[NativeLineRect]) -> Vec<Option<NormalizedRect>> {
+    pub fn align_texts(
+        texts: &[&str],
+        native_lines: &[NativeLineRect],
+    ) -> Vec<Option<NormalizedRect>> {
         let line_tokens: Vec<HashSet<String>> = native_lines
             .iter()
             .map(|l| tokenize_normalized(&l.text))
             .collect();
-        let block_tokens_list: Vec<HashSet<String>> = texts
-            .iter()
-            .map(|t| tokenize_normalized(t))
-            .collect();
+        let block_tokens_list: Vec<HashSet<String>> =
+            texts.iter().map(|t| tokenize_normalized(t)).collect();
         let mut cursor = 0_usize;
         let mut results = Vec::with_capacity(texts.len());
 
@@ -2129,12 +2320,17 @@ impl BboxAligner {
 
             let mut best_start: Option<usize> = None;
             let mut best_score = 0.0_f32;
-            for i in cursor..native_lines.len() {
-                let score = token_overlap_score(block_tokens, &line_tokens[i]);
+            for (i, lt) in line_tokens
+                .iter()
+                .enumerate()
+                .take(native_lines.len())
+                .skip(cursor)
+            {
+                let score = token_overlap_score(block_tokens, lt);
                 if score > best_score {
                     best_score = score;
                     best_start = Some(i);
-                    if score >= 0.85 {
+                    if score >= 0.85 && lt.len() >= 2 && block_tokens.len() >= 2 {
                         break;
                     }
                 }
@@ -2251,12 +2447,9 @@ mod tests {
     #[test]
     fn mineru_real_fixtures_cover_flash_empty_equation_and_tbody_variants() {
         // 1. Flash: equation.content is "" but image_path is preserved!
-        let flash = parse_docvortex_middle_json(
-            "d1",
-            "mineru_local",
-            &fixture("mineru_flash_middle.json"),
-        )
-        .unwrap();
+        let flash =
+            parse_docvortex_middle_json("d1", "mineru_local", &fixture("mineru_flash_middle.json"))
+                .unwrap();
         assert_eq!(flash.tier, ParseTier::Flash);
         let eq = flash.pages[0]
             .blocks
@@ -2264,13 +2457,20 @@ mod tests {
             .find(|b| b.block_type == BlockType::Equation)
             .unwrap();
         assert!(eq.latex.is_none());
-        assert_eq!(eq.image_path.as_deref(), Some("images/page_0_equation_5.webp"));
+        assert_eq!(
+            eq.image_path.as_deref(),
+            Some("images/page_0_equation_5.webp")
+        );
         let tbl_flash = flash.pages[0]
             .blocks
             .iter()
             .find(|b| b.block_type == BlockType::Table)
             .unwrap();
-        assert!(tbl_flash.content_html.as_deref().unwrap().contains("<tbody>"));
+        assert!(tbl_flash
+            .content_html
+            .as_deref()
+            .unwrap()
+            .contains("<tbody>"));
 
         // 2. Basic auto (txt): equation has LaTeX, table has <tbody>, footer typed as Footer
         let auto = parse_docvortex_middle_json(
@@ -2341,7 +2541,10 @@ mod tests {
         }"#;
         let doc = parse_docvortex_middle_json("r1", "mineru_local", raw).unwrap();
         assert_eq!(doc.pages[0].blocks[0].rotation_deg, 90.0);
-        assert_eq!(doc.pages[0].blocks[0].image_path.as_deref(), Some("images/p0_3.webp"));
+        assert_eq!(
+            doc.pages[0].blocks[0].image_path.as_deref(),
+            Some("images/p0_3.webp")
+        );
     }
 
     #[test]
@@ -2460,8 +2663,13 @@ mod tests {
                 let first_line = req_str.lines().next().unwrap_or("");
                 match step {
                     0 => {
-                        assert!(first_line.starts_with("POST /v1/tasks HTTP/"), "step 0: {first_line}");
-                        assert!(req_str.to_ascii_lowercase().contains("authorization: bearer test-key"));
+                        assert!(
+                            first_line.starts_with("POST /v1/tasks HTTP/"),
+                            "step 0: {first_line}"
+                        );
+                        assert!(req_str
+                            .to_ascii_lowercase()
+                            .contains("authorization: bearer test-key"));
                         let body = format!(
                             r#"{{"task_id":"t1","status":"waiting-file","files":[{{"file_id":"f1","file_name":"sample.pdf","status":"waiting-file","upload":{{"url":"http://{addr}/v1/tasks/t1/uploads/f1"}}}}]}}"#
                         );
@@ -2469,19 +2677,28 @@ mod tests {
                         sock.write_all(resp.as_bytes()).await.unwrap();
                     }
                     1 => {
-                        assert!(first_line.starts_with("PUT /v1/tasks/t1/uploads/f1 HTTP/"), "step 1: {first_line}");
+                        assert!(
+                            first_line.starts_with("PUT /v1/tasks/t1/uploads/f1 HTTP/"),
+                            "step 1: {first_line}"
+                        );
                         let body = r#"{"task_id":"t1","file_id":"f1","status":"pending"}"#;
                         let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                         sock.write_all(resp.as_bytes()).await.unwrap();
                     }
                     2 => {
-                        assert!(first_line.starts_with("GET /v1/tasks/t1 HTTP/"), "step 2: {first_line}");
+                        assert!(
+                            first_line.starts_with("GET /v1/tasks/t1 HTTP/"),
+                            "step 2: {first_line}"
+                        );
                         let body = r#"{"task_id":"t1","status":"completed","files":[{"file_id":"f1","status":"completed","result_url":"/v1/files/f1/content"}]}"#;
                         let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                         sock.write_all(resp.as_bytes()).await.unwrap();
                     }
                     3 => {
-                        assert!(first_line.starts_with("GET /v1/files/f1/content HTTP/"), "step 3: {first_line}");
+                        assert!(
+                            first_line.starts_with("GET /v1/files/f1/content HTTP/"),
+                            "step 3: {first_line}"
+                        );
                         let header = format!("HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", zip_for_server.len());
                         sock.write_all(header.as_bytes()).await.unwrap();
                         sock.write_all(&zip_for_server).await.unwrap();
@@ -2561,7 +2778,10 @@ mod tests {
         // Exact challenger_m1_2 reproducer: block 0 has uncovered "的未来",
         // block 1 shares only the single common unigram '的'.
         let aligned = BboxAligner::align_texts(
-            &["量子计算正在改变密码学的未来", "农业灌溉依赖稳定的季节性降水"],
+            &[
+                "量子计算正在改变密码学的未来",
+                "农业灌溉依赖稳定的季节性降水",
+            ],
             &lines,
         );
         assert_eq!(aligned[0], Some(lines[0].bbox));
@@ -2604,7 +2824,10 @@ mod tests {
                 .unwrap();
             zw.finish().unwrap();
         }
-        assert!(matches!(extract_mineru_zip(&sym_buf), Err(OcrError::Zip(_))));
+        assert!(matches!(
+            extract_mineru_zip(&sym_buf),
+            Err(OcrError::Zip(_))
+        ));
 
         // 2. Symlink middle_json.json rejected
         let mut sym_mid = Vec::new();
@@ -2615,7 +2838,10 @@ mod tests {
                 .unwrap();
             zw.finish().unwrap();
         }
-        assert!(matches!(extract_mineru_zip(&sym_mid), Err(OcrError::Zip(_))));
+        assert!(matches!(
+            extract_mineru_zip(&sym_mid),
+            Err(OcrError::Zip(_))
+        ));
 
         // 3. Nested evil/nested/middle_json.json must NOT overwrite root middle_json.json
         //    and not_images/secret.bin must NOT match images/
@@ -2790,11 +3016,21 @@ mod tests {
           }
         }"#;
         let doc = normalize_azure_v4("az", payload).unwrap();
-        let texts: Vec<&str> = doc.pages[0].blocks.iter().map(|b| b.text.as_str()).collect();
+        let texts: Vec<&str> = doc.pages[0]
+            .blocks
+            .iter()
+            .map(|b| b.text.as_str())
+            .collect();
         assert!(texts.contains(&"OverflowCell"));
         assert!(texts.contains(&"RealTable"));
-        assert!(texts.contains(&"NoBboxCell"), "table without boundingRegions must not drop cell text");
-        assert!(!texts.contains(&"MultiSpanDup"), "multi-span paragraph overlapping table must be deduped");
+        assert!(
+            texts.contains(&"NoBboxCell"),
+            "table without boundingRegions must not drop cell text"
+        );
+        assert!(
+            !texts.contains(&"MultiSpanDup"),
+            "multi-span paragraph overlapping table must be deduped"
+        );
     }
 
     #[test]
@@ -2820,11 +3056,23 @@ mod tests {
         }"#;
         let doc = normalize_textin_xparse("ti", payload).unwrap();
         let px = doc.pages[0].blocks[0].bbox;
-        assert!((px.x1 - (1.0 / 1191.0)).abs() < 1e-5, "int quad must divide by width: {px:?}");
-        assert!((px.y1 - (1.0 / 1684.0)).abs() < 1e-5, "int quad must divide by height: {px:?}");
+        assert!(
+            (px.x1 - (1.0 / 1191.0)).abs() < 1e-5,
+            "int quad must divide by width: {px:?}"
+        );
+        assert!(
+            (px.y1 - (1.0 / 1684.0)).abs() < 1e-5,
+            "int quad must divide by height: {px:?}"
+        );
         let fl = doc.pages[0].blocks[1].bbox;
-        assert_eq!(fl.x1, 1.0, "overshooting float quad must clamp to 1.0: {fl:?}");
-        assert!((fl.y0 - 0.5).abs() < 1e-5, "overshooting float quad must stay normalized: {fl:?}");
+        assert_eq!(
+            fl.x1, 1.0,
+            "overshooting float quad must clamp to 1.0: {fl:?}"
+        );
+        assert!(
+            (fl.y0 - 0.5).abs() < 1e-5,
+            "overshooting float quad must stay normalized: {fl:?}"
+        );
     }
 
     #[test]
@@ -2851,7 +3099,11 @@ mod tests {
         ];
         // Empty block sits between block 0 and block 2; block 0 shares weak token "精度" or "结果"?
         // Use overlapping tokens so block 0 would swallow line 1 without skipping empty block 1.
-        let texts = ["第一章 绪论 精度", "   ", "实验结果表明 精度显著提升 并保持稳定"];
+        let texts = [
+            "第一章 绪论 精度",
+            "   ",
+            "实验结果表明 精度显著提升 并保持稳定",
+        ];
         let aligned = BboxAligner::align_texts(&texts, &native);
         assert!(aligned[0].is_some());
         assert!(aligned[1].is_none());
@@ -2877,5 +3129,136 @@ mod tests {
         }
         let err = extract_mineru_zip(&cursor.into_inner()).unwrap_err();
         assert!(matches!(err, OcrError::Zip(_)));
+    }
+
+    #[test]
+    fn strip_html_preserves_math_lt_and_decodes_entities() {
+        let s = "<table><tr><td>a &lt; b &amp; c&nbsp;&quot;x&quot; &#39;y&#39;</td><td>if a < b then ok</td></tr></table>";
+        let out = strip_html_tags(s);
+        assert_eq!(out, "a < b & c \"x\" 'y' if a < b then ok");
+    }
+
+    #[test]
+    fn mistral_populates_equation_latex_and_azure_skips_missing_paragraph_polygon() {
+        let mistral_json = br#"{
+          "pages": [{
+            "index": 0,
+            "dimensions": { "width": 1000.0, "height": 1000.0 },
+            "blocks": [{
+              "type": "equation",
+              "top_left_x": 100.0, "top_left_y": 200.0, "bottom_right_x": 500.0, "bottom_right_y": 300.0,
+              "content": "E = mc^2"
+            }]
+          }]
+        }"#;
+        let doc = normalize_mistral_ocr_4_1("m1", mistral_json).unwrap();
+        assert_eq!(doc.pages[0].blocks[0].block_type, BlockType::Equation);
+        assert_eq!(doc.pages[0].blocks[0].latex.as_deref(), Some("E = mc^2"));
+
+        let azure_json = br#"{
+          "analyzeResult": {
+            "pages": [{ "pageNumber": 1, "width": 10.0, "height": 10.0 }],
+            "paragraphs": [
+              { "content": "Missing polygon", "boundingRegions": [{ "pageNumber": 1 }] },
+              { "content": "Valid para", "boundingRegions": [{ "pageNumber": 1, "polygon": [1,1,4,1,4,2,1,2] }] }
+            ]
+          }
+        }"#;
+        let az = normalize_azure_v4("a1", azure_json).unwrap();
+        assert_eq!(az.pages[0].blocks.len(), 1);
+        assert_eq!(az.pages[0].blocks[0].text, "Valid para");
+    }
+
+    #[test]
+    fn bbox_aligner_does_not_short_circuit_on_single_char_native_line() {
+        let lines = vec![
+            NativeLineRect {
+                text: "的".into(),
+                bbox: NormalizedRect::new(0.05, 0.05, 0.08, 0.08).unwrap(),
+            },
+            NativeLineRect {
+                text: "深度学习模型的训练".into(),
+                bbox: NormalizedRect::new(0.1, 0.2, 0.7, 0.25).unwrap(),
+            },
+        ];
+        let aligned = BboxAligner::align_texts(&["深度学习模型的训练"], &lines);
+        assert_eq!(aligned[0], Some(lines[1].bbox));
+    }
+
+    #[tokio::test]
+    async fn parse_cloud_reports_http_status_on_non_json_502_and_azure_blocks_cross_origin_key_leak(
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = "<html>Bad Gateway</html>";
+            let resp = format!(
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
+        let mut mineru = MinerUV1Driver::cloud("tok");
+        mineru.base_url = format!("http://{addr}/api/v4");
+        let err = mineru
+            .parse(
+                OcrRequest::pdf("d", "a.pdf", b"%PDF".to_vec()),
+                &http,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, OcrError::HttpStatus { status: 502, .. }));
+
+        // Cross-origin Operation-Location must be rejected before forwarding Ocp-Apim-Subscription-Key.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 202 Accepted\r\nOperation-Location: https://evil.example.com/poll\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let azure = StructuredDocApiDriver::new(
+            StructuredOcrKind::AzureDocIntelV4,
+            format!("http://{addr2}"),
+            Some("secret-key".into()),
+            None,
+        );
+        let az_err = azure
+            .parse(
+                OcrRequest::pdf("d", "a.pdf", b"%PDF".to_vec()),
+                &http,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(az_err, OcrError::RemoteApi { ref code, .. } if code == "origin_mismatch")
+        );
+
+        // Pre-canceled token cancels PaddleOcrVl immediately.
+        let paddle = StructuredDocApiDriver::new(
+            StructuredOcrKind::PaddleOcrVl,
+            format!("http://{addr2}"),
+            Some("k".into()),
+            None,
+        );
+        let canceled = CancellationToken::new();
+        canceled.cancel();
+        let c_err = paddle
+            .parse(
+                OcrRequest::pdf("d", "a.pdf", b"%PDF".to_vec()),
+                &http,
+                canceled,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(c_err, OcrError::Canceled));
     }
 }

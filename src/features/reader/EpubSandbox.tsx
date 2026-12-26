@@ -4,20 +4,43 @@ import { sanitizeHtml } from '@/lib/markdown'
 interface EpubSandboxProps {
   title: string
   chapterHtml: string
+  theme?: 'dark' | 'light'
+  fontFamily?: 'sans' | 'serif'
+  fontSizePx?: number
+  lineHeight?: number
+  measureCh?: number
   onSelectText?: (text: string) => void
 }
 
 /**
- * Isolated EPUB renderer (plan §2#10).
+ * Isolated EPUB chapter preview.
  * Uses `sandbox="allow-scripts"` WITHOUT `allow-same-origin` so embedded XHTML/JS
  * cannot access Tauri IPC, cookies, localStorage, or parent DOM.
  * Communication happens strictly via structured `postMessage`.
  */
-export function EpubSandbox({ title, chapterHtml, onSelectText }: EpubSandboxProps) {
+export function EpubSandbox({
+  title,
+  chapterHtml,
+  theme = 'dark',
+  fontFamily = 'sans',
+  fontSizePx = 16,
+  lineHeight = 1.75,
+  measureCh = 68,
+  onSelectText,
+}: EpubSandboxProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
 
   const srcDoc = useMemo(() => {
     const safeBody = sanitizeHtml(chapterHtml)
+    const palette =
+      theme === 'light'
+        ? { bg: '#faf8f4', fg: '#1d1c1a', muted: '#635e56', border: '#e2ddd3', link: '#1d56d8' }
+        : { bg: '#0f1012', fg: '#f0efe9', muted: '#8e939e', border: '#292c33', link: '#4f8ef7' }
+    const fontCss =
+      fontFamily === 'serif'
+        ? '"New York", "Songti SC", "STSong", Georgia, serif'
+        : '"SF Pro Text", "PingFang SC", -apple-system, sans-serif'
+
     return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -25,16 +48,19 @@ export function EpubSandbox({ title, chapterHtml, onSelectText }: EpubSandboxPro
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
 <title>${title.replace(/[<>&"]/g, '')}</title>
 <style>
+  :root { color-scheme: ${theme}; }
   body {
-    margin: 0;
+    margin: 0 auto;
     padding: 28px 32px;
-    font-family: "SF Pro Text", "PingFang SC", -apple-system, sans-serif;
-    font-size: 16px;
-    line-height: 1.75;
-    color: #e8e6e0;
-    background: #141518;
-    max-width: 68ch;
+    font-family: ${fontCss};
+    font-size: ${fontSizePx}px;
+    line-height: ${lineHeight};
+    color: ${palette.fg};
+    background: ${palette.bg};
+    max-width: ${measureCh}ch;
   }
+  a { color: ${palette.link}; }
+  blockquote { border-left: 2px solid ${palette.border}; margin-left: 0; padding-left: 14px; color: ${palette.muted}; }
   img { max-width: 100%; height: auto; }
 </style>
 </head>
@@ -50,13 +76,17 @@ ${safeBody}
 </script>
 </body>
 </html>`
-  }, [title, chapterHtml])
+  }, [title, chapterHtml, theme, fontFamily, fontSizePx, lineHeight, measureCh])
 
   useEffect(() => {
     function handleMessage(evt: MessageEvent) {
       if (evt.source !== iframeRef.current?.contentWindow || evt.origin !== 'null') return
       const data = evt.data as { source?: string; type?: string; text?: string } | null
-      if (data?.source === 'folio-epub-sandbox' && data.type === 'selection' && typeof data.text === 'string') {
+      if (
+        data?.source === 'folio-epub-sandbox' &&
+        data.type === 'selection' &&
+        typeof data.text === 'string'
+      ) {
         onSelectText?.(data.text)
       }
     }

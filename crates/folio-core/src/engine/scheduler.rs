@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::core::db::{unix_now_ms, DbError, DbHandle, ParseSnapshotRecord};
 use crate::core::types::{ParseTier, ParsedDocument};
+use crate::engine::rag::tokenize_for_fts;
 
 /// Default concurrency cap matching `MINERU_MAX_CONCURRENT_WINDOWS = 1` on 16GB M1 Pro.
 pub const DEFAULT_MAX_CONCURRENT_JOBS: usize = 1;
@@ -167,34 +168,38 @@ impl PriorityScheduler {
         }
     }
 
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, SchedulerInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn max_concurrent(&self) -> usize {
-        self.inner.lock().unwrap().max_concurrent
+        self.lock_inner().max_concurrent
     }
 
     pub fn set_preload_radius(&self, radius: u32) {
-        self.inner.lock().unwrap().preload_radius = radius;
+        self.lock_inner().preload_radius = radius;
     }
 
     pub fn pause(&self) {
-        self.inner.lock().unwrap().paused = true;
+        self.lock_inner().paused = true;
     }
 
     pub fn resume(&self) {
-        self.inner.lock().unwrap().paused = false;
+        self.lock_inner().paused = false;
         self.notify.notify_waiters();
     }
 
     pub fn is_paused(&self) -> bool {
-        self.inner.lock().unwrap().paused
+        self.lock_inner().paused
     }
 
     /// Number of active worker concurrency slots (including canceled jobs still winding down).
     pub fn running_count(&self) -> usize {
-        self.inner.lock().unwrap().in_flight.len()
+        self.lock_inner().in_flight.len()
     }
 
     pub fn submit(&self, spec: JobSpec) -> JobHandle {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         let seq = inner.next_seq;
         inner.next_seq += 1;
         let id = format!("job-{seq}");
@@ -232,7 +237,7 @@ impl PriorityScheduler {
     /// - Off-screen `P1`/`P2` queued jobs are demoted to `P3BackgroundIndex`.
     /// - `P0Interactive` jobs are never demoted.
     pub fn update_viewport(&self, book_id: &str, visible_pages: &[u32]) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         inner.active_book_id = Some(book_id.to_string());
         inner.visible_pages = visible_pages.iter().copied().collect();
         let now = unix_now_ms();
@@ -287,7 +292,7 @@ impl PriorityScheduler {
     /// Tie-breaking: lower `JobPriority` first, then `FlashPreIndex` before refine
     /// jobs on the same priority, then FIFO (`seq`).
     pub fn try_claim_next(&self) -> Option<(JobSnapshot, CancellationToken)> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         if inner.paused {
             return None;
         }
@@ -360,7 +365,7 @@ impl PriorityScheduler {
 
     /// Explicitly release a worker's concurrency slot (e.g., after a canceled job finishes unwinding).
     pub fn release_slot(&self, job_id: &str) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         let removed = inner.in_flight.remove(job_id);
         drop(inner);
         if removed {
@@ -370,7 +375,7 @@ impl PriorityScheduler {
     }
 
     pub fn mark_completed(&self, job_id: &str) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         let released = inner.in_flight.remove(job_id);
         let Some(entry) = inner.jobs.get_mut(job_id) else {
             drop(inner);
@@ -394,7 +399,7 @@ impl PriorityScheduler {
     }
 
     pub fn mark_failed(&self, job_id: &str, error: impl Into<String>) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         let released = inner.in_flight.remove(job_id);
         let Some(entry) = inner.jobs.get_mut(job_id) else {
             drop(inner);
@@ -419,7 +424,7 @@ impl PriorityScheduler {
     }
 
     pub fn cancel(&self, job_id: &str) -> bool {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         let Some(entry) = inner.jobs.get_mut(job_id) else {
             return false;
         };
@@ -439,12 +444,15 @@ impl PriorityScheduler {
     }
 
     pub fn cancel_book(&self, book_id: &str) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         let now = unix_now_ms();
         let mut count = 0;
         for entry in inner.jobs.values_mut() {
             if entry.snapshot.book_id == book_id
-                && matches!(entry.snapshot.status, JobStatus::Queued | JobStatus::Running)
+                && matches!(
+                    entry.snapshot.status,
+                    JobStatus::Queued | JobStatus::Running
+                )
             {
                 entry.snapshot.status = JobStatus::Canceled;
                 entry.snapshot.updated_at_ms = now;
@@ -470,7 +478,7 @@ impl PriorityScheduler {
     }
 
     pub fn list_jobs(&self) -> Vec<JobSnapshot> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock_inner();
         let mut out: Vec<JobSnapshot> = inner.jobs.values().map(|e| e.snapshot.clone()).collect();
         out.sort_by_key(|s| {
             let status_rank = match s.status {
@@ -486,7 +494,7 @@ impl PriorityScheduler {
     }
 
     pub fn clear_finished(&self) -> usize {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         let before = inner.jobs.len();
         let in_flight = inner.in_flight.clone();
         inner.jobs.retain(|id, e| {
@@ -511,7 +519,7 @@ pub fn enqueue_flash_then_refine(
 ) -> Vec<JobHandle> {
     let mut handles = Vec::new();
     let vis_set: HashSet<u32> = visible_pages.iter().copied().collect();
-    let radius = scheduler.inner.lock().unwrap().preload_radius;
+    let radius = scheduler.lock_inner().preload_radius;
 
     // Step 1: Fast Flash pre-index for immediate preview.
     for page in 0..page_count {
@@ -596,7 +604,6 @@ pub async fn persist_parsed_document(
     }
 
     for page in &doc.pages {
-
         let book_id = doc.doc_id.clone();
         let page_idx = page.page_idx;
         let blocks = page.blocks.clone();
@@ -623,6 +630,11 @@ pub async fn persist_parsed_document(
                 let block_type = block_type.trim_matches('"');
                 let bbox_json = serde_json::to_string(&blk.bbox)
                     .map_err(|e| DbError::Json(e.to_string()))?;
+                let tokenized = if blk.text.trim().is_empty() {
+                    String::new()
+                } else {
+                    tokenize_for_fts(&blk.text)
+                };
 
                 tx.execute(
                     "INSERT INTO blocks (
@@ -637,7 +649,7 @@ pub async fn persist_parsed_document(
                         block_type,
                         bbox_json,
                         blk.text,
-                        blk.text,
+                        tokenized,
                         blk.content_html,
                         blk.latex,
                         blk.image_path,
@@ -647,10 +659,12 @@ pub async fn persist_parsed_document(
                 )?;
 
                 if !blk.text.trim().is_empty() {
-                    tx.execute(
-                        "INSERT INTO blocks_fts (block_id, book_id, page_idx, content) VALUES (?1, ?2, ?3, ?4)",
-                        params![blk.id, book_id, page_idx, blk.text],
-                    )?;
+                    if !tokenized.trim().is_empty() {
+                        tx.execute(
+                            "INSERT INTO blocks_fts (block_id, book_id, page_idx, content) VALUES (?1, ?2, ?3, ?4)",
+                            params![blk.id, book_id, page_idx, tokenized],
+                        )?;
+                    }
                     tx.execute(
                         "INSERT INTO blocks_trigram (block_id, book_id, page_idx, content) VALUES (?1, ?2, ?3, ?4)",
                         params![blk.id, book_id, page_idx, blk.text],
@@ -697,18 +711,30 @@ mod tests {
 
         let (claimed1, _) = sched.try_claim_next().expect("first job claimed");
         assert_eq!(sched.running_count(), 1);
-        assert!(sched.try_claim_next().is_none(), "cap = 1 must block second concurrent job");
+        assert!(
+            sched.try_claim_next().is_none(),
+            "cap = 1 must block second concurrent job"
+        );
 
         assert!(sched.mark_completed(&claimed1.id));
         assert_eq!(sched.running_count(), 0);
-        let (claimed2, _) = sched.try_claim_next().expect("second job claimed after finish");
+        let (claimed2, _) = sched
+            .try_claim_next()
+            .expect("second job claimed after finish");
         assert_ne!(claimed1.id, claimed2.id);
     }
 
     #[test]
     fn viewport_preemption_promotes_visible_and_demotes_offscreen() {
         let sched = PriorityScheduler::new(1);
-        let handles = enqueue_flash_then_refine(&sched, "book-1", 8, &[0], ParseTier::Standard, "mineru_local");
+        let handles = enqueue_flash_then_refine(
+            &sched,
+            "book-1",
+            8,
+            &[0],
+            ParseTier::Standard,
+            "mineru_local",
+        );
         assert!(!handles.is_empty());
 
         // First claim MUST be FlashPreIndex on visible page 0
@@ -864,7 +890,11 @@ mod tests {
         assert_eq!(sched.running_count(), 1);
         assert!(sched.cancel(&lease1.snapshot.id));
         assert!(lease1.cancel_token.is_cancelled());
-        assert_eq!(sched.running_count(), 1, "slot must remain occupied while winding down");
+        assert_eq!(
+            sched.running_count(),
+            1,
+            "slot must remain occupied while winding down"
+        );
         assert!(
             sched.try_claim_next_leased().is_none(),
             "job-2 must NOT start while canceled job-1 still holds slot"
@@ -875,7 +905,9 @@ mod tests {
         // Once the worker unwinds and drops its lease, slot frees and job-2 runs.
         drop(lease1);
         assert_eq!(sched.running_count(), 0);
-        let lease2 = sched.try_claim_next_leased().expect("job-2 claimed after release");
+        let lease2 = sched
+            .try_claim_next_leased()
+            .expect("job-2 claimed after release");
         assert_eq!(lease2.snapshot.book_id, "b2");
         assert!(lease2.mark_completed());
         assert_eq!(sched.running_count(), 0);
@@ -1002,7 +1034,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(snap_count, 1, "must store raw_middle_json once per document, not per page");
+        assert_eq!(
+            snap_count, 1,
+            "must store raw_middle_json once per document, not per page"
+        );
 
         let snap = db
             .get_parse_snapshot(
@@ -1015,5 +1050,75 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(snap.payload_json, raw);
+    }
+
+    #[tokio::test]
+    async fn persist_parsed_document_tokenizes_cjk_for_short_fts_queries() {
+        let db = DbHandle::open_in_memory().unwrap();
+        db.upsert_book(crate::core::db::BookRecord {
+            id: "book-cjk".into(),
+            title: "CJK".into(),
+            authors_json: "[]".into(),
+            file_path: "/tmp/cjk.pdf".into(),
+            file_sha256: "b".repeat(64),
+            file_format: "pdf".into(),
+            page_count: 1,
+            last_page_idx: 0,
+            parse_tier: "standard".into(),
+            parse_mode: "auto".into(),
+            engine_id: Some("mineru_local".into()),
+            added_at: 0,
+            updated_at: 0,
+        })
+        .await
+        .unwrap();
+
+        let doc = ParsedDocument {
+            schema_version: "docvortex.middle 2.0".into(),
+            doc_id: "book-cjk".into(),
+            tier: ParseTier::Standard,
+            parse_mode: crate::core::types::ParseMode::Auto,
+            engine_id: "mineru_local".into(),
+            pages: vec![ParsedPage {
+                page_idx: 0,
+                width_pt: Some(612.0),
+                height_pt: Some(792.0),
+                blocks: vec![DocumentBlock {
+                    id: "book-cjk-p0-b0".into(),
+                    page_idx: 0,
+                    index: 0,
+                    block_type: BlockType::Text,
+                    bbox: NormalizedRect::new(0.1, 0.1, 0.9, 0.2).unwrap(),
+                    content_html: None,
+                    text: "深度学习与注意力机制优化可以降低信息熵".into(),
+                    latex: None,
+                    image_path: None,
+                    level: None,
+                    rotation_deg: 0.0,
+                    spans: Vec::new(),
+                }],
+            }],
+        };
+
+        persist_parsed_document(&db, &doc, br#"{}"#).await.unwrap();
+        let rows = db
+            .list_book_blocks("book-cjk".into(), Some(0))
+            .await
+            .unwrap();
+        assert!(rows[0].tokenized_text.contains(' '));
+        assert!(rows[0].tokenized_text.contains("注意力"));
+
+        for short_q in ["深度", "注意", "优化"] {
+            let hits =
+                crate::engine::rag::hybrid_retrieve(&db, Some("book-cjk".into()), short_q, None, 5)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                hits.len(),
+                1,
+                "expected 2-char CJK query '{short_q}' to hit via FTS5"
+            );
+            assert_eq!(hits[0].block_id, "book-cjk-p0-b0");
+        }
     }
 }

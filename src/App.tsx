@@ -10,7 +10,8 @@ import {
   Settings,
   Sun,
 } from 'lucide-react'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Toaster, toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
@@ -21,28 +22,37 @@ import { LibraryView } from '@/features/library/LibraryView'
 import type { DictLookupResult } from '@/features/reader/DictPopover'
 import { ReaderView } from '@/features/reader/ReaderView'
 import { CommandPalette } from '@/features/settings/CommandPalette'
+import { computeActiveCloudCount, FALLBACK_PRESETS } from '@/features/settings/defaults'
 import { ServiceHub } from '@/features/settings/ServiceHub'
+import { formatRegionLabel } from '@/lib/bbox'
 import {
   APP_TITLE,
   NAV_ITEMS,
+  PREVIEW_MODE_NOTICE,
   SECTION_EMPTY_STATES,
   STATUS_COPY,
   THEME_LABELS,
   type NavSection,
+  type ServiceHubTab,
 } from '@/lib/copy'
 import {
   ipc,
   isTauriRuntime,
+  listenCompanionStream,
+  type AppSettings,
   type BookRecord,
   type CitationCandidate,
+  type CompanionStreamEvent,
+  type ConversationRecord,
   type ExcerptRecord,
   type NormalizedRect,
   type ParsedBlockRow,
   type ParseTier,
   type PdfTocEntry,
+  type PresetId,
+  type ReaderTypography,
   type SnapshotMeta,
   type TranslateBlockResult,
-  type ViewMode,
 } from '@/lib/ipc'
 import {
   applyTheme,
@@ -67,17 +77,42 @@ const THEME_ICONS: Record<ThemeMode, typeof Moon> = {
   system: Monitor,
 }
 
+const DEFAULT_TYPOGRAPHY: ReaderTypography = {
+  font_family: 'sans',
+  font_size_px: 16,
+  line_height: 1.75,
+  measure_ch: 68,
+  preload_pages: 2,
+  original_dark_invert: false,
+  view_mode: 'split',
+}
+
 export function App() {
   const [activeNav, setActiveNav] = useState<NavSection>('library')
+  const [settingsTab, setSettingsTab] = useState<ServiceHubTab>('overview')
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [theme, setTheme] = useState<ThemeMode>(() => loadStoredTheme())
+  const [effectiveTheme, setEffectiveTheme] = useState<'dark' | 'light'>(() =>
+    applyTheme(loadStoredTheme()),
+  )
   const [offlineLock, setOfflineLock] = useState(false)
   const [activeCloudCount, setActiveCloudCount] = useState(0)
-  const [baselineLabel, setBaselineLabel] = useState<string>(STATUS_COPY.baselineBadge)
+  const [activePreset, setActivePreset] = useState<PresetId>('hybrid_fast')
+  const [mineruReachable, setMineruReachable] = useState<boolean | null>(null)
+  const [chatModelConfigured, setChatModelConfigured] = useState(true)
+  const [chatModelLabel, setChatModelLabel] = useState<string | null>(null)
+  const [hasConfiguredCloudKey, setHasConfiguredCloudKey] = useState<boolean | null>(null)
   const [ipcNotice, setIpcNotice] = useState<string | null>(null)
   const desktopConnected = isTauriRuntime()
 
-  // Phase 2-4 workspace state
+  // Workspace & reader state
+  const [appSettings, setAppSettings] = useState<AppSettings | null>(null)
+  const appSettingsRef = useRef<AppSettings | null>(null)
+  appSettingsRef.current = appSettings
+  const [typography, setTypography] = useState<ReaderTypography>(DEFAULT_TYPOGRAPHY)
+  const typographyRef = useRef(typography)
+  typographyRef.current = typography
+
   const [nativePdfAvailable, setNativePdfAvailable] = useState(false)
   const [books, setBooks] = useState<BookRecord[]>([])
   const [activeBook, setActiveBook] = useState<BookRecord | null>(null)
@@ -86,13 +121,13 @@ export function App() {
   const [toc, setToc] = useState<PdfTocEntry[]>([])
   const [snapshots, setSnapshots] = useState<SnapshotMeta[]>([])
   const [activeBlockId, setActiveBlockId] = useState<string | null>(null)
-  const [viewMode, setViewMode] = useState<ViewMode>('split')
-  const [fontFamily, setFontFamily] = useState<'sans' | 'serif'>('sans')
-  const [darkInvert, setDarkInvert] = useState(true)
+  const [reparsing, setReparsing] = useState(false)
+  const [searchTrigger, setSearchTrigger] = useState(0)
   const [bilingualEnabled, setBilingualEnabled] = useState(false)
   const [translations, setTranslations] = useState<Record<string, TranslateBlockResult>>({})
   const [companionOpen, setCompanionOpen] = useState(false)
   const [companionMessages, setCompanionMessages] = useState<CompanionMessage[]>([])
+  const [conversations, setConversations] = useState<ConversationRecord[]>([])
   const [companionLoading, setCompanionLoading] = useState(false)
   const [companionError, setCompanionError] = useState<string | null>(null)
   const [conversationId, setConversationId] = useState<string | null>(null)
@@ -108,33 +143,158 @@ export function App() {
     error: string | null
   }>({ open: false, query: '', loading: false, result: null, error: null })
 
+  const activeStreamMsgIdRef = useRef<string | null>(null)
+  const streamBufRef = useRef<{ content: string; reasoning: string; raf: number | null }>({
+    content: '',
+    reasoning: '',
+    raf: null,
+  })
+  const activeNavRef = useRef(activeNav)
+  activeNavRef.current = activeNav
+  const activeBookRef = useRef(activeBook)
+  activeBookRef.current = activeBook
+  const pageIdxRef = useRef(pageIdx)
+  pageIdxRef.current = pageIdx
+
   useEffect(() => {
-    applyTheme(theme)
+    setEffectiveTheme(applyTheme(theme))
     if (theme === 'system') {
       return subscribeSystemThemeChange(() => {
-        applyTheme('system')
+        setEffectiveTheme(applyTheme('system'))
       })
     }
     return undefined
   }, [theme])
 
+  // Subscribe to backend `"companion-stream"` token deltas (rAF-batched).
+  useEffect(() => {
+    if (!desktopConnected) return
+    let unlisten: (() => void) | null = null
+    let cancelled = false
+
+    const flush = () => {
+      streamBufRef.current.raf = null
+      const msgId = activeStreamMsgIdRef.current
+      if (!msgId) return
+      const { content, reasoning } = streamBufRef.current
+      setCompanionMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId
+            ? {
+                ...m,
+                content: content || m.content,
+                reasoning_content: reasoning || m.reasoning_content,
+                streaming: true,
+              }
+            : m,
+        ),
+      )
+    }
+
+    listenCompanionStream((evt: CompanionStreamEvent) => {
+      if (!activeStreamMsgIdRef.current) return
+      if (evt.kind === 'delta' && evt.text) {
+        streamBufRef.current.content += evt.text
+      } else if (evt.kind === 'reasoning_delta' && evt.text) {
+        streamBufRef.current.reasoning += evt.text
+      } else if (evt.kind === 'done') {
+        if (streamBufRef.current.raf !== null) {
+          cancelAnimationFrame(streamBufRef.current.raf)
+          flush()
+        }
+        return
+      } else if (evt.kind === 'error' && evt.text) {
+        setCompanionError(evt.text)
+        return
+      }
+      if (streamBufRef.current.raf === null) {
+        streamBufRef.current.raf = requestAnimationFrame(flush)
+      }
+    }).then((fn) => {
+      if (cancelled) fn()
+      else unlisten = fn
+    })
+
+    return () => {
+      cancelled = true
+      if (streamBufRef.current.raf !== null) {
+        cancelAnimationFrame(streamBufRef.current.raf)
+        streamBufRef.current.raf = null
+      }
+      unlisten?.()
+    }
+  }, [desktopConnected])
+
+  const syncSettingsSummary = useCallback((settings: AppSettings) => {
+    appSettingsRef.current = settings
+    setAppSettings(settings)
+    setOfflineLock(settings.service_hub.offline_lock)
+    setActivePreset(settings.service_hub.preset)
+    setActiveCloudCount(computeActiveCloudCount(settings.service_hub))
+    setTypography(settings.typography)
+    const chatRoute = settings.service_hub.routes.find((r) => r.capability === 'chat')
+    setChatModelLabel(
+      chatRoute?.enabled
+        ? `${chatRoute.provider_id ?? '未指定'} · ${chatRoute.model_id ?? '默认'}`
+        : '未启用',
+    )
+    setChatModelConfigured(Boolean(chatRoute?.enabled && chatRoute.target !== 'disabled' && chatRoute.provider_id))
+  }, [])
+
+  // Hydrate AppSettings (theme, typography, service_hub), workspace data, and readiness probes on mount.
   useEffect(() => {
     if (!desktopConnected) return
     let cancelled = false
     Promise.all([
       ipc.getAppInfo(),
+      ipc.getSettings(),
       ipc.getNativePdfAvailable(),
       ipc.listBooks(),
       ipc.listExcerpts(),
     ])
-      .then(([info, hasNative, loadedBooks, loadedExcerpts]) => {
+      .then(async ([info, settings, hasNative, loadedBooks, loadedExcerpts]) => {
         if (cancelled) return
         setOfflineLock(info.offline_lock)
         setActiveCloudCount(info.active_cloud_count)
-        setBaselineLabel(info.target_baseline)
         setNativePdfAvailable(hasNative)
         setBooks(loadedBooks)
         setExcerpts(loadedExcerpts)
+        syncSettingsSummary(settings)
+        setTheme(settings.theme)
+
+        const chatRoute = settings.service_hub.routes.find((r) => r.capability === 'chat')
+        if (chatRoute?.target === 'cloud' && chatRoute.provider_id) {
+          try {
+            const statuses = await ipc.getSecretStatus([chatRoute.provider_id])
+            if (!cancelled) {
+              const configured = Boolean(statuses[0]?.configured)
+              setHasConfiguredCloudKey(configured)
+              setChatModelConfigured(configured)
+            }
+          } catch {
+            // non-fatal key check
+          }
+        } else {
+          try {
+            const providers = await ipc.listProviders()
+            const keyIds = providers
+              .filter((p) => p.kind === 'cloud' && p.secret_key_id)
+              .map((p) => p.secret_key_id as string)
+            if (keyIds.length > 0) {
+              const statuses = await ipc.getSecretStatus(keyIds)
+              if (!cancelled) setHasConfiguredCloudKey(statuses.some((s) => s.configured))
+            }
+          } catch {
+            // non-fatal
+          }
+        }
+
+        try {
+          const health = await ipc.checkMineruHealth()
+          if (!cancelled) setMineruReachable(health.reachable)
+        } catch {
+          if (!cancelled) setMineruReachable(false)
+        }
       })
       .catch((err: unknown) => {
         if (cancelled) return
@@ -143,30 +303,7 @@ export function App() {
     return () => {
       cancelled = true
     }
-  }, [desktopConnected])
-
-  // Global macOS shortcuts: Cmd+K palette, Cmd+O import, Cmd+\ split/PiP toggle, Cmd+L companion toggle
-  useEffect(() => {
-    function onKeyDown(e: KeyboardEvent) {
-      if (!(e.metaKey || e.ctrlKey)) return
-      const key = e.key.toLowerCase()
-      if (key === 'k') {
-        e.preventDefault()
-        setPaletteOpen((v) => !v)
-      } else if (key === 'o') {
-        e.preventDefault()
-        void handleImportBook()
-      } else if (e.key === '\\') {
-        e.preventDefault()
-        setViewMode((m) => (m === 'split' ? 'pip' : 'split'))
-      } else if (key === 'l') {
-        e.preventDefault()
-        setCompanionOpen((v) => !v)
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+  }, [desktopConnected, syncSettingsSummary])
 
   const loadBookContext = useCallback(
     async (book: BookRecord, targetPage: number) => {
@@ -178,45 +315,81 @@ export function App() {
       setTranslations({})
       if (!desktopConnected) return
       try {
-        const [loadedBlocks, loadedToc, loadedSnaps] = await Promise.all([
+        const [loadedBlocks, loadedToc, loadedSnaps, loadedConvs] = await Promise.all([
           ipc.getBookBlocks(book.id, null),
           book.file_format === 'pdf' ? ipc.getBookToc(book.id) : Promise.resolve([]),
           ipc.listPageSnapshots(book.id, targetPage),
+          ipc.listConversations(book.id),
         ])
         setBlocks(loadedBlocks)
         setToc(loadedToc)
         setSnapshots(loadedSnaps)
+        setConversations(loadedConvs)
         void ipc.updateViewportPriority(book.id, [targetPage])
       } catch (err: unknown) {
-        setIpcNotice(err instanceof Error ? err.message : '读取文档内容失败。')
+        toast.error(err instanceof Error ? err.message : '读取文档内容失败。')
       }
     },
     [desktopConnected],
   )
 
-  async function handleToggleOfflineLock(checked: boolean) {
-    setOfflineLock(checked)
-    setIpcNotice(null)
-    if (!desktopConnected) return
-    try {
-      const persisted = await ipc.setOfflineLock(checked)
-      setOfflineLock(persisted)
-    } catch (err: unknown) {
-      setOfflineLock(!checked)
-      setIpcNotice(err instanceof Error ? err.message : '更新离线锁失败。')
-    }
-  }
+  const handleTypographyChange = useCallback(
+    (patch: Partial<ReaderTypography>) => {
+      const next: ReaderTypography = { ...typographyRef.current, ...patch }
+      typographyRef.current = next
+      setTypography(next)
+      if (!desktopConnected || !appSettingsRef.current) return
+      const payload: AppSettings = { ...appSettingsRef.current, typography: next }
+      appSettingsRef.current = payload
+      setAppSettings(payload)
+      void ipc.saveSettings(payload).catch((err: unknown) => {
+        toast.error(err instanceof Error ? err.message : '保存排版设置失败。')
+      })
+    },
+    [desktopConnected],
+  )
 
-  function handleCycleTheme() {
+  const handleSetTheme = useCallback(
+    (next: ThemeMode) => {
+      setTheme(next)
+      if (!desktopConnected || !appSettingsRef.current) return
+      const payload: AppSettings = { ...appSettingsRef.current, theme: next }
+      appSettingsRef.current = payload
+      setAppSettings(payload)
+      void ipc.saveSettings(payload).catch(() => {
+        // non-fatal theme persistence
+      })
+    },
+    [desktopConnected],
+  )
+
+  const handleCycleTheme = useCallback(() => {
     const idx = THEME_CYCLE.indexOf(theme)
-    const next = THEME_CYCLE[(idx + 1) % THEME_CYCLE.length]
-    setTheme(next)
-  }
+    handleSetTheme(THEME_CYCLE[(idx + 1) % THEME_CYCLE.length])
+  }, [theme, handleSetTheme])
 
-  async function handleImportBook() {
-    setIpcNotice(null)
+  const handleImportPath = useCallback(
+    async (filePath: string) => {
+      if (!desktopConnected) {
+        toast.info(PREVIEW_MODE_NOTICE)
+        return
+      }
+      try {
+        const created = await ipc.importBook(filePath)
+        setBooks((prev) => [created, ...prev.filter((b) => b.id !== created.id)])
+        await loadBookContext(created, 0)
+        setActiveNav('reader')
+        toast.success(`已导入：${created.title}`)
+      } catch (err: unknown) {
+        toast.error(err instanceof Error ? err.message : '导入文档失败。')
+      }
+    },
+    [desktopConnected, loadBookContext],
+  )
+
+  const handleImportBook = useCallback(async () => {
     if (!desktopConnected) {
-      setIpcNotice('当前在浏览器预览模式运行，导入本地 PDF/EPUB 需在桌面端执行。')
+      toast.info('浏览器预览模式：导入本地 PDF/EPUB 需在桌面端执行。')
       return
     }
     try {
@@ -225,18 +398,100 @@ export function App() {
         filters: [{ name: '文档', extensions: ['pdf', 'epub'] }],
       })
       if (!selected || Array.isArray(selected)) return
-      const created = await ipc.importBook(selected)
-      setBooks((prev) => [created, ...prev.filter((b) => b.id !== created.id)])
-      await loadBookContext(created, 0)
-      setActiveNav('reader')
+      await handleImportPath(selected)
     } catch (err: unknown) {
-      setIpcNotice(err instanceof Error ? err.message : '导入文档失败。')
+      toast.error(err instanceof Error ? err.message : '导入文档失败。')
+    }
+  }, [desktopConnected, handleImportPath])
+
+  // Global macOS shortcuts: Cmd+K palette, Cmd+O import, Cmd+, settings, Cmd+\ split/PiP, Cmd+L companion
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if (!(e.metaKey || e.ctrlKey)) return
+      const key = e.key.toLowerCase()
+      if (key === 'k') {
+        e.preventDefault()
+        setPaletteOpen((v) => !v)
+      } else if (key === 'o') {
+        e.preventDefault()
+        void handleImportBook()
+      } else if (e.key === ',') {
+        e.preventDefault()
+        setActiveNav('settings')
+      } else if (e.key === '\\') {
+        if (activeNavRef.current !== 'reader') {
+          if (!activeBookRef.current) return
+          setActiveNav('reader')
+        }
+        e.preventDefault()
+        handleTypographyChange({
+          view_mode: typographyRef.current.view_mode === 'split' ? 'pip' : 'split',
+        })
+      } else if (key === 'l') {
+        if (activeNavRef.current !== 'reader') {
+          if (!activeBookRef.current) return
+          setActiveNav('reader')
+        }
+        e.preventDefault()
+        setCompanionOpen((v) => !v)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [handleImportBook, handleTypographyChange])
+
+  async function handleToggleOfflineLock(checked: boolean) {
+    setOfflineLock(checked)
+    if (!desktopConnected) return
+    try {
+      const persisted = await ipc.setOfflineLock(checked)
+      setOfflineLock(persisted)
+      if (appSettingsRef.current) {
+        const next = {
+          ...appSettingsRef.current,
+          service_hub: { ...appSettingsRef.current.service_hub, offline_lock: persisted },
+        }
+        appSettingsRef.current = next
+        setAppSettings(next)
+      }
+    } catch (err: unknown) {
+      setOfflineLock(!checked)
+      toast.error(err instanceof Error ? err.message : '更新离线锁失败。')
+    }
+  }
+
+  async function handleApplyPreset(presetId: PresetId) {
+    if (presetId === 'custom') return
+    if (!desktopConnected) {
+      const tmpl = FALLBACK_PRESETS[presetId]
+      setOfflineLock(tmpl.offline_lock)
+      setActivePreset(presetId)
+      setActiveCloudCount(computeActiveCloudCount(tmpl))
+      toast.success('已切换场景预设（预览模式）')
+      return
+    }
+    try {
+      const bundle = await ipc.getPresets()
+      const current = appSettingsRef.current ?? (await ipc.getSettings())
+      const nextHub = {
+        ...bundle[presetId],
+        model_dir: current.service_hub.model_dir,
+        model_source: current.service_hub.model_source,
+        provider_overrides: current.service_hub.provider_overrides,
+        preset: presetId,
+      }
+      const saved = await ipc.saveSettings({ ...current, service_hub: nextHub })
+      syncSettingsSummary(saved)
+      toast.success('已切换场景预设')
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : '切换预设失败。')
     }
   }
 
   async function handleDeleteBook(bookId: string) {
     if (!desktopConnected) {
       setBooks((prev) => prev.filter((b) => b.id !== bookId))
+      toast.success('已移除文档')
       return
     }
     try {
@@ -245,9 +500,12 @@ export function App() {
       if (activeBook?.id === bookId) {
         setActiveBook(null)
         setBlocks([])
+        setToc([])
+        setSnapshots([])
       }
+      toast.success('已移除文档')
     } catch (err: unknown) {
-      setIpcNotice(err instanceof Error ? err.message : '删除文档失败。')
+      toast.error(err instanceof Error ? err.message : '删除文档失败。')
     }
   }
 
@@ -280,7 +538,7 @@ export function App() {
           return next
         })
       } catch (err: unknown) {
-        setIpcNotice(err instanceof Error ? err.message : '翻译请求失败。')
+        toast.error(err instanceof Error ? err.message : '翻译请求失败。')
       }
     },
     [desktopConnected, activeBook],
@@ -289,49 +547,113 @@ export function App() {
   async function handleSendCompanion(
     question: string,
     thinkingMode: 'default' | 'enabled' | 'disabled',
+    opts?: { selectedText?: string | null },
   ) {
     setCompanionError(null)
+    const effectiveSelection =
+      opts && 'selectedText' in opts ? opts.selectedText ?? null : attachedSelection
     const userMsg: CompanionMessage = {
       id: `u_${Date.now()}`,
       role: 'user',
       content: question,
     }
-    setCompanionMessages((prev) => [...prev, userMsg])
     if (!desktopConnected) {
-      setCompanionError('当前在浏览器预览模式运行，伴读问答需在桌面端连接模型后使用。')
+      setCompanionMessages((prev) => [...prev, userMsg])
+      setCompanionError('浏览器预览模式：伴读问答需在桌面端连接模型后使用。')
       return
     }
+    const streamMsgId = `s_${Date.now()}`
+    activeStreamMsgIdRef.current = streamMsgId
+    streamBufRef.current = { content: '', reasoning: '', raf: null }
+    setCompanionMessages((prev) => [
+      ...prev,
+      userMsg,
+      { id: streamMsgId, role: 'assistant', content: '', streaming: true },
+    ])
     setCompanionLoading(true)
     try {
       const reply = await ipc.askCompanion({
         book_id: activeBook?.id ?? null,
         conversation_id: conversationId,
         question,
-        selected_text: attachedSelection,
+        selected_text: effectiveSelection,
         image_base64: attachedRegionImage,
         image_media_type: attachedRegionImage ? 'image/png' : null,
         thinking_mode: thinkingMode,
       })
+      activeStreamMsgIdRef.current = null
       setConversationId(reply.conversation_id)
       setAttachedSelection(null)
       setAttachedRegionLabel(null)
       setAttachedRegionImage(null)
-      setCompanionMessages((prev) => [
-        ...prev,
-        {
-          id: reply.message_id,
-          role: 'assistant',
-          content: reply.content,
-          reasoning_content: reply.reasoning_content,
-          citations: reply.citations,
-          invalid_refs: reply.invalid_refs,
-          model: reply.model,
-        },
-      ])
+      setCompanionMessages((prev) =>
+        prev.map((m) =>
+          m.id === streamMsgId
+            ? {
+                id: reply.message_id,
+                role: 'assistant',
+                content: reply.content,
+                reasoning_content: reply.reasoning_content,
+                citations: reply.citations,
+                invalid_refs: reply.invalid_refs,
+                model: reply.model,
+                streaming: false,
+              }
+            : m,
+        ),
+      )
+      if (activeBook) {
+        void ipc.listConversations(activeBook.id).then(setConversations).catch(() => {})
+      }
     } catch (err: unknown) {
+      activeStreamMsgIdRef.current = null
+      setCompanionMessages((prev) => prev.filter((m) => m.id !== streamMsgId))
       setCompanionError(err instanceof Error ? err.message : '伴读问答失败。')
     } finally {
       setCompanionLoading(false)
+    }
+  }
+
+  async function handleSelectConversation(convId: string) {
+    setConversationId(convId)
+    setCompanionError(null)
+    if (!desktopConnected) return
+    try {
+      const rows = await ipc.listMessages(convId)
+      setCompanionMessages(
+        rows.map((r) => {
+          let citations: CitationCandidate[] = []
+          try {
+            citations = JSON.parse(r.citations_json) as CitationCandidate[]
+          } catch {
+            citations = []
+          }
+          return {
+            id: r.id,
+            role: r.role === 'user' ? 'user' : 'assistant',
+            content: r.content,
+            reasoning_content: r.reasoning_content,
+            citations,
+          }
+        }),
+      )
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : '读取历史对话失败。')
+    }
+  }
+
+  async function handleDeleteConversation(convId: string) {
+    if (!desktopConnected) return
+    try {
+      await ipc.deleteConversation(convId)
+      setConversations((prev) => prev.filter((c) => c.id !== convId))
+      if (conversationId === convId) {
+        setConversationId(null)
+        setCompanionMessages([])
+      }
+      toast.success('已删除对话')
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : '删除对话失败。')
     }
   }
 
@@ -351,31 +673,54 @@ export function App() {
     }
     if (!desktopConnected) {
       setExcerpts((prev) => [draft, ...prev])
+      toast.success('已保存摘录')
       return
     }
     try {
       const saved = await ipc.saveExcerpt(draft)
       setExcerpts((prev) => [saved, ...prev])
+      toast.success('已保存摘录')
     } catch (err: unknown) {
-      setIpcNotice(err instanceof Error ? err.message : '保存摘录失败。')
+      toast.error(err instanceof Error ? err.message : '保存摘录失败。')
+    }
+  }
+
+  async function handleSaveExcerptNote(exc: ExcerptRecord, noteText: string) {
+    const updated: ExcerptRecord = { ...exc, note_text: noteText, updated_at: Date.now() }
+    if (!desktopConnected) {
+      setExcerpts((prev) => prev.map((e) => (e.id === exc.id ? updated : e)))
+      toast.success('已保存备注')
+      return
+    }
+    try {
+      const saved = await ipc.saveExcerpt(updated)
+      setExcerpts((prev) => prev.map((e) => (e.id === exc.id ? saved : e)))
+      toast.success('已保存备注')
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : '保存备注失败。')
     }
   }
 
   async function handleDeleteExcerpt(excerptId: string) {
     if (!desktopConnected) {
       setExcerpts((prev) => prev.filter((e) => e.id !== excerptId))
+      toast.success('已删除摘录')
       return
     }
     try {
       await ipc.deleteExcerpt(excerptId)
       setExcerpts((prev) => prev.filter((e) => e.id !== excerptId))
+      toast.success('已删除摘录')
     } catch (err: unknown) {
-      setIpcNotice(err instanceof Error ? err.message : '删除摘录失败。')
+      toast.error(err instanceof Error ? err.message : '删除摘录失败。')
     }
   }
 
   async function handleExportExcerpts() {
-    if (!desktopConnected) return
+    if (!desktopConnected) {
+      toast.info(PREVIEW_MODE_NOTICE)
+      return
+    }
     try {
       const md = await ipc.exportExcerptsMarkdown(activeBook?.id ?? null)
       const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' })
@@ -383,15 +728,19 @@ export function App() {
       const a = document.createElement('a')
       a.href = url
       a.download = 'folio-excerpts.md'
+      document.body.appendChild(a)
       a.click()
-      URL.revokeObjectURL(url)
+      a.remove()
+      // Defer revoke so WKWebView finishes reading the download stream.
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+      toast.success('已导出摘录 Markdown')
     } catch (err: unknown) {
-      setIpcNotice(err instanceof Error ? err.message : '导出摘录失败。')
+      toast.error(err instanceof Error ? err.message : '导出摘录失败。')
     }
   }
 
   async function handleLookupWord(word: string) {
-    const cleaned = word.trim().replace(/^[^A-Za-z\u4e00-\u9fa5]+|[^A-Za-z\u4e00-\u9fa5]+$/g, '')
+    const cleaned = word.trim().replace(/^[^A-Za-z0-9\u4e00-\u9fa5]+|[^A-Za-z0-9\u4e00-\u9fa5]+$/g, '')
     if (!cleaned) return
     setDictState({ open: true, query: cleaned, loading: true, result: null, error: null })
     if (!desktopConnected) {
@@ -413,6 +762,14 @@ export function App() {
   }
 
   function handleJumpToCitation(cite: CitationCandidate) {
+    const targetBook = cite.book_id ? books.find((b) => b.id === cite.book_id) : undefined
+    if (targetBook && activeBook?.id !== targetBook.id) {
+      void loadBookContext(targetBook, cite.page_idx).then(() => {
+        setActiveBlockId(cite.block_id)
+      })
+      setActiveNav('reader')
+      return
+    }
     setPageIdx(cite.page_idx)
     setActiveBlockId(cite.block_id)
   }
@@ -428,15 +785,41 @@ export function App() {
     setActiveNav('reader')
   }
 
-  function handleReparsePage(tier: ParseTier) {
-    setIpcNotice(`已加入第 ${pageIdx + 1} 页 ${tier} 档重解析队列。请确保 MinerU 4.5.3 服务已启动。`)
+  async function handleReparsePage(tier: ParseTier) {
+    const book = activeBookRef.current
+    const targetPage = pageIdxRef.current
+    if (!book) {
+      toast.info('请先打开文档')
+      return
+    }
+    if (!desktopConnected) {
+      toast.info(`浏览器预览模式：已模拟第 ${targetPage + 1} 页 ${tier} 档重排。`)
+      return
+    }
+    setReparsing(true)
+    try {
+      const mode = appSettingsRef.current?.service_hub.default_parse_mode ?? 'auto'
+      const res = await ipc.reparsePage(book.id, targetPage, tier, mode)
+      setBlocks((prev) => [
+        ...prev.filter((b) => b.page_idx !== targetPage),
+        ...res.blocks,
+      ])
+      setSnapshots(res.snapshots)
+      toast.success(`第 ${targetPage + 1} 页已按 ${res.tier} 档重排（${res.blocks.length} 块）`)
+    } catch (err: unknown) {
+      toast.error(err instanceof Error ? err.message : '重排当前页失败。')
+    } finally {
+      setReparsing(false)
+    }
   }
 
-  function handleRegionSelect(rect: NormalizedRect, pIdx: number) {
-    setAttachedRegionLabel(
-      `第 ${pIdx + 1} 页 (${rect.x0.toFixed(2)}, ${rect.y0.toFixed(2)})–(${rect.x1.toFixed(2)}, ${rect.y1.toFixed(2)})`,
-    )
+  function handleRegionSelect(rect: NormalizedRect, pIdx: number, cropBase64?: string) {
+    setAttachedRegionLabel(formatRegionLabel(rect, pIdx))
+    setAttachedRegionImage(cropBase64 ?? null)
     setCompanionOpen(true)
+    if (cropBase64) {
+      toast.success('已截取框选区域，可输入问题提问')
+    }
   }
 
   const section = SECTION_EMPTY_STATES[activeNav]
@@ -446,7 +829,7 @@ export function App() {
   return (
     <TooltipProvider>
       <div className="flex h-full w-full flex-col bg-canvas text-ink">
-        {/* Top macOS Overlay Titlebar & Status Strip */}
+        {/* Top macOS Overlay Titlebar (streamlined; device baseline moved into Settings) */}
         <header
           data-tauri-drag-region
           className="flex h-11 shrink-0 items-center justify-between border-b border-hairline bg-surface pl-[76px] pr-3"
@@ -457,7 +840,6 @@ export function App() {
             </span>
             <span className="h-3.5 w-px bg-hairline" aria-hidden="true" />
             <span className="text-xs text-ink-secondary">{section.heading}</span>
-            <Badge tone="neutral">{baselineLabel}</Badge>
           </div>
 
           <div className="flex items-center gap-2">
@@ -468,7 +850,7 @@ export function App() {
               {STATUS_COPY.activeCloudBadge(activeCloudCount)}
             </Badge>
 
-            <div className="flex items-center gap-2 rounded-full border border-hairline bg-surface-elevated px-2.5 py-0.5">
+            <div className="flex items-center gap-1.5 rounded-full border border-hairline bg-surface-elevated px-2.5 py-0.5">
               {offlineLock ? (
                 <Lock className="h-3 w-3 text-status-ok" aria-hidden="true" />
               ) : (
@@ -476,7 +858,7 @@ export function App() {
               )}
               <span
                 className={cn(
-                  'text-[11px] font-medium whitespace-nowrap',
+                  'whitespace-nowrap text-[11px] font-medium',
                   offlineLock ? 'text-status-ok' : 'text-ink-secondary',
                 )}
                 data-testid="offline-lock-status"
@@ -514,7 +896,7 @@ export function App() {
                 const Icon = NAV_ICONS[item.id]
                 const isActive = activeNav === item.id
                 return (
-                  <Tooltip key={item.id} content={item.label}>
+                  <Tooltip key={item.id} content={item.label} side="right">
                     <button
                       type="button"
                       onClick={() => setActiveNav(item.id)}
@@ -535,11 +917,21 @@ export function App() {
             </div>
           </nav>
 
-          <main className="folio-scroll flex min-w-0 flex-1 flex-col overflow-y-auto px-8 py-10">
+          <main
+            className={cn(
+              'flex min-w-0 flex-1 flex-col',
+              activeNav === 'reader'
+                ? 'overflow-hidden p-0'
+                : 'folio-scroll overflow-y-auto px-6 py-8 md:px-8',
+            )}
+          >
             {ipcNotice && (
               <div
                 role="alert"
-                className="mb-4 flex items-center justify-between rounded-md border border-amber-highlight/40 bg-amber-soft px-3.5 py-2 text-xs text-ink"
+                className={cn(
+                  'flex items-center justify-between rounded-md border border-amber-highlight/40 bg-amber-soft px-3.5 py-2 text-xs text-ink',
+                  activeNav === 'reader' ? 'm-3 mb-0' : 'mb-4',
+                )}
               >
                 <span>{ipcNotice}</span>
                 <button
@@ -555,22 +947,34 @@ export function App() {
             {activeNav === 'settings' ? (
               <ServiceHub
                 offlineLock={offlineLock}
+                initialTab={settingsTab}
+                typography={typography}
                 onOfflineLockChange={handleToggleOfflineLock}
                 onOfflineLockSync={setOfflineLock}
                 onActiveCloudCountChange={setActiveCloudCount}
+                onTypographyChange={handleTypographyChange}
+                onSettingsLoaded={syncSettingsSummary}
               />
             ) : activeNav === 'library' ? (
               <LibraryView
                 books={books}
                 activeBookId={activeBook?.id ?? null}
                 desktopConnected={desktopConnected}
-                onImport={handleImportBook}
+                activePreset={activePreset}
+                mineruReachable={mineruReachable}
+                hasConfiguredCloudKey={hasConfiguredCloudKey}
+                onImport={() => void handleImportBook()}
+                onImportPath={(p) => void handleImportPath(p)}
                 onOpenBook={(book) => {
                   void loadBookContext(book, book.last_page_idx)
                   setActiveNav('reader')
                 }}
-                onDeleteBook={handleDeleteBook}
-                onOpenSettings={() => setActiveNav('settings')}
+                onDeleteBook={(id) => void handleDeleteBook(id)}
+                onOpenSettings={(tab) => {
+                  setSettingsTab(tab ?? 'overview')
+                  setActiveNav('settings')
+                }}
+                onDragDropNotice={(msg) => toast.info(msg)}
               />
             ) : activeNav === 'reader' ? (
               <ReaderView
@@ -581,40 +985,47 @@ export function App() {
                 excerpts={bookExcerpts}
                 snapshots={snapshots}
                 nativePdfAvailable={nativePdfAvailable}
-                fileUrl={activeBook ? `folio://localhost/${activeBook.id}/source.${activeBook.file_format}` : null}
+                fileUrl={
+                  activeBook
+                    ? `folio://localhost/${encodeURIComponent(activeBook.id)}/source.${activeBook.file_format}`
+                    : null
+                }
+                effectiveTheme={effectiveTheme}
                 translations={translations}
                 bilingualEnabled={bilingualEnabled}
-                darkInvert={darkInvert}
-                viewMode={viewMode}
-                fontFamily={fontFamily}
+                typography={typography}
                 companionOpen={companionOpen}
+                reparsing={reparsing}
                 activeBlockId={activeBlockId}
+                searchTrigger={searchTrigger}
                 dictState={dictState}
-                onChangePage={handleChangePage}
+                onChangePage={(p) => void handleChangePage(p)}
                 onSelectBlock={(b) => {
                   setActiveBlockId(b.id)
                   setPageIdx(b.page_idx)
                 }}
                 onToggleBilingual={() => setBilingualEnabled((v) => !v)}
-                onToggleDarkInvert={() => setDarkInvert((v) => !v)}
-                onChangeViewMode={setViewMode}
-                onToggleFontFamily={() => setFontFamily((f) => (f === 'sans' ? 'serif' : 'sans'))}
+                onTypographyChange={handleTypographyChange}
                 onToggleCompanion={() => setCompanionOpen((v) => !v)}
-                onReparsePage={handleReparsePage}
+                onReparsePage={(tier) => void handleReparsePage(tier)}
                 onRequestTranslateVisible={handleRequestTranslateVisible}
                 onAskSelection={(text, block) => {
                   setAttachedSelection(text)
                   if (block) setActiveBlockId(block.id)
                   setCompanionOpen(true)
                 }}
-                onSaveExcerptSelection={handleSaveExcerptSelection}
-                onLookupWord={handleLookupWord}
+                onSaveExcerptSelection={(text, block) => void handleSaveExcerptSelection(text, block)}
+                onLookupWord={(w) => void handleLookupWord(w)}
                 onCloseDict={() => setDictState((s) => ({ ...s, open: false }))}
                 onExplainWordWithCompanion={(word) => {
                   setDictState((s) => ({ ...s, open: false }))
                   setAttachedSelection(word)
                   setCompanionOpen(true)
-                  void handleSendCompanion(`解释词语「${word}」在当前学术语境中的含义。`, 'default')
+                  void handleSendCompanion(
+                    `解释词语「${word}」在当前学术语境中的含义。`,
+                    'default',
+                    { selectedText: word },
+                  )
                 }}
                 onRegionSelect={handleRegionSelect}
                 onJumpToExcerpt={handleJumpToExcerpt}
@@ -627,13 +1038,28 @@ export function App() {
                     error={companionError}
                     attachedSelection={attachedSelection}
                     attachedRegionLabel={attachedRegionLabel}
+                    conversations={conversations}
+                    activeConversationId={conversationId}
+                    modelConfigured={chatModelConfigured}
+                    activeModelLabel={chatModelLabel}
                     onClearSelection={() => {
                       setAttachedSelection(null)
                       setAttachedRegionLabel(null)
                       setAttachedRegionImage(null)
                     }}
-                    onSend={handleSendCompanion}
+                    onSend={(q, mode) => handleSendCompanion(q, mode)}
                     onJumpToCitation={handleJumpToCitation}
+                    onNewConversation={() => {
+                      setConversationId(null)
+                      setCompanionMessages([])
+                      setCompanionError(null)
+                    }}
+                    onSelectConversation={(id) => void handleSelectConversation(id)}
+                    onDeleteConversation={(id) => void handleDeleteConversation(id)}
+                    onOpenSettings={() => {
+                      setSettingsTab('providers')
+                      setActiveNav('settings')
+                    }}
                     onClose={() => setCompanionOpen(false)}
                   />
                 }
@@ -643,8 +1069,9 @@ export function App() {
                 excerpts={excerpts}
                 books={books}
                 onJumpToExcerpt={handleJumpToExcerpt}
-                onDeleteExcerpt={handleDeleteExcerpt}
-                onExportMarkdown={handleExportExcerpts}
+                onSaveNote={handleSaveExcerptNote}
+                onDeleteExcerpt={(id) => void handleDeleteExcerpt(id)}
+                onExportMarkdown={() => void handleExportExcerpts()}
                 onOpenReader={() => setActiveNav('reader')}
               />
             )}
@@ -663,11 +1090,37 @@ export function App() {
             setActiveNav('reader')
           }}
           onToggleOfflineLock={() => void handleToggleOfflineLock(!offlineLock)}
-          onToggleSplitPip={() => setViewMode((m) => (m === 'split' ? 'pip' : 'split'))}
+          onToggleSplitPip={() => {
+            if (activeNav !== 'reader' && activeBook) setActiveNav('reader')
+            handleTypographyChange({
+              view_mode: typographyRef.current.view_mode === 'split' ? 'pip' : 'split',
+            })
+          }}
           onToggleBilingual={() => setBilingualEnabled((v) => !v)}
-          onToggleCompanion={() => setCompanionOpen((v) => !v)}
+          onToggleCompanion={() => {
+            if (activeNav !== 'reader' && activeBook) setActiveNav('reader')
+            setCompanionOpen((v) => !v)
+          }}
           onCycleTheme={handleCycleTheme}
+          onSetTheme={handleSetTheme}
+          onApplyPreset={(preset) => void handleApplyPreset(preset)}
+          onToggleFont={() =>
+            handleTypographyChange({
+              font_family: typographyRef.current.font_family === 'sans' ? 'serif' : 'sans',
+            })
+          }
+          onReparseCurrentPage={() => void handleReparsePage(appSettingsRef.current?.service_hub.default_parse_tier ?? 'standard')}
+          onSearchDocument={() => {
+            if (activeBook) {
+              setActiveNav('reader')
+              setSearchTrigger((n) => n + 1)
+            } else {
+              toast.info('请先从书库打开文档')
+            }
+          }}
         />
+
+        <Toaster position="bottom-right" theme={effectiveTheme} richColors closeButton />
       </div>
     </TooltipProvider>
   )

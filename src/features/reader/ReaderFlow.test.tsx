@@ -5,7 +5,10 @@ import { ExcerptsView } from '@/features/excerpts/ExcerptsView'
 import { LibraryView } from '@/features/library/LibraryView'
 import { DictPopover } from '@/features/reader/DictPopover'
 import { EpubSandbox } from '@/features/reader/EpubSandbox'
-import type { BookRecord, ExcerptRecord } from '@/lib/ipc'
+import { ReaderView } from '@/features/reader/ReaderView'
+import { resolveBlockImageUrl } from '@/features/reader/ReflowPane'
+import { BANNED_COPY_WORDS, EXCLUDED_SCOPE_TERMS } from '@/lib/copy'
+import type { BookRecord, ExcerptRecord, ReaderTypography } from '@/lib/ipc'
 
 const sampleBook: BookRecord = {
   id: 'bk_1',
@@ -23,52 +26,138 @@ const sampleBook: BookRecord = {
   updated_at: 1,
 }
 
+const defaultTypography: ReaderTypography = {
+  font_family: 'sans',
+  font_size_px: 16,
+  line_height: 1.75,
+  measure_ch: 68,
+  preload_pages: 2,
+  original_dark_invert: false,
+  view_mode: 'split',
+}
+
 describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
-  it('LibraryView filters books and opens selected book', () => {
+  it('LibraryView filters books, handles page_count=0 cleanly, confirms delete, and opens selected book', () => {
     const onOpen = vi.fn()
+    const onDelete = vi.fn()
+    const unparsedBook: BookRecord = { ...sampleBook, id: 'bk_0', title: 'Draft Paper', page_count: 0, last_page_idx: 0 }
     render(
       <LibraryView
-        books={[sampleBook]}
+        books={[sampleBook, unparsedBook]}
         activeBookId={null}
         desktopConnected={false}
         onImport={vi.fn()}
         onOpenBook={onOpen}
-        onDeleteBook={vi.fn()}
+        onDeleteBook={onDelete}
         onOpenSettings={vi.fn()}
       />,
     )
+    expect(screen.getByText('页数待识别')).toBeInTheDocument()
+
     fireEvent.change(screen.getByRole('searchbox', { name: '搜索书库' }), {
       target: { value: 'Attention' },
     })
     fireEvent.click(screen.getByRole('button', { name: '打开阅读' }))
     expect(onOpen).toHaveBeenCalledWith(sampleBook)
+
+    fireEvent.click(screen.getByRole('button', { name: `移除 ${sampleBook.title}` }))
+    expect(onDelete).not.toHaveBeenCalled()
+    expect(screen.getByText('确认移除文档？')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '移除文档' }))
+    expect(onDelete).toHaveBeenCalledWith(sampleBook.id)
   })
 
-  it('EpubSandbox isolates untrusted content without allow-same-origin', () => {
-    render(<EpubSandbox title="Test EPUB" chapterHtml="<p>Hello</p><script>alert(1)</script>" />)
+  it('ReflowPane image URL includes encoded bookId prefix', () => {
+    expect(resolveBlockImageUrl('bk 1', '/images/page_0_equation_5.webp')).toBe(
+      'folio://localhost/bk%201/images/page_0_equation_5.webp',
+    )
+  })
+
+  it('ReaderView shows empty unparsed page state instead of leaking other pages', () => {
+    render(
+      <ReaderView
+        book={sampleBook}
+        pageIdx={3}
+        blocks={[
+          {
+            id: 'b_p0',
+            book_id: 'bk_1',
+            page_idx: 0,
+            block_index: 0,
+            block_type: 'text',
+            bbox_json: '{"x0":0.1,"y0":0.1,"x1":0.9,"y1":0.2}',
+            text: 'Page 0 only text',
+            tokenized_text: 'Page 0 only text',
+          },
+        ]}
+        toc={[]}
+        excerpts={[]}
+        snapshots={[]}
+        nativePdfAvailable={false}
+        fileUrl={null}
+        translations={{}}
+        bilingualEnabled={false}
+        typography={defaultTypography}
+        companionOpen={false}
+        activeBlockId={null}
+        dictState={{ open: false, query: '', loading: false, result: null, error: null }}
+        onChangePage={vi.fn()}
+        onSelectBlock={vi.fn()}
+        onToggleBilingual={vi.fn()}
+        onTypographyChange={vi.fn()}
+        onToggleCompanion={vi.fn()}
+        onReparsePage={vi.fn()}
+        onRequestTranslateVisible={vi.fn()}
+        onAskSelection={vi.fn()}
+        onSaveExcerptSelection={vi.fn()}
+        onLookupWord={vi.fn()}
+        onCloseDict={vi.fn()}
+        onExplainWordWithCompanion={vi.fn()}
+        onJumpToExcerpt={vi.fn()}
+        onBackToLibrary={vi.fn()}
+      />,
+    )
+    expect(screen.getByTestId('reflow-empty-page')).toBeInTheDocument()
+    expect(screen.queryByText('Page 0 only text')).not.toBeInTheDocument()
+  })
+
+  it('EpubSandbox isolates untrusted content without allow-same-origin and adapts to light theme', () => {
+    render(
+      <EpubSandbox
+        title="Test EPUB"
+        theme="light"
+        chapterHtml="<p>Hello</p><script>alert(1)</script>"
+      />,
+    )
     const iframe = screen.getByTestId('epub-sandbox-iframe')
     expect(iframe.getAttribute('sandbox')).toBe('allow-scripts')
     expect(iframe.getAttribute('sandbox')).not.toContain('allow-same-origin')
-    expect(iframe.getAttribute('srcdoc')).not.toContain('<script>alert(1)</script>')
+    const srcDoc = iframe.getAttribute('srcdoc') ?? ''
+    expect(srcDoc).not.toContain('<script>alert(1)</script>')
+    expect(srcDoc).toContain('#faf8f4')
   })
 
-  it('DictPopover exposes manual companion fallback on local miss', () => {
+  it('DictPopover exposes manual companion fallback, uses theme-aware prose, and closes on Escape', () => {
     const onExplain = vi.fn()
+    const onClose = vi.fn()
     render(
       <DictPopover
         query="attention"
         result={null}
         loading={false}
-        onClose={vi.fn()}
+        onClose={onClose}
         onExplainWithCompanion={onExplain}
       />,
     )
     expect(screen.getByText(/默认不自动发起云端请求/)).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '用伴读解释' }))
     expect(onExplain).toHaveBeenCalledWith('attention')
+
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(onClose).toHaveBeenCalledTimes(1)
   })
 
-  it('CompanionPanel renders validated [n] citation chips and jumps on click', () => {
+  it('CompanionPanel renders GFM Markdown, KaTeX math, real bookTitle, and validated [n] citation chips', () => {
     const onJump = vi.fn()
     const cite = {
       ref_id: 1,
@@ -79,14 +168,14 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
       bbox_json: '{"x0":0.1,"y0":0.2,"x1":0.9,"y1":0.4}',
       score: 0.9,
     }
-    render(
+    const { container } = render(
       <CompanionPanel
-        bookTitle="Attention"
+        bookTitle="Attention Is All You Need"
         messages={[
           {
             id: 'm1',
             role: 'assistant',
-            content: '核心公式见[1]，忽略伪编号[9]。',
+            content: '核心公式 $E = mc^2$ 见[1]，忽略伪编号[9]。\n\n| 指标 | 值 |\n| --- | --- |\n| BLEU | 28.4 |',
             citations: [cite],
             invalid_refs: [9],
           },
@@ -100,13 +189,22 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
         onJumpToCitation={onJump}
       />,
     )
+    expect(screen.getByText('Attention Is All You Need')).toBeInTheDocument()
+    expect(container.querySelector('.katex')).not.toBeNull()
+    expect(screen.getByText('BLEU')).toBeInTheDocument()
     expect(screen.queryByTestId('citation-chip-9')).not.toBeInTheDocument()
     fireEvent.click(screen.getByTestId('citation-chip-1'))
     expect(onJump).toHaveBeenCalledWith(cite)
+
+    const text = container.textContent ?? ''
+    for (const banned of BANNED_COPY_WORDS) expect(text).not.toContain(banned)
+    for (const excluded of EXCLUDED_SCOPE_TERMS) expect(text).not.toContain(excluded)
   })
 
-  it('ExcerptsView lists excerpts and jumps back to reader', () => {
+  it('ExcerptsView supports inline note editing, jump, and delete confirmation', () => {
     const onJump = vi.fn()
+    const onSaveNote = vi.fn()
+    const onDelete = vi.fn()
     const exc: ExcerptRecord = {
       id: 'e1',
       book_id: 'bk_1',
@@ -124,12 +222,26 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
         excerpts={[exc]}
         books={[sampleBook]}
         onJumpToExcerpt={onJump}
-        onDeleteExcerpt={vi.fn()}
+        onSaveNote={onSaveNote}
+        onDeleteExcerpt={onDelete}
         onExportMarkdown={vi.fn()}
         onOpenReader={vi.fn()}
       />,
     )
     fireEvent.click(screen.getByRole('button', { name: '定位原文' }))
     expect(onJump).toHaveBeenCalledWith(exc)
+
+    fireEvent.click(screen.getByRole('button', { name: '编辑备注' }))
+    fireEvent.change(screen.getByRole('textbox', { name: '摘录备注输入' }), {
+      target: { value: '补充备注内容' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: '保存备注' }))
+    expect(onSaveNote).toHaveBeenCalledWith(exc, '补充备注内容')
+
+    fireEvent.click(screen.getByRole('button', { name: '删除摘录' }))
+    expect(onDelete).not.toHaveBeenCalled()
+    expect(screen.getByText('确认删除摘录？')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '删除摘录' }))
+    expect(onDelete).toHaveBeenCalledWith('e1')
   })
 })

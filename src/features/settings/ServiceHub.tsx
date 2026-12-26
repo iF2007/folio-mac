@@ -1,14 +1,33 @@
-import { Cpu, Lock, LockOpen, ShieldCheck } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import {
+  ArrowRight,
+  Cpu,
+  Lock,
+  LockOpen,
+  Play,
+  RefreshCw,
+  Search,
+  SlidersHorizontal,
+  Square,
+} from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
+import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs'
 import {
   CAPABILITY_META,
+  FONT_LABELS,
+  MODE_META,
   MODEL_SOURCE_META,
   PRESET_META,
   SERVICE_HUB_COPY,
+  SERVICE_HUB_TABS,
   STATUS_COPY,
+  TIER_META,
+  VIEW_MODE_LABELS,
+  type ServiceHubTab,
 } from '@/lib/copy'
 import {
   ipc,
@@ -16,15 +35,21 @@ import {
   type AppSettings,
   type CapabilityId,
   type CapabilityRoute,
+  type FallbackPolicy,
   type MemoryBudgetReport,
+  type MinerUHealthStatus,
   type ModelCatalogStatus,
   type ModelSource,
+  type ParseMode,
+  type ParseTier,
   type PresetBundle,
   type PresetId,
   type ProviderOverride,
   type ProviderProfile,
+  type ReaderTypography,
   type RouteTargetKind,
   type ServiceHubConfig,
+  type ViewMode,
 } from '@/lib/ipc'
 import { cn } from '@/lib/utils'
 import {
@@ -33,29 +58,73 @@ import {
   FALLBACK_MODELS,
   FALLBACK_PRESETS,
   FALLBACK_PROVIDERS,
+  filterModelsForProvider,
 } from './defaults'
-import { ProviderEditor } from './ProviderEditor'
+import { ProviderEditor, type ConnectionTestResult } from './ProviderEditor'
 import { SystemToolsSection } from './SystemToolsSection'
+
+const DEDICATED_OCR_IDS = new Set([
+  'mineru_cloud',
+  'paddleocr_vl',
+  'textin',
+  'llamaparse',
+  'reducto',
+  'azure_doc_intel',
+])
+
+const DEFAULT_TYPOGRAPHY: ReaderTypography = {
+  font_family: 'sans',
+  font_size_px: 16,
+  line_height: 1.75,
+  measure_ch: 68,
+  preload_pages: 2,
+  original_dark_invert: false,
+  view_mode: 'split',
+}
 
 export interface ServiceHubProps {
   offlineLock: boolean
+  initialTab?: ServiceHubTab
+  initialProviderId?: string
+  typography?: ReaderTypography
   onOfflineLockChange: (locked: boolean) => void | Promise<void>
   /** Pure React state sync setter (does NOT invoke IPC write). */
   onOfflineLockSync?: (locked: boolean) => void
   onActiveCloudCountChange: (count: number) => void
+  onTypographyChange?: (next: ReaderTypography) => void
+  onSettingsLoaded?: (settings: AppSettings) => void
 }
 
 export function modelSourceHost(source: ModelSource): string {
   return MODEL_SOURCE_META.find((s) => s.id === source)?.endpoint ?? 'huggingface.co'
 }
 
+function groupLabelFor(p: ProviderProfile): 'local' | 'cn' | 'us' | 'ocr' {
+  if (p.kind === 'local') return 'local'
+  if (DEDICATED_OCR_IDS.has(p.id)) return 'ocr'
+  return p.region === 'cn' ? 'cn' : 'us'
+}
+
+const GROUP_META: ReadonlyArray<{ id: 'local' | 'cn' | 'us' | 'ocr'; label: string }> = [
+  { id: 'local', label: '本地' },
+  { id: 'cn', label: '国内云端' },
+  { id: 'us', label: '海外云端' },
+  { id: 'ocr', label: '专用 OCR' },
+]
+
 export function ServiceHub({
   offlineLock,
+  initialTab = 'overview',
+  initialProviderId = 'mineru_local',
+  typography: typographyProp,
   onOfflineLockChange,
   onOfflineLockSync,
   onActiveCloudCountChange,
+  onTypographyChange,
+  onSettingsLoaded,
 }: ServiceHubProps) {
   const desktopConnected = isTauriRuntime()
+  const [activeTab, setActiveTab] = useState<ServiceHubTab>(initialTab)
   const [presets, setPresets] = useState<PresetBundle>(FALLBACK_PRESETS)
   const [providers, setProviders] = useState<ProviderProfile[]>(FALLBACK_PROVIDERS)
   const [config, setConfig] = useState<ServiceHubConfig>(() => ({
@@ -63,17 +132,38 @@ export function ServiceHub({
     offline_lock: offlineLock,
   }))
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null)
+  const [localTypography, setLocalTypography] = useState<ReaderTypography>(
+    typographyProp ?? DEFAULT_TYPOGRAPHY,
+  )
   const [models, setModels] = useState<ModelCatalogStatus[]>(FALLBACK_MODELS)
   const [keyStatusMap, setKeyStatusMap] = useState<Record<string, boolean>>({})
   const [memoryReport, setMemoryReport] = useState<MemoryBudgetReport | null>(null)
-  const [selectedProviderId, setSelectedProviderId] = useState<string>('mineru_local')
-  const [notice, setNotice] = useState<string | null>(null)
+  const [mineruHealth, setMineruHealth] = useState<MinerUHealthStatus | null>(null)
+  const [mineruBusy, setMineruBusy] = useState(false)
+  const [selectedProviderId, setSelectedProviderId] = useState<string>(initialProviderId)
+  const [providerQuery, setProviderQuery] = useState('')
+  const [activeDownloads, setActiveDownloads] = useState<Record<string, boolean>>({})
+  const [testResults, setTestResults] = useState<Record<string, ConnectionTestResult>>({})
+  const [testingProviderId, setTestingProviderId] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [modelDrafts, setModelDrafts] = useState<Record<string, string>>({})
 
   const configRef = useRef(config)
   configRef.current = config
   const appSettingsRef = useRef(appSettings)
   appSettingsRef.current = appSettings
   const persistQueueRef = useRef<Promise<void>>(Promise.resolve())
+  const providerListRef = useRef<HTMLDivElement | null>(null)
+
+  const typography = typographyProp ?? localTypography
+
+  useEffect(() => {
+    setActiveTab(initialTab)
+  }, [initialTab])
+
+  useEffect(() => {
+    setSelectedProviderId(initialProviderId)
+  }, [initialProviderId])
 
   useEffect(() => {
     setConfig((prev) =>
@@ -86,9 +176,7 @@ export function ServiceHub({
   }, [config, onActiveCloudCountChange])
 
   useEffect(() => {
-    if (!desktopConnected) {
-      return
-    }
+    if (!desktopConnected) return
     let cancelled = false
     Promise.all([
       ipc.getSettings(),
@@ -103,12 +191,13 @@ export function ServiceHub({
         configRef.current = settings.service_hub
         setAppSettings(settings)
         setConfig(settings.service_hub)
+        setLocalTypography(settings.typography)
         setPresets(presetBundle)
         setProviders(providerList)
         setModels(catalog)
         setMemoryReport(budget)
-        // Read-only React sync; never trigger an IPC write merely from opening Settings.
         onOfflineLockSync?.(settings.service_hub.offline_lock)
+        onSettingsLoaded?.(settings)
 
         const keyIds = providerList
           .map((p) => p.secret_key_id)
@@ -117,20 +206,30 @@ export function ServiceHub({
           const statuses = await ipc.getSecretStatus(keyIds)
           if (cancelled) return
           const map: Record<string, boolean> = {}
-          for (const st of statuses) {
-            map[st.key_id] = st.configured
-          }
+          for (const st of statuses) map[st.key_id] = st.configured
           setKeyStatusMap(map)
+        }
+        try {
+          const health = await ipc.checkMineruHealth()
+          if (!cancelled) setMineruHealth(health)
+        } catch {
+          // non-fatal health probe
         }
       })
       .catch((err: unknown) => {
         if (cancelled) return
-        setNotice(err instanceof Error ? err.message : '读取服务配置失败。')
+        setLoadError(err instanceof Error ? err.message : '读取服务配置失败。')
       })
     return () => {
       cancelled = true
     }
   }, [desktopConnected])
+
+  function notify(msg: string, tone: 'info' | 'error' | 'ok' = 'info') {
+    if (tone === 'error') toast.error(msg)
+    else if (tone === 'ok') toast.success(msg)
+    else toast.info(msg)
+  }
 
   function enqueuePersist(task: () => Promise<void>): Promise<void> {
     const next = persistQueueRef.current.then(task, task)
@@ -144,12 +243,12 @@ export function ServiceHub({
   ): Promise<void> {
     configRef.current = nextConfig
     setConfig(nextConfig)
-    setNotice(opts?.successNotice ?? null)
 
     if (!desktopConnected) {
       if (opts?.syncOfflineLock) {
         void onOfflineLockChange(nextConfig.offline_lock)
       }
+      if (opts?.successNotice) notify(opts.successNotice, 'ok')
       return Promise.resolve()
     }
 
@@ -164,6 +263,7 @@ export function ServiceHub({
       try {
         const saved = await ipc.saveSettings({
           ...latestSettings,
+          typography: typographyProp ?? latestSettings.typography,
           service_hub: nextConfig,
         })
         appSettingsRef.current = saved
@@ -179,16 +279,32 @@ export function ServiceHub({
         }
         const budget = await ipc.getMemoryBudget()
         setMemoryReport(budget)
-        if (opts?.successNotice) {
-          setNotice(opts.successNotice)
-        }
+        if (opts?.successNotice) notify(opts.successNotice, 'ok')
       } catch (err: unknown) {
         const rollback = appSettingsRef.current?.service_hub
         if (rollback) {
           configRef.current = rollback
           setConfig(rollback)
         }
-        setNotice(err instanceof Error ? err.message : '保存配置失败。')
+        notify(err instanceof Error ? err.message : '保存配置失败。', 'error')
+      }
+    })
+  }
+
+  function handleTypographyPatch(patch: Partial<ReaderTypography>) {
+    const next: ReaderTypography = { ...typography, ...patch }
+    setLocalTypography(next)
+    onTypographyChange?.(next)
+    if (!desktopConnected || !appSettingsRef.current) return
+    void enqueuePersist(async () => {
+      const latest = appSettingsRef.current
+      if (!latest) return
+      try {
+        const saved = await ipc.saveSettings({ ...latest, typography: next, service_hub: configRef.current })
+        appSettingsRef.current = saved
+        setAppSettings(saved)
+      } catch (err: unknown) {
+        notify(err instanceof Error ? err.message : '保存排版设置失败。', 'error')
       }
     })
   }
@@ -207,7 +323,10 @@ export function ServiceHub({
       provider_overrides: current.provider_overrides,
       preset: presetId,
     }
-    await persistConfig(nextConfig, { syncOfflineLock: true })
+    await persistConfig(nextConfig, {
+      syncOfflineLock: true,
+      successNotice: `已切换预设：${PRESET_META.find((p) => p.id === presetId)?.label ?? presetId}`,
+    })
   }
 
   function handleUpdateRoute(capability: CapabilityId, patch: Partial<CapabilityRoute>) {
@@ -215,11 +334,7 @@ export function ServiceHub({
     const nextRoutes = current.routes.map((r) =>
       r.capability === capability ? { ...r, ...patch } : r,
     )
-    void persistConfig({
-      ...current,
-      preset: 'custom',
-      routes: nextRoutes,
-    })
+    void persistConfig({ ...current, preset: 'custom', routes: nextRoutes })
   }
 
   function handleTargetChange(capability: CapabilityId, target: RouteTargetKind) {
@@ -256,10 +371,7 @@ export function ServiceHub({
     const nextConfig = { ...configRef.current, model_source: source }
     configRef.current = nextConfig
     setConfig(nextConfig)
-    setNotice(null)
-    if (!desktopConnected) {
-      return
-    }
+    if (!desktopConnected) return
     await enqueuePersist(async () => {
       try {
         const updated = await ipc.setModelSource(source)
@@ -270,116 +382,160 @@ export function ServiceHub({
           appSettingsRef.current = nextSettings
           setAppSettings(nextSettings)
         }
-        const catalog = await ipc.listModelCatalog()
-        setModels(catalog)
+        setModels(await ipc.listModelCatalog())
+        notify(`已切换下载源：${MODEL_SOURCE_META.find((m) => m.id === source)?.label ?? source}`, 'ok')
       } catch (err: unknown) {
         const rollback = appSettingsRef.current?.service_hub
         if (rollback) {
           configRef.current = rollback
           setConfig(rollback)
         }
-        setNotice(err instanceof Error ? err.message : '切换下载源失败。')
+        notify(err instanceof Error ? err.message : '切换下载源失败。', 'error')
       }
     })
   }
 
   async function handleSaveKey(keyId: string, value: string) {
-    setKeyStatusMap((prev) => ({ ...prev, [keyId]: true }))
-    setNotice(null)
     if (!desktopConnected) {
-      setNotice(SERVICE_HUB_COPY.previewModeHint)
+      setKeyStatusMap((prev) => ({ ...prev, [keyId]: true }))
+      notify(SERVICE_HUB_COPY.previewModeHint, 'info')
       return
     }
     try {
-      await ipc.setSecret(keyId, value)
-      setNotice(`已加密保存密钥：${keyId}。`)
+      const status = await ipc.setSecret(keyId, value)
+      setKeyStatusMap((prev) => ({ ...prev, [keyId]: status.configured }))
+      notify(`已加密保存密钥：${keyId}。`, 'ok')
     } catch (err: unknown) {
-      setKeyStatusMap((prev) => ({ ...prev, [keyId]: false }))
-      setNotice(err instanceof Error ? err.message : '保存密钥失败。')
+      notify(err instanceof Error ? err.message : '保存密钥失败。', 'error')
     }
   }
 
   async function handleDeleteKey(keyId: string) {
+    const prevVal = keyStatusMap[keyId] ?? false
     setKeyStatusMap((prev) => ({ ...prev, [keyId]: false }))
-    setNotice(null)
-    if (!desktopConnected) {
-      return
-    }
+    if (!desktopConnected) return
     try {
       await ipc.deleteSecret(keyId)
-      setNotice(`已删除密钥：${keyId}。`)
+      notify(`已删除密钥：${keyId}。`, 'ok')
     } catch (err: unknown) {
-      setNotice(err instanceof Error ? err.message : '删除密钥失败。')
+      setKeyStatusMap((prev) => ({ ...prev, [keyId]: prevVal }))
+      notify(err instanceof Error ? err.message : '删除密钥失败。', 'error')
     }
   }
 
   async function handleDownloadModel(modelId: string, filename: string) {
     if (!filename.trim()) {
-      setNotice('暂无预置文件清单，请在本地目录放置权重。')
+      notify('暂无预置文件清单，请在本地目录放置权重。', 'info')
       return
     }
     if (config.model_source === 'local') {
-      setNotice(SERVICE_HUB_COPY.localModeNoRemote)
+      notify(SERVICE_HUB_COPY.localModeNoRemote, 'info')
       return
     }
     if (offlineLock) {
-      setNotice(STATUS_COPY.offlineBlocked(modelSourceHost(config.model_source)))
+      notify(STATUS_COPY.offlineBlocked(modelSourceHost(config.model_source)), 'error')
       return
     }
     if (!desktopConnected) {
-      setNotice(SERVICE_HUB_COPY.previewModeHint)
+      notify(SERVICE_HUB_COPY.previewModeHint, 'info')
+      return
+    }
+    const dlKey = `${modelId}::${filename}`
+    setActiveDownloads((prev) => ({ ...prev, [dlKey]: true }))
+    try {
+      const out = await ipc.downloadModel(modelId, filename)
+      notify(`下载完成：${filename}（${(out.bytes_written / 1_000_000).toFixed(1)} MB）。`, 'ok')
+      setModels(await ipc.listModelCatalog())
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : '下载模型失败。', 'error')
+    } finally {
+      setActiveDownloads((prev) => {
+        const next = { ...prev }
+        delete next[dlKey]
+        return next
+      })
+    }
+  }
+
+  async function handleCancelDownload(modelId: string, filename: string) {
+    if (!desktopConnected) return
+    try {
+      const ok = await ipc.cancelModelDownload(modelId, filename)
+      if (ok) notify(`已取消下载：${filename}`, 'info')
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : '取消下载失败。', 'error')
+    }
+  }
+
+  async function handleOpenModelDir(pathHint?: string) {
+    if (!desktopConnected) {
+      notify(SERVICE_HUB_COPY.previewModeHint, 'info')
+      return
+    }
+    const target = pathHint && !pathHint.startsWith('~') ? pathHint : config.model_dir
+    if (target.startsWith('~')) {
+      notify('模型目录为相对主目录路径，请填写绝对路径后打开。', 'info')
       return
     }
     try {
-      const out = await ipc.downloadModel(modelId, filename)
-      setNotice(`下载并校验完成：${out.target_path}（${out.bytes_written} 字节）。`)
-      const catalog = await ipc.listModelCatalog()
-      setModels(catalog)
+      const { revealItemInDir } = await import('@tauri-apps/plugin-opener')
+      await revealItemInDir(target)
     } catch (err: unknown) {
-      setNotice(err instanceof Error ? err.message : '下载模型失败。')
+      notify(err instanceof Error ? err.message : '打开模型目录失败。', 'error')
     }
   }
 
   async function handleTestConnection(providerId: string) {
-    if (providerId === 'mineru_local' && desktopConnected) {
-      try {
+    const start = performance.now()
+    setTestingProviderId(providerId)
+    try {
+      if (providerId === 'mineru_local' && desktopConnected) {
         const health = await ipc.checkMineruHealth()
-        setNotice(
-          health.reachable
-            ? `MinerU 本地服务正常（${health.version ?? '4.5.3'}）。`
-            : `MinerU 未启动或不可达：${health.status}。`,
-        )
-      } catch (err: unknown) {
-        setNotice(err instanceof Error ? err.message : '检查连接失败。')
+        setMineruHealth(health)
+        const latencyMs = Math.round(performance.now() - start)
+        const result: ConnectionTestResult = health.reachable
+          ? { ok: true, text: `MinerU 本地服务正常（${health.version ?? '4.5.3'}）。`, latencyMs }
+          : { ok: false, text: `MinerU 未启动或不可达：${health.status}。`, latencyMs }
+        setTestResults((prev) => ({ ...prev, [providerId]: result }))
+        notify(result.text, result.ok ? 'ok' : 'error')
+        return
       }
-      return
-    }
-    const profile = providers.find((p) => p.id === providerId)
-    const effectiveBaseUrl =
-      configRef.current.provider_overrides?.[providerId]?.base_url ?? profile?.base_url ?? providerId
-    if (profile && profile.kind === 'cloud' && offlineLock) {
-      try {
-        const host = new URL(effectiveBaseUrl).host
-        setNotice(STATUS_COPY.offlineBlocked(host))
-      } catch {
-        setNotice(STATUS_COPY.offlineBlocked(effectiveBaseUrl))
+      const profile = providers.find((p) => p.id === providerId)
+      const effectiveBaseUrl =
+        configRef.current.provider_overrides?.[providerId]?.base_url ?? profile?.base_url ?? providerId
+      if (profile && profile.kind === 'cloud' && offlineLock) {
+        let host = effectiveBaseUrl
+        try {
+          host = new URL(effectiveBaseUrl).host
+        } catch {
+          // keep raw label
+        }
+        const text = STATUS_COPY.offlineBlocked(host)
+        setTestResults((prev) => ({ ...prev, [providerId]: { ok: false, text } }))
+        notify(text, 'error')
+        return
       }
-      return
-    }
-    if (desktopConnected && profile && profile.id !== 'mdx_local') {
-      try {
-        const models = await ipc.testProviderConnection(providerId)
-        setNotice(
-          models.length > 0
-            ? `连接成功（${profile.name}）：拉取到 ${models.length} 个模型。`
-            : `连接成功（${profile.name}），接口未返回模型列表。`,
-        )
-      } catch (err: unknown) {
-        setNotice(err instanceof Error ? err.message : '测试连接失败。')
+      if (desktopConnected && profile && profile.id !== 'mdx_local') {
+        const list = await ipc.testProviderConnection(providerId)
+        const latencyMs = Math.round(performance.now() - start)
+        const text =
+          list.length > 0
+            ? `连接成功：拉取到 ${list.length} 个模型。`
+            : '连接成功，接口未返回模型列表。'
+        setTestResults((prev) => ({ ...prev, [providerId]: { ok: true, text, latencyMs } }))
+        notify(`${profile.name}：${text}`, 'ok')
+        return
       }
-      return
+      const text = `连接参数已就绪：${effectiveBaseUrl}`
+      setTestResults((prev) => ({ ...prev, [providerId]: { ok: true, text } }))
+      notify(text, 'info')
+    } catch (err: unknown) {
+      const text = err instanceof Error ? err.message : '测试连接失败。'
+      setTestResults((prev) => ({ ...prev, [providerId]: { ok: false, text } }))
+      notify(text, 'error')
+    } finally {
+      setTestingProviderId(null)
     }
-    setNotice(`连接参数已就绪：${effectiveBaseUrl}。`)
   }
 
   async function handleSaveProviderConfig(
@@ -401,15 +557,62 @@ export function ServiceHub({
       [providerId]: nextOverride,
     }
     await persistConfig(
-      {
-        ...current,
-        provider_overrides: nextOverrides,
-      },
-      { successNotice: `已保存配置：${providerId}。` },
+      { ...current, provider_overrides: nextOverrides },
+      { successNotice: `已保存配置：${profile?.name ?? providerId}。` },
     )
   }
 
-  // Dynamic memory calculation (prefers live backend report, computes accurately in preview mode)
+  async function handleMineruAction(action: 'check' | 'start' | 'stop') {
+    if (!desktopConnected) {
+      notify(SERVICE_HUB_COPY.previewModeHint, 'info')
+      return
+    }
+    setMineruBusy(true)
+    try {
+      if (action === 'check') {
+        const health = await ipc.checkMineruHealth()
+        setMineruHealth(health)
+        notify(health.reachable ? 'MinerU 运行正常。' : `MinerU 未就绪：${health.status}`, health.reachable ? 'ok' : 'info')
+      } else if (action === 'start') {
+        const health = await ipc.startMineru()
+        setMineruHealth(health)
+        notify(health.reachable ? 'MinerU 服务已启动。' : `已发起启动，当前状态：${health.status}`, health.reachable ? 'ok' : 'info')
+      } else {
+        await ipc.stopMineru()
+        setMineruHealth({ reachable: false, status: 'stopped', endpoint: 'http://127.0.0.1:8000/v1' })
+        notify('MinerU 服务已停止。', 'ok')
+      }
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : '操作 MinerU 失败。', 'error')
+    } finally {
+      setMineruBusy(false)
+    }
+  }
+
+  const filteredProviders = useMemo(() => {
+    const q = providerQuery.trim().toLowerCase()
+    if (!q) return providers
+    return providers.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        p.id.toLowerCase().includes(q) ||
+        p.protocol.toLowerCase().includes(q),
+    )
+  }, [providers, providerQuery])
+
+  const groupedProviders = useMemo(() => {
+    return GROUP_META.map((g) => ({
+      ...g,
+      items: filteredProviders.filter((p) => groupLabelFor(p) === g.id),
+    })).filter((g) => g.items.length > 0)
+  }, [filteredProviders])
+
+  const flatFilteredIds = useMemo(
+    () => groupedProviders.flatMap((g) => g.items.map((p) => p.id)),
+    [groupedProviders],
+  )
+
+  // Dynamic memory calculation
   const dynamicMem = computeDynamicMemoryMb(config, providers)
   const totalMb = memoryReport?.total_unified_memory_mb ?? config.memory_budget.total_unified_memory_mb
   const safeMb = memoryReport?.app_safe_limit_mb ?? config.memory_budget.app_safe_limit_mb
@@ -424,9 +627,39 @@ export function ServiceHub({
   const selectedProvider =
     providers.find((p) => p.id === selectedProviderId) ?? providers[0]
   const cloudCount = computeActiveCloudCount(config)
+  const scopedModels =
+    selectedProvider.kind === 'local' ? filterModelsForProvider(selectedProvider.id, models) : []
+
+  function handleProviderKeyDown(e: React.KeyboardEvent, idx: number) {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return
+    e.preventDefault()
+    if (flatFilteredIds.length === 0) return
+    let nextIdx = idx
+    if (e.key === 'ArrowDown') nextIdx = (idx + 1) % flatFilteredIds.length
+    else if (e.key === 'ArrowUp') nextIdx = (idx - 1 + flatFilteredIds.length) % flatFilteredIds.length
+    else if (e.key === 'Home') nextIdx = 0
+    else if (e.key === 'End') nextIdx = flatFilteredIds.length - 1
+    const nextId = flatFilteredIds[nextIdx]
+    setSelectedProviderId(nextId)
+    const btn = providerListRef.current?.querySelector<HTMLButtonElement>(
+      `[data-testid="provider-tab-${nextId}"]`,
+    )
+    btn?.focus()
+  }
+
+  function updateBudgetField<K extends keyof ServiceHubConfig['memory_budget']>(
+    key: K,
+    val: ServiceHubConfig['memory_budget'][K],
+  ) {
+    const current = configRef.current
+    void persistConfig({
+      ...current,
+      memory_budget: { ...current.memory_budget, [key]: val },
+    })
+  }
 
   return (
-    <div className="mx-auto w-full max-w-5xl space-y-6 pb-8" data-testid="service-hub">
+    <div className="mx-auto w-full max-w-5xl space-y-5 pb-10" data-testid="service-hub">
       {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="space-y-1">
@@ -443,285 +676,752 @@ export function ServiceHub({
         </div>
       </div>
 
-      {notice && (
+      {loadError && (
         <div
-          role="status"
-          className="rounded-md border border-hairline bg-surface-elevated px-3.5 py-2 text-xs text-ink"
+          role="alert"
+          className="rounded-md border border-amber-highlight/40 bg-amber-soft px-3.5 py-2 text-xs text-ink"
         >
-          {notice}
+          {loadError}
         </div>
       )}
 
-      {/* Top Global Control Bar: 4 Presets + Strict Offline Lock + Unified Memory Bar */}
-      <section className="rounded-lg border border-hairline bg-surface p-4 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="space-y-1">
-            <h2 className="text-xs font-semibold text-ink">{SERVICE_HUB_COPY.presetsTitle}</h2>
-            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={SERVICE_HUB_COPY.presetsTitle}>
+      {/* 5 Progressive-Disclosure Tabs */}
+      <Tabs
+        value={activeTab}
+        onValueChange={(v) => setActiveTab(v as ServiceHubTab)}
+        className="space-y-5"
+      >
+        <TabsList aria-label="设置分类">
+          {SERVICE_HUB_TABS.map((t) => (
+            <TabsTab key={t.id} value={t.id} data-testid={`settings-tab-${t.id}`}>
+              {t.label}
+            </TabsTab>
+          ))}
+        </TabsList>
+
+        {/* Tab 1: Presets & Overview */}
+        <TabsPanel value="overview" className="space-y-4">
+          <section className="rounded-lg border border-hairline bg-surface p-4 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <h2 className="text-xs font-semibold text-ink">{SERVICE_HUB_COPY.presetsTitle}</h2>
+                <p className="text-[11px] text-ink-muted">一键切换 8 项能力的本地/云端组合，保留已填写的密钥与目录。</p>
+              </div>
+              <div className="flex items-center gap-2.5 rounded-md border border-hairline bg-surface-elevated px-3 py-2">
+                {offlineLock ? (
+                  <Lock className="h-3.5 w-3.5 text-status-ok" aria-hidden="true" />
+                ) : (
+                  <LockOpen className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+                )}
+                <div className="text-xs">
+                  <div className="font-medium text-ink">
+                    {offlineLock ? STATUS_COPY.offlineLockOn : STATUS_COPY.offlineLockOff}
+                  </div>
+                  <div className="text-[11px] text-ink-muted">{SERVICE_HUB_COPY.neverEscalate}</div>
+                </div>
+                <Switch
+                  aria-label={SERVICE_HUB_COPY.enableOfflineLock}
+                  checked={offlineLock}
+                  onCheckedChange={(checked) => {
+                    void persistConfig(
+                      { ...configRef.current, offline_lock: checked },
+                      { syncOfflineLock: true },
+                    )
+                  }}
+                  data-testid="hub-offline-lock"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
               {PRESET_META.map((preset) => {
                 const active = config.preset === preset.id
                 return (
-                  <Button
+                  <button
                     key={preset.id}
-                    size="sm"
-                    variant={active ? 'default' : 'secondary'}
+                    type="button"
                     aria-pressed={active}
                     onClick={() => void handleSelectPreset(preset.id)}
                     data-testid={`preset-${preset.id}`}
+                    className={cn(
+                      'flex flex-col items-start rounded-lg border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue cursor-pointer',
+                      active
+                        ? 'border-accent-blue bg-accent-blue-soft'
+                        : 'border-hairline bg-surface-elevated hover:border-ink-muted',
+                    )}
                   >
-                    {preset.label}
-                  </Button>
+                    <span className={cn('text-xs font-semibold', active ? 'text-accent-blue' : 'text-ink')}>
+                      {preset.label}
+                    </span>
+                    <span className="mt-1 text-[11px] leading-relaxed text-ink-secondary">
+                      {preset.description}
+                    </span>
+                  </button>
                 )
               })}
             </div>
-          </div>
+          </section>
 
-          <div className="flex items-center gap-2.5 rounded-md border border-hairline bg-surface-elevated px-3 py-2">
-            {offlineLock ? (
-              <Lock className="h-3.5 w-3.5 text-status-ok" aria-hidden="true" />
-            ) : (
-              <LockOpen className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
-            )}
-            <div className="text-xs">
-              <div className="font-medium text-ink">
-                {offlineLock ? STATUS_COPY.offlineLockOn : STATUS_COPY.offlineLockOff}
+          {/* Dynamic Unified Memory Budget Bar */}
+          <section className="rounded-lg border border-hairline bg-surface p-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-1.5 font-medium text-ink">
+                <Cpu className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />
+                <span>{SERVICE_HUB_COPY.memoryTitle}</span>
+                <Badge tone="neutral">{config.memory_budget.device_profile}</Badge>
               </div>
-              <div className="text-[11px] text-ink-muted">
-                {SERVICE_HUB_COPY.neverEscalate}
-              </div>
-            </div>
-            <Switch
-              aria-label={SERVICE_HUB_COPY.enableOfflineLock}
-              checked={offlineLock}
-              onCheckedChange={(checked) => {
-                void persistConfig(
-                  { ...configRef.current, offline_lock: checked },
-                  { syncOfflineLock: true },
-                )
-              }}
-              data-testid="hub-offline-lock"
-            />
-          </div>
-        </div>
-
-        {/* Dynamic Unified Memory Budget Bar */}
-        <div className="space-y-2 border-t border-hairline pt-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-1.5 font-medium text-ink">
-              <Cpu className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />
-              <span>{SERVICE_HUB_COPY.memoryTitle}</span>
-            </div>
-            <span
-              className={cn(
-                'font-mono text-xs tabular-nums',
-                overLimit ? 'text-status-warn font-semibold' : 'text-ink-secondary',
-              )}
-              data-testid="memory-budget-value"
-            >
-              {peakGb} / {totalGb} GB
-              {naiveMb !== peakMb && `（常驻合计 ${(naiveMb / 1024).toFixed(1)} GB，已启用互斥调度）`}
-            </span>
-          </div>
-
-          <div
-            className="relative h-2.5 w-full overflow-hidden rounded-full bg-surface-elevated border border-hairline"
-            role="progressbar"
-            aria-valuenow={peakMb}
-            aria-valuemin={0}
-            aria-valuemax={totalMb}
-            aria-label={SERVICE_HUB_COPY.memoryTitle}
-          >
-            <div
-              className={cn(
-                'h-full transition-all',
-                overLimit ? 'bg-amber-highlight' : 'bg-accent-blue',
-              )}
-              style={{ width: `${usedPct}%` }}
-            />
-            <div
-              className="absolute top-0 bottom-0 w-px bg-amber-highlight/80"
-              style={{ left: `${safePct}%` }}
-              title="8.5 GB 安全线"
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted">
-            <span>{SERVICE_HUB_COPY.memoryNote}</span>
-            {overLimit && (
-              <span className="font-medium text-status-warn">
-                {SERVICE_HUB_COPY.memoryWarning}
-              </span>
-            )}
-          </div>
-        </div>
-      </section>
-
-      {/* 8-Row Capability Routing Matrix */}
-      <section className="rounded-lg border border-hairline bg-surface overflow-hidden">
-        <div className="flex items-center justify-between border-b border-hairline px-4 py-3">
-          <h2 className="text-xs font-semibold text-ink">{SERVICE_HUB_COPY.routingTitle}</h2>
-          <span className="flex items-center gap-1 text-[11px] text-ink-muted">
-            <ShieldCheck className="h-3.5 w-3.5 text-status-ok" aria-hidden="true" />
-            <span>{SERVICE_HUB_COPY.neverEscalate}</span>
-          </span>
-        </div>
-
-        <div className="divide-y divide-hairline">
-          {config.routes.map((r) => {
-            const meta = CAPABILITY_META[r.capability]
-            const eligibleProviders = providers.filter(
-              (p) =>
-                (r.target === 'local' || r.target === 'cloud') &&
-                p.kind === r.target &&
-                p.capabilities.includes(r.capability),
-            )
-            const activeProvider = providers.find((p) => p.id === r.provider_id)
-
-            return (
-              <div
-                key={r.capability}
-                className="grid items-center gap-3 px-4 py-2.5 md:grid-cols-[minmax(180px,1.2fr)_140px_minmax(180px,1.2fr)_minmax(140px,1fr)]"
-                data-testid={`route-row-${r.capability}`}
+              <span
+                className={cn(
+                  'font-mono text-xs tabular-nums',
+                  overLimit ? 'font-semibold text-status-warn' : 'text-ink-secondary',
+                )}
+                data-testid="memory-budget-value"
               >
-                <div className="space-y-0.5">
-                  <div className="text-xs font-medium text-ink">{meta.label}</div>
-                  <div className="text-[11px] text-ink-muted">{meta.note}</div>
-                </div>
+                {peakGb} / {totalGb} GB
+                {naiveMb !== peakMb && `（常驻合计 ${(naiveMb / 1024).toFixed(1)} GB，已启用互斥调度）`}
+              </span>
+            </div>
 
-                <div>
-                  <select
-                    aria-label={`${meta.label}运行位置`}
-                    value={r.target}
-                    onChange={(e) =>
-                      handleTargetChange(r.capability, e.target.value as RouteTargetKind)
-                    }
-                    className="w-full rounded-md border border-hairline bg-surface-elevated px-2 py-1 text-xs text-ink focus:border-accent-blue focus:outline-none"
+            <div
+              className="relative h-2.5 w-full overflow-hidden rounded-full border border-hairline bg-surface-elevated"
+              role="progressbar"
+              aria-valuenow={peakMb}
+              aria-valuemin={0}
+              aria-valuemax={totalMb}
+              aria-label={SERVICE_HUB_COPY.memoryTitle}
+            >
+              <div
+                className={cn(
+                  'h-full transition-all',
+                  overLimit ? 'bg-amber-highlight' : 'bg-accent-blue',
+                )}
+                style={{ width: `${usedPct}%` }}
+              />
+              <div
+                className="absolute bottom-0 top-0 w-px bg-amber-highlight/80"
+                style={{ left: `${safePct}%` }}
+                title="8.5 GB 安全线"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted">
+              <span>{SERVICE_HUB_COPY.memoryNote}</span>
+              {overLimit && (
+                <span className="font-medium text-status-warn">
+                  {SERVICE_HUB_COPY.memoryWarning}
+                </span>
+              )}
+            </div>
+          </section>
+
+          {/* Local MinerU Process Card */}
+          <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-hairline bg-surface p-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-xs font-semibold text-ink">
+                <span>MinerU 4.5.3 本地服务</span>
+                <Badge tone={mineruHealth?.reachable ? 'ok' : 'neutral'} data-testid="mineru-status-badge">
+                  {mineruHealth?.reachable
+                    ? `运行中${mineruHealth.version ? ` · ${mineruHealth.version}` : ''}`
+                    : mineruHealth?.status ?? '未检测'}
+                </Badge>
+              </div>
+              <p className="text-[11px] text-ink-muted font-mono">
+                {mineruHealth?.endpoint ?? 'http://127.0.0.1:8000/v1'} · 小模型 MPS + 可选 VLM 精排
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button size="sm" variant="secondary" disabled={mineruBusy} onClick={() => void handleMineruAction('check')}>
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                检查状态
+              </Button>
+              <Button size="sm" variant="default" disabled={mineruBusy} onClick={() => void handleMineruAction('start')}>
+                <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                启动
+              </Button>
+              <Button size="sm" variant="ghost" disabled={mineruBusy} onClick={() => void handleMineruAction('stop')}>
+                <Square className="h-3.5 w-3.5" aria-hidden="true" />
+                停止
+              </Button>
+            </div>
+          </section>
+
+          {!desktopConnected && (
+            <p className="text-[11px] text-ink-muted">{SERVICE_HUB_COPY.previewModeHint}</p>
+          )}
+        </TabsPanel>
+
+        {/* Tab 2: 8-Row Capability Routing Matrix */}
+        <TabsPanel value="routing" className="space-y-4">
+          <section className="overflow-hidden rounded-lg border border-hairline bg-surface">
+            <div className="flex items-center justify-between border-b border-hairline px-4 py-3">
+              <h2 className="text-xs font-semibold text-ink">{SERVICE_HUB_COPY.routingTitle}</h2>
+              <span className="text-[11px] text-ink-muted">修改立即生效并自动切换至自定义组合</span>
+            </div>
+
+            <div className="divide-y divide-hairline">
+              {config.routes.map((r) => {
+                const meta = CAPABILITY_META[r.capability]
+                const eligibleProviders = providers.filter(
+                  (p) =>
+                    (r.target === 'local' || r.target === 'cloud') &&
+                    p.kind === r.target &&
+                    p.capabilities.includes(r.capability),
+                )
+                const activeProvider = providers.find((p) => p.id === r.provider_id)
+                const draftKey = r.capability
+                const modelValue =
+                  draftKey in modelDrafts ? modelDrafts[draftKey] : r.model_id ?? ''
+
+                const targetOptions: Array<{ value: RouteTargetKind; label: string }> = [
+                  { value: 'local', label: '本地' },
+                  { value: 'cloud', label: '云端' },
+                  ...(r.capability !== 'chat'
+                    ? [{ value: 'follow_chat' as const, label: SERVICE_HUB_COPY.followChat }]
+                    : []),
+                  { value: 'disabled', label: SERVICE_HUB_COPY.disabled },
+                ]
+
+                return (
+                  <div
+                    key={r.capability}
+                    className="grid items-center gap-3 px-4 py-3 md:grid-cols-[minmax(180px,1.2fr)_124px_minmax(170px,1.1fr)_minmax(160px,1fr)_auto]"
+                    data-testid={`route-row-${r.capability}`}
                   >
-                    <option value="local">本地</option>
-                    <option value="cloud">云端</option>
-                    {r.capability !== 'chat' && (
-                      <option value="follow_chat">{SERVICE_HUB_COPY.followChat}</option>
-                    )}
-                    <option value="disabled">{SERVICE_HUB_COPY.disabled}</option>
-                  </select>
-                </div>
+                    <div className="space-y-0.5">
+                      <div className="text-xs font-medium text-ink">{meta.label}</div>
+                      <div className="text-[11px] text-ink-muted">{meta.note}</div>
+                    </div>
 
-                <div>
-                  {r.target === 'follow_chat' ? (
-                    <Badge tone="neutral">{SERVICE_HUB_COPY.followChat}</Badge>
-                  ) : r.target === 'disabled' ? (
-                    <Badge tone="neutral">{SERVICE_HUB_COPY.disabled}</Badge>
-                  ) : (
-                    <select
-                      aria-label={`${meta.label}供应商`}
-                      value={r.provider_id ?? ''}
-                      onChange={(e) => {
-                        const pid = e.target.value || null
-                        const matched = providers.find((p) => p.id === pid)
-                        handleUpdateRoute(r.capability, {
-                          provider_id: pid,
-                          model_id: matched?.default_models[0] ?? null,
-                        })
-                      }}
-                      className="w-full rounded-md border border-hairline bg-surface-elevated px-2 py-1 text-xs text-ink focus:border-accent-blue focus:outline-none"
-                    >
-                      {eligibleProviders.length === 0 && (
-                        <option value="">无匹配供应商</option>
+                    <Select
+                      ariaLabel={`${meta.label}运行位置`}
+                      size="sm"
+                      value={r.target}
+                      options={targetOptions}
+                      onValueChange={(next) => handleTargetChange(r.capability, next)}
+                    />
+
+                    <div>
+                      {r.target === 'follow_chat' ? (
+                        <Badge tone="neutral">{SERVICE_HUB_COPY.followChat}</Badge>
+                      ) : r.target === 'disabled' ? (
+                        <Badge tone="neutral">{SERVICE_HUB_COPY.disabled}</Badge>
+                      ) : (
+                        <Select
+                          ariaLabel={`${meta.label}供应商`}
+                          size="sm"
+                          value={r.provider_id ?? ''}
+                          className="w-full"
+                          options={
+                            eligibleProviders.length === 0
+                              ? [{ value: '', label: '无匹配供应商', disabled: true }]
+                              : eligibleProviders.map((p) => ({ value: p.id, label: p.name }))
+                          }
+                          onValueChange={(pid) => {
+                            const matched = providers.find((p) => p.id === pid)
+                            setModelDrafts((prev) => {
+                              const next = { ...prev }
+                              delete next[draftKey]
+                              return next
+                            })
+                            handleUpdateRoute(r.capability, {
+                              provider_id: pid || null,
+                              model_id: matched?.default_models[0] ?? null,
+                            })
+                          }}
+                        />
                       )}
-                      {eligibleProviders.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.name}
-                        </option>
-                      ))}
-                    </select>
-                  )}
-                </div>
+                    </div>
 
-                <div className="truncate text-[11px] font-mono text-ink-secondary">
-                  {r.enabled && activeProvider
-                    ? r.model_id ?? activeProvider.default_models[0] ?? '默认模型'
-                    : SERVICE_HUB_COPY.neverEscalate}
+                    <div>
+                      {r.enabled && activeProvider && activeProvider.id !== 'mdx_local' ? (
+                        <>
+                          <input
+                            type="text"
+                            list={`models-${r.capability}`}
+                            aria-label={`${meta.label}模型`}
+                            value={modelValue}
+                            placeholder="输入或选择模型 ID"
+                            onChange={(e) =>
+                              setModelDrafts((prev) => ({ ...prev, [draftKey]: e.target.value }))
+                            }
+                            onBlur={(e) => {
+                              const val = e.target.value.trim()
+                              setModelDrafts((prev) => {
+                                const next = { ...prev }
+                                delete next[draftKey]
+                                return next
+                              })
+                              if ((r.model_id ?? '') !== val) {
+                                handleUpdateRoute(r.capability, { model_id: val || null })
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                                e.currentTarget.blur()
+                              }
+                            }}
+                            className="h-7 w-full rounded-md border border-hairline bg-surface-elevated px-2 font-mono text-[11px] text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                          />
+                          <datalist id={`models-${r.capability}`}>
+                            {activeProvider.default_models.map((m) => (
+                              <option key={m} value={m} />
+                            ))}
+                          </datalist>
+                        </>
+                      ) : (
+                        <span className="text-[11px] text-ink-muted">—</span>
+                      )}
+                    </div>
+
+                    <div className="flex justify-end">
+                      {activeProvider && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => {
+                            setSelectedProviderId(activeProvider.id)
+                            setActiveTab('providers')
+                          }}
+                        >
+                          去配置
+                          <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </section>
+        </TabsPanel>
+
+        {/* Tab 3: Grouped, Searchable Provider Pool + Single ProviderEditor */}
+        <TabsPanel value="providers" className="space-y-4">
+          <div className="grid gap-4 lg:grid-cols-[248px_minmax(0,1fr)]">
+            <aside className="rounded-lg border border-hairline bg-surface p-2.5 flex flex-col gap-2.5">
+              <div className="relative">
+                <Search
+                  className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={providerQuery}
+                  onChange={(e) => setProviderQuery(e.target.value)}
+                  placeholder="筛选供应商或协议"
+                  aria-label="筛选供应商"
+                  className="h-8 w-full rounded-md border border-hairline bg-canvas pl-8 pr-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                />
+              </div>
+
+              <div
+                ref={providerListRef}
+                role="tablist"
+                aria-label={SERVICE_HUB_COPY.poolTitle}
+                aria-orientation="vertical"
+                className="folio-scroll max-h-[540px] space-y-3 overflow-y-auto pr-0.5"
+              >
+                {groupedProviders.map((group) => (
+                  <div key={group.id} className="space-y-1">
+                    <p className="px-2 text-[10px] font-semibold uppercase tracking-wide text-ink-muted">
+                      {group.label} · {group.items.length}
+                    </p>
+                    <div className="space-y-0.5">
+                      {group.items.map((p) => {
+                        const active = p.id === selectedProvider.id
+                        const flatIdx = flatFilteredIds.indexOf(p.id)
+                        const configured =
+                          p.kind === 'local'
+                            ? filterModelsForProvider(p.id, models).some((m) => m.installed) ||
+                              (p.id === 'mineru_local' && Boolean(mineruHealth?.reachable))
+                            : Boolean(p.secret_key_id && keyStatusMap[p.secret_key_id])
+
+                        return (
+                          <button
+                            key={p.id}
+                            id={`provider-tab-${p.id}`}
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            aria-controls={`provider-panel-${p.id}`}
+                            tabIndex={active ? 0 : -1}
+                            onClick={() => setSelectedProviderId(p.id)}
+                            onKeyDown={(e) => handleProviderKeyDown(e, flatIdx)}
+                            data-testid={`provider-tab-${p.id}`}
+                            className={cn(
+                              'flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue cursor-pointer',
+                              active
+                                ? 'bg-accent-blue-soft font-medium text-accent-blue'
+                                : 'text-ink-secondary hover:bg-surface-elevated hover:text-ink',
+                            )}
+                          >
+                            <span className="truncate">{p.name}</span>
+                            <span
+                              className={cn(
+                                'h-2 w-2 shrink-0 rounded-full',
+                                configured ? 'bg-status-ok' : 'bg-hairline',
+                              )}
+                              title={configured ? '已配置' : '未配置'}
+                              aria-hidden="true"
+                            />
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                ))}
+                {groupedProviders.length === 0 && (
+                  <p className="px-2 py-4 text-center text-[11px] text-ink-muted">无匹配供应商</p>
+                )}
+              </div>
+            </aside>
+
+            <div
+              role="tabpanel"
+              id={`provider-panel-${selectedProvider.id}`}
+              aria-labelledby={`provider-tab-${selectedProvider.id}`}
+              tabIndex={0}
+              className="min-w-0"
+            >
+              <ProviderEditor
+                key={selectedProvider.id}
+                provider={selectedProvider}
+                override={config.provider_overrides?.[selectedProvider.id]}
+                keyConfigured={Boolean(
+                  selectedProvider.secret_key_id && keyStatusMap[selectedProvider.secret_key_id],
+                )}
+                modelDir={config.model_dir}
+                modelSource={config.model_source}
+                models={scopedModels}
+                offlineLock={offlineLock}
+                activeDownloads={activeDownloads}
+                connectionTestResult={testResults[selectedProvider.id] ?? null}
+                testingConnection={testingProviderId === selectedProvider.id}
+                onModelDirChange={(dir) => {
+                  const next = { ...configRef.current, model_dir: dir }
+                  configRef.current = next
+                  setConfig(next)
+                }}
+                onModelDirBlur={(dir) => {
+                  const trimmed = dir.trim()
+                  if (!trimmed) return
+                  const persistedDir = appSettingsRef.current?.service_hub.model_dir.trim()
+                  if (persistedDir !== undefined && trimmed === persistedDir) return
+                  if (!desktopConnected && trimmed === configRef.current.model_dir.trim()) return
+                  void persistConfig(
+                    { ...configRef.current, model_dir: trimmed },
+                    { successNotice: '已保存模型目录。' },
+                  )
+                }}
+                onOpenModelDir={handleOpenModelDir}
+                onModelSourceChange={(src) => void handleModelSourceChange(src)}
+                onSaveKey={handleSaveKey}
+                onDeleteKey={handleDeleteKey}
+                onSaveConfig={handleSaveProviderConfig}
+                onDownloadModel={handleDownloadModel}
+                onCancelDownload={handleCancelDownload}
+                onTestConnection={handleTestConnection}
+              />
+            </div>
+          </div>
+        </TabsPanel>
+
+        {/* Tab 4: Reader Typography, Parse Defaults & Guardrails */}
+        <TabsPanel value="typography" className="space-y-4">
+          <section className="rounded-lg border border-hairline bg-surface p-5 space-y-4">
+            <h2 className="text-sm font-semibold text-ink">阅读与排版</h2>
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+              <div className="space-y-1.5 text-xs">
+                <span className="text-ink-secondary">默认字体</span>
+                <div className="flex gap-1.5">
+                  {(['sans', 'serif'] as const).map((f) => (
+                    <Button
+                      key={f}
+                      size="sm"
+                      variant={typography.font_family === f ? 'default' : 'secondary'}
+                      onClick={() => handleTypographyPatch({ font_family: f })}
+                      className="flex-1"
+                    >
+                      {FONT_LABELS[f]}
+                    </Button>
+                  ))}
                 </div>
               </div>
-            )
-          })}
-        </div>
-      </section>
 
-      {/* Bottom Unified Engine & Provider Pool with single declarative ProviderEditor */}
-      <section className="rounded-lg border border-hairline bg-surface p-4 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-xs font-semibold text-ink">{SERVICE_HUB_COPY.poolTitle}</h2>
-          <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label={SERVICE_HUB_COPY.poolTitle}>
-            {providers.map((p) => {
-              const active = p.id === selectedProvider.id
-              return (
-                <button
-                  key={p.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setSelectedProviderId(p.id)}
-                  data-testid={`provider-tab-${p.id}`}
-                  className={cn(
-                    'rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer',
-                    active
-                      ? 'border-accent-blue bg-accent-blue-soft text-accent-blue'
-                      : 'border-hairline bg-surface-elevated text-ink-secondary hover:text-ink',
-                  )}
-                >
-                  {p.name}
-                </button>
-              )
-            })}
-          </div>
-        </div>
+              <div className="space-y-1.5 text-xs">
+                <span className="text-ink-secondary">默认视图</span>
+                <Select
+                  ariaLabel="默认阅读视图"
+                  value={typography.view_mode}
+                  className="w-full"
+                  options={(['original', 'split', 'pip', 'reflow'] as ViewMode[]).map((m) => ({
+                    value: m,
+                    label: VIEW_MODE_LABELS[m],
+                  }))}
+                  onValueChange={(view_mode) => handleTypographyPatch({ view_mode })}
+                />
+              </div>
 
-        <ProviderEditor
-          key={selectedProvider.id}
-          provider={selectedProvider}
-          override={config.provider_overrides?.[selectedProvider.id]}
-          keyConfigured={Boolean(
-            selectedProvider.secret_key_id && keyStatusMap[selectedProvider.secret_key_id],
-          )}
-          modelDir={config.model_dir}
-          modelSource={config.model_source}
-          models={selectedProvider.kind === 'local' ? models : []}
-          offlineLock={offlineLock}
-          onModelDirChange={(dir) => {
-            const next = { ...configRef.current, model_dir: dir }
-            configRef.current = next
-            setConfig(next)
-          }}
-          onModelDirBlur={(dir) => {
-            const trimmed = dir.trim()
-            if (!trimmed) return
-            const persistedDir = appSettingsRef.current?.service_hub.model_dir.trim()
-            if (persistedDir !== undefined && trimmed === persistedDir) {
-              return
-            }
-            if (!desktopConnected && trimmed === configRef.current.model_dir.trim()) {
-              return
-            }
-            void persistConfig(
-              { ...configRef.current, model_dir: trimmed },
-              { successNotice: '已保存模型目录。' },
-            )
-          }}
-          onModelSourceChange={(src) => void handleModelSourceChange(src)}
-          onSaveKey={handleSaveKey}
-          onDeleteKey={handleDeleteKey}
-          onSaveConfig={handleSaveProviderConfig}
-          onDownloadModel={handleDownloadModel}
-          onTestConnection={handleTestConnection}
-        />
+              <label className="space-y-1.5 text-xs">
+                <span className="flex justify-between text-ink-secondary tabular-nums">
+                  <span>字号</span>
+                  <span>{typography.font_size_px} px</span>
+                </span>
+                <input
+                  type="range"
+                  min={13}
+                  max={22}
+                  step={1}
+                  value={typography.font_size_px}
+                  onChange={(e) => handleTypographyPatch({ font_size_px: Number(e.target.value) })}
+                  className="w-full"
+                />
+              </label>
 
-        {!desktopConnected && (
-          <p className="text-[11px] text-ink-muted">{SERVICE_HUB_COPY.previewModeHint}</p>
-        )}
-      </section>
+              <label className="space-y-1.5 text-xs">
+                <span className="flex justify-between text-ink-secondary tabular-nums">
+                  <span>行高</span>
+                  <span>{typography.line_height.toFixed(2)}</span>
+                </span>
+                <input
+                  type="range"
+                  min={1.4}
+                  max={2.1}
+                  step={0.05}
+                  value={typography.line_height}
+                  onChange={(e) => handleTypographyPatch({ line_height: Number(e.target.value) })}
+                  className="w-full"
+                />
+              </label>
 
-      <SystemToolsSection onNotice={setNotice} />
+              <label className="space-y-1.5 text-xs">
+                <span className="flex justify-between text-ink-secondary tabular-nums">
+                  <span>栏宽</span>
+                  <span>{typography.measure_ch} ch</span>
+                </span>
+                <input
+                  type="range"
+                  min={52}
+                  max={88}
+                  step={2}
+                  value={typography.measure_ch}
+                  onChange={(e) => handleTypographyPatch({ measure_ch: Number(e.target.value) })}
+                  className="w-full"
+                />
+              </label>
+
+              <label className="space-y-1.5 text-xs">
+                <span className="flex justify-between text-ink-secondary tabular-nums">
+                  <span>预载页数</span>
+                  <span>前后 {typography.preload_pages} 页</span>
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={5}
+                  step={1}
+                  value={typography.preload_pages}
+                  onChange={(e) => handleTypographyPatch({ preload_pages: Number(e.target.value) })}
+                  className="w-full"
+                />
+              </label>
+            </div>
+
+            <div className="flex items-center justify-between border-t border-hairline pt-3 text-xs">
+              <div>
+                <p className="font-medium text-ink">原版暗色反相</p>
+                <p className="text-[11px] text-ink-muted">仅反相原版 PDF 页面底色，不影响应用外观主题。</p>
+              </div>
+              <Switch
+                aria-label="原版暗色反相"
+                checked={typography.original_dark_invert}
+                onCheckedChange={(checked) =>
+                  handleTypographyPatch({ original_dark_invert: checked })
+                }
+              />
+            </div>
+          </section>
+
+          <section className="rounded-lg border border-hairline bg-surface p-5 space-y-4">
+            <h2 className="text-sm font-semibold text-ink">解析默认档与护栏</h2>
+            <div className="grid gap-4 sm:grid-cols-3">
+              <div className="space-y-1.5 text-xs">
+                <span className="text-ink-secondary">默认解析档位</span>
+                <Select
+                  ariaLabel="默认解析档位"
+                  value={config.default_parse_tier}
+                  className="w-full"
+                  options={(['flash', 'basic', 'standard', 'advanced'] as ParseTier[]).map((t) => ({
+                    value: t,
+                    label: TIER_META[t].label,
+                  }))}
+                  onValueChange={(default_parse_tier) =>
+                    void persistConfig({ ...configRef.current, default_parse_tier })
+                  }
+                />
+              </div>
+
+              <div className="space-y-1.5 text-xs">
+                <span className="text-ink-secondary">默认解析模式</span>
+                <Select
+                  ariaLabel="默认解析模式"
+                  value={config.default_parse_mode}
+                  className="w-full"
+                  options={(['auto', 'txt', 'ocr'] as ParseMode[]).map((m) => ({
+                    value: m,
+                    label: MODE_META[m].label,
+                  }))}
+                  onValueChange={(default_parse_mode) =>
+                    void persistConfig({ ...configRef.current, default_parse_mode })
+                  }
+                />
+              </div>
+
+              <div className="space-y-1.5 text-xs">
+                <span className="text-ink-secondary">失败回退策略</span>
+                <Select
+                  ariaLabel="失败回退策略"
+                  value={config.fallback_policy}
+                  className="w-full"
+                  options={[
+                    { value: 'never_escalate_to_cloud' as FallbackPolicy, label: '永不自动上云' },
+                    { value: 'ask_before_cloud' as FallbackPolicy, label: '上云前先询问' },
+                  ]}
+                  onValueChange={(fallback_policy) =>
+                    void persistConfig({ ...configRef.current, fallback_policy })
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="divide-y divide-hairline border-t border-hairline">
+              {[
+                {
+                  label: '图表语义分析',
+                  note: '解析时提取图表标题与描述，增加少量 VLM 耗时。',
+                  checked: config.image_analysis_enabled,
+                  onChange: (v: boolean) =>
+                    void persistConfig({ ...configRef.current, image_analysis_enabled: v }),
+                },
+                {
+                  label: '引用编号硬校验',
+                  note: '伴读回答中自动过滤不存在的 [n] 编号。',
+                  checked: config.citation_validation_enabled,
+                  onChange: (v: boolean) =>
+                    void persistConfig({ ...configRef.current, citation_validation_enabled: v }),
+                },
+                {
+                  label: '翻译 LaTeX 公式保护',
+                  note: '翻译前将公式替换为占位符，损坏时回退原文。',
+                  checked: config.latex_shield_enabled,
+                  onChange: (v: boolean) =>
+                    void persistConfig({ ...configRef.current, latex_shield_enabled: v }),
+                },
+              ].map((item) => (
+                <div key={item.label} className="flex items-center justify-between gap-3 py-3 text-xs">
+                  <div>
+                    <p className="font-medium text-ink">{item.label}</p>
+                    <p className="text-[11px] text-ink-muted">{item.note}</p>
+                  </div>
+                  <Switch
+                    aria-label={item.label}
+                    checked={item.checked}
+                    onCheckedChange={item.onChange}
+                  />
+                </div>
+              ))}
+            </div>
+          </section>
+        </TabsPanel>
+
+        {/* Tab 5: Advanced Tuning & System Tools */}
+        <TabsPanel value="advanced" className="space-y-4">
+          <details className="rounded-lg border border-hairline bg-surface p-4">
+            <summary className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-ink select-none">
+              <SlidersHorizontal className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />
+              <span>MinerU / M1 Pro 16GB 性能调参</span>
+            </summary>
+            <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3 text-xs">
+              <label className="space-y-1">
+                <span className="text-ink-secondary">滑动窗口页数</span>
+                <input
+                  type="number"
+                  min={4}
+                  max={64}
+                  value={config.memory_budget.processing_window_size}
+                  onChange={(e) =>
+                    updateBudgetField('processing_window_size', Math.max(4, Number(e.target.value) || 16))
+                  }
+                  className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-ink"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-ink-secondary">并发窗口数</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={4}
+                  value={config.memory_budget.max_concurrent_windows}
+                  onChange={(e) =>
+                    updateBudgetField('max_concurrent_windows', Math.max(1, Number(e.target.value) || 1))
+                  }
+                  className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-ink"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-ink-secondary">llama.cpp --parallel</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={8}
+                  value={config.memory_budget.llama_parallel}
+                  onChange={(e) =>
+                    updateBudgetField('llama_parallel', Math.max(1, Number(e.target.value) || 2))
+                  }
+                  className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-ink"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-ink-secondary">PDF 渲染 DPI</span>
+                <input
+                  type="number"
+                  min={72}
+                  max={300}
+                  value={config.memory_budget.pdf_render_dpi}
+                  onChange={(e) =>
+                    updateBudgetField('pdf_render_dpi', Math.max(72, Number(e.target.value) || 168))
+                  }
+                  className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-ink"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="text-ink-secondary">VLM 空闲卸载（秒）</span>
+                <input
+                  type="number"
+                  min={15}
+                  max={600}
+                  value={config.memory_budget.vlm_idle_unload_secs}
+                  onChange={(e) =>
+                    updateBudgetField('vlm_idle_unload_secs', Math.max(15, Number(e.target.value) || 90))
+                  }
+                  className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-ink"
+                />
+              </label>
+              <div className="flex items-center justify-between gap-2 pt-4">
+                <span className="text-ink-secondary">低分扫描页自动超分</span>
+                <Switch
+                  aria-label="低分扫描页自动超分"
+                  checked={config.memory_budget.auto_upscale}
+                  onCheckedChange={(v) => updateBudgetField('auto_upscale', v)}
+                />
+              </div>
+            </div>
+          </details>
+
+          <SystemToolsSection onNotice={notify} safeLimitMb={safeMb} />
+        </TabsPanel>
+      </Tabs>
     </div>
   )
 }

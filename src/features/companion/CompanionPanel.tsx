@@ -1,9 +1,11 @@
-import { Send, Sparkles, X } from 'lucide-react'
+import { History, Plus, Send, Settings2, Sparkles, Trash2, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
+import { MarkdownContent } from '@/components/MarkdownContent'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import type { CitationCandidate, CompanionReply } from '@/lib/ipc'
-import { extractAndValidateCitations } from '@/lib/markdown'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { Select } from '@/components/ui/select'
+import type { CitationCandidate, CompanionReply, ConversationRecord } from '@/lib/ipc'
 
 export interface CompanionMessage {
   id: string
@@ -13,6 +15,7 @@ export interface CompanionMessage {
   citations?: CitationCandidate[]
   invalid_refs?: number[]
   model?: string
+  streaming?: boolean
 }
 
 interface CompanionPanelProps {
@@ -22,9 +25,17 @@ interface CompanionPanelProps {
   error: string | null
   attachedSelection: string | null
   attachedRegionLabel: string | null
+  conversations?: ConversationRecord[]
+  activeConversationId?: string | null
+  modelConfigured?: boolean
+  activeModelLabel?: string | null
   onClearSelection: () => void
   onSend: (question: string, thinkingMode: 'default' | 'enabled' | 'disabled') => Promise<void> | void
   onJumpToCitation: (citation: CitationCandidate) => void
+  onNewConversation?: () => void
+  onSelectConversation?: (conversationId: string) => void
+  onDeleteConversation?: (conversationId: string) => void
+  onOpenSettings?: () => void
   onClose?: () => void
 }
 
@@ -37,21 +48,32 @@ export function CompanionPanel({
   error,
   attachedSelection,
   attachedRegionLabel,
+  conversations = [],
+  activeConversationId = null,
+  modelConfigured = true,
+  activeModelLabel = null,
   onClearSelection,
   onSend,
   onJumpToCitation,
+  onNewConversation,
+  onSelectConversation,
+  onDeleteConversation,
+  onOpenSettings,
   onClose,
 }: CompanionPanelProps) {
   const [input, setInput] = useState('')
   const [thinkingMode, setThinkingMode] = useState<'default' | 'enabled' | 'disabled'>('default')
+  const [historyOpen, setHistoryOpen] = useState(false)
   const listRef = useRef<HTMLDivElement | null>(null)
+  const stickToBottomRef = useRef(true)
   const rafRef = useRef<number | null>(null)
 
-  // rAF-batched scroll-to-bottom during streaming updates
+  // Smart auto-scroll: follow stream only when reader is already near the bottom.
   useEffect(() => {
+    if (!stickToBottomRef.current) return
     if (rafRef.current !== null) cancelAnimationFrame(rafRef.current)
     rafRef.current = requestAnimationFrame(() => {
-      if (listRef.current) {
+      if (listRef.current && stickToBottomRef.current) {
         listRef.current.scrollTop = listRef.current.scrollHeight
       }
       rafRef.current = null
@@ -65,34 +87,110 @@ export function CompanionPanel({
     const q = input.trim()
     if (!q || loading) return
     setInput('')
+    stickToBottomRef.current = true
     void onSend(q, thinkingMode)
   }
 
   return (
     <div className="flex h-full flex-col" data-testid="companion-panel">
-      <div className="flex h-10 shrink-0 items-center justify-between border-b border-hairline px-3">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <Sparkles className="h-3.5 w-3.5 text-accent-blue shrink-0" aria-hidden="true" />
-          <span className="truncate text-xs font-semibold text-ink">伴读问答</span>
-          {bookTitle && <Badge tone="neutral">当前书</Badge>}
+      {/* Header */}
+      <div className="flex h-10 shrink-0 items-center justify-between gap-1.5 border-b border-hairline px-3">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent-blue" aria-hidden="true" />
+          <span className="shrink-0 text-xs font-semibold text-ink">伴读</span>
+          {bookTitle && (
+            <Badge tone="neutral" className="max-w-[116px] truncate" title={bookTitle}>
+              <span className="truncate">{bookTitle}</span>
+            </Badge>
+          )}
         </div>
-        <div className="flex items-center gap-1.5">
-          <select
-            aria-label="思考深度"
+
+        <div className="flex shrink-0 items-center gap-1">
+          {onNewConversation && (
+            <button
+              type="button"
+              onClick={onNewConversation}
+              aria-label="新对话"
+              title="新对话"
+              className="rounded p-1 text-ink-muted hover:bg-surface-elevated hover:text-ink cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          )}
+          {onSelectConversation && (
+            <Popover open={historyOpen} onOpenChange={setHistoryOpen}>
+              <PopoverTrigger
+                render={
+                  <button
+                    type="button"
+                    aria-label="历史对话"
+                    title="历史对话"
+                    className="rounded p-1 text-ink-muted hover:bg-surface-elevated hover:text-ink cursor-pointer"
+                  >
+                    <History className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                }
+              />
+              <PopoverContent className="w-64 p-2">
+                <p className="px-2 pb-1.5 text-[11px] font-semibold text-ink">历史对话</p>
+                {conversations.length === 0 ? (
+                  <p className="px-2 py-3 text-[11px] text-ink-muted">暂无历史记录。</p>
+                ) : (
+                  <ul className="folio-scroll max-h-60 space-y-1 overflow-y-auto">
+                    {conversations.map((conv) => (
+                      <li
+                        key={conv.id}
+                        className={`flex items-center justify-between gap-1 rounded-md px-2 py-1.5 text-[11px] ${
+                          conv.id === activeConversationId
+                            ? 'bg-accent-blue-soft text-accent-blue'
+                            : 'text-ink-secondary hover:bg-surface'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectConversation(conv.id)
+                            setHistoryOpen(false)
+                          }}
+                          className="min-w-0 flex-1 truncate text-left cursor-pointer"
+                        >
+                          {conv.title || '未命名对话'}
+                        </button>
+                        {onDeleteConversation && (
+                          <button
+                            type="button"
+                            aria-label={`删除对话 ${conv.title}`}
+                            onClick={() => onDeleteConversation(conv.id)}
+                            className="shrink-0 p-0.5 text-ink-muted hover:text-ink cursor-pointer"
+                          >
+                            <Trash2 className="h-3 w-3" aria-hidden="true" />
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </PopoverContent>
+            </Popover>
+          )}
+          <Select
+            ariaLabel="思考深度"
+            size="sm"
             value={thinkingMode}
-            onChange={(e) => setThinkingMode(e.target.value as 'default' | 'enabled' | 'disabled')}
-            className="h-6 rounded border border-hairline bg-surface-elevated px-1 text-[10px] text-ink-secondary"
-          >
-            <option value="default">思考：中</option>
-            <option value="enabled">思考：高</option>
-            <option value="disabled">思考：关</option>
-          </select>
+            className="h-6 px-1.5 text-[10px]"
+            options={[
+              { value: 'default', label: '思考：中' },
+              { value: 'enabled', label: '思考：高' },
+              { value: 'disabled', label: '思考：关' },
+            ]}
+            onValueChange={setThinkingMode}
+          />
           {onClose && (
             <button
               type="button"
               onClick={onClose}
               aria-label="关闭伴读面板"
-              className="rounded p-0.5 text-ink-muted hover:text-ink cursor-pointer"
+              className="rounded p-1 text-ink-muted hover:bg-surface-elevated hover:text-ink cursor-pointer"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
@@ -100,70 +198,95 @@ export function CompanionPanel({
         </div>
       </div>
 
-      <div ref={listRef} className="folio-scroll flex-1 space-y-3 overflow-y-auto p-3 text-xs">
+      {/* Unconfigured Model Prompt */}
+      {!modelConfigured && (
+        <div
+          className="mx-3 mt-2.5 flex items-center justify-between gap-2 rounded-md border border-amber-highlight/35 bg-amber-soft px-2.5 py-2 text-[11px] text-ink"
+          data-testid="companion-unconfigured-banner"
+        >
+          <span>尚未配置对话模型或密钥。</span>
+          {onOpenSettings && (
+            <Button size="sm" variant="secondary" onClick={onOpenSettings}>
+              <Settings2 className="h-3 w-3" aria-hidden="true" />
+              去配置
+            </Button>
+          )}
+        </div>
+      )}
+
+      {/* Message List */}
+      <div
+        ref={listRef}
+        onScroll={(e) => {
+          const el = e.currentTarget
+          stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
+        }}
+        className="folio-scroll flex-1 space-y-3 overflow-y-auto p-3 text-xs"
+      >
         {messages.length === 0 ? (
           <div className="space-y-2 rounded-md border border-hairline bg-surface-elevated/50 p-3 text-ink-secondary">
-            <p>围绕当前文档提问，回复中的 [n] 引用编号经 Rust 硬校验后可点击跳转至原文坐标。</p>
+            <p>围绕当前文档提问，回复中的 [n] 引用编号经硬校验后可点击跳转至原文坐标。</p>
             <p className="text-[11px] text-ink-muted">
-              选中段落可触发「问伴读」；按住 Option 在原版页拖曳可框选图表提问。
+              选中段落可触发「问伴读」；点击工具栏「⋯ → 框选截图」或按住 Option 拖曳可框选图表提问。
             </p>
+            {activeModelLabel && (
+              <p className="text-[10px] font-mono text-ink-muted">当前路由：{activeModelLabel}</p>
+            )}
           </div>
         ) : (
-          messages.map((msg) => {
-            const allowed = new Set((msg.citations ?? []).map((c) => c.ref_id))
-            const byRef = new Map((msg.citations ?? []).map((c) => [c.ref_id, c]))
-            const parts =
-              msg.role === 'assistant'
-                ? extractAndValidateCitations(msg.content, allowed)
-                : [{ type: 'text' as const, value: msg.content }]
+          messages.map((msg) => (
+            <div
+              key={msg.id}
+              className={
+                msg.role === 'user'
+                  ? 'ml-6 rounded-lg bg-accent-blue-soft px-3 py-2 text-ink'
+                  : 'rounded-lg border border-hairline bg-surface-elevated px-3 py-2 text-ink-secondary'
+              }
+            >
+              {msg.reasoning_content && (
+                <details className="mb-2 rounded border border-hairline/70 bg-canvas/50 px-2 py-1 text-[11px] text-ink-muted">
+                  <summary className="cursor-pointer select-none">查看思考过程</summary>
+                  <div className="mt-1">
+                    <MarkdownContent content={msg.reasoning_content} />
+                  </div>
+                </details>
+              )}
 
-            return (
-              <div
-                key={msg.id}
-                className={
-                  msg.role === 'user'
-                    ? 'ml-6 rounded-lg bg-accent-blue-soft px-3 py-2 text-ink'
-                    : 'rounded-lg border border-hairline bg-surface-elevated px-3 py-2 text-ink-secondary'
-                }
-              >
-                {msg.reasoning_content && (
-                  <details className="mb-2 rounded border border-hairline/70 bg-canvas/50 px-2 py-1 text-[11px] text-ink-muted">
-                    <summary className="cursor-pointer select-none">查看思考过程</summary>
-                    <p className="mt-1 whitespace-pre-wrap">{msg.reasoning_content}</p>
-                  </details>
-                )}
-
-                <div className="whitespace-pre-wrap leading-relaxed">
-                  {parts.map((part, idx) => {
-                    if (part.type === 'text') {
-                      return <span key={idx}>{part.value}</span>
-                    }
-                    const cite = byRef.get(part.refId)
-                    return (
-                      <button
-                        key={idx}
-                        type="button"
-                        data-testid={`citation-chip-${part.refId}`}
-                        onClick={() => cite && onJumpToCitation(cite)}
-                        className="mx-0.5 inline-flex items-center rounded bg-amber-soft px-1 py-0.5 align-baseline text-[10px] font-semibold text-amber-highlight hover:bg-amber-highlight/25 tabular-nums cursor-pointer"
-                      >
-                        [{part.refId}]
-                      </button>
-                    )
-                  })}
+              {msg.role === 'assistant' ? (
+                <div className="text-xs">
+                  {msg.content ? (
+                    <MarkdownContent
+                      content={msg.content}
+                      citations={msg.citations ?? []}
+                      onJumpToCitation={onJumpToCitation}
+                    />
+                  ) : msg.streaming ? (
+                    <span className="text-ink-muted">正在生成…</span>
+                  ) : null}
+                  {msg.streaming && (
+                    <span
+                      className="ml-0.5 inline-block h-3 w-1.5 animate-pulse bg-accent-blue align-middle"
+                      aria-hidden="true"
+                    />
+                  )}
                 </div>
+              ) : (
+                <div className="whitespace-pre-wrap leading-relaxed">{msg.content}</div>
+              )}
 
-                {msg.invalid_refs && msg.invalid_refs.length > 0 && (
-                  <p className="mt-1.5 text-[10px] text-amber-highlight">
-                    已过滤无效引用编号：{msg.invalid_refs.join(', ')}
-                  </p>
-                )}
-              </div>
-            )
-          })
+              {msg.invalid_refs && msg.invalid_refs.length > 0 && (
+                <p className="mt-1.5 text-[10px] text-amber-text">
+                  已过滤无效引用编号：{msg.invalid_refs.join(', ')}
+                </p>
+              )}
+              {msg.model && !msg.streaming && (
+                <p className="mt-1 text-[10px] font-mono text-ink-muted">{msg.model}</p>
+              )}
+            </div>
+          ))
         )}
 
-        {loading && (
+        {loading && !messages.some((m) => m.streaming) && (
           <div className="rounded-lg border border-hairline bg-surface-elevated px-3 py-2 text-ink-muted">
             正在检索原文并生成回答…
           </div>
@@ -178,7 +301,8 @@ export function CompanionPanel({
         )}
       </div>
 
-      <div className="shrink-0 border-t border-hairline p-2.5 space-y-2">
+      {/* Composer */}
+      <div className="shrink-0 space-y-2 border-t border-hairline p-2.5">
         {(attachedSelection || attachedRegionLabel) && (
           <div className="flex items-center justify-between gap-2 rounded bg-surface-elevated px-2 py-1 text-[11px] text-ink-secondary">
             <span className="truncate">
@@ -202,6 +326,7 @@ export function CompanionPanel({
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault()
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return
                 submit()
               }
             }}
@@ -209,7 +334,13 @@ export function CompanionPanel({
             aria-label="伴读提问输入"
             className="flex-1 resize-none rounded-md border border-hairline bg-canvas px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
           />
-          <Button size="sm" onClick={submit} disabled={loading || !input.trim()} aria-label="发送问题">
+          <Button
+            size="sm"
+            variant="default"
+            onClick={submit}
+            disabled={loading || !input.trim()}
+            aria-label="发送问题"
+          >
             <Send className="h-3.5 w-3.5" aria-hidden="true" />
           </Button>
         </div>
