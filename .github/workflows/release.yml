@@ -164,15 +164,15 @@ jobs:
       - name: Collect Linux release artifacts
         run: |
           mkdir -p release-assets
-          find target/release/bundle src-tauri/target/release/bundle -type f \( -name '*.deb' -o -name '*.AppImage' \) 2>/dev/null -exec cp -v {} release-assets/ \; || true
-          DEB_COUNT="$(find release-assets -name '*.deb' | wc -l)"
-          APPIMAGE_COUNT="$(find release-assets -name '*.AppImage' | wc -l)"
+          find target/release/bundle src-tauri/target/release/bundle -type f \( -name 'Folio*.deb' -o -name 'Folio*.AppImage' \) 2>/dev/null -exec cp -v {} release-assets/ \; || true
+          DEB_COUNT="$(find release-assets -name 'Folio*.deb' | wc -l)"
+          APPIMAGE_COUNT="$(find release-assets -name 'Folio*.AppImage' | wc -l)"
           if [ "$DEB_COUNT" -lt 1 ] || [ "$APPIMAGE_COUNT" -lt 1 ]; then
-            echo "Error: expected both .deb and .AppImage artifacts (found deb=$DEB_COUNT, appimage=$APPIMAGE_COUNT)." >&2
+            echo "Error: expected both Folio*.deb and Folio*.AppImage artifacts (found deb=$DEB_COUNT, appimage=$APPIMAGE_COUNT)." >&2
             ls -la release-assets/
             exit 1
           fi
-          chmod +x release-assets/*.AppImage
+          chmod +x release-assets/Folio*.AppImage
           ls -lh release-assets/
 
       - name: Upload Linux release artifacts
@@ -213,11 +213,14 @@ jobs:
             exit 1
           fi
 
-          if printf '%s' "$TAG" | grep -qiE '-(alpha|beta|rc)([0-9._-]|$)'; then
-            PRERELEASE="true"
-          else
-            PRERELEASE="false"
-          fi
+          case "$TAG" in
+            *-alpha*|*-beta*|*-rc*|*-ALPHA*|*-BETA*|*-RC*)
+              PRERELEASE="true"
+              ;;
+            *)
+              PRERELEASE="false"
+              ;;
+          esac
 
           (cd release-assets && sha256sum -- * | sort -k2 > SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
