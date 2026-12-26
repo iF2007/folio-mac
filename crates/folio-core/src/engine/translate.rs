@@ -115,6 +115,9 @@ pub fn shield_latex(input: &str) -> (String, Vec<String>) {
 
 fn find_closing_single_dollar(input: &str, start: usize) -> Option<usize> {
     let bytes = input.as_bytes();
+    if start >= bytes.len() || bytes[start].is_ascii_whitespace() {
+        return None;
+    }
     let mut j = start;
     while j < bytes.len() {
         if bytes[j] == b'\\' {
@@ -122,7 +125,10 @@ fn find_closing_single_dollar(input: &str, start: usize) -> Option<usize> {
             continue;
         }
         if bytes[j] == b'$' {
-            return Some(j);
+            if j > start && !bytes[j - 1].is_ascii_whitespace() {
+                return Some(j);
+            }
+            return None;
         }
         if bytes[j] == b'\n' {
             return None;
@@ -325,5 +331,14 @@ mod tests {
         let k3 = translation_cache_key("hello", "m2", "en", "zh", "g1");
         assert_ne!(k1, k2);
         assert_ne!(k1, k3);
+    }
+
+    #[test]
+    fn shield_latex_ignores_plain_currency_amounts() {
+        let src = "Price is $5 and $10, while $x + y$ is math.";
+        let (shielded, slots) = shield_latex(src);
+        assert_eq!(slots, vec!["$x + y$"]);
+        assert!(shielded.contains("$5 and $10"));
+        assert!(shielded.contains("⟪M0⟫"));
     }
 }

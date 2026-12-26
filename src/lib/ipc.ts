@@ -397,6 +397,52 @@ export const ipc = {
     assertTauri()
     return invoke<DictLookupHit | null>('lookup_word', { word })
   },
+  async reparsePage(
+    bookId: string,
+    pageIdx: number,
+    tier: ParseTier,
+    parseMode?: ParseMode | null,
+    providerId?: string | null,
+  ): Promise<ReparsePageResult> {
+    assertTauri()
+    return invoke<ReparsePageResult>('reparse_page', {
+      bookId,
+      pageIdx,
+      tier,
+      parseMode: parseMode ?? null,
+      providerId: providerId ?? null,
+    })
+  },
+  async parseBenchmarkLog(rawLog: string): Promise<StageTiming[]> {
+    assertTauri()
+    return invoke<StageTiming[]>('parse_benchmark_log', { rawLog })
+  },
+  async compareBenchmarkReports(
+    reports: BackendBenchmarkReport[],
+    safeLimitMb?: number | null,
+  ): Promise<BenchmarkComparison> {
+    assertTauri()
+    return invoke<BenchmarkComparison>('compare_benchmark_reports', {
+      reports,
+      safeLimitMb: safeLimitMb ?? null,
+    })
+  },
+  async exportBackup(outputPath: string): Promise<BackupManifest> {
+    assertTauri()
+    return invoke<BackupManifest>('export_backup', { outputPath })
+  },
+  async restoreBackup(zipPath: string): Promise<BackupManifest> {
+    assertTauri()
+    return invoke<BackupManifest>('restore_backup', { zipPath })
+  },
+  async getMcpConfig(): Promise<McpServerConfig> {
+    assertTauri()
+    return invoke<McpServerConfig>('get_mcp_config')
+  },
+  async setMcpConfig(config: McpServerConfig): Promise<McpServerConfig> {
+    assertTauri()
+    return invoke<McpServerConfig>('set_mcp_config', { config })
+  },
 }
 
 export interface NormalizedRect {
@@ -562,4 +608,49 @@ export interface EmbeddingSpaceSummary {
   dim: number
   space_version: number
   count: number
+}
+
+export interface ReparsePageResult {
+  blocks: ParsedBlockRow[]
+  snapshots: SnapshotMeta[]
+  engine_id: string
+  tier: ParseTier
+}
+
+export interface StageTiming {
+  stage: string
+  duration_ms: number
+}
+
+export interface BackendBenchmarkReport {
+  backend_id: string
+  model_label: string
+  quant: string
+  pages_tested: number
+  total_ms: number
+  pages_per_minute: number
+  ttft_ms: number
+  peak_unified_memory_mb: number
+  stages: StageTiming[]
+}
+
+export interface BenchmarkComparison {
+  baseline_device: string
+  reports: BackendBenchmarkReport[]
+  recommended_backend_id?: string | null
+  reason: string
+}
+
+export interface BackupManifest {
+  schema_version: number
+  app: string
+  created_at_ms: number
+  secrets_stripped: boolean
+  file_count: number
+}
+
+export interface McpServerConfig {
+  enabled: boolean
+  bind_addr: string
+  read_only: boolean
 }

@@ -68,6 +68,7 @@ pub fn run() {
                 db,
                 http,
                 secrets: Arc::new(secrets),
+                data_dir,
                 asset_root,
                 memory_guard: Arc::new(Mutex::new(MemoryGuard::new_m1_pro_16gb())),
                 scheduler: PriorityScheduler::default(),
@@ -75,6 +76,7 @@ pub fn run() {
                 pdf_backend,
                 tile_cache: Arc::new(TileCache::default()),
                 dict_cache: Arc::new(Mutex::new(HashMap::new())),
+                mcp_config: Arc::new(Mutex::new(folio_core::McpServerConfig::default())),
             });
             Ok(())
         })
@@ -104,6 +106,7 @@ pub fn run() {
             commands::workspace::get_book_blocks,
             commands::workspace::list_page_snapshots,
             commands::workspace::get_snapshot_payload,
+            commands::workspace::reparse_page,
             commands::workspace::get_pdf_page_info,
             commands::workspace::get_book_toc,
             commands::workspace::index_page_blocks,
@@ -122,6 +125,13 @@ pub fn run() {
             commands::workspace::add_dictionary,
             commands::workspace::remove_dictionary,
             commands::workspace::lookup_word,
+            commands::workspace::parse_benchmark_log,
+            commands::workspace::compare_benchmark_reports,
+            commands::workspace::export_backup,
+            commands::workspace::restore_backup,
+            commands::workspace::get_mcp_config,
+            commands::workspace::set_mcp_config,
+            commands::workspace::mcp_handle_request,
         ])
         .run(tauri::generate_context!())
         .expect("Folio 启动失败");

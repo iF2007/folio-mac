@@ -1,4 +1,7 @@
+pub mod backup;
+pub mod bench;
 pub mod dict;
+pub mod mcp;
 pub mod memory_guard;
 pub mod pdf_native;
 pub mod rag;

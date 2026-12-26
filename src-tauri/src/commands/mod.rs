@@ -9,10 +9,10 @@ use folio_core::{
     active_cloud_count, default_app_settings, download_verified_file, find_model_entry,
     list_model_catalog_status, provider_presets, resolve_download_url, resolve_model_target_path,
     sample_system_pressure, scene_preset_config, validate_model_filename, AppSettings, DbHandle,
-    DownloadOutcome, HttpClient, JobSnapshot, KeyStatus, MdxDictionary, MemoryBudgetReport,
-    MemoryGuard, MinerUHealthStatus, MinerUManager, ModelCatalogStatus, ModelSource,
-    NativePdfBackend, PresetId, PriorityScheduler, ProviderProfile, SecretVault, ServiceHubConfig,
-    TileCache,
+    DownloadOutcome, HttpClient, JobSnapshot, KeyStatus, McpServerConfig, MdxDictionary,
+    MemoryBudgetReport, MemoryGuard, MinerUHealthStatus, MinerUManager, ModelCatalogStatus,
+    ModelSource, NativePdfBackend, PresetId, PriorityScheduler, ProviderProfile, SecretVault,
+    ServiceHubConfig, TileCache,
 };
 use serde::Serialize;
 use tauri::State;
@@ -24,6 +24,7 @@ pub struct AppState {
     pub db: DbHandle,
     pub http: HttpClient,
     pub secrets: Arc<SecretVault>,
+    pub data_dir: PathBuf,
     pub asset_root: PathBuf,
     pub memory_guard: Arc<Mutex<MemoryGuard>>,
     pub scheduler: PriorityScheduler,
@@ -31,6 +32,7 @@ pub struct AppState {
     pub pdf_backend: Arc<dyn NativePdfBackend>,
     pub tile_cache: Arc<TileCache>,
     pub dict_cache: Arc<Mutex<HashMap<String, Arc<MdxDictionary>>>>,
+    pub mcp_config: Arc<Mutex<McpServerConfig>>,
 }
 
 #[derive(Debug, Clone, Serialize)]

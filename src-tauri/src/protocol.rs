@@ -88,6 +88,12 @@ pub fn handle_folio_protocol(
                 .unwrap_or_else(|_| plain_response(StatusCode::INTERNAL_SERVER_ERROR, "响应构建失败。"))
         }
         RangeResponsePlan::Full { total_size } => {
+            if !is_head && total_size > 64 * 1024 * 1024 {
+                return plain_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "文件超过 64 MiB，请使用 HTTP Range 分段读取。",
+                );
+            }
             let body = if is_head {
                 Vec::new()
             } else {
@@ -157,7 +163,7 @@ fn handle_tile_request(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "image/png")
-        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .header(header::CACHE_CONTROL, "private, max-age=3600")
         .header("X-Content-Type-Options", "nosniff")
         .header(header::CONTENT_LENGTH, tile.png_bytes.len().to_string())
         .body(tile.png_bytes)

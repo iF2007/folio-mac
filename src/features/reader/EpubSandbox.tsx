@@ -54,7 +54,7 @@ ${safeBody}
 
   useEffect(() => {
     function handleMessage(evt: MessageEvent) {
-      if (evt.source !== iframeRef.current?.contentWindow) return
+      if (evt.source !== iframeRef.current?.contentWindow || evt.origin !== 'null') return
       const data = evt.data as { source?: string; type?: string; text?: string } | null
       if (data?.source === 'folio-epub-sandbox' && data.type === 'selection' && typeof data.text === 'string') {
         onSelectText?.(data.text)

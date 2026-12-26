@@ -20,6 +20,7 @@ import { ExcerptsView } from '@/features/excerpts/ExcerptsView'
 import { LibraryView } from '@/features/library/LibraryView'
 import type { DictLookupResult } from '@/features/reader/DictPopover'
 import { ReaderView } from '@/features/reader/ReaderView'
+import { CommandPalette } from '@/features/settings/CommandPalette'
 import { ServiceHub } from '@/features/settings/ServiceHub'
 import {
   APP_TITLE,
@@ -68,6 +69,7 @@ const THEME_ICONS: Record<ThemeMode, typeof Moon> = {
 
 export function App() {
   const [activeNav, setActiveNav] = useState<NavSection>('library')
+  const [paletteOpen, setPaletteOpen] = useState(false)
   const [theme, setTheme] = useState<ThemeMode>(() => loadStoredTheme())
   const [offlineLock, setOfflineLock] = useState(false)
   const [activeCloudCount, setActiveCloudCount] = useState(0)
@@ -96,6 +98,7 @@ export function App() {
   const [conversationId, setConversationId] = useState<string | null>(null)
   const [attachedSelection, setAttachedSelection] = useState<string | null>(null)
   const [attachedRegionLabel, setAttachedRegionLabel] = useState<string | null>(null)
+  const [attachedRegionImage, setAttachedRegionImage] = useState<string | null>(null)
   const [excerpts, setExcerpts] = useState<ExcerptRecord[]>([])
   const [dictState, setDictState] = useState<{
     open: boolean
@@ -142,14 +145,21 @@ export function App() {
     }
   }, [desktopConnected])
 
-  // Global macOS shortcuts: Cmd+\ split/PiP toggle, Cmd+L companion toggle
+  // Global macOS shortcuts: Cmd+K palette, Cmd+O import, Cmd+\ split/PiP toggle, Cmd+L companion toggle
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if (!(e.metaKey || e.ctrlKey)) return
-      if (e.key === '\\') {
+      const key = e.key.toLowerCase()
+      if (key === 'k') {
+        e.preventDefault()
+        setPaletteOpen((v) => !v)
+      } else if (key === 'o') {
+        e.preventDefault()
+        void handleImportBook()
+      } else if (e.key === '\\') {
         e.preventDefault()
         setViewMode((m) => (m === 'split' ? 'pip' : 'split'))
-      } else if (e.key.toLowerCase() === 'l') {
+      } else if (key === 'l') {
         e.preventDefault()
         setCompanionOpen((v) => !v)
       }
@@ -298,11 +308,14 @@ export function App() {
         conversation_id: conversationId,
         question,
         selected_text: attachedSelection,
+        image_base64: attachedRegionImage,
+        image_media_type: attachedRegionImage ? 'image/png' : null,
         thinking_mode: thinkingMode,
       })
       setConversationId(reply.conversation_id)
       setAttachedSelection(null)
       setAttachedRegionLabel(null)
+      setAttachedRegionImage(null)
       setCompanionMessages((prev) => [
         ...prev,
         {
@@ -617,6 +630,7 @@ export function App() {
                     onClearSelection={() => {
                       setAttachedSelection(null)
                       setAttachedRegionLabel(null)
+                      setAttachedRegionImage(null)
                     }}
                     onSend={handleSendCompanion}
                     onJumpToCitation={handleJumpToCitation}
@@ -636,6 +650,24 @@ export function App() {
             )}
           </main>
         </div>
+
+        <CommandPalette
+          open={paletteOpen}
+          books={books}
+          offlineLock={offlineLock}
+          onOpenChange={setPaletteOpen}
+          onNavigate={setActiveNav}
+          onImport={() => void handleImportBook()}
+          onOpenBook={(book) => {
+            void loadBookContext(book, book.last_page_idx)
+            setActiveNav('reader')
+          }}
+          onToggleOfflineLock={() => void handleToggleOfflineLock(!offlineLock)}
+          onToggleSplitPip={() => setViewMode((m) => (m === 'split' ? 'pip' : 'split'))}
+          onToggleBilingual={() => setBilingualEnabled((v) => !v)}
+          onToggleCompanion={() => setCompanionOpen((v) => !v)}
+          onCycleTheme={handleCycleTheme}
+        />
       </div>
     </TooltipProvider>
   )

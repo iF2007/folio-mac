@@ -424,23 +424,23 @@ impl LlmGateway for OpenAiCompatDriver {
         }
 
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut buf: Vec<u8> = Vec::new();
         let mut full_content = String::new();
         let mut full_reasoning = String::new();
         let mut finish_reason: Option<String> = None;
 
-        loop {
+        'outer: loop {
             let next_chunk = tokio::select! {
                 _ = cancel.cancelled() => return Err(LlmError::Canceled),
                 c = stream.next() => c,
             };
             let Some(chunk_res) = next_chunk else { break };
             let chunk = chunk_res.map_err(|e| LlmError::Reqwest(e.to_string()))?;
-            buf.push_str(&String::from_utf8_lossy(&chunk));
+            buf.extend_from_slice(&chunk);
 
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim().to_string();
-                buf.drain(..=pos);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&raw_line).trim().to_string();
                 if line.is_empty() || !line.starts_with("data:") {
                     continue;
                 }
@@ -451,7 +451,7 @@ impl LlmGateway for OpenAiCompatDriver {
                             finish_reason: finish_reason.clone(),
                         })
                         .await;
-                    break;
+                    break 'outer;
                 }
                 let Ok(val) = serde_json::from_str::<serde_json::Value>(data) else {
                     continue;
@@ -893,20 +893,20 @@ impl LlmGateway for AnthropicDriver {
             });
         }
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut buf: Vec<u8> = Vec::new();
         let mut content = String::new();
         let mut reasoning = String::new();
-        loop {
+        'outer: loop {
             let chunk_opt = tokio::select! {
                 _ = cancel.cancelled() => return Err(LlmError::Canceled),
                 c = stream.next() => c,
             };
             let Some(chunk_res) = chunk_opt else { break };
             let chunk = chunk_res.map_err(|e| LlmError::Reqwest(e.to_string()))?;
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim().to_string();
-                buf.drain(..=pos);
+            buf.extend_from_slice(&chunk);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = buf.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&raw_line).trim().to_string();
                 if !line.starts_with("data:") {
                     continue;
                 }
@@ -928,6 +928,7 @@ impl LlmGateway for AnthropicDriver {
                     }
                     Some("message_stop") => {
                         let _ = tx.send(StreamEvent::Done { finish_reason: Some("end_turn".into()) }).await;
+                        break 'outer;
                     }
                     Some("error") => {
                         let msg = val["error"]["message"].as_str().unwrap_or("Anthropic SSE 错误");

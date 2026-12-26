@@ -131,6 +131,7 @@ export function ReflowPane({
   onRequestTranslateVisible,
 }: ReflowPaneProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const requestedTranslateRef = useRef<Set<string>>(new Set())
 
   const virtualizer = useVirtualizer({
     count: blocks.length,
@@ -145,13 +146,25 @@ export function ReflowPane({
   })
 
   useEffect(() => {
-    if (!bilingualEnabled || !onRequestTranslateVisible) return
+    if (!bilingualEnabled) {
+      requestedTranslateRef.current.clear()
+      return
+    }
+    if (!onRequestTranslateVisible) return
     const items = virtualizer.getVirtualItems()
     const visible = items
       .map((it) => blocks[it.index])
-      .filter((b): b is ParsedBlockRow => Boolean(b) && !translations[b.id] && b.text.trim().length > 0)
+      .filter(
+        (b): b is ParsedBlockRow =>
+          Boolean(b) &&
+          !translations[b.id] &&
+          !requestedTranslateRef.current.has(b.id) &&
+          b.text.trim().length > 0,
+      )
+      .slice(0, 6)
     if (visible.length > 0) {
-      onRequestTranslateVisible(visible.slice(0, 6))
+      for (const b of visible) requestedTranslateRef.current.add(b.id)
+      onRequestTranslateVisible(visible)
     }
   }, [bilingualEnabled, blocks, onRequestTranslateVisible, translations, virtualizer])
 

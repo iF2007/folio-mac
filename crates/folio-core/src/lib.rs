@@ -31,7 +31,19 @@ pub use core::types::{
     ProviderRegion, ReaderTypography, RectError, RouteTargetKind, ServiceHubConfig, ThemeMode,
     ViewMode,
 };
+pub use engine::backup::{
+    export_library_backup, restore_library_backup, BackupError, BackupManifest,
+    MAX_BACKUP_ENTRIES, MAX_BACKUP_ENTRY_BYTES, MAX_BACKUP_TOTAL_BYTES,
+};
+pub use engine::bench::{
+    compare_backends, pages_per_minute, parse_mineru_profile_stages, BackendBenchmarkReport,
+    BenchError, BenchmarkComparison, StageTiming,
+};
 pub use engine::dict::{adler32, DictEntry, DictError, MdxDictionary, MAX_LINK_DEPTH};
+pub use engine::mcp::{
+    handle_mcp_jsonrpc, is_loopback_bind_addr, mcp_tools_list, McpServerConfig,
+    DEFAULT_MCP_BIND_ADDR, MCP_PROTOCOL_VERSION,
+};
 pub use engine::memory_guard::{
     classify_pressure, parse_vm_stat, sample_system_pressure, ActivationPlan, EvictionAction,
     LoadedModel, MemoryBudgetReport, MemoryGuard, MemoryPressureLevel, ModelRole, VmStatSnapshot,

@@ -11,7 +11,7 @@ import {
   RefreshCw,
   Sun,
 } from 'lucide-react'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Group, Panel, Separator } from 'react-resizable-panels'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -70,7 +70,7 @@ interface ReaderViewProps {
   onLookupWord: (word: string) => void
   onCloseDict: () => void
   onExplainWordWithCompanion: (word: string) => void
-  onRegionSelect?: (rect: NormalizedRect, pageIdx: number) => void
+  onRegionSelect?: (rect: NormalizedRect, pageIdx: number, cropBase64?: string) => void
   onJumpToExcerpt: (exc: ExcerptRecord) => void
   onBackToLibrary: () => void
   companionSlot?: React.ReactNode
@@ -117,10 +117,23 @@ export function ReaderView({
   const [drawerTab, setDrawerTab] = useState<'toc' | 'excerpts'>('toc')
   const [scale, setScale] = useState(1.4)
   const [selectedTier, setSelectedTier] = useState<ParseTier>('standard')
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [searchQuery, setSearchQuery] = useState('')
   const [selectionBar, setSelectionBar] = useState<{
     text: string
     block: ParsedBlockRow
   } | null>(null)
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault()
+        setSearchOpen(true)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [])
 
   if (!book) {
     return (
@@ -321,6 +334,58 @@ export function ReaderView({
               {s.tier} · {s.engine_id}
             </Badge>
           ))}
+        </div>
+      )}
+
+      {/* In-page search bar (Cmd+F) */}
+      {searchOpen && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-hairline bg-surface px-3 py-1.5 text-xs">
+          <input
+            autoFocus
+            type="search"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                setSearchOpen(false)
+                setSearchQuery('')
+              }
+            }}
+            placeholder="在当前文档已解析块中搜索…"
+            aria-label="文档内搜索"
+            className="h-7 flex-1 rounded border border-hairline bg-canvas px-2.5 text-xs text-ink focus:border-accent-blue focus:outline-none"
+          />
+          {searchQuery.trim() && (() => {
+            const q = searchQuery.trim().toLowerCase()
+            const hits = blocks.filter((b) => b.text.toLowerCase().includes(q))
+            return (
+              <span className="text-[11px] text-ink-muted tabular-nums">
+                {hits.length} 处匹配
+                {hits[0] && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChangePage(hits[0].page_idx)
+                      onSelectBlock(hits[0])
+                    }}
+                    className="ml-2 text-accent-blue hover:underline cursor-pointer"
+                  >
+                    跳转首处
+                  </button>
+                )}
+              </span>
+            )
+          })()}
+          <button
+            type="button"
+            onClick={() => {
+              setSearchOpen(false)
+              setSearchQuery('')
+            }}
+            className="text-[11px] text-ink-muted hover:text-ink cursor-pointer"
+          >
+            关闭
+          </button>
         </div>
       )}
 

@@ -35,6 +35,7 @@ import {
   FALLBACK_PROVIDERS,
 } from './defaults'
 import { ProviderEditor } from './ProviderEditor'
+import { SystemToolsSection } from './SystemToolsSection'
 
 export interface ServiceHubProps {
   offlineLock: boolean
@@ -362,6 +363,19 @@ export function ServiceHub({
         setNotice(STATUS_COPY.offlineBlocked(host))
       } catch {
         setNotice(STATUS_COPY.offlineBlocked(effectiveBaseUrl))
+      }
+      return
+    }
+    if (desktopConnected && profile && profile.id !== 'mdx_local') {
+      try {
+        const models = await ipc.testProviderConnection(providerId)
+        setNotice(
+          models.length > 0
+            ? `连接成功（${profile.name}）：拉取到 ${models.length} 个模型。`
+            : `连接成功（${profile.name}），接口未返回模型列表。`,
+        )
+      } catch (err: unknown) {
+        setNotice(err instanceof Error ? err.message : '测试连接失败。')
       }
       return
     }
@@ -706,6 +720,8 @@ export function ServiceHub({
           <p className="text-[11px] text-ink-muted">{SERVICE_HUB_COPY.previewModeHint}</p>
         )}
       </section>
+
+      <SystemToolsSection onNotice={setNotice} />
     </div>
   )
 }

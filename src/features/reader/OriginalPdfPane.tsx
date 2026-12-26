@@ -12,7 +12,7 @@ interface OriginalPdfPaneProps {
   blocks: ParsedBlockRow[]
   activeBlockId: string | null
   onSelectBlock: (block: ParsedBlockRow) => void
-  onRegionSelect?: (rect: NormalizedRect, pageIdx: number) => void
+  onRegionSelect?: (rect: NormalizedRect, pageIdx: number, cropBase64?: string) => void
 }
 
 function parseBbox(raw: string): NormalizedRect | null {
@@ -57,15 +57,18 @@ export function OriginalPdfPane({
 
   const pageBlocks = blocks.filter((b) => b.page_idx === pageIdx)
 
-  // Linux / non-macOS `pdfjs-dist` fallback renderer
+  // Linux / non-macOS `pdfjs-dist` fallback renderer with proper cancellation/cleanup
   useEffect(() => {
     if (nativePdfAvailable || !fileUrl) return
     let cancelled = false
+    let loadingTask: { promise: Promise<any>; destroy: () => Promise<void> } | null = null
+    let renderTask: { promise: Promise<void>; cancel: () => void } | null = null
     setPdfError(null)
     ;(async () => {
       try {
         const pdfjs = await import('pdfjs-dist')
-        const doc = await pdfjs.getDocument({ url: fileUrl }).promise
+        loadingTask = pdfjs.getDocument({ url: fileUrl })
+        const doc = await loadingTask.promise
         if (cancelled) return
         const page = await doc.getPage(pageIdx + 1)
         const viewport = page.getViewport({ scale })
@@ -75,15 +78,27 @@ export function OriginalPdfPane({
         if (!ctx) return
         canvas.width = Math.ceil(viewport.width)
         canvas.height = Math.ceil(viewport.height)
-        await page.render({ canvas, canvasContext: ctx, viewport }).promise
+        renderTask = page.render({ canvas, canvasContext: ctx, viewport })
+        await renderTask?.promise
       } catch (err: unknown) {
         if (!cancelled) {
-          setPdfError(err instanceof Error ? err.message : 'PDF 预览渲染失败。')
+          const msg = err instanceof Error ? err.message : 'PDF 预览渲染失败。'
+          if (!msg.toLowerCase().includes('cancel')) {
+            setPdfError(msg)
+          }
         }
       }
     })()
     return () => {
       cancelled = true
+      try {
+        renderTask?.cancel()
+      } catch {
+        // ignore cancellation errors
+      }
+      if (loadingTask) {
+        void loadingTask.destroy()
+      }
     }
   }, [nativePdfAvailable, fileUrl, pageIdx, scale])
 
@@ -95,6 +110,27 @@ export function OriginalPdfPane({
     return {
       x: Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)),
       y: Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)),
+    }
+  }
+
+  function cropCanvasRegionBase64(r: NormalizedRect): string | undefined {
+    const canvas = canvasRef.current
+    if (!canvas || canvas.width <= 0 || canvas.height <= 0) return undefined
+    try {
+      const sx = Math.floor(r.x0 * canvas.width)
+      const sy = Math.floor(r.y0 * canvas.height)
+      const sw = Math.max(1, Math.ceil((r.x1 - r.x0) * canvas.width))
+      const sh = Math.max(1, Math.ceil((r.y1 - r.y0) * canvas.height))
+      const off = document.createElement('canvas')
+      off.width = sw
+      off.height = sh
+      const ctx = off.getContext('2d')
+      if (!ctx) return undefined
+      ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh)
+      const dataUrl = off.toDataURL('image/png')
+      return dataUrl.split(',')[1]
+    } catch {
+      return undefined
     }
   }
 
@@ -124,7 +160,8 @@ export function OriginalPdfPane({
         }}
         onMouseUp={() => {
           if (dragRect && dragRect.x1 - dragRect.x0 > 0.02 && dragRect.y1 - dragRect.y0 > 0.02) {
-            onRegionSelect?.(dragRect, pageIdx)
+            const crop = !nativePdfAvailable ? cropCanvasRegionBase64(dragRect) : undefined
+            onRegionSelect?.(dragRect, pageIdx, crop)
           }
           setDragStart(null)
           setDragRect(null)
