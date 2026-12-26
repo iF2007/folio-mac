@@ -1,0 +1,43 @@
+{
+  "logId": "paddle-vl-fixture-01",
+  "errorCode": 0,
+  "errorMsg": "Success",
+  "result": {
+    "layoutParsingResults": [
+      {
+        "prunedResult": {
+          "width": 1224,
+          "height": 1584,
+          "layout_shape_mode": "rect",
+          "parsing_res_list": [
+            {
+              "block_label": "doc_title",
+              "block_content": "Local Layout Parsing",
+              "block_bbox": [122, 79, 1102, 158]
+            },
+            {
+              "block_label": "text",
+              "block_content": "PaddleOCR-VL 1.8 uses PP-DocLayoutV4 with pixel coordinates.",
+              "block_bbox": [100, 200, 600, 400]
+            },
+            {
+              "block_label": "display_formula",
+              "block_content": "E = mc^2",
+              "block_bbox": [150, 450, 550, 510]
+            },
+            {
+              "block_label": "table",
+              "block_content": "<table><tr><td>A</td><td>B</td></tr></table>",
+              "block_bbox": [650, 200, 1150, 600]
+            },
+            {
+              "block_label": "text",
+              "block_content": "Rotated polygon region",
+              "block_bbox": [100, 700, 400, 710, 395, 810, 95, 800]
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "job": {
+    "id": "llama-job-001",
+    "status": "COMPLETED"
+  },
+  "items": {
+    "pages": [
+      {
+        "page_number": 1,
+        "page_width": 612.0,
+        "page_height": 792.0,
+        "items": [
+          {
+            "type": "heading",
+            "md": "# LlamaParse v2",
+            "value": "LlamaParse v2",
+            "lvl": 1,
+            "bBox": { "x": 61.2, "y": 79.2, "w": 244.8, "h": 39.6, "r": 0 }
+          },
+          {
+            "type": "text",
+            "md": "Rotated side caption",
+            "value": "Rotated side caption",
+            "bBox": { "x": 100.0, "y": 300.0, "w": 200.0, "h": 40.0, "r": 90 }
+          },
+          {
+            "type": "table",
+            "md": "| K | V |\n|---|---|\n| a | 1 |",
+            "value": "K | V",
+            "bBox": { "x": 306.0, "y": 198.0, "w": 244.8, "h": 158.4 }
+          }
+        ]
+      }
+    ]
+  }
+}

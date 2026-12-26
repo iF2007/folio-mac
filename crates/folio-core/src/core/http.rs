@@ -33,7 +33,9 @@ pub enum HttpError {
 pub fn is_loopback_or_unix_url(url: &Url) -> bool {
     let scheme = url.scheme();
     if scheme.eq_ignore_ascii_case("unix") {
-        return url.host().is_none() && url.host_str().is_none_or(|h| h.is_empty());
+        return url.host().is_none()
+            && url.host_str().is_none_or(|h| h.is_empty())
+            && url.path().starts_with('/');
     }
 
     if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
@@ -432,6 +434,7 @@ mod tests {
             "gopher://127.0.0.1:70/",
             "unix://evil.com/tmp/folio.sock",
             "unix://127.0.0.1/tmp/folio.sock",
+            "unix:relative/folio.sock",
         ] {
             let url = Url::parse(blocked).unwrap();
             assert!(

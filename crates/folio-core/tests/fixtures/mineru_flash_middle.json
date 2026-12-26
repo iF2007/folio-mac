@@ -1,0 +1,232 @@
+{
+  "metadata": {
+    "file_suffix": "pdf",
+    "producer": {
+      "name": "mineru",
+      "version": "4.5.3"
+    },
+    "document": {
+      "title": "untitled",
+      "authors": [
+        "anonymous"
+      ],
+      "subject": "unspecified",
+      "created_at": "2026-12-26T08:58:55+00:00",
+      "modified_at": "2026-12-26T08:58:55+00:00",
+      "creator_application": "anonymous",
+      "producer_application": "ReportLab PDF Library - (opensource)",
+      "page_count": 1,
+      "page_count_kind": "physical"
+    }
+  },
+  "extensions": {
+    "mineru": {
+      "tier": "flash",
+      "parse_mode": "txt"
+    },
+    "docvortex_layout": {
+      "version": 1,
+      "pages": [
+        {
+          "page_idx": 0,
+          "width_pt": 612,
+          "height_pt": 792
+        }
+      ]
+    }
+  },
+  "pages": [
+    {
+      "page_idx": 0,
+      "blocks": [
+        {
+          "type": "doc_title",
+          "index": 0,
+          "bbox": [
+            0.143,
+            0.048,
+            0.857,
+            0.075
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Attention and Optimization in Local Study Systems"
+            }
+          ],
+          "level": 1
+        },
+        {
+          "type": "text",
+          "index": 1,
+          "bbox": [
+            0.288,
+            0.08,
+            0.713,
+            0.095
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "A Benchmark Document for MinerU 4.5 Reflow Verification"
+            }
+          ]
+        },
+        {
+          "type": "paragraph_title",
+          "index": 2,
+          "bbox": [
+            0.078,
+            0.124,
+            0.215,
+            0.142
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "1. Introduction"
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "text",
+          "index": 3,
+          "bbox": [
+            0.078,
+            0.15,
+            0.433,
+            0.253
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Modern deep reading workflows require accurate layout reconstruction across multi-column PDFs, embedded equations, and structured tables. Unlike pure chat interfaces, side-by-side reflow preserves authoritative source verification with paragraph-level bidirectional highlighting."
+            }
+          ]
+        },
+        {
+          "type": "paragraph_title",
+          "index": 4,
+          "bbox": [
+            0.078,
+            0.273,
+            0.264,
+            0.291
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "2. Core Formulation"
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "equation",
+          "index": 5,
+          "bbox": [
+            0.101,
+            0.307,
+            0.434,
+            0.328
+          ],
+          "image_path": "images/page_0_equation_5.webp",
+          "content": ""
+        },
+        {
+          "type": "text",
+          "index": 6,
+          "bbox": [
+            0.078,
+            0.335,
+            0.399,
+            0.349
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "where c_i denotes the retrieved passage context."
+            }
+          ]
+        },
+        {
+          "type": "paragraph_title",
+          "index": 7,
+          "bbox": [
+            0.523,
+            0.124,
+            0.778,
+            0.142
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "3. Parsing Tier Comparison"
+            }
+          ],
+          "level": 2
+        },
+        {
+          "type": "text",
+          "index": 8,
+          "bbox": [
+            0.523,
+            0.15,
+            0.852,
+            0.217
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "MinerU 4.5 unifies parsing behind four tiers: flash, basic, standard, and advanced. Small models handle layout, OCR, MFR, and tables locally without requiring a VLM server."
+            }
+          ]
+        },
+        {
+          "type": "table",
+          "index": 9,
+          "bbox": [
+            0.523,
+            0.258,
+            0.859,
+            0.373
+          ],
+          "content": [
+            {
+              "type": "table_body",
+              "index": 9,
+              "bbox": [
+                0.523,
+                0.258,
+                0.859,
+                0.373
+              ],
+              "image_path": "images/page_0_table_9.webp",
+              "content": "<table><tbody><tr><td>Tier</td><td>Backend</td><td>VLM</td></tr><tr><td>flash</td><td>DocVortex</td><td>None</td></tr><tr><td>basic</td><td>ONNX/Torch</td><td>None</td></tr><tr><td>standard</td><td>Small+VLM</td><td>1.2B</td></tr><tr><td>advanced</td><td>Full VLM</td><td>1.2B</td></tr></tbody></table>"
+            }
+          ]
+        },
+        {
+          "type": "text",
+          "index": 10,
+          "bbox": [
+            0.386,
+            0.95,
+            0.614,
+            0.962
+          ],
+          "content": [
+            {
+              "type": "text",
+              "content": "Page 1 — Synthetic Verification Fixture"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "is_full_document": true,
+  "schema": "docvortex.middle",
+  "schema_version": "2.0"
+}

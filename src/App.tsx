@@ -14,6 +14,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Tooltip, TooltipProvider } from '@/components/ui/tooltip'
+import { ServiceHub } from '@/features/settings/ServiceHub'
 import {
   APP_TITLE,
   NAV_ITEMS,
@@ -213,49 +214,58 @@ export function App() {
               </div>
             )}
 
-            <section className="mx-auto flex w-full max-w-2xl flex-1 flex-col justify-center">
-              <div className="rounded-lg border border-hairline bg-surface p-6">
-                <div className="flex items-start justify-between gap-4">
-                  <div className="space-y-1.5">
-                    <h1 className="text-lg font-semibold tracking-tight text-ink">
-                      {section.heading}
-                    </h1>
-                    <p className="text-[13px] leading-relaxed text-ink-secondary">
-                      {section.description}
-                    </p>
+            {activeNav === 'settings' ? (
+              <ServiceHub
+                offlineLock={offlineLock}
+                onOfflineLockChange={handleToggleOfflineLock}
+                onActiveCloudCountChange={setActiveCloudCount}
+              />
+            ) : (
+              <section className="mx-auto flex w-full max-w-2xl flex-1 flex-col justify-center">
+                <div className="rounded-lg border border-hairline bg-surface p-6">
+                  <div className="flex items-start justify-between gap-4">
+                    <div className="space-y-1.5">
+                      <h1 className="text-lg font-semibold tracking-tight text-ink">
+                        {section.heading}
+                      </h1>
+                      <p className="text-[13px] leading-relaxed text-ink-secondary">
+                        {section.description}
+                      </p>
+                    </div>
+                    <Button
+                      variant={activeNav === 'library' ? 'default' : 'secondary'}
+                      onClick={() => {
+                        if (activeNav === 'library') setActiveNav('settings')
+                        else if (activeNav === 'reader') setActiveNav('library')
+                        else if (activeNav === 'excerpts') setActiveNav('reader')
+                      }}
+                    >
+                      {section.actionLabel}
+                    </Button>
                   </div>
-                  <Button
-                    variant={activeNav === 'library' ? 'default' : 'secondary'}
-                    onClick={() => {
-                      if (activeNav === 'reader') setActiveNav('library')
-                      else if (activeNav === 'excerpts') setActiveNav('reader')
-                    }}
-                  >
-                    {section.actionLabel}
-                  </Button>
+
+                  <div className="my-5 h-px bg-hairline" />
+
+                  <ul className="space-y-2 text-xs text-ink-secondary tabular-nums">
+                    {section.details.map((line) => (
+                      <li key={line} className="flex items-center gap-2">
+                        <span
+                          className="h-1 w-1 shrink-0 rounded-full bg-ink-muted"
+                          aria-hidden="true"
+                        />
+                        <span>{line}</span>
+                      </li>
+                    ))}
+                  </ul>
+
+                  {!desktopConnected && (
+                    <p className="mt-5 border-t border-hairline pt-3 text-[11px] text-ink-muted">
+                      {STATUS_COPY.desktopDisconnected}
+                    </p>
+                  )}
                 </div>
-
-                <div className="my-5 h-px bg-hairline" />
-
-                <ul className="space-y-2 text-xs text-ink-secondary tabular-nums">
-                  {section.details.map((line) => (
-                    <li key={line} className="flex items-center gap-2">
-                      <span
-                        className="h-1 w-1 shrink-0 rounded-full bg-ink-muted"
-                        aria-hidden="true"
-                      />
-                      <span>{line}</span>
-                    </li>
-                  ))}
-                </ul>
-
-                {!desktopConnected && (
-                  <p className="mt-5 border-t border-hairline pt-3 text-[11px] text-ink-muted">
-                    {STATUS_COPY.desktopDisconnected}
-                  </p>
-                )}
-              </div>
-            </section>
+              </section>
+            )}
           </main>
         </div>
       </div>

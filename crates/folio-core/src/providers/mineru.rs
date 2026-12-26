@@ -1,0 +1,566 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::process::{Child, Command};
+
+use crate::core::http::{HttpClient, HttpError};
+use crate::core::types::{ModelSource, ParseTier};
+use crate::providers::model_hub::mirror_env_vars;
+
+#[derive(Debug, Error)]
+pub enum MinerUError {
+    #[error("MinerU 服务启动失败: {0}")]
+    Spawn(String),
+    #[error("MinerU 健康检查超时: {0}")]
+    HealthTimeout(String),
+    #[error("蓝绿环境切换失败（已回滚至上一版本）: {0}")]
+    BlueGreenSwapFailed(String),
+    #[error("HTTP 错误: {0}")]
+    Http(#[from] HttpError),
+    #[error("IO 错误: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinerUHealthStatus {
+    pub reachable: bool,
+    pub status: String,
+    pub version: Option<String>,
+    pub device: Option<String>,
+    pub endpoint: String,
+}
+
+/// Launch configuration for managed `mineru-api` process (16GB M1 Pro defaults).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MinerULaunchConfig {
+    pub binary_path: PathBuf,
+    pub host: String,
+    pub port: u16,
+    pub tier: ParseTier,
+    pub concurrency: u32,
+    pub preload_models: bool,
+    pub api_key: String,
+    pub mineru_home: PathBuf,
+    pub model_source: ModelSource,
+    pub vlm_server_url: Option<String>,
+    pub disable_image_analysis: bool,
+    pub p_cores: u32,
+    pub pdf_render_dpi: u32,
+    pub auto_upscale: bool,
+    pub processing_window_size: u32,
+    pub max_concurrent_windows: u32,
+}
+
+impl MinerULaunchConfig {
+    pub fn default_m1_pro_16gb(mineru_home: PathBuf, api_key: String) -> Self {
+        Self {
+            binary_path: PathBuf::from("mineru-api"),
+            host: "127.0.0.1".to_string(),
+            port: 8000,
+            tier: ParseTier::Standard,
+            concurrency: 1,
+            preload_models: true,
+            api_key,
+            mineru_home,
+            model_source: ModelSource::Huggingface,
+            vlm_server_url: None,
+            disable_image_analysis: false,
+            p_cores: 6,
+            pdf_render_dpi: 168,
+            auto_upscale: true,
+            processing_window_size: 16,
+            max_concurrent_windows: 1,
+        }
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://{}:{}/v1", self.host, self.port)
+    }
+}
+
+fn tier_cli_str(tier: ParseTier) -> &'static str {
+    match tier {
+        ParseTier::Flash => "flash",
+        ParseTier::Basic => "basic",
+        ParseTier::Standard => "standard",
+        ParseTier::Advanced => "advanced",
+    }
+}
+
+/// Build exact `mineru-api` CLI flags (NOT `mineru server start`!).
+pub fn build_mineru_api_args(cfg: &MinerULaunchConfig) -> Vec<String> {
+    let mut args = vec![
+        "--host".into(),
+        cfg.host.clone(),
+        "--port".into(),
+        cfg.port.to_string(),
+        "--tier".into(),
+        tier_cli_str(cfg.tier).into(),
+        "--concurrency".into(),
+        cfg.concurrency.max(1).to_string(),
+    ];
+    if cfg.preload_models {
+        args.push("--preload-models".into());
+    }
+    if !cfg.api_key.trim().is_empty() {
+        args.push("--api-key".into());
+        args.push(cfg.api_key.clone());
+    }
+    if let Some(url) = &cfg.vlm_server_url {
+        if !url.trim().is_empty() {
+            args.push("--vlm-server-url".into());
+            args.push(url.clone());
+        }
+    }
+    if cfg.disable_image_analysis {
+        args.push("--disable-image-analysis".into());
+    }
+    args
+}
+
+/// Build exact 16GB M1 Pro `MINERU_*` + PyTorch MPS + mirror environment map.
+pub fn build_mineru_env(cfg: &MinerULaunchConfig) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    let render_threads = cfg.p_cores.clamp(1, 6);
+
+    env.insert(
+        "MINERU_HOME".into(),
+        cfg.mineru_home.display().to_string(),
+    );
+    env.insert("MINERU_TELEMETRY_DISABLED".into(), "1".into());
+    env.insert(
+        "MINERU_PROCESSING_WINDOW_SIZE".into(),
+        cfg.processing_window_size.to_string(),
+    );
+    env.insert(
+        "MINERU_MAX_CONCURRENT_WINDOWS".into(),
+        cfg.max_concurrent_windows.max(1).to_string(),
+    );
+    env.insert(
+        "MINERU_PDF_RENDER_THREADS".into(),
+        render_threads.to_string(),
+    );
+    env.insert("MINERU_CPU_NUM_THREADS".into(), "4".into());
+    env.insert(
+        "MINERU_PDF_RENDER_DPI".into(),
+        cfg.pdf_render_dpi.to_string(),
+    );
+    env.insert(
+        "MINERU_PDF_AUTO_UPSCALE".into(),
+        if cfg.auto_upscale { "1" } else { "0" }.into(),
+    );
+    env.insert("PYTORCH_MPS_HIGH_WATERMARK_RATIO".into(), "0.7".into());
+    env.insert("PYTORCH_ENABLE_MPS_FALLBACK".into(), "1".into());
+
+    for (k, v) in mirror_env_vars(cfg.model_source) {
+        env.insert(k, v);
+    }
+
+    env
+}
+
+/// Configuration for the companion `llama.cpp` VLM server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlamaCppVlmConfig {
+    pub model_path: PathBuf,
+    pub mmproj_path: PathBuf,
+    pub port: u16,
+    pub n_gpu_layers: i32,
+    /// Explicitly defaults to `2` on 16GB M1 Pro (overriding MinerU's upstream default `4`).
+    pub parallel: u32,
+}
+
+impl LlamaCppVlmConfig {
+    pub fn default_m1_pro_16gb(model_path: PathBuf, mmproj_path: PathBuf) -> Self {
+        Self {
+            model_path,
+            mmproj_path,
+            port: 30000,
+            n_gpu_layers: 99,
+            parallel: 2,
+        }
+    }
+}
+
+/// Build `llama-server` CLI args overriding upstream `--parallel 4` to `--parallel 2`.
+pub fn build_llama_vlm_args(cfg: &LlamaCppVlmConfig) -> Vec<String> {
+    vec![
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        cfg.port.to_string(),
+        "-m".into(),
+        cfg.model_path.display().to_string(),
+        "--mmproj".into(),
+        cfg.mmproj_path.display().to_string(),
+        "-ngl".into(),
+        cfg.n_gpu_layers.to_string(),
+        "--parallel".into(),
+        cfg.parallel.max(1).to_string(),
+        "--no-kv-unified".into(),
+        "--cache-ram".into(),
+        "0".into(),
+        "--grammar".into(),
+        "root ::= .*".into(),
+        "--special".into(),
+    ]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvSlot {
+    Blue,
+    Green,
+}
+
+impl EnvSlot {
+    pub fn dir_name(self) -> &'static str {
+        match self {
+            Self::Blue => "env_blue",
+            Self::Green => "env_green",
+        }
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            Self::Blue => Self::Green,
+            Self::Green => Self::Blue,
+        }
+    }
+}
+
+/// Atomic blue-green external `uv.lock` venv manager.
+///
+/// Never overwrites the live environment in-place: stages upgrades into the inactive
+/// slot (`env_blue` / `env_green`), runs a health-check probe, atomically swaps the
+/// `current` symlink, and retains the previous slot for instant rollback.
+#[derive(Debug, Clone)]
+pub struct BlueGreenEnvManager {
+    root_dir: PathBuf,
+}
+
+impl BlueGreenEnvManager {
+    pub fn new(root_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            root_dir: root_dir.into(),
+        }
+    }
+
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
+    pub fn slot_dir(&self, slot: EnvSlot) -> PathBuf {
+        self.root_dir.join(slot.dir_name())
+    }
+
+    pub fn current_link(&self) -> PathBuf {
+        self.root_dir.join("current")
+    }
+
+    pub fn active_slot(&self) -> Option<EnvSlot> {
+        let target = std::fs::read_link(self.current_link()).ok()?;
+        let name = target.file_name()?.to_str()?;
+        match name {
+            "env_blue" => Some(EnvSlot::Blue),
+            "env_green" => Some(EnvSlot::Green),
+            _ => None,
+        }
+    }
+
+    pub fn inactive_slot(&self) -> EnvSlot {
+        self.active_slot()
+            .map(EnvSlot::other)
+            .unwrap_or(EnvSlot::Blue)
+    }
+
+    #[cfg(unix)]
+    fn atomic_point_current_to(&self, slot: EnvSlot) -> Result<(), MinerUError> {
+        std::fs::create_dir_all(&self.root_dir)?;
+        let tmp_link = self.root_dir.join(".current.swap.tmp");
+        let _ = std::fs::remove_file(&tmp_link);
+        std::os::unix::fs::symlink(slot.dir_name(), &tmp_link)?;
+        std::fs::rename(&tmp_link, self.current_link())?;
+        Ok(())
+    }
+
+    /// Promote `candidate` if `health_check(&candidate_dir)` succeeds; otherwise
+    /// leave (or restore) `current` pointing at the previous slot without destructive overwrite.
+    pub fn stage_and_swap<F>(&self, health_check: F) -> Result<EnvSlot, MinerUError>
+    where
+        F: FnOnce(&Path) -> Result<(), String>,
+    {
+        let previous = self.active_slot();
+        let candidate = self.inactive_slot();
+        let candidate_dir = self.slot_dir(candidate);
+        std::fs::create_dir_all(&candidate_dir)?;
+
+        if let Err(err) = health_check(&candidate_dir) {
+            return Err(MinerUError::BlueGreenSwapFailed(format!(
+                "候选环境 {} 健康检查未通过: {err}",
+                candidate.dir_name()
+            )));
+        }
+
+        #[cfg(unix)]
+        if let Err(err) = self.atomic_point_current_to(candidate) {
+            if let Some(prev) = previous {
+                let _ = self.atomic_point_current_to(prev);
+            }
+            return Err(err);
+        }
+
+        Ok(candidate)
+    }
+
+    /// Instantly roll back `current` to the alternate slot if it exists.
+    pub fn rollback(&self) -> Result<EnvSlot, MinerUError> {
+        let Some(active) = self.active_slot() else {
+            return Err(MinerUError::BlueGreenSwapFailed("当前无活跃环境可回滚。".into()));
+        };
+        let target = active.other();
+        let target_dir = self.slot_dir(target);
+        if !target_dir.exists() {
+            return Err(MinerUError::BlueGreenSwapFailed(format!(
+                "备份环境 {} 不存在。",
+                target.dir_name()
+            )));
+        }
+        #[cfg(unix)]
+        self.atomic_point_current_to(target)?;
+        Ok(target)
+    }
+}
+
+/// Live managed `mineru-api` subprocess handle.
+pub struct MinerUManager {
+    config: MinerULaunchConfig,
+    child: Option<Child>,
+}
+
+impl MinerUManager {
+    pub fn new(config: MinerULaunchConfig) -> Self {
+        Self {
+            config,
+            child: None,
+        }
+    }
+
+    pub fn config(&self) -> &MinerULaunchConfig {
+        &self.config
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        match self.child.as_mut() {
+            Some(c) => matches!(c.try_wait(), Ok(None)),
+            None => false,
+        }
+    }
+
+    pub fn start(&mut self) -> Result<(), MinerUError> {
+        if self.is_running() {
+            return Ok(());
+        }
+        let mut cmd = Command::new(&self.config.binary_path);
+        cmd.args(build_mineru_api_args(&self.config))
+            .envs(build_mineru_env(&self.config))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let child = cmd
+            .spawn()
+            .map_err(|e| MinerUError::Spawn(format!("{}: {e}", self.config.binary_path.display())))?;
+        self.child = Some(child);
+        Ok(())
+    }
+
+    pub async fn check_health(&self, http: &HttpClient) -> MinerUHealthStatus {
+        let url = format!("{}/health", self.config.base_url().trim_end_matches('/'));
+        let req = match http.request(reqwest::Method::GET, &url) {
+            Ok(r) => r.timeout(Duration::from_secs(3)),
+            Err(e) => {
+                return MinerUHealthStatus {
+                    reachable: false,
+                    status: e.to_string(),
+                    version: None,
+                    device: None,
+                    endpoint: url,
+                };
+            }
+        };
+
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+                let status = body
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ok")
+                    .to_string();
+                let version = body
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let device = body
+                    .get("runtime")
+                    .and_then(|r| r.get("device"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                MinerUHealthStatus {
+                    reachable: true,
+                    status,
+                    version,
+                    device,
+                    endpoint: url,
+                }
+            }
+            Ok(resp) => MinerUHealthStatus {
+                reachable: false,
+                status: format!("HTTP {}", resp.status().as_u16()),
+                version: None,
+                device: None,
+                endpoint: url,
+            },
+            Err(err) => MinerUHealthStatus {
+                reachable: false,
+                status: err.to_string(),
+                version: None,
+                device: None,
+                endpoint: url,
+            },
+        }
+    }
+
+    pub async fn wait_ready(
+        &self,
+        http: &HttpClient,
+        timeout: Duration,
+    ) -> Result<MinerUHealthStatus, MinerUError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let status = self.check_health(http).await;
+            if status.reachable && status.status == "ok" {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                return Err(MinerUError::HealthTimeout(format!(
+                    "{}（最后状态：{}）",
+                    status.endpoint, status.status
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    pub async fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+}
+
+impl Drop for MinerUManager {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mineru_api_args_use_mineru_api_contract_and_env_matches_m1_pro_16gb() {
+        let mut cfg = MinerULaunchConfig::default_m1_pro_16gb(
+            PathBuf::from("/Users/test/Library/Application Support/Folio/mineru"),
+            "folio-local-key".into(),
+        );
+        cfg.model_source = ModelSource::HfMirror;
+        cfg.p_cores = 8; // must clamp to 6
+        cfg.vlm_server_url = Some("http://127.0.0.1:30000/v1".into());
+
+        let args = build_mineru_api_args(&cfg);
+        assert!(args.contains(&"--host".into()));
+        assert!(args.contains(&"127.0.0.1".into()));
+        assert!(args.contains(&"--port".into()));
+        assert!(args.contains(&"8000".into()));
+        assert!(args.contains(&"--tier".into()));
+        assert!(args.contains(&"standard".into()));
+        assert!(args.contains(&"--concurrency".into()));
+        assert!(args.contains(&"1".into()));
+        assert!(args.contains(&"--preload-models".into()));
+        assert!(args.contains(&"--api-key".into()));
+        assert!(args.contains(&"folio-local-key".into()));
+        assert!(args.contains(&"--vlm-server-url".into()));
+        assert!(!args.contains(&"server".into()));
+        assert!(!args.contains(&"start".into()));
+
+        let env = build_mineru_env(&cfg);
+        assert_eq!(env.get("MINERU_TELEMETRY_DISABLED").map(String::as_str), Some("1"));
+        assert_eq!(env.get("MINERU_PROCESSING_WINDOW_SIZE").map(String::as_str), Some("16"));
+        assert_eq!(env.get("MINERU_MAX_CONCURRENT_WINDOWS").map(String::as_str), Some("1"));
+        assert_eq!(env.get("MINERU_PDF_RENDER_THREADS").map(String::as_str), Some("6"));
+        assert_eq!(env.get("MINERU_CPU_NUM_THREADS").map(String::as_str), Some("4"));
+        assert_eq!(env.get("MINERU_PDF_RENDER_DPI").map(String::as_str), Some("168"));
+        assert_eq!(env.get("MINERU_PDF_AUTO_UPSCALE").map(String::as_str), Some("1"));
+        assert_eq!(env.get("PYTORCH_MPS_HIGH_WATERMARK_RATIO").map(String::as_str), Some("0.7"));
+        assert_eq!(env.get("PYTORCH_ENABLE_MPS_FALLBACK").map(String::as_str), Some("1"));
+        assert_eq!(env.get("HF_ENDPOINT").map(String::as_str), Some("https://hf-mirror.com"));
+        assert_eq!(env.get("HF_HUB_DISABLE_XET").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn llama_vlm_args_override_parallel_to_2_for_16gb() {
+        let cfg = LlamaCppVlmConfig::default_m1_pro_16gb(
+            PathBuf::from("/models/MinerU2.5-Pro-2605-1.2B-Q8_0.gguf"),
+            PathBuf::from("/models/mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf"),
+        );
+        let args = build_llama_vlm_args(&cfg);
+        let idx = args.iter().position(|a| a == "--parallel").unwrap();
+        assert_eq!(args[idx + 1], "2");
+        assert!(args.contains(&"-ngl".into()));
+        assert!(args.contains(&"99".into()));
+        assert!(args.contains(&"--no-kv-unified".into()));
+        assert!(args.contains(&"--cache-ram".into()));
+        assert!(args.contains(&"0".into()));
+        assert!(args.contains(&"--mmproj".into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blue_green_env_swaps_atomically_and_rolls_back_on_failure() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("mineru_bg_{}", uuid::Uuid::new_v4()));
+        let mgr = BlueGreenEnvManager::new(&root);
+
+        // Initial promote -> blue
+        let slot1 = mgr.stage_and_swap(|_| Ok(())).unwrap();
+        assert_eq!(slot1, EnvSlot::Blue);
+        assert_eq!(mgr.active_slot(), Some(EnvSlot::Blue));
+
+        // Failed probe for green -> stays on blue!
+        let err = mgr.stage_and_swap(|_| Err("import mineru failed".into())).unwrap_err();
+        assert!(matches!(err, MinerUError::BlueGreenSwapFailed(_)));
+        assert_eq!(mgr.active_slot(), Some(EnvSlot::Blue));
+
+        // Passing probe for green -> atomic swap to green
+        let slot2 = mgr.stage_and_swap(|_| Ok(())).unwrap();
+        assert_eq!(slot2, EnvSlot::Green);
+        assert_eq!(mgr.active_slot(), Some(EnvSlot::Green));
+
+        // Instant rollback -> blue
+        let rolled = mgr.rollback().unwrap();
+        assert_eq!(rolled, EnvSlot::Blue);
+        assert_eq!(mgr.active_slot(), Some(EnvSlot::Blue));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

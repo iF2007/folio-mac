@@ -1,0 +1,39 @@
+{
+  "code": 200,
+  "message": "success",
+  "result": {
+    "markdown": "# TextIn Sample\n\nPixel quad verification.",
+    "pages": [
+      {
+        "page_id": 1,
+        "width": 1191,
+        "height": 1684,
+        "angle": 0,
+        "status": "success"
+      }
+    ],
+    "detail": [
+      {
+        "page_id": 1,
+        "paragraph_id": 0,
+        "outline_level": 1,
+        "text": "TextIn Sample",
+        "position": [119, 84, 595, 84, 595, 168, 119, 168]
+      },
+      {
+        "page_id": 1,
+        "paragraph_id": 1,
+        "outline_level": -1,
+        "text": "Pixel quad verification.",
+        "position": [119, 252, 1072, 252, 1072, 421, 119, 421]
+      },
+      {
+        "page_id": 1,
+        "paragraph_id": 2,
+        "outline_level": -1,
+        "text": "Normalized v3 float quad.",
+        "position": [0.1, 0.5, 0.9, 0.5, 0.9, 0.6, 0.1, 0.6]
+      }
+    ]
+  }
+}

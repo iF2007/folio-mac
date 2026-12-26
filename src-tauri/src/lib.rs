@@ -2,10 +2,13 @@ pub mod commands;
 pub mod protocol;
 
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use commands::AppState;
-use folio_core::{default_app_settings, AppSettings, DbHandle, FileDekStore, HttpClient, SecretVault};
+use folio_core::{
+    default_app_settings, AppSettings, DbHandle, FileDekStore, HttpClient, MemoryGuard,
+    MinerULaunchConfig, MinerUManager, PriorityScheduler, SecretVault,
+};
 use tauri::Manager;
 
 pub fn run() {
@@ -49,11 +52,17 @@ pub fn run() {
             let secrets = init_secret_vault(db.clone(), &data_dir)
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
 
+            let mineru_home = data_dir.join("mineru");
+            let mineru_cfg = MinerULaunchConfig::default_m1_pro_16gb(mineru_home, String::new());
+
             app.manage(AppState {
                 db,
                 http,
                 secrets: Arc::new(secrets),
                 asset_root,
+                memory_guard: Arc::new(Mutex::new(MemoryGuard::new_m1_pro_16gb())),
+                scheduler: PriorityScheduler::default(),
+                mineru: Arc::new(tokio::sync::Mutex::new(MinerUManager::new(mineru_cfg))),
             });
             Ok(())
         })
@@ -67,6 +76,14 @@ pub fn run() {
             commands::set_secret,
             commands::delete_secret,
             commands::get_app_info,
+            commands::get_memory_budget,
+            commands::list_model_catalog,
+            commands::set_model_source,
+            commands::download_model,
+            commands::list_parse_jobs,
+            commands::cancel_parse_job,
+            commands::update_viewport_priority,
+            commands::check_mineru_health,
         ])
         .run(tauri::generate_context!())
         .expect("Folio 启动失败");

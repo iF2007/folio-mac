@@ -1,0 +1,2371 @@
+use std::collections::{HashMap, HashSet};
+use std::io::{Cursor, Read};
+use std::path::Component;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use base64::Engine;
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+use zip::ZipArchive;
+
+use crate::core::http::{HttpClient, HttpError};
+use crate::core::types::{
+    BlockType, DocumentBlock, InlineSpan, NormalizedRect, ParseMode, ParseTier, ParsedDocument,
+    ParsedPage,
+};
+
+pub const MAX_ZIP_ENTRIES: usize = 2_048;
+pub const MAX_ZIP_ENTRY_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB per file
+pub const MAX_ZIP_TOTAL_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB per archive
+
+#[derive(Debug, Error)]
+pub enum OcrError {
+    #[error("参数无效: {0}")]
+    InvalidInput(String),
+    #[error("服务端错误 ({code}): {message}")]
+    RemoteApi { code: String, message: String },
+    #[error("HTTP 状态异常: {status} ({body})")]
+    HttpStatus { status: u16, body: String },
+    #[error("任务被取消")]
+    Canceled,
+    #[error("任务超时: {0}")]
+    Timeout(String),
+    #[error("ZIP 解包失败: {0}")]
+    Zip(String),
+    #[error("JSON 解析失败: {0}")]
+    Json(String),
+    #[error("坐标归一化失败: {0}")]
+    Bbox(String),
+    #[error("网络错误: {0}")]
+    Http(#[from] HttpError),
+    #[error("响应读取失败: {0}")]
+    Reqwest(#[from] reqwest::Error),
+}
+
+#[derive(Debug, Clone)]
+pub struct OcrRequest {
+    pub doc_id: String,
+    pub file_name: String,
+    pub file_bytes: Vec<u8>,
+    pub mime_type: String,
+    pub tier: ParseTier,
+    pub parse_mode: ParseMode,
+    pub page_range: Option<String>,
+    pub dpi: Option<u32>,
+    pub model_override: Option<String>,
+    pub version_override: Option<String>,
+}
+
+impl OcrRequest {
+    pub fn pdf(doc_id: impl Into<String>, file_name: impl Into<String>, file_bytes: Vec<u8>) -> Self {
+        Self {
+            doc_id: doc_id.into(),
+            file_name: file_name.into(),
+            file_bytes,
+            mime_type: "application/pdf".to_string(),
+            tier: ParseTier::Standard,
+            parse_mode: ParseMode::Auto,
+            page_range: None,
+            dpi: None,
+            model_override: None,
+            version_override: None,
+        }
+    }
+}
+
+#[async_trait]
+pub trait DocumentParser: Send + Sync {
+    fn id(&self) -> &str;
+    async fn parse(
+        &self,
+        req: OcrRequest,
+        http: &HttpClient,
+        cancel: CancellationToken,
+    ) -> Result<ParsedDocument, OcrError>;
+}
+
+/// Extracted contents of a MinerU result ZIP bundle.
+#[derive(Debug, Clone)]
+pub struct ExtractedMinerUZip {
+    pub middle_json: Vec<u8>,
+    pub markdown: Option<String>,
+    pub images: HashMap<String, Vec<u8>>,
+}
+
+/// Validate strict MinerU 4.5.3 `file_name` basename rule (no `/`, `\`, `:`, control chars, `.`, `..`).
+pub fn validate_mineru_filename(file_name: &str) -> Result<(), OcrError> {
+    if file_name.is_empty() || file_name == "." || file_name == ".." {
+        return Err(OcrError::InvalidInput(format!("非法文件名: {file_name:?}")));
+    }
+    if file_name
+        .chars()
+        .any(|c| c == '/' || c == '\\' || c == ':' || c.is_control())
+    {
+        return Err(OcrError::InvalidInput(format!(
+            "文件名不得包含路径分隔符或控制字符: {file_name:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_zip_entry_path(name: &str) -> Result<(), OcrError> {
+    if name.is_empty() || name.starts_with('/') || name.contains('\\') || name.contains('\0') {
+        return Err(OcrError::Zip(format!("检测到非法 ZIP 路径: {name}")));
+    }
+    for comp in std::path::Path::new(name).components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(OcrError::Zip(format!("检测到 ZIP 路径穿越: {name}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Safely extract `middle_json.json`, optional `markdown.md`, and `images/*`
+/// with strict zip-slip and zip-bomb bounds.
+pub fn extract_mineru_zip(zip_bytes: &[u8]) -> Result<ExtractedMinerUZip, OcrError> {
+    let cursor = Cursor::new(zip_bytes);
+    let mut archive = ZipArchive::new(cursor).map_err(|e| OcrError::Zip(e.to_string()))?;
+
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(OcrError::Zip(format!(
+            "ZIP 条目数量超过上限 ({MAX_ZIP_ENTRIES})"
+        )));
+    }
+
+    let mut middle_json: Option<Vec<u8>> = None;
+    let mut markdown: Option<String> = None;
+    let mut images: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut total_bytes: u64 = 0;
+
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| OcrError::Zip(e.to_string()))?;
+        let name = entry
+            .name()
+            .map_err(|e| OcrError::Zip(e.to_string()))?
+            .into_owned();
+        validate_zip_entry_path(&name)?;
+        if entry.is_dir() {
+            continue;
+        }
+        if entry.size() > MAX_ZIP_ENTRY_BYTES {
+            return Err(OcrError::Zip(format!(
+                "ZIP 单文件超过上限 ({MAX_ZIP_ENTRY_BYTES} 字节): {name}"
+            )));
+        }
+
+        let mut buf = Vec::new();
+        let mut limited = entry.take(MAX_ZIP_ENTRY_BYTES + 1);
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|e| OcrError::Zip(e.to_string()))?;
+        if (buf.len() as u64) > MAX_ZIP_ENTRY_BYTES {
+            return Err(OcrError::Zip(format!(
+                "ZIP 解压字节超过上限 ({MAX_ZIP_ENTRY_BYTES} 字节): {name}"
+            )));
+        }
+        total_bytes = total_bytes.saturating_add(buf.len() as u64);
+        if total_bytes > MAX_ZIP_TOTAL_BYTES {
+            return Err(OcrError::Zip(format!(
+                "ZIP 总解压字节超过上限 ({MAX_ZIP_TOTAL_BYTES} 字节)"
+            )));
+        }
+
+        let base = name.rsplit('/').next().unwrap_or(&name);
+        if base == "middle_json.json" {
+            middle_json = Some(buf);
+        } else if base == "markdown.md" {
+            markdown = Some(String::from_utf8_lossy(&buf).into_owned());
+        } else if name.contains("images/") || name.starts_with("images/") {
+            images.insert(name, buf);
+        }
+    }
+
+    let middle_json =
+        middle_json.ok_or_else(|| OcrError::Zip("ZIP 中缺少 middle_json.json".into()))?;
+    Ok(ExtractedMinerUZip {
+        middle_json,
+        markdown,
+        images,
+    })
+}
+
+fn parse_block_type(raw: &str) -> BlockType {
+    match raw {
+        "image" => BlockType::Image,
+        "table" => BlockType::Table,
+        "chart" => BlockType::Chart,
+        "text" => BlockType::Text,
+        "equation" | "display_formula" | "formula" | "Formula" => BlockType::Equation,
+        "list" | "list_item" | "List Item" => BlockType::List,
+        "index" => BlockType::Index,
+        "code" => BlockType::Code,
+        "ref_text" => BlockType::RefText,
+        "header" | "pageHeader" | "Header" => BlockType::Header,
+        "footer" | "pageFooter" | "Footer" => BlockType::Footer,
+        "page_number" | "pageNumber" | "Page Number" => BlockType::PageNumber,
+        "aside_text" => BlockType::AsideText,
+        "page_footnote" | "footnote" | "Footnote" => BlockType::PageFootnote,
+        "doc_title" | "title" | "Title" => BlockType::DocTitle,
+        "paragraph_title" | "heading" | "sectionHeading" | "Section Header" => {
+            BlockType::ParagraphTitle
+        }
+        "image_body" => BlockType::ImageBody,
+        "image_caption" | "Caption" => BlockType::ImageCaption,
+        "image_footnote" => BlockType::ImageFootnote,
+        "table_body" => BlockType::TableBody,
+        "table_caption" => BlockType::TableCaption,
+        "table_footnote" => BlockType::TableFootnote,
+        "chart_body" => BlockType::ChartBody,
+        "chart_caption" => BlockType::ChartCaption,
+        "chart_footnote" => BlockType::ChartFootnote,
+        "code_body" => BlockType::CodeBody,
+        "algorithm_body" => BlockType::AlgorithmBody,
+        "code_caption" => BlockType::CodeCaption,
+        "code_footnote" => BlockType::CodeFootnote,
+        _ => BlockType::Text,
+    }
+}
+
+fn parse_spans(val: &Value) -> (Vec<InlineSpan>, String) {
+    let Some(arr) = val.as_array() else {
+        return (Vec::new(), String::new());
+    };
+    let mut spans = Vec::new();
+    let mut text = String::new();
+    for item in arr {
+        let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("text");
+        match ty {
+            "text" => {
+                let content = item
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let styles = item
+                    .get("styles")
+                    .and_then(|v| v.as_array())
+                    .map(|s| {
+                        s.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                text.push_str(&content);
+                spans.push(InlineSpan::Text { content, styles });
+            }
+            "equation_inline" => {
+                let content = item
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                text.push('$');
+                text.push_str(&content);
+                text.push('$');
+                spans.push(InlineSpan::EquationInline { content });
+            }
+            "code_inline" => {
+                let content = item
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                text.push_str(&content);
+                spans.push(InlineSpan::CodeInline { content });
+            }
+            "hyperlink" => {
+                let url = item
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let (children, child_txt) =
+                    item.get("content").map(parse_spans).unwrap_or_default();
+                text.push_str(&child_txt);
+                spans.push(InlineSpan::Hyperlink {
+                    url,
+                    content: children,
+                });
+            }
+            _ => {}
+        }
+    }
+    (spans, text)
+}
+
+fn rect_from_norm_array(val: &Value) -> Result<NormalizedRect, OcrError> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| OcrError::Bbox("bbox 必须是 4 元素数组".into()))?;
+    if arr.len() != 4 {
+        return Err(OcrError::Bbox(format!("bbox 长度异常: {}", arr.len())));
+    }
+    let f = |i: usize| -> Result<f32, OcrError> {
+        arr[i]
+            .as_f64()
+            .map(|x| x as f32)
+            .ok_or_else(|| OcrError::Bbox("bbox 坐标非数字".into()))
+    };
+    NormalizedRect::clamped(f(0)?, f(1)?, f(2)?, f(3)?).map_err(|e| OcrError::Bbox(e.to_string()))
+}
+
+/// Parse canonical `docvortex.middle 2.0` (`middle_json.json`) bytes using `sonic-rs`
+/// SIMD validation followed by IR normalization.
+///
+/// Tolerates:
+/// - omitted `extensions.docvortex_layout.pages[].image_rotations`
+/// - empty `equation.content` on `flash` tier (preserves `image_path`!)
+/// - HTML `<table>` both with and without `<tbody>`
+pub fn parse_docvortex_middle_json(
+    doc_id: &str,
+    engine_id: &str,
+    bytes: &[u8],
+) -> Result<ParsedDocument, OcrError> {
+    // Fast SIMD validation via sonic-rs before extracting dynamic JSON fields.
+    let _fast_check: sonic_rs::Value =
+        sonic_rs::from_slice(bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+    let root: Value = serde_json::from_slice(bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+
+    let schema = root
+        .get("schema")
+        .and_then(|v| v.as_str())
+        .unwrap_or("docvortex.middle");
+    let schema_ver = root
+        .get("schema_version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("2.0");
+
+    let mineru_ext = root.get("extensions").and_then(|e| e.get("mineru"));
+    let tier = match mineru_ext.and_then(|m| m.get("tier")).and_then(|v| v.as_str()) {
+        Some("flash") => ParseTier::Flash,
+        Some("basic") => ParseTier::Basic,
+        Some("advanced") => ParseTier::Advanced,
+        _ => ParseTier::Standard,
+    };
+    let parse_mode = match mineru_ext
+        .and_then(|m| m.get("parse_mode"))
+        .and_then(|v| v.as_str())
+    {
+        Some("txt") => ParseMode::Txt,
+        Some("ocr") => ParseMode::Ocr,
+        _ => ParseMode::Auto,
+    };
+
+    // Map page_idx -> (width_pt, height_pt, image_rotations[str(block.index) -> deg])
+    let mut layout_map: HashMap<u32, (Option<f32>, Option<f32>, HashMap<String, f32>)> =
+        HashMap::new();
+    if let Some(layout_pages) = root
+        .get("extensions")
+        .and_then(|e| e.get("docvortex_layout"))
+        .and_then(|l| l.get("pages"))
+        .and_then(|p| p.as_array())
+    {
+        for lp in layout_pages {
+            let p_idx = lp.get("page_idx").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let w = lp.get("width_pt").and_then(|v| v.as_f64()).map(|x| x as f32);
+            let h = lp.get("height_pt").and_then(|v| v.as_f64()).map(|x| x as f32);
+            let mut rots = HashMap::new();
+            if let Some(rot_obj) = lp.get("image_rotations").and_then(|v| v.as_object()) {
+                for (k, v) in rot_obj {
+                    if let Some(deg) = v.as_f64() {
+                        rots.insert(k.clone(), deg as f32);
+                    }
+                }
+            }
+            layout_map.insert(p_idx, (w, h, rots));
+        }
+    }
+
+    let raw_pages = root
+        .get("pages")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| OcrError::Json("middle_json 缺少 pages 数组".into()))?;
+
+    let mut pages = Vec::with_capacity(raw_pages.len());
+    for raw_page in raw_pages {
+        let page_idx = raw_page
+            .get("page_idx")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        let (width_pt, height_pt, rots) = layout_map
+            .get(&page_idx)
+            .cloned()
+            .unwrap_or((None, None, HashMap::new()));
+
+        let mut blocks = Vec::new();
+        if let Some(raw_blocks) = raw_page.get("blocks").and_then(|v| v.as_array()) {
+            for (pos, rb) in raw_blocks.iter().enumerate() {
+                let raw_type = rb.get("type").and_then(|v| v.as_str()).unwrap_or("text");
+                let block_type = parse_block_type(raw_type);
+                let index = rb
+                    .get("index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(pos as u64) as u32;
+                let bbox = rect_from_norm_array(
+                    rb.get("bbox")
+                        .ok_or_else(|| OcrError::Bbox("block 缺少 bbox 字段".into()))?,
+                )?;
+                let level = rb.get("level").and_then(|v| v.as_u64()).map(|l| l as u8);
+                let rotation_deg = rots.get(&index.to_string()).copied().unwrap_or(0.0);
+                let mut image_path = rb
+                    .get("image_path")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let mut content_html: Option<String> = None;
+                let mut latex: Option<String> = None;
+                let mut text = String::new();
+                let mut spans = Vec::new();
+
+                if let Some(content) = rb.get("content") {
+                    match block_type {
+                        BlockType::Equation => {
+                            if let Some(s) = content.as_str() {
+                                if !s.is_empty() {
+                                    latex = Some(s.to_string());
+                                    text = s.to_string();
+                                }
+                                // Keep image_path intact even when flash returns content: ""
+                            }
+                        }
+                        BlockType::Table | BlockType::Image | BlockType::Chart | BlockType::Code => {
+                            if let Some(sub_arr) = content.as_array() {
+                                for sub in sub_arr {
+                                    let sub_ty = sub
+                                        .get("type")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    if matches!(
+                                        sub_ty,
+                                        "table_body" | "image_body" | "chart_body" | "code_body" | "algorithm_body"
+                                    ) {
+                                        if image_path.is_none() {
+                                            image_path = sub
+                                                .get("image_path")
+                                                .and_then(|v| v.as_str())
+                                                .map(str::to_string);
+                                        }
+                                        if let Some(html) = sub.get("content").and_then(|v| v.as_str()) {
+                                            content_html = Some(html.to_string());
+                                            if text.is_empty() {
+                                                text = strip_html_tags(html);
+                                            }
+                                        }
+                                    } else if let Some(s) = sub.get("content").and_then(|v| v.as_str()) {
+                                        if !text.is_empty() {
+                                            text.push('\n');
+                                        }
+                                        text.push_str(s);
+                                    } else if let Some(sp) = sub.get("content") {
+                                        let (sub_spans, sub_txt) = parse_spans(sp);
+                                        spans.extend(sub_spans);
+                                        if !sub_txt.is_empty() {
+                                            if !text.is_empty() {
+                                                text.push('\n');
+                                            }
+                                            text.push_str(&sub_txt);
+                                        }
+                                    }
+                                }
+                            } else if let Some(s) = content.as_str() {
+                                content_html = Some(s.to_string());
+                                text = strip_html_tags(s);
+                            }
+                        }
+                        _ => {
+                            if content.is_array() {
+                                let (parsed_spans, joined) = parse_spans(content);
+                                spans = parsed_spans;
+                                text = joined;
+                            } else if let Some(s) = content.as_str() {
+                                text = s.to_string();
+                            }
+                        }
+                    }
+                }
+
+                blocks.push(DocumentBlock {
+                    id: format!("{doc_id}-p{page_idx}-b{index}"),
+                    page_idx,
+                    index,
+                    block_type,
+                    bbox,
+                    content_html,
+                    text,
+                    latex,
+                    image_path,
+                    level,
+                    rotation_deg,
+                    spans,
+                });
+            }
+        }
+
+        pages.push(ParsedPage {
+            page_idx,
+            width_pt,
+            height_pt,
+            blocks,
+        });
+    }
+
+    Ok(ParsedDocument {
+        schema_version: format!("{schema} {schema_ver}"),
+        doc_id: doc_id.to_string(),
+        tier,
+        parse_mode,
+        engine_id: engine_id.to_string(),
+        pages,
+    })
+}
+
+fn strip_html_tags(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                if !out.ends_with(' ') && !out.is_empty() {
+                    out.push(' ');
+                }
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn map_mineru_cloud_error(code: &str, msg: &str) -> OcrError {
+    let detail = match code {
+        "A0211" => "JWT 令牌无效或已过期",
+        "-60002" => "不支持的文件格式",
+        "-60005" => "文件大小超过 200 MB 上限",
+        "-60006" => "文档页数超过服务端上限",
+        _ => msg,
+    };
+    OcrError::RemoteApi {
+        code: code.to_string(),
+        message: detail.to_string(),
+    }
+}
+
+/// MinerU driver supporting BOTH:
+/// - **Local 4.5.3 JSON Tasks API** (`POST /v1/tasks` -> `PUT /uploads/{file_id}` -> poll -> ZIP)
+/// - **Cloud `/api/v4` presigned batch API** (`POST /file-urls/batch` -> `PUT` -> poll -> `full_zip_url`)
+#[derive(Debug, Clone)]
+pub struct MinerUV1Driver {
+    pub driver_id: String,
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub cloud_mode: bool,
+    pub poll_interval: Duration,
+    pub timeout: Duration,
+}
+
+impl MinerUV1Driver {
+    pub fn local(base_url: impl Into<String>, api_key: Option<String>) -> Self {
+        Self {
+            driver_id: "mineru_local".to_string(),
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            api_key,
+            cloud_mode: false,
+            poll_interval: Duration::from_millis(150),
+            timeout: Duration::from_secs(300),
+        }
+    }
+
+    pub fn cloud(api_key: impl Into<String>) -> Self {
+        Self {
+            driver_id: "mineru_cloud".to_string(),
+            base_url: "https://mineru.net/api/v4".to_string(),
+            api_key: Some(api_key.into()),
+            cloud_mode: true,
+            poll_interval: Duration::from_millis(500),
+            timeout: Duration::from_secs(600),
+        }
+    }
+
+    fn apply_auth(&self, req: crate::core::http::HttpRequest) -> crate::core::http::HttpRequest {
+        if let Some(key) = &self.api_key {
+            if !key.trim().is_empty() {
+                return req.bearer_auth(key.trim());
+            }
+        }
+        req
+    }
+
+    /// Cancel a running local MinerU 4.5.3 task via `POST /v1/tasks/{task_id}/cancel`.
+    pub async fn cancel_task(&self, task_id: &str, http: &HttpClient) -> Result<(), OcrError> {
+        let url = format!("{}/tasks/{task_id}/cancel", self.base_url);
+        let resp = self.apply_auth(http.request(Method::POST, &url)?).send().await?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(OcrError::HttpStatus { status, body });
+        }
+        Ok(())
+    }
+
+    async fn parse_local(
+        &self,
+        req: OcrRequest,
+        http: &HttpClient,
+        cancel: CancellationToken,
+    ) -> Result<ParsedDocument, OcrError> {
+        validate_mineru_filename(&req.file_name)?;
+        let tier_str = match req.tier {
+            ParseTier::Flash => "flash",
+            ParseTier::Basic => "basic",
+            ParseTier::Standard => "standard",
+            ParseTier::Advanced => "advanced",
+        };
+        let mode_str = match req.parse_mode {
+            ParseMode::Auto => "auto",
+            ParseMode::Txt => "txt",
+            ParseMode::Ocr => "ocr",
+        };
+
+        // Step 1: POST /v1/tasks (strict JSON, NO query params)
+        let create_url = format!("{}/tasks", self.base_url);
+        let create_body = json!({
+            "tier": tier_str,
+            "ocr_mode": mode_str,
+            "page_range": req.page_range.clone().unwrap_or_default(),
+            "output_formats": ["default"],
+            "files": [{
+                "file_name": req.file_name,
+                "bytes": req.file_bytes.len(),
+                "page_range": req.page_range.unwrap_or_default()
+            }]
+        });
+
+        let resp = self
+            .apply_auth(http.request(Method::POST, &create_url)?.json(&create_body))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(OcrError::HttpStatus { status, body });
+        }
+        let created: Value = resp.json().await?;
+        let task_id = created
+            .get("task_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| OcrError::Json("POST /v1/tasks 缺少 task_id".into()))?
+            .to_string();
+        let file_entry = created
+            .get("files")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .ok_or_else(|| OcrError::Json("POST /v1/tasks 缺少 files[0]".into()))?;
+        let file_id = file_entry
+            .get("file_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| OcrError::Json("files[0] 缺少 file_id".into()))?
+            .to_string();
+        let upload_url = file_entry
+            .get("upload")
+            .and_then(|u| u.get("url"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{}/tasks/{task_id}/uploads/{file_id}", self.base_url));
+
+        // Step 2: PUT raw binary bytes to upload URL
+        let put_resp = self
+            .apply_auth(
+                http.request(Method::PUT, &upload_url)?
+                    .try_header("Content-Type", "application/octet-stream")?
+                    .body(req.file_bytes),
+            )
+            .send()
+            .await?;
+        if !put_resp.status().is_success() {
+            let status = put_resp.status().as_u16();
+            let body = put_resp.text().await.unwrap_or_default();
+            return Err(OcrError::HttpStatus { status, body });
+        }
+
+        // Step 3: Poll GET /v1/tasks/{task_id}
+        let poll_url = format!("{}/tasks/{task_id}", self.base_url);
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let result_url = loop {
+            if cancel.is_cancelled() {
+                let _ = self.cancel_task(&task_id, http).await;
+                return Err(OcrError::Canceled);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(OcrError::Timeout(task_id));
+            }
+            let poll_resp = self.apply_auth(http.request(Method::GET, &poll_url)?).send().await?;
+            if !poll_resp.status().is_success() {
+                let status = poll_resp.status().as_u16();
+                let body = poll_resp.text().await.unwrap_or_default();
+                return Err(OcrError::HttpStatus { status, body });
+            }
+            let detail: Value = poll_resp.json().await?;
+            let status = detail.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            match status {
+                "completed" | "partial" => {
+                    let ru = detail
+                        .get("files")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|f| f.get("result_url"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| {
+                            if s.starts_with("http://") || s.starts_with("https://") {
+                                s.to_string()
+                            } else {
+                                let origin = self
+                                    .base_url
+                                    .strip_suffix("/v1")
+                                    .unwrap_or(&self.base_url);
+                                format!("{origin}{s}")
+                            }
+                        })
+                        .unwrap_or_else(|| format!("{}/files/{file_id}/content", self.base_url));
+                    break ru;
+                }
+                "failed" => {
+                    let msg = detail
+                        .get("files")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|f| f.get("error"))
+                        .and_then(|e| e.get("message"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("MinerU 本地解析失败");
+                    return Err(OcrError::RemoteApi {
+                        code: "failed".into(),
+                        message: msg.to_string(),
+                    });
+                }
+                "canceled" => return Err(OcrError::Canceled),
+                _ => {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            let _ = self.cancel_task(&task_id, http).await;
+                            return Err(OcrError::Canceled);
+                        }
+                        _ = tokio::time::sleep(self.poll_interval) => {}
+                    }
+                }
+            }
+        };
+
+        // Step 4: GET /v1/files/{file_id}/content ZIP -> extract -> parse middle_json.json
+        let zip_resp = self
+            .apply_auth(http.request(Method::GET, &result_url)?)
+            .send()
+            .await?;
+        if !zip_resp.status().is_success() {
+            let status = zip_resp.status().as_u16();
+            let body = zip_resp.text().await.unwrap_or_default();
+            return Err(OcrError::HttpStatus { status, body });
+        }
+        let zip_bytes = zip_resp.bytes().await?;
+        let extracted = extract_mineru_zip(&zip_bytes)?;
+        parse_docvortex_middle_json(&req.doc_id, &self.driver_id, &extracted.middle_json)
+    }
+
+    async fn parse_cloud(
+        &self,
+        req: OcrRequest,
+        http: &HttpClient,
+        cancel: CancellationToken,
+    ) -> Result<ParsedDocument, OcrError> {
+        let model_version = req
+            .model_override
+            .clone()
+            .unwrap_or_else(|| "vlm".to_string());
+        let batch_url = format!("{}/file-urls/batch", self.base_url);
+        let body = json!({
+            "model_version": model_version,
+            "enable_formula": true,
+            "enable_table": true,
+            "files": [{
+                "name": req.file_name,
+                "is_ocr": req.parse_mode == ParseMode::Ocr,
+                "page_ranges": req.page_range
+            }]
+        });
+
+        let resp = self
+            .apply_auth(http.request(Method::POST, &batch_url)?.json(&body))
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        let val: Value = resp.json().await?;
+        if status >= 400 {
+            return Err(OcrError::HttpStatus {
+                status,
+                body: val.to_string(),
+            });
+        }
+        let code_str = val
+            .get("code")
+            .map(|c| {
+                if let Some(s) = c.as_str() {
+                    s.to_string()
+                } else {
+                    c.to_string()
+                }
+            })
+            .unwrap_or_default();
+        if code_str != "0" {
+            let msg = val.get("msg").and_then(|v| v.as_str()).unwrap_or("云端错误");
+            return Err(map_mineru_cloud_error(&code_str, msg));
+        }
+
+        let batch_id = val
+            .get("data")
+            .and_then(|d| d.get("batch_id"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| OcrError::Json("缺少 data.batch_id".into()))?
+            .to_string();
+        // Issue #4264: correlate strictly by array index 0
+        let presigned_url = val
+            .get("data")
+            .and_then(|d| d.get("file_urls"))
+            .and_then(|u| u.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| OcrError::Json("缺少 data.file_urls[0]".into()))?
+            .to_string();
+
+        // Presigned PUT MUST omit Authorization header
+        let put_resp = http
+            .request(Method::PUT, &presigned_url)?
+            .body(req.file_bytes)
+            .send()
+            .await?;
+        if !put_resp.status().is_success() {
+            return Err(OcrError::HttpStatus {
+                status: put_resp.status().as_u16(),
+                body: put_resp.text().await.unwrap_or_default(),
+            });
+        }
+
+        let poll_url = format!("{}/extract-results/batch/{batch_id}", self.base_url);
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let zip_url = loop {
+            if cancel.is_cancelled() {
+                return Err(OcrError::Canceled);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(OcrError::Timeout(batch_id));
+            }
+            let pr = self.apply_auth(http.request(Method::GET, &poll_url)?).send().await?;
+            let pv: Value = pr.json().await?;
+            let entry = pv
+                .get("data")
+                .and_then(|d| d.get("extract_result"))
+                .and_then(|a| a.as_array())
+                .and_then(|a| a.first())
+                .ok_or_else(|| OcrError::Json("缺少 extract_result[0]".into()))?;
+            let state = entry.get("state").and_then(|v| v.as_str()).unwrap_or("");
+            match state {
+                "done" => {
+                    let url = entry
+                        .get("full_zip_url")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| OcrError::Json("done 状态缺少 full_zip_url".into()))?
+                        .to_string();
+                    break url;
+                }
+                "failed" => {
+                    let msg = entry
+                        .get("err_msg")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("MinerU Cloud 解析失败");
+                    return Err(OcrError::RemoteApi {
+                        code: "failed".into(),
+                        message: msg.to_string(),
+                    });
+                }
+                _ => {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(OcrError::Canceled),
+                        _ = tokio::time::sleep(self.poll_interval) => {}
+                    }
+                }
+            }
+        };
+
+        let zip_resp = http.get(&zip_url).await?;
+        let zip_bytes = zip_resp.bytes().await?;
+        let extracted = extract_mineru_zip(&zip_bytes)?;
+        parse_docvortex_middle_json(&req.doc_id, &self.driver_id, &extracted.middle_json)
+    }
+}
+
+#[async_trait]
+impl DocumentParser for MinerUV1Driver {
+    fn id(&self) -> &str {
+        &self.driver_id
+    }
+
+    async fn parse(
+        &self,
+        req: OcrRequest,
+        http: &HttpClient,
+        cancel: CancellationToken,
+    ) -> Result<ParsedDocument, OcrError> {
+        if self.cloud_mode {
+            self.parse_cloud(req, http, cancel).await
+        } else {
+            self.parse_local(req, http, cancel).await
+        }
+    }
+}
+
+// =============================================================================
+// StructuredDocApiDriver — Unified parameterized cloud OCR driver
+// =============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StructuredOcrKind {
+    PaddleOcrVl,
+    TextInXParse,
+    LlamaParseV2,
+    MistralOcr41,
+    Reducto,
+    AzureDocIntelV4,
+}
+
+#[derive(Debug, Clone)]
+pub struct StructuredDocApiDriver {
+    pub driver_id: String,
+    pub kind: StructuredOcrKind,
+    pub base_url: String,
+    pub api_key: Option<String>,
+    /// Used by TextIn xParse (`x-ti-app-id`).
+    pub app_id: Option<String>,
+    pub poll_interval: Duration,
+    pub timeout: Duration,
+}
+
+impl StructuredDocApiDriver {
+    pub fn new(
+        kind: StructuredOcrKind,
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        app_id: Option<String>,
+    ) -> Self {
+        let driver_id = match kind {
+            StructuredOcrKind::PaddleOcrVl => "paddleocr_vl",
+            StructuredOcrKind::TextInXParse => "textin",
+            StructuredOcrKind::LlamaParseV2 => "llamaparse",
+            StructuredOcrKind::MistralOcr41 => "mistral_ocr",
+            StructuredOcrKind::Reducto => "reducto",
+            StructuredOcrKind::AzureDocIntelV4 => "azure_doc_intel",
+        }
+        .to_string();
+        Self {
+            driver_id,
+            kind,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            api_key,
+            app_id,
+            poll_interval: Duration::from_millis(400),
+            timeout: Duration::from_secs(300),
+        }
+    }
+}
+
+/// Validate TextIn xParse DPI (`72 | 144 | 216` only; anything else causes error `40427`).
+pub fn validate_textin_dpi(dpi: u32) -> Result<u32, OcrError> {
+    if matches!(dpi, 72 | 144 | 216) {
+        Ok(dpi)
+    } else {
+        Err(OcrError::InvalidInput(format!(
+            "TextIn DPI 仅支持 72 / 144 / 216，收到 {dpi}"
+        )))
+    }
+}
+
+/// Validate LlamaParse v2 `tier` requires `version`.
+pub fn validate_llamaparse_tier_version(
+    tier: Option<&str>,
+    version: Option<&str>,
+) -> Result<(), OcrError> {
+    if tier.is_some_and(|t| !t.trim().is_empty())
+        && !version.is_some_and(|v| !v.trim().is_empty())
+    {
+        return Err(OcrError::InvalidInput(
+            "LlamaParse v2 指定 tier 时必须同时提供 version".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Guard against bare `"mistral-ocr-4"` alias which fails on `api.us.mistral.ai`.
+pub fn validate_mistral_ocr_model(model: &str) -> Result<String, OcrError> {
+    let trimmed = model.trim();
+    if trimmed == "mistral-ocr-4" {
+        return Err(OcrError::InvalidInput(
+            "美国区不支持 mistral-ocr-4 别名，请使用 mistral-ocr-4-1 或 mistral-ocr-latest".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn aabb_from_flat_points(pts: &[f64], w: f64, h: f64) -> Result<NormalizedRect, OcrError> {
+    if pts.len() < 4 || !pts.len().is_multiple_of(2) || w <= 0.0 || h <= 0.0 {
+        return Err(OcrError::Bbox("无效多边形或页面尺寸".into()));
+    }
+    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for pair in pts.chunks_exact(2) {
+        min_x = min_x.min(pair[0]);
+        max_x = max_x.max(pair[0]);
+        min_y = min_y.min(pair[1]);
+        max_y = max_y.max(pair[1]);
+    }
+    NormalizedRect::clamped(
+        (min_x / w) as f32,
+        (min_y / h) as f32,
+        (max_x / w) as f32,
+        (max_y / h) as f32,
+    )
+    .map_err(|e| OcrError::Bbox(e.to_string()))
+}
+
+/// Normalize LlamaParse v2 `{x, y, w, h, r?}` PDF-point bbox by rotating corners
+/// clockwise around the box center BEFORE dividing by non-square `(page_width, page_height)`.
+pub fn normalize_llamaparse_bbox(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    r_deg: f64,
+    page_w: f64,
+    page_h: f64,
+) -> Result<NormalizedRect, OcrError> {
+    if page_w <= 0.0 || page_h <= 0.0 {
+        return Err(OcrError::Bbox("LlamaParse 页面尺寸无效".into()));
+    }
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let rad = r_deg.to_radians();
+    let (sin_r, cos_r) = rad.sin_cos();
+
+    let corners = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)];
+    let mut flat = Vec::with_capacity(8);
+    for (px, py) in corners {
+        let dx = px - cx;
+        let dy = py - cy;
+        let rx = cx + dx * cos_r - dy * sin_r;
+        let ry = cy + dx * sin_r + dy * cos_r;
+        flat.push(rx);
+        flat.push(ry);
+    }
+    aabb_from_flat_points(&flat, page_w, page_h)
+}
+
+/// Normalize PaddleOCR-VL 1.8 self-hosted `/layout-parsing` JSON response.
+pub fn normalize_paddleocr_vl(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocument, OcrError> {
+    let root: Value = serde_json::from_slice(json_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+    let results = root
+        .get("result")
+        .and_then(|r| r.get("layoutParsingResults"))
+        .and_then(|a| a.as_array())
+        .ok_or_else(|| OcrError::Json("PaddleOCR-VL 缺少 result.layoutParsingResults".into()))?;
+
+    let mut pages = Vec::with_capacity(results.len());
+    for (idx, item) in results.iter().enumerate() {
+        let pruned = item
+            .get("prunedResult")
+            .ok_or_else(|| OcrError::Json("缺少 prunedResult".into()))?;
+        let w = pruned.get("width").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        let h = pruned.get("height").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        let mut blocks = Vec::new();
+        if let Some(list) = pruned.get("parsing_res_list").and_then(|v| v.as_array()) {
+            for (bi, b) in list.iter().enumerate() {
+                let coords: Vec<f64> = b
+                    .get("block_bbox")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
+                    .unwrap_or_default();
+                let bbox = aabb_from_flat_points(&coords, w, h)?;
+                let label = b.get("block_label").and_then(|v| v.as_str()).unwrap_or("text");
+                let bt = parse_block_type(label);
+                let content = b
+                    .get("block_content")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                blocks.push(DocumentBlock {
+                    id: format!("{doc_id}-p{idx}-b{bi}"),
+                    page_idx: idx as u32,
+                    index: bi as u32,
+                    block_type: bt,
+                    bbox,
+                    content_html: (bt == BlockType::Table).then(|| content.clone()),
+                    text: if bt == BlockType::Table {
+                        strip_html_tags(&content)
+                    } else {
+                        content.clone()
+                    },
+                    latex: (bt == BlockType::Equation).then_some(content),
+                    image_path: None,
+                    level: None,
+                    rotation_deg: 0.0,
+                    spans: Vec::new(),
+                });
+            }
+        }
+        pages.push(ParsedPage {
+            page_idx: idx as u32,
+            width_pt: Some(w as f32),
+            height_pt: Some(h as f32),
+            blocks,
+        });
+    }
+
+    Ok(ParsedDocument {
+        schema_version: "paddleocr_vl 1.8".into(),
+        doc_id: doc_id.into(),
+        tier: ParseTier::Standard,
+        parse_mode: ParseMode::Ocr,
+        engine_id: "paddleocr_vl".into(),
+        pages,
+    })
+}
+
+/// Normalize TextIn xParse JSON response (supports both integer pixel quads and normalized v3 float quads).
+pub fn normalize_textin_xparse(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocument, OcrError> {
+    let root: Value = serde_json::from_slice(json_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+    let result = root
+        .get("result")
+        .ok_or_else(|| OcrError::Json("TextIn 缺少 result".into()))?;
+
+    let mut page_dims: HashMap<u32, (f64, f64)> = HashMap::new();
+    if let Some(pages) = result.get("pages").and_then(|v| v.as_array()) {
+        for p in pages {
+            let pid = p.get("page_id").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            let w = p.get("width").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            let h = p.get("height").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            page_dims.insert(pid, (w, h));
+        }
+    }
+
+    let mut grouped: HashMap<u32, Vec<DocumentBlock>> = HashMap::new();
+    if let Some(details) = result.get("detail").and_then(|v| v.as_array()) {
+        for (idx, d) in details.iter().enumerate() {
+            let page_id_1based = d.get("page_id").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            let page_idx = page_id_1based.saturating_sub(1);
+            let pos: Vec<f64> = d
+                .get("position")
+                .or_else(|| d.get("coordinates"))
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
+                .unwrap_or_default();
+            // Extract v3 normalized float quad vs pixel int quad
+            let is_normalized = !pos.is_empty() && pos.iter().all(|&v| (0.0..=1.0).contains(&v));
+            let bbox = if is_normalized {
+                aabb_from_flat_points(&pos, 1.0, 1.0)?
+            } else {
+                let (w, h) = page_dims.get(&page_id_1based).copied().unwrap_or((1.0, 1.0));
+                aabb_from_flat_points(&pos, w, h)?
+            };
+            let outline = d.get("outline_level").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let bt = if outline == 1 {
+                BlockType::DocTitle
+            } else if outline > 1 {
+                BlockType::ParagraphTitle
+            } else {
+                BlockType::Text
+            };
+            let text = d.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let block_idx = d
+                .get("paragraph_id")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(idx as u64) as u32;
+            grouped.entry(page_idx).or_default().push(DocumentBlock {
+                id: format!("{doc_id}-p{page_idx}-b{block_idx}"),
+                page_idx,
+                index: block_idx,
+                block_type: bt,
+                bbox,
+                content_html: None,
+                text,
+                latex: None,
+                image_path: None,
+                level: (outline > 0).then_some(outline as u8),
+                rotation_deg: 0.0,
+                spans: Vec::new(),
+            });
+        }
+    }
+
+    let mut page_keys: Vec<u32> = grouped.keys().copied().collect();
+    page_keys.sort();
+    let pages = page_keys
+        .into_iter()
+        .map(|page_idx| {
+            let (w, h) = page_dims
+                .get(&(page_idx + 1))
+                .map(|(w, h)| (Some(*w as f32), Some(*h as f32)))
+                .unwrap_or((None, None));
+            ParsedPage {
+                page_idx,
+                width_pt: w,
+                height_pt: h,
+                blocks: grouped.remove(&page_idx).unwrap_or_default(),
+            }
+        })
+        .collect();
+
+    Ok(ParsedDocument {
+        schema_version: "textin_xparse v1".into(),
+        doc_id: doc_id.into(),
+        tier: ParseTier::Standard,
+        parse_mode: ParseMode::Auto,
+        engine_id: "textin".into(),
+        pages,
+    })
+}
+
+/// Normalize LlamaParse v2 `GET /api/v2/parse/{job_id}?expand=items` response.
+pub fn normalize_llamaparse_v2(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocument, OcrError> {
+    let root: Value = serde_json::from_slice(json_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+    // Critical: status lives under `.job.status` on GET!
+    if let Some(status) = root
+        .get("job")
+        .and_then(|j| j.get("status"))
+        .and_then(|v| v.as_str())
+    {
+        if matches!(status, "FAILED" | "ERROR" | "CANCELLED") {
+            return Err(OcrError::RemoteApi {
+                code: status.into(),
+                message: "LlamaParse v2 任务失败".into(),
+            });
+        }
+    }
+
+    let raw_pages = root
+        .get("items")
+        .and_then(|i| i.get("pages"))
+        .and_then(|p| p.as_array())
+        .ok_or_else(|| OcrError::Json("LlamaParse v2 缺少 items.pages".into()))?;
+
+    let mut pages = Vec::with_capacity(raw_pages.len());
+    for (pi, p) in raw_pages.iter().enumerate() {
+        let page_idx = p
+            .get("page_number")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.saturating_sub(1) as u32)
+            .unwrap_or(pi as u32);
+        let pw = p.get("page_width").and_then(|v| v.as_f64()).unwrap_or(612.0);
+        let ph = p.get("page_height").and_then(|v| v.as_f64()).unwrap_or(792.0);
+
+        let mut blocks = Vec::new();
+        if let Some(items) = p.get("items").and_then(|v| v.as_array()) {
+            for (bi, it) in items.iter().enumerate() {
+                let b = it
+                    .get("bBox")
+                    .ok_or_else(|| OcrError::Bbox("LlamaParse item 缺少 bBox".into()))?;
+                let x = b.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let y = b.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let w = b.get("w").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let h = b.get("h").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let r = b.get("r").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let bbox = normalize_llamaparse_bbox(x, y, w, h, r, pw, ph)?;
+                let bt = parse_block_type(it.get("type").and_then(|v| v.as_str()).unwrap_or("text"));
+                let text = it
+                    .get("value")
+                    .or_else(|| it.get("md"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let level = it.get("lvl").and_then(|v| v.as_u64()).map(|l| l as u8);
+                blocks.push(DocumentBlock {
+                    id: format!("{doc_id}-p{page_idx}-b{bi}"),
+                    page_idx,
+                    index: bi as u32,
+                    block_type: bt,
+                    bbox,
+                    content_html: None,
+                    text,
+                    latex: None,
+                    image_path: None,
+                    level,
+                    rotation_deg: r as f32,
+                    spans: Vec::new(),
+                });
+            }
+        }
+        pages.push(ParsedPage {
+            page_idx,
+            width_pt: Some(pw as f32),
+            height_pt: Some(ph as f32),
+            blocks,
+        });
+    }
+
+    Ok(ParsedDocument {
+        schema_version: "llamaparse v2".into(),
+        doc_id: doc_id.into(),
+        tier: ParseTier::Standard,
+        parse_mode: ParseMode::Auto,
+        engine_id: "llamaparse".into(),
+        pages,
+    })
+}
+
+/// Normalize Mistral OCR 4.1 `/v1/ocr` JSON response (0-based pages, screenshot pixels).
+pub fn normalize_mistral_ocr_4_1(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocument, OcrError> {
+    let root: Value = serde_json::from_slice(json_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+    let raw_pages = root
+        .get("pages")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| OcrError::Json("Mistral OCR 缺少 pages".into()))?;
+
+    let mut pages = Vec::with_capacity(raw_pages.len());
+    for (pi, p) in raw_pages.iter().enumerate() {
+        let page_idx = p.get("index").and_then(|v| v.as_u64()).unwrap_or(pi as u64) as u32;
+        let dims = p.get("dimensions");
+        let w = dims.and_then(|d| d.get("width")).and_then(|v| v.as_f64()).unwrap_or(1.0);
+        let h = dims.and_then(|d| d.get("height")).and_then(|v| v.as_f64()).unwrap_or(1.0);
+
+        let mut blocks = Vec::new();
+        if let Some(raw_blocks) = p.get("blocks").and_then(|v| v.as_array()) {
+            for (bi, b) in raw_blocks.iter().enumerate() {
+                let x0 = b.get("top_left_x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let y0 = b.get("top_left_y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let x1 = b.get("bottom_right_x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let y1 = b.get("bottom_right_y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let bbox = NormalizedRect::clamped(
+                    (x0 / w) as f32,
+                    (y0 / h) as f32,
+                    (x1 / w) as f32,
+                    (y1 / h) as f32,
+                )
+                .map_err(|e| OcrError::Bbox(e.to_string()))?;
+                let bt = parse_block_type(b.get("type").and_then(|v| v.as_str()).unwrap_or("text"));
+                let content = b.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                blocks.push(DocumentBlock {
+                    id: format!("{doc_id}-p{page_idx}-b{bi}"),
+                    page_idx,
+                    index: bi as u32,
+                    block_type: bt,
+                    bbox,
+                    content_html: (bt == BlockType::Table).then(|| content.clone()),
+                    text: if bt == BlockType::Table {
+                        strip_html_tags(&content)
+                    } else {
+                        content
+                    },
+                    latex: None,
+                    image_path: None,
+                    level: None,
+                    rotation_deg: 0.0,
+                    spans: Vec::new(),
+                });
+            }
+        }
+        pages.push(ParsedPage {
+            page_idx,
+            width_pt: Some(w as f32),
+            height_pt: Some(h as f32),
+            blocks,
+        });
+    }
+
+    Ok(ParsedDocument {
+        schema_version: "mistral-ocr-4-1".into(),
+        doc_id: doc_id.into(),
+        tier: ParseTier::Standard,
+        parse_mode: ParseMode::Ocr,
+        engine_id: "mistral_ocr".into(),
+        pages,
+    })
+}
+
+/// Normalize Reducto `/parse` inline chunks JSON (`result.type == "full"`).
+pub fn normalize_reducto_parse(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocument, OcrError> {
+    let root: Value = serde_json::from_slice(json_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+    let chunks = root
+        .get("result")
+        .and_then(|r| r.get("chunks"))
+        .or_else(|| root.get("chunks"))
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| OcrError::Json("Reducto 响应缺少 chunks".into()))?;
+
+    let mut grouped: HashMap<u32, Vec<DocumentBlock>> = HashMap::new();
+    for chunk in chunks {
+        let Some(raw_blocks) = chunk.get("blocks").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for b in raw_blocks {
+            let bbox_obj = b
+                .get("bbox")
+                .ok_or_else(|| OcrError::Bbox("Reducto block 缺少 bbox".into()))?;
+            let left = bbox_obj.get("left").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let top = bbox_obj.get("top").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let width = bbox_obj.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let height = bbox_obj.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let page_1 = bbox_obj.get("page").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            let page_idx = page_1.saturating_sub(1);
+            let bbox = NormalizedRect::clamped(
+                left as f32,
+                top as f32,
+                (left + width) as f32,
+                (top + height) as f32,
+            )
+            .map_err(|e| OcrError::Bbox(e.to_string()))?;
+            let bt = parse_block_type(b.get("type").and_then(|v| v.as_str()).unwrap_or("Text"));
+            let content = b.get("content").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let list = grouped.entry(page_idx).or_default();
+            let bi = list.len() as u32;
+            list.push(DocumentBlock {
+                id: format!("{doc_id}-p{page_idx}-b{bi}"),
+                page_idx,
+                index: bi,
+                block_type: bt,
+                bbox,
+                content_html: (bt == BlockType::Table).then(|| content.clone()),
+                text: content.clone(),
+                latex: (bt == BlockType::Equation).then_some(content),
+                image_path: None,
+                level: None,
+                rotation_deg: 0.0,
+                spans: Vec::new(),
+            });
+        }
+    }
+
+    let mut page_keys: Vec<u32> = grouped.keys().copied().collect();
+    page_keys.sort();
+    let pages = page_keys
+        .into_iter()
+        .map(|page_idx| ParsedPage {
+            page_idx,
+            width_pt: None,
+            height_pt: None,
+            blocks: grouped.remove(&page_idx).unwrap_or_default(),
+        })
+        .collect();
+
+    Ok(ParsedDocument {
+        schema_version: "reducto parse".into(),
+        doc_id: doc_id.into(),
+        tier: ParseTier::Standard,
+        parse_mode: ParseMode::Auto,
+        engine_id: "reducto".into(),
+        pages,
+    })
+}
+
+/// Normalize Azure Document Intelligence v4 (`api-version=2024-11-30`) layout JSON.
+///
+/// Deduplicates table cell text that Azure emits in BOTH `tables[].cells[]` and `paragraphs[]`
+/// by checking span offset ranges!
+pub fn normalize_azure_v4(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocument, OcrError> {
+    let root: Value = serde_json::from_slice(json_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+    let ar = root
+        .get("analyzeResult")
+        .ok_or_else(|| OcrError::Json("Azure v4 缺少 analyzeResult".into()))?;
+
+    let mut page_dims: HashMap<u32, (f64, f64)> = HashMap::new();
+    if let Some(pages) = ar.get("pages").and_then(|v| v.as_array()) {
+        for p in pages {
+            let num = p.get("pageNumber").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            let w = p.get("width").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            let h = p.get("height").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            page_dims.insert(num, (w, h));
+        }
+    }
+
+    // Collect all table span ranges (inclusive start, exclusive end) for deduplication.
+    let mut table_spans: Vec<(u64, u64)> = Vec::new();
+    let mut grouped: HashMap<u32, Vec<DocumentBlock>> = HashMap::new();
+
+    if let Some(tables) = ar.get("tables").and_then(|v| v.as_array()) {
+        for tbl in tables {
+            if let Some(spans) = tbl.get("spans").and_then(|v| v.as_array()) {
+                for s in spans {
+                    let off = s.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let len = s.get("length").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if len > 0 {
+                        table_spans.push((off, off + len));
+                    }
+                }
+            }
+            if let Some(br) = tbl
+                .get("boundingRegions")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+            {
+                let pnum = br.get("pageNumber").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                let (w, h) = page_dims.get(&pnum).copied().unwrap_or((1.0, 1.0));
+                let poly: Vec<f64> = br
+                    .get("polygon")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
+                    .unwrap_or_default();
+                let bbox = aabb_from_flat_points(&poly, w, h)?;
+                let cells_text = tbl
+                    .get("cells")
+                    .and_then(|v| v.as_array())
+                    .map(|cells| {
+                        cells
+                            .iter()
+                            .filter_map(|c| c.get("content").and_then(|v| v.as_str()))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                let page_idx = pnum.saturating_sub(1);
+                let list = grouped.entry(page_idx).or_default();
+                let bi = list.len() as u32;
+                list.push(DocumentBlock {
+                    id: format!("{doc_id}-p{page_idx}-b{bi}"),
+                    page_idx,
+                    index: bi,
+                    block_type: BlockType::Table,
+                    bbox,
+                    content_html: None,
+                    text: cells_text,
+                    latex: None,
+                    image_path: None,
+                    level: None,
+                    rotation_deg: 0.0,
+                    spans: Vec::new(),
+                });
+            }
+        }
+    }
+
+    if let Some(paragraphs) = ar.get("paragraphs").and_then(|v| v.as_array()) {
+        for para in paragraphs {
+            let inside_table = para
+                .get("spans")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|s| s.get("offset").and_then(|v| v.as_u64()))
+                .is_some_and(|off| table_spans.iter().any(|&(st, en)| off >= st && off < en));
+            if inside_table {
+                continue;
+            }
+
+            let Some(br) = para
+                .get("boundingRegions")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+            else {
+                continue;
+            };
+            let pnum = br.get("pageNumber").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            let (w, h) = page_dims.get(&pnum).copied().unwrap_or((1.0, 1.0));
+            let poly: Vec<f64> = br
+                .get("polygon")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_f64()).collect())
+                .unwrap_or_default();
+            let bbox = aabb_from_flat_points(&poly, w, h)?;
+            let role = para.get("role").and_then(|v| v.as_str()).unwrap_or("text");
+            let bt = parse_block_type(role);
+            let content = para
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let page_idx = pnum.saturating_sub(1);
+            let list = grouped.entry(page_idx).or_default();
+            let bi = list.len() as u32;
+            list.push(DocumentBlock {
+                id: format!("{doc_id}-p{page_idx}-b{bi}"),
+                page_idx,
+                index: bi,
+                block_type: bt,
+                bbox,
+                content_html: None,
+                text: content,
+                latex: None,
+                image_path: None,
+                level: None,
+                rotation_deg: 0.0,
+                spans: Vec::new(),
+            });
+        }
+    }
+
+    let mut page_keys: Vec<u32> = grouped.keys().copied().collect();
+    page_keys.sort();
+    let pages = page_keys
+        .into_iter()
+        .map(|page_idx| {
+            let (w, h) = page_dims
+                .get(&(page_idx + 1))
+                .map(|(w, h)| (Some(*w as f32), Some(*h as f32)))
+                .unwrap_or((None, None));
+            let mut blocks = grouped.remove(&page_idx).unwrap_or_default();
+            // Sort by top-to-bottom reading order after merging tables and paragraphs.
+            blocks.sort_by(|a, b| {
+                a.bbox
+                    .y0
+                    .total_cmp(&b.bbox.y0)
+                    .then_with(|| a.bbox.x0.total_cmp(&b.bbox.x0))
+            });
+            for (idx, blk) in blocks.iter_mut().enumerate() {
+                blk.index = idx as u32;
+                blk.id = format!("{doc_id}-p{page_idx}-b{idx}");
+            }
+            ParsedPage {
+                page_idx,
+                width_pt: w,
+                height_pt: h,
+                blocks,
+            }
+        })
+        .collect();
+
+    Ok(ParsedDocument {
+        schema_version: "azure_doc_intel 2024-11-30".into(),
+        doc_id: doc_id.into(),
+        tier: ParseTier::Standard,
+        parse_mode: ParseMode::Ocr,
+        engine_id: "azure_doc_intel".into(),
+        pages,
+    })
+}
+
+#[async_trait]
+impl DocumentParser for StructuredDocApiDriver {
+    fn id(&self) -> &str {
+        &self.driver_id
+    }
+
+    async fn parse(
+        &self,
+        req: OcrRequest,
+        http: &HttpClient,
+        cancel: CancellationToken,
+    ) -> Result<ParsedDocument, OcrError> {
+        match self.kind {
+            StructuredOcrKind::PaddleOcrVl => {
+                let url = format!("{}/layout-parsing", self.base_url);
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&req.file_bytes);
+                let body = json!({
+                    "file": b64,
+                    "fileType": if req.mime_type.contains("pdf") { 0 } else { 1 },
+                    "visualize": false,
+                    "restructurePages": true,
+                    "mergeTables": true,
+                    "relevelTitles": true
+                });
+                let mut builder = http.request(Method::POST, &url)?.json(&body);
+                if let Some(key) = &self.api_key {
+                    builder = builder.bearer_auth(key);
+                }
+                let resp = builder.send().await?;
+                if !resp.status().is_success() {
+                    return Err(OcrError::HttpStatus {
+                        status: resp.status().as_u16(),
+                        body: resp.text().await.unwrap_or_default(),
+                    });
+                }
+                let bytes = resp.bytes().await?;
+                normalize_paddleocr_vl(&req.doc_id, &bytes)
+            }
+            StructuredOcrKind::TextInXParse => {
+                let dpi = validate_textin_dpi(req.dpi.unwrap_or(144))?;
+                let mode = match req.parse_mode {
+                    ParseMode::Auto => "auto",
+                    ParseMode::Txt => "parse",
+                    ParseMode::Ocr => "scan",
+                };
+                let url = format!(
+                    "{}?parse_mode={mode}&markdown_details=1&page_details=1&dpi={dpi}",
+                    self.base_url
+                );
+                let mut builder = http
+                    .request(Method::POST, &url)?
+                    .try_header("Content-Type", "application/octet-stream")?
+                    .body(req.file_bytes);
+                if let Some(app_id) = &self.app_id {
+                    builder = builder.try_header("x-ti-app-id", app_id)?;
+                }
+                if let Some(secret) = &self.api_key {
+                    builder = builder.try_header("x-ti-secret-code", secret)?;
+                }
+                let resp = builder.send().await?;
+                if !resp.status().is_success() {
+                    return Err(OcrError::HttpStatus {
+                        status: resp.status().as_u16(),
+                        body: resp.text().await.unwrap_or_default(),
+                    });
+                }
+                let bytes = resp.bytes().await?;
+                normalize_textin_xparse(&req.doc_id, &bytes)
+            }
+            StructuredOcrKind::LlamaParseV2 => {
+                let tier = req.model_override.as_deref().or(Some("agentic"));
+                let version = req.version_override.as_deref().or(Some("latest"));
+                validate_llamaparse_tier_version(tier, version)?;
+                let api_key = self
+                    .api_key
+                    .as_deref()
+                    .ok_or_else(|| OcrError::InvalidInput("缺少 LlamaParse API Key".into()))?;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&req.file_bytes);
+                let submit_url = format!("{}/api/v2/parse", self.base_url);
+                let resp = http
+                    .request(Method::POST, &submit_url)?
+                    .bearer_auth(api_key)
+                    .json(&json!({
+                        "file_content_b64": b64,
+                        "file_name": req.file_name,
+                        "tier": tier,
+                        "version": version
+                    }))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    return Err(OcrError::HttpStatus {
+                        status: resp.status().as_u16(),
+                        body: resp.text().await.unwrap_or_default(),
+                    });
+                }
+                let created: Value = resp.json().await?;
+                let job_id = created
+                    .get("id")
+                    .or_else(|| created.get("job_id"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| OcrError::Json("LlamaParse 缺少 job id".into()))?
+                    .to_string();
+
+                let poll_url = format!(
+                    "{}/api/v2/parse/{job_id}?expand=markdown,items,images_content_metadata",
+                    self.base_url
+                );
+                let deadline = tokio::time::Instant::now() + self.timeout;
+                loop {
+                    if cancel.is_cancelled() {
+                        return Err(OcrError::Canceled);
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(OcrError::Timeout(job_id));
+                    }
+                    let pr = http
+                        .request(Method::GET, &poll_url)?
+                        .bearer_auth(api_key)
+                        .send()
+                        .await?;
+                    let bytes = pr.bytes().await?;
+                    let val: Value =
+                        serde_json::from_slice(&bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+                    let status = val
+                        .get("job")
+                        .and_then(|j| j.get("status"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    match status {
+                        "COMPLETED" | "PARTIAL_SUCCESS" => {
+                            return normalize_llamaparse_v2(&req.doc_id, &bytes);
+                        }
+                        "FAILED" | "ERROR" | "CANCELLED" => {
+                            return Err(OcrError::RemoteApi {
+                                code: status.into(),
+                                message: "LlamaParse v2 解析失败".into(),
+                            });
+                        }
+                        _ => {
+                            tokio::select! {
+                                _ = cancel.cancelled() => return Err(OcrError::Canceled),
+                                _ = tokio::time::sleep(self.poll_interval) => {}
+                            }
+                        }
+                    }
+                }
+            }
+            StructuredOcrKind::MistralOcr41 => {
+                let model = validate_mistral_ocr_model(
+                    req.model_override.as_deref().unwrap_or("mistral-ocr-4-1"),
+                )?;
+                let api_key = self
+                    .api_key
+                    .as_deref()
+                    .ok_or_else(|| OcrError::InvalidInput("缺少 Mistral API Key".into()))?;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&req.file_bytes);
+                let url = format!("{}/ocr", self.base_url.trim_end_matches('/'));
+                let body = json!({
+                    "model": model,
+                    "document": {
+                        "type": "document_url",
+                        "document_url": format!("data:{};base64,{b64}", req.mime_type)
+                    },
+                    "include_blocks": true,
+                    "include_image_base64": false,
+                    "table_format": "html"
+                });
+                let resp = http
+                    .request(Method::POST, &url)?
+                    .bearer_auth(api_key)
+                    .json(&body)
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    return Err(OcrError::HttpStatus {
+                        status: resp.status().as_u16(),
+                        body: resp.text().await.unwrap_or_default(),
+                    });
+                }
+                let bytes = resp.bytes().await?;
+                normalize_mistral_ocr_4_1(&req.doc_id, &bytes)
+            }
+            StructuredOcrKind::Reducto => {
+                let api_key = self
+                    .api_key
+                    .as_deref()
+                    .ok_or_else(|| OcrError::InvalidInput("缺少 Reducto API Key".into()))?;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&req.file_bytes);
+                let url = format!("{}/parse", self.base_url);
+                let body = json!({
+                    "input": format!("data:{};base64,{b64}", req.mime_type),
+                    "settings": { "model": req.model_override.as_deref().unwrap_or("r-1") },
+                    "formatting": { "table_output_format": "html" }
+                });
+                let resp = http
+                    .request(Method::POST, &url)?
+                    .bearer_auth(api_key)
+                    .json(&body)
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    return Err(OcrError::HttpStatus {
+                        status: resp.status().as_u16(),
+                        body: resp.text().await.unwrap_or_default(),
+                    });
+                }
+                let bytes = resp.bytes().await?;
+                let val: Value =
+                    serde_json::from_slice(&bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+                // Support Reducto `result.type == "url"` external JSON fetch.
+                if val
+                    .get("result")
+                    .and_then(|r| r.get("type"))
+                    .and_then(|v| v.as_str())
+                    == Some("url")
+                {
+                    let fetch_url = val
+                        .get("result")
+                        .and_then(|r| r.get("url"))
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| OcrError::Json("result.type=url 但缺少 result.url".into()))?;
+                    let fetched = http.get(fetch_url).await?;
+                    if !fetched.status().is_success() {
+                        return Err(OcrError::HttpStatus {
+                            status: fetched.status().as_u16(),
+                            body: fetched.text().await.unwrap_or_default(),
+                        });
+                    }
+                    let fetched_bytes = fetched.bytes().await?;
+                    return normalize_reducto_parse(&req.doc_id, &fetched_bytes);
+                }
+                normalize_reducto_parse(&req.doc_id, &bytes)
+            }
+            StructuredOcrKind::AzureDocIntelV4 => {
+                let api_key = self
+                    .api_key
+                    .as_deref()
+                    .ok_or_else(|| OcrError::InvalidInput("缺少 Azure API Key".into()))?;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&req.file_bytes);
+                let url = format!(
+                    "{}/documentintelligence/documentModels/prebuilt-layout:analyze?api-version=2024-11-30",
+                    self.base_url
+                );
+                let resp = http
+                    .request(Method::POST, &url)?
+                    .try_header("Ocp-Apim-Subscription-Key", api_key)?
+                    .json(&json!({ "base64Source": b64 }))
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    return Err(OcrError::HttpStatus {
+                        status: resp.status().as_u16(),
+                        body: resp.text().await.unwrap_or_default(),
+                    });
+                }
+                let op_loc = resp
+                    .headers()
+                    .get("operation-location")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string)
+                    .ok_or_else(|| OcrError::Json("Azure 缺少 Operation-Location 响应头".into()))?;
+
+                let deadline = tokio::time::Instant::now() + self.timeout;
+                loop {
+                    if cancel.is_cancelled() {
+                        return Err(OcrError::Canceled);
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(OcrError::Timeout(op_loc));
+                    }
+                    let pr = http
+                        .request(Method::GET, &op_loc)?
+                        .try_header("Ocp-Apim-Subscription-Key", api_key)?
+                        .send()
+                        .await?;
+                    let bytes = pr.bytes().await?;
+                    let val: Value =
+                        serde_json::from_slice(&bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+                    match val.get("status").and_then(|v| v.as_str()).unwrap_or("") {
+                        "succeeded" => return normalize_azure_v4(&req.doc_id, &bytes),
+                        "failed" => {
+                            return Err(OcrError::RemoteApi {
+                                code: "failed".into(),
+                                message: val
+                                    .get("error")
+                                    .and_then(|e| e.get("message"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Azure 文档分析失败")
+                                    .to_string(),
+                            });
+                        }
+                        _ => {
+                            tokio::select! {
+                                _ = cancel.cancelled() => return Err(OcrError::Canceled),
+                                _ = tokio::time::sleep(self.poll_interval.max(Duration::from_secs(1))) => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =============================================================================
+// BboxAligner — Sequential monotonic token-overlap aligner for bbox-less blocks
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeLineRect {
+    pub text: String,
+    pub bbox: NormalizedRect,
+}
+
+fn tokenize_normalized(s: &str) -> HashSet<String> {
+    let mut tokens = HashSet::new();
+    let mut buf = String::new();
+    for ch in s.chars() {
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                buf.push(lc);
+            }
+        } else if !buf.is_empty() {
+            tokens.insert(std::mem::take(&mut buf));
+        }
+    }
+    if !buf.is_empty() {
+        tokens.insert(buf);
+    }
+    tokens
+}
+
+fn token_overlap_score(a: &HashSet<String>, b: &HashSet<String>) -> f32 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(b).count() as f32;
+    let denom = a.len().min(b.len()) as f32;
+    inter / denom
+}
+
+fn union_rect(a: NormalizedRect, b: NormalizedRect) -> NormalizedRect {
+    NormalizedRect {
+        x0: a.x0.min(b.x0),
+        y0: a.y0.min(b.y0),
+        x1: a.x1.max(b.x1),
+        y1: a.y1.max(b.y1),
+    }
+}
+
+/// Aligns blocks without accurate coordinates against native PDF text-line rectangles
+/// using sequential monotonic token overlap.
+pub struct BboxAligner;
+
+impl BboxAligner {
+    /// Returns the aligned `NormalizedRect` for each text snippet in reading order.
+    pub fn align_texts(texts: &[&str], native_lines: &[NativeLineRect]) -> Vec<Option<NormalizedRect>> {
+        let line_tokens: Vec<HashSet<String>> = native_lines
+            .iter()
+            .map(|l| tokenize_normalized(&l.text))
+            .collect();
+        let mut cursor = 0_usize;
+        let mut results = Vec::with_capacity(texts.len());
+
+        for text in texts {
+            let block_tokens = tokenize_normalized(text);
+            if block_tokens.is_empty() || cursor >= native_lines.len() {
+                results.push(None);
+                continue;
+            }
+
+            let mut best_start: Option<usize> = None;
+            let mut best_score = 0.0_f32;
+            for i in cursor..native_lines.len() {
+                let score = token_overlap_score(&block_tokens, &line_tokens[i]);
+                if score > best_score {
+                    best_score = score;
+                    best_start = Some(i);
+                    if score >= 0.85 {
+                        break;
+                    }
+                }
+            }
+
+            let Some(start) = best_start.filter(|_| best_score >= 0.35) else {
+                results.push(None);
+                continue;
+            };
+
+            let mut merged = native_lines[start].bbox;
+            let mut covered: HashSet<String> = line_tokens[start]
+                .intersection(&block_tokens)
+                .cloned()
+                .collect();
+            let mut end = start;
+
+            while end + 1 < native_lines.len() && covered.len() < block_tokens.len() {
+                let next_hits: usize = line_tokens[end + 1]
+                    .iter()
+                    .filter(|t| block_tokens.contains(*t) && !covered.contains(*t))
+                    .count();
+                if next_hits == 0 {
+                    break;
+                }
+                end += 1;
+                merged = union_rect(merged, native_lines[end].bbox);
+                for t in line_tokens[end].intersection(&block_tokens) {
+                    covered.insert(t.clone());
+                }
+            }
+
+            cursor = end + 1;
+            results.push(Some(merged));
+        }
+        results
+    }
+
+    /// Update `blocks[i].bbox` in place for blocks that match `native_lines`.
+    /// Returns the number of updated blocks.
+    pub fn align_blocks(blocks: &mut [DocumentBlock], native_lines: &[NativeLineRect]) -> usize {
+        let texts: Vec<&str> = blocks.iter().map(|b| b.text.as_str()).collect();
+        let aligned = Self::align_texts(&texts, native_lines);
+        let mut updated = 0;
+        for (blk, maybe_rect) in blocks.iter_mut().zip(aligned) {
+            if let Some(rect) = maybe_rect {
+                blk.bbox = rect;
+                updated += 1;
+            }
+        }
+        updated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use zip::write::SimpleFileOptions;
+    use zip::ZipWriter;
+
+    fn fixture(name: &str) -> Vec<u8> {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name);
+        std::fs::read(path).unwrap()
+    }
+
+    fn build_zip_with_middle(middle_bytes: &[u8], extra_entry: Option<(&str, &[u8])>) -> Vec<u8> {
+        let mut buf = Vec::new();
+        {
+            let mut zw = ZipWriter::new(Cursor::new(&mut buf));
+            let opts = SimpleFileOptions::default();
+            zw.start_file("middle_json.json", opts).unwrap();
+            zw.write_all(middle_bytes).unwrap();
+            if let Some((name, data)) = extra_entry {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        buf
+    }
+
+    #[test]
+    fn mineru_real_fixtures_cover_flash_empty_equation_and_tbody_variants() {
+        // 1. Flash: equation.content is "" but image_path is preserved!
+        let flash = parse_docvortex_middle_json(
+            "d1",
+            "mineru_local",
+            &fixture("mineru_flash_middle.json"),
+        )
+        .unwrap();
+        assert_eq!(flash.tier, ParseTier::Flash);
+        let eq = flash.pages[0]
+            .blocks
+            .iter()
+            .find(|b| b.block_type == BlockType::Equation)
+            .unwrap();
+        assert!(eq.latex.is_none());
+        assert_eq!(eq.image_path.as_deref(), Some("images/page_0_equation_5.webp"));
+        let tbl_flash = flash.pages[0]
+            .blocks
+            .iter()
+            .find(|b| b.block_type == BlockType::Table)
+            .unwrap();
+        assert!(tbl_flash.content_html.as_deref().unwrap().contains("<tbody>"));
+
+        // 2. Basic auto (txt): equation has LaTeX, table has <tbody>, footer typed as Footer
+        let auto = parse_docvortex_middle_json(
+            "d1",
+            "mineru_local",
+            &fixture("mineru_basic_auto_middle.json"),
+        )
+        .unwrap();
+        assert_eq!(auto.tier, ParseTier::Basic);
+        assert_eq!(auto.parse_mode, ParseMode::Txt);
+        assert_eq!(auto.pages[0].width_pt, Some(612.0));
+        assert_eq!(auto.pages[0].height_pt, Some(792.0));
+        let eq_auto = auto.pages[0]
+            .blocks
+            .iter()
+            .find(|b| b.block_type == BlockType::Equation)
+            .unwrap();
+        assert!(eq_auto.latex.as_deref().unwrap().contains("\\Theta"));
+        assert!(auto.pages[0]
+            .blocks
+            .iter()
+            .any(|b| b.block_type == BlockType::Footer));
+
+        // 3. Basic ocr: table omits <tbody>
+        let ocr = parse_docvortex_middle_json(
+            "d1",
+            "mineru_local",
+            &fixture("mineru_basic_ocr_middle.json"),
+        )
+        .unwrap();
+        assert_eq!(ocr.parse_mode, ParseMode::Ocr);
+        let tbl_ocr = ocr.pages[0]
+            .blocks
+            .iter()
+            .find(|b| b.block_type == BlockType::Table)
+            .unwrap();
+        let html = tbl_ocr.content_html.as_deref().unwrap();
+        assert!(html.contains("<table>"));
+        assert!(!html.contains("<tbody>"));
+    }
+
+    #[test]
+    fn mineru_parser_extracts_image_rotations() {
+        let raw = br#"{
+          "schema": "docvortex.middle",
+          "schema_version": "2.0",
+          "extensions": {
+            "mineru": { "tier": "standard", "parse_mode": "auto" },
+            "docvortex_layout": {
+              "version": 1,
+              "pages": [{
+                "page_idx": 0,
+                "width_pt": 612,
+                "height_pt": 792,
+                "image_rotations": { "3": 90 }
+              }]
+            }
+          },
+          "pages": [{
+            "page_idx": 0,
+            "blocks": [{
+              "type": "image",
+              "index": 3,
+              "bbox": [0.1, 0.2, 0.8, 0.7],
+              "content": [{ "type": "image_body", "index": 3, "bbox": [0.1, 0.2, 0.8, 0.7], "image_path": "images/p0_3.webp" }]
+            }]
+          }]
+        }"#;
+        let doc = parse_docvortex_middle_json("r1", "mineru_local", raw).unwrap();
+        assert_eq!(doc.pages[0].blocks[0].rotation_deg, 90.0);
+        assert_eq!(doc.pages[0].blocks[0].image_path.as_deref(), Some("images/p0_3.webp"));
+    }
+
+    #[test]
+    fn zip_extraction_rejects_zip_slip() {
+        let bad_zip = build_zip_with_middle(br#"{}"#, Some(("../escape.txt", b"evil")));
+        let err = extract_mineru_zip(&bad_zip).unwrap_err();
+        assert!(matches!(err, OcrError::Zip(_)));
+
+        let good_zip = build_zip_with_middle(
+            &fixture("mineru_flash_middle.json"),
+            Some(("images/page_0_equation_5.webp", b"webp")),
+        );
+        let ok = extract_mineru_zip(&good_zip).unwrap();
+        assert!(ok.images.contains_key("images/page_0_equation_5.webp"));
+    }
+
+    #[test]
+    fn golden_fixtures_normalize_all_six_cloud_ocr_providers() {
+        // PaddleOCR-VL 1.8 (rect + poly)
+        let paddle = normalize_paddleocr_vl("p", &fixture("paddleocr_vl.json")).unwrap();
+        assert_eq!(paddle.pages[0].blocks.len(), 5);
+        assert!((paddle.pages[0].blocks[0].bbox.x0 - 122.0 / 1224.0).abs() < 1e-4);
+
+        // TextIn xParse (pixel quad + normalized v3 float quad)
+        let textin = normalize_textin_xparse("t", &fixture("textin_xparse.json")).unwrap();
+        assert_eq!(textin.pages[0].blocks.len(), 3);
+        assert!((textin.pages[0].blocks[0].bbox.x0 - 119.0 / 1191.0).abs() < 1e-4);
+        assert!((textin.pages[0].blocks[2].bbox.y0 - 0.5).abs() < 1e-4);
+
+        // LlamaParse v2 (includes rotated r=90 box rotated BEFORE non-square scaling!)
+        let llama = normalize_llamaparse_v2("l", &fixture("llamaparse_v2.json")).unwrap();
+        let rot = &llama.pages[0].blocks[1];
+        assert_eq!(rot.rotation_deg, 90.0);
+        // Box center (200, 320), w=200, h=40 rotated 90 deg -> x in [180, 220], y in [220, 420]
+        assert!((rot.bbox.x0 - 180.0 / 612.0).abs() < 1e-3);
+        assert!((rot.bbox.x1 - 220.0 / 612.0).abs() < 1e-3);
+        assert!((rot.bbox.y0 - 220.0 / 792.0).abs() < 1e-3);
+        assert!((rot.bbox.y1 - 420.0 / 792.0).abs() < 1e-3);
+
+        // Mistral OCR 4.1 (0-based screenshot pixels)
+        let mistral = normalize_mistral_ocr_4_1("m", &fixture("mistral_ocr_4_1.json")).unwrap();
+        assert_eq!(mistral.pages[0].blocks.len(), 3);
+        assert!((mistral.pages[0].blocks[0].bbox.x0 - 0.1).abs() < 1e-4);
+
+        // Reducto (/parse normalized [0,1] across 2 pages)
+        let reducto = normalize_reducto_parse("r", &fixture("reducto_parse.json")).unwrap();
+        assert_eq!(reducto.pages.len(), 2);
+        assert!((reducto.pages[0].blocks[0].bbox.x1 - 0.45).abs() < 1e-4);
+
+        // Azure v4 (inch units + table cell paragraph deduplication!)
+        let azure = normalize_azure_v4("a", &fixture("azure_v4_layout.json")).unwrap();
+        // 4 paragraphs + 1 table, but 2 paragraphs (CellA, CellB) fall inside table span -> 3 blocks!
+        assert_eq!(azure.pages[0].blocks.len(), 3);
+        assert!(!azure.pages[0]
+            .blocks
+            .iter()
+            .any(|b| b.block_type != BlockType::Table && (b.text == "CellA" || b.text == "CellB")));
+        assert!((azure.pages[0].blocks[0].bbox.x0 - 0.1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn provider_parameter_guards_reject_invalid_options() {
+        assert!(validate_textin_dpi(144).is_ok());
+        assert!(validate_textin_dpi(150).is_err());
+        assert!(validate_llamaparse_tier_version(Some("agentic"), None).is_err());
+        assert!(validate_llamaparse_tier_version(Some("agentic"), Some("latest")).is_ok());
+        assert!(validate_mistral_ocr_model("mistral-ocr-4").is_err());
+        assert!(validate_mistral_ocr_model("mistral-ocr-4-1").is_ok());
+        assert!(validate_mineru_filename("../bad.pdf").is_err());
+        assert!(validate_mineru_filename("paper.pdf").is_ok());
+    }
+
+    #[test]
+    fn bbox_aligner_maps_bboxless_text_to_native_line_rects() {
+        let lines = vec![
+            NativeLineRect {
+                text: "1. Introduction to Local Reflow".into(),
+                bbox: NormalizedRect::new(0.1, 0.1, 0.6, 0.14).unwrap(),
+            },
+            NativeLineRect {
+                text: "Modern deep reading workflows require".into(),
+                bbox: NormalizedRect::new(0.1, 0.2, 0.8, 0.24).unwrap(),
+            },
+            NativeLineRect {
+                text: "accurate layout reconstruction across PDFs.".into(),
+                bbox: NormalizedRect::new(0.1, 0.25, 0.78, 0.29).unwrap(),
+            },
+        ];
+        let aligned = BboxAligner::align_texts(
+            &[
+                "Introduction to Local Reflow",
+                "Modern deep reading workflows require accurate layout reconstruction across PDFs.",
+            ],
+            &lines,
+        );
+        assert_eq!(aligned[0], Some(lines[0].bbox));
+        assert_eq!(
+            aligned[1],
+            Some(NormalizedRect::new(0.1, 0.2, 0.8, 0.29).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn mineru_local_driver_completes_four_step_json_tasks_round_trip() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let zip_payload = build_zip_with_middle(&fixture("mineru_basic_auto_middle.json"), None);
+        let zip_for_server = zip_payload.clone();
+
+        let server = tokio::spawn(async move {
+            for step in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req_buf = vec![0u8; 8192];
+                let n = sock.read(&mut req_buf).await.unwrap();
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                match step {
+                    0 => {
+                        assert!(first_line.starts_with("POST /v1/tasks HTTP/"), "step 0: {first_line}");
+                        assert!(req_str.to_ascii_lowercase().contains("authorization: bearer test-key"));
+                        let body = format!(
+                            r#"{{"task_id":"t1","status":"waiting-file","files":[{{"file_id":"f1","file_name":"sample.pdf","status":"waiting-file","upload":{{"url":"http://{addr}/v1/tasks/t1/uploads/f1"}}}}]}}"#
+                        );
+                        let resp = format!("HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                    }
+                    1 => {
+                        assert!(first_line.starts_with("PUT /v1/tasks/t1/uploads/f1 HTTP/"), "step 1: {first_line}");
+                        let body = r#"{"task_id":"t1","file_id":"f1","status":"pending"}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                    }
+                    2 => {
+                        assert!(first_line.starts_with("GET /v1/tasks/t1 HTTP/"), "step 2: {first_line}");
+                        let body = r#"{"task_id":"t1","status":"completed","files":[{"file_id":"f1","status":"completed","result_url":"/v1/files/f1/content"}]}"#;
+                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                    }
+                    3 => {
+                        assert!(first_line.starts_with("GET /v1/files/f1/content HTTP/"), "step 3: {first_line}");
+                        let header = format!("HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", zip_for_server.len());
+                        sock.write_all(header.as_bytes()).await.unwrap();
+                        sock.write_all(&zip_for_server).await.unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        });
+
+        let http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap(); // works even with offline lock ON!
+        let driver = MinerUV1Driver::local(format!("http://{addr}/v1"), Some("test-key".into()));
+        let req = OcrRequest::pdf("doc-rt", "sample.pdf", b"%PDF-1.4 sample".to_vec());
+        let doc = driver
+            .parse(req, &http, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(doc.doc_id, "doc-rt");
+        assert_eq!(doc.tier, ParseTier::Basic);
+        assert_eq!(doc.pages[0].blocks.len(), 11);
+        server.await.unwrap();
+    }
+}

@@ -1,0 +1,61 @@
+{
+  "status": "succeeded",
+  "analyzeResult": {
+    "apiVersion": "2024-11-30",
+    "modelId": "prebuilt-layout",
+    "content": "Azure Layout Title\nCellA\nCellB\nBody paragraph after table.",
+    "pages": [
+      {
+        "pageNumber": 1,
+        "width": 8.5,
+        "height": 11.0,
+        "unit": "inch"
+      }
+    ],
+    "paragraphs": [
+      {
+        "role": "title",
+        "content": "Azure Layout Title",
+        "boundingRegions": [
+          { "pageNumber": 1, "polygon": [0.85, 0.55, 7.65, 0.55, 7.65, 1.1, 0.85, 1.1] }
+        ],
+        "spans": [{ "offset": 0, "length": 18 }]
+      },
+      {
+        "content": "CellA",
+        "boundingRegions": [
+          { "pageNumber": 1, "polygon": [0.85, 2.2, 4.25, 2.2, 4.25, 3.3, 0.85, 3.3] }
+        ],
+        "spans": [{ "offset": 19, "length": 5 }]
+      },
+      {
+        "content": "CellB",
+        "boundingRegions": [
+          { "pageNumber": 1, "polygon": [4.25, 2.2, 7.65, 2.2, 7.65, 3.3, 4.25, 3.3] }
+        ],
+        "spans": [{ "offset": 25, "length": 5 }]
+      },
+      {
+        "content": "Body paragraph after table.",
+        "boundingRegions": [
+          { "pageNumber": 1, "polygon": [0.85, 4.4, 7.65, 4.4, 7.65, 5.5, 0.85, 5.5] }
+        ],
+        "spans": [{ "offset": 31, "length": 27 }]
+      }
+    ],
+    "tables": [
+      {
+        "rowCount": 1,
+        "columnCount": 2,
+        "spans": [{ "offset": 19, "length": 11 }],
+        "boundingRegions": [
+          { "pageNumber": 1, "polygon": [0.85, 2.2, 7.65, 2.2, 7.65, 3.3, 0.85, 3.3] }
+        ],
+        "cells": [
+          { "rowIndex": 0, "columnIndex": 0, "content": "CellA", "spans": [{ "offset": 19, "length": 5 }] },
+          { "rowIndex": 0, "columnIndex": 1, "content": "CellB", "spans": [{ "offset": 25, "length": 5 }] }
+        ]
+      }
+    ]
+  }
+}

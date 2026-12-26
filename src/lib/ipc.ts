@@ -17,6 +17,7 @@ export type ParseTier = 'flash' | 'basic' | 'standard' | 'advanced'
 export type ParseMode = 'auto' | 'txt' | 'ocr'
 export type FallbackPolicy = 'never_escalate_to_cloud' | 'ask_before_cloud'
 export type RouteTargetKind = 'local' | 'cloud' | 'follow_chat' | 'disabled'
+export type MemoryPressureLevel = 'normal' | 'warning' | 'critical'
 
 export interface CapabilityRoute {
   capability: CapabilityId
@@ -38,6 +39,22 @@ export interface MemoryBudget {
   llama_parallel: number
   pdf_render_dpi: number
   auto_upscale: boolean
+}
+
+export interface MemoryBudgetReport {
+  device_profile: string
+  total_unified_memory_mb: number
+  app_safe_limit_mb: number
+  naive_sum_mb: number
+  peak_active_mb: number
+  resident_mb: number
+  active_local_providers: string[]
+  mutual_exclusion_groups: string[][]
+  over_safe_limit: boolean
+  pressure_level: MemoryPressureLevel
+  vlm_idle_unload_secs: number
+  translator_idle_unload_secs: number
+  summary: string
 }
 
 export interface ServiceHubConfig {
@@ -112,6 +129,62 @@ export interface PresetBundle {
   cloud_lite: ServiceHubConfig
 }
 
+export interface ModelFileSpec {
+  filename: string
+  size_bytes?: number | null
+  sha256?: string | null
+}
+
+export interface ModelEntry {
+  id: string
+  display_name: string
+  purpose: string
+  hf_repo: string
+  modelscope_repo?: string | null
+  file_count?: number | null
+  total_size_bytes?: number | null
+  default_files: ModelFileSpec[]
+  notes: string
+}
+
+export interface ModelCatalogStatus {
+  entry: ModelEntry
+  installed: boolean
+  local_path: string
+  resolved_sample_url?: string | null
+  mirror_env: [string, string][]
+}
+
+export interface DownloadOutcome {
+  target_path: string
+  bytes_written: number
+  sha256: string
+}
+
+export interface JobSnapshot {
+  id: string
+  book_id: string
+  page_idx?: number | null
+  priority: 'p0_interactive' | 'p1_visible_page' | 'p2_adjacent_preload' | 'p3_background_index'
+  kind: string
+  tier?: ParseTier | null
+  engine_id: string
+  label: string
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'canceled'
+  error?: string | null
+  created_at_ms: number
+  updated_at_ms: number
+  seq: number
+}
+
+export interface MinerUHealthStatus {
+  reachable: boolean
+  status: string
+  version?: string | null
+  device?: string | null
+  endpoint: string
+}
+
 export function isTauriRuntime(): boolean {
   return (
     typeof window !== 'undefined' &&
@@ -162,5 +235,37 @@ export const ipc = {
   async deleteSecret(keyId: string): Promise<boolean> {
     assertTauri()
     return invoke<boolean>('delete_secret', { keyId })
+  },
+  async getMemoryBudget(): Promise<MemoryBudgetReport> {
+    assertTauri()
+    return invoke<MemoryBudgetReport>('get_memory_budget')
+  },
+  async listModelCatalog(): Promise<ModelCatalogStatus[]> {
+    assertTauri()
+    return invoke<ModelCatalogStatus[]>('list_model_catalog')
+  },
+  async setModelSource(source: ModelSource): Promise<ServiceHubConfig> {
+    assertTauri()
+    return invoke<ServiceHubConfig>('set_model_source', { source })
+  },
+  async downloadModel(modelId: string, filename: string): Promise<DownloadOutcome> {
+    assertTauri()
+    return invoke<DownloadOutcome>('download_model', { modelId, filename })
+  },
+  async listParseJobs(): Promise<JobSnapshot[]> {
+    assertTauri()
+    return invoke<JobSnapshot[]>('list_parse_jobs')
+  },
+  async cancelParseJob(jobId: string): Promise<boolean> {
+    assertTauri()
+    return invoke<boolean>('cancel_parse_job', { jobId })
+  },
+  async updateViewportPriority(bookId: string, visiblePages: number[]): Promise<void> {
+    assertTauri()
+    return invoke<void>('update_viewport_priority', { bookId, visiblePages })
+  },
+  async checkMineruHealth(): Promise<MinerUHealthStatus> {
+    assertTauri()
+    return invoke<MinerUHealthStatus>('check_mineru_health')
   },
 }

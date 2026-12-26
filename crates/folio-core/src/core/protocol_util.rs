@@ -111,7 +111,7 @@ fn parse_ascii_digits_u64(s: &str) -> Result<u64, RangeParseError> {
 /// - Only pure ASCII digits are accepted (rejects leading `+` and inner whitespace)
 /// - Supports `bytes=start-end`, `bytes=start-`, `bytes=-suffix`
 pub fn parse_range_header(header: &str, total_size: u64) -> Result<ByteRange, RangeParseError> {
-    let trimmed = header.trim();
+    let trimmed = header.trim_matches(|c| c == ' ' || c == '\t');
     let (unit, spec) = trimmed.split_once('=').ok_or(RangeParseError::Malformed)?;
     if !unit.eq_ignore_ascii_case("bytes") {
         return Err(RangeParseError::Malformed);
@@ -353,6 +353,9 @@ mod tests {
             "bytes=0- 5",
             "bytes= 0-5",
             "bytes =0-5",
+            "\nbytes=0-5",
+            "bytes=0-5\r",
+            "\u{00a0}bytes=0-5",
         ] {
             assert_eq!(
                 parse_range_header(malformed, 100),

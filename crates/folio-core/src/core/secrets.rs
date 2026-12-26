@@ -368,10 +368,12 @@ impl SecretVault {
     }
 
     pub async fn delete_key(&self, key_id: &str) -> Result<bool, SecretError> {
+        let key_id = key_id.trim();
         Ok(self.db.delete_secret(key_id.to_string()).await?)
     }
 
     pub async fn has_key(&self, key_id: &str) -> Result<bool, SecretError> {
+        let key_id = key_id.trim();
         Ok(self.db.get_secret(key_id.to_string()).await?.is_some())
     }
 
@@ -384,9 +386,12 @@ impl SecretVault {
         let map: HashMap<String, bool> = stored.into_iter().map(|id| (id, true)).collect();
         Ok(key_ids
             .iter()
-            .map(|id| KeyStatus {
-                key_id: id.clone(),
-                configured: map.contains_key(id),
+            .map(|id| {
+                let trimmed = id.trim();
+                KeyStatus {
+                    key_id: trimmed.to_string(),
+                    configured: map.contains_key(trimmed),
+                }
             })
             .collect())
     }
@@ -409,6 +414,7 @@ mod tests {
         vault.set_key("deepseek", api_key).await.unwrap();
 
         assert!(vault.has_key("deepseek").await.unwrap());
+        assert!(vault.has_key("  deepseek  ").await.unwrap());
         assert!(!vault.has_key("openai").await.unwrap());
         assert_eq!(
             vault.get_key("deepseek").await.unwrap().as_deref(),
@@ -432,9 +438,9 @@ mod tests {
         let dbg = format!("{vault:?}");
         assert!(dbg.contains("REDACTED"));
 
-        // Status query never exposes secret values
+        // Status query never exposes secret values and trims key_ids
         let statuses = vault
-            .key_status(&["deepseek".into(), "openai".into()])
+            .key_status(&[" deepseek ".into(), "openai".into()])
             .await
             .unwrap();
         assert_eq!(
@@ -451,7 +457,7 @@ mod tests {
             ]
         );
 
-        assert!(vault.delete_key("deepseek").await.unwrap());
+        assert!(vault.delete_key(" deepseek\t").await.unwrap());
         assert_eq!(vault.get_key("deepseek").await.unwrap(), None);
     }
 

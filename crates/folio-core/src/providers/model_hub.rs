@@ -1,0 +1,635 @@
+use std::path::{Path, PathBuf};
+
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use tokio::io::AsyncWriteExt;
+use tokio_util::sync::CancellationToken;
+
+use crate::core::http::{HttpClient, HttpError};
+use crate::core::types::ModelSource;
+
+#[derive(Debug, Error)]
+pub enum ModelHubError {
+    #[error("当前为本地离线模式，拒绝从网络下载模型 {model_id}。")]
+    LocalModeRefusesRemote { model_id: String },
+    #[error("模型 {model_id} 暂无已验证的 ModelScope 仓库标识，请切换 Hugging Face 或 HF-Mirror。")]
+    ModelScopeUnavailable { model_id: String },
+    #[error("未知模型标识: {0}")]
+    UnknownModel(String),
+    #[error("已拒绝不兼容的 STQ 极低量化权重 {0}（请使用 Q8_0 或 Q4_K_M）。")]
+    UnsafeQuantization(String),
+    #[error("文件大小校验失败: 期望 {expected} 字节，实际 {actual} 字节。")]
+    SizeMismatch { expected: u64, actual: u64 },
+    #[error("SHA-256 校验失败: 期望 {expected}，实际 {actual}。")]
+    ChecksumMismatch { expected: String, actual: String },
+    #[error("下载被取消")]
+    Canceled,
+    #[error("HTTP 状态异常: {status} ({url})")]
+    HttpStatus { status: u16, url: String },
+    #[error("网络错误: {0}")]
+    Http(#[from] HttpError),
+    #[error("响应流错误: {0}")]
+    Stream(#[from] reqwest::Error),
+    #[error("IO 错误: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelFileSpec {
+    pub filename: String,
+    pub size_bytes: Option<u64>,
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelEntry {
+    pub id: String,
+    pub display_name: String,
+    pub purpose: String,
+    pub hf_repo: String,
+    /// `None` when the ModelScope slug has not been directly verified (never invent fake slugs).
+    pub modelscope_repo: Option<String>,
+    pub file_count: Option<u32>,
+    pub total_size_bytes: Option<u64>,
+    pub default_files: Vec<ModelFileSpec>,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCatalogStatus {
+    pub entry: ModelEntry,
+    pub installed: bool,
+    pub local_path: String,
+    pub resolved_sample_url: Option<String>,
+    pub mirror_env: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadOutcome {
+    pub target_path: PathBuf,
+    pub bytes_written: u64,
+    pub sha256: String,
+}
+
+/// Authoritative model catalog verified in Survey 1 & Survey 3.
+///
+/// Unverified ModelScope slugs are intentionally set to `None`.
+pub fn model_registry() -> Vec<ModelEntry> {
+    vec![
+        ModelEntry {
+            id: "MinerU-4.5_models_torch".into(),
+            display_name: "MinerU 4.5 小模型（PyTorch MPS）".into(),
+            purpose: "ocr_small_mps".into(),
+            hf_repo: "opendatalab/MinerU-4.5_models_torch".into(),
+            modelscope_repo: Some("OpenDataLab/MinerU-4.5_models_torch".into()),
+            file_count: Some(15),
+            total_size_bytes: Some(411_642_191), // 392.6 MiB / 411.6 MB
+            default_files: Vec::new(),
+            notes: "15 个文件，411.6 MB（392.6 MiB），16GB M1 Pro 默认小模型后端。".into(),
+        },
+        ModelEntry {
+            id: "MinerU-4.5_models_onnx".into(),
+            display_name: "MinerU 4.5 小模型（ONNX）".into(),
+            purpose: "ocr_small_onnx".into(),
+            hf_repo: "opendatalab/MinerU-4.5_models_onnx".into(),
+            modelscope_repo: Some("OpenDataLab/MinerU-4.5_models_onnx".into()),
+            file_count: Some(15),
+            total_size_bytes: Some(433_220_824), // 413.2 MiB / 433.2 MB
+            default_files: Vec::new(),
+            notes: "15 个文件，433.2 MB（413.2 MiB），跨平台 CPU/WebGPU 回退后端。".into(),
+        },
+        ModelEntry {
+            id: "MinerU2.5-Pro-2605-1.2B".into(),
+            display_name: "MinerU2.5-Pro 1.2B（MLX / Safetensors）".into(),
+            purpose: "ocr_vlm_mlx".into(),
+            hf_repo: "opendatalab/MinerU2.5-Pro-2605-1.2B".into(),
+            modelscope_repo: Some("OpenDataLab/MinerU2.5-Pro-2605-1.2B".into()),
+            file_count: None,
+            total_size_bytes: None,
+            default_files: Vec::new(),
+            notes: "完整 safetensors 权重，用于进阶 mlx-vlm 8-bit 后端。".into(),
+        },
+        ModelEntry {
+            id: "MinerU2.5-Pro-2605-1.2B-GGUF".into(),
+            display_name: "MinerU2.5-Pro 1.2B（GGUF Q8_0）".into(),
+            purpose: "ocr_vlm_gguf".into(),
+            hf_repo: "jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF".into(),
+            modelscope_repo: Some("jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF".into()),
+            file_count: Some(2),
+            total_size_bytes: None,
+            default_files: vec![
+                ModelFileSpec {
+                    filename: "MinerU2.5-Pro-2605-1.2B-Q8_0.gguf".into(),
+                    size_bytes: None,
+                    sha256: None,
+                },
+                ModelFileSpec {
+                    filename: "mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf".into(),
+                    size_bytes: None,
+                    sha256: None,
+                },
+            ],
+            notes: "llama.cpp Metal 默认视觉权重（主模型 + mmproj，--parallel 2）。".into(),
+        },
+        ModelEntry {
+            id: "google/embeddinggemma-2".into(),
+            display_name: "EmbeddingGemma 2（768d）".into(),
+            purpose: "embedding".into(),
+            hf_repo: "google/embeddinggemma-2".into(),
+            modelscope_repo: None,
+            file_count: None,
+            total_size_bytes: None,
+            default_files: Vec::new(),
+            notes: "740M 参数，768 维原生（纯文本约占 191 MB）；GGUF 可选 ggml-org/embeddinggemma-2-GGUF。".into(),
+        },
+        ModelEntry {
+            id: "Qwen/Qwen3-Embedding-0.6B".into(),
+            display_name: "Qwen3-Embedding-0.6B（1024d）".into(),
+            purpose: "embedding".into(),
+            hf_repo: "Qwen/Qwen3-Embedding-0.6B".into(),
+            modelscope_repo: Some("Qwen/Qwen3-Embedding-0.6B".into()),
+            file_count: None,
+            total_size_bytes: None,
+            default_files: Vec::new(),
+            notes: "32K 上下文，1024 维原生，支持多语言 MRL。".into(),
+        },
+        ModelEntry {
+            id: "Qwen/Qwen3-Reranker-0.6B".into(),
+            display_name: "Qwen3-Reranker-0.6B".into(),
+            purpose: "reranker".into(),
+            hf_repo: "Qwen/Qwen3-Reranker-0.6B".into(),
+            modelscope_repo: Some("Qwen/Qwen3-Reranker-0.6B".into()),
+            file_count: None,
+            total_size_bytes: None,
+            default_files: Vec::new(),
+            notes: "0.6B 可选重排模型，默认关闭（优先 RRF 融合）。".into(),
+        },
+        ModelEntry {
+            id: "tencent/Hy-MT2-1.8B-GGUF".into(),
+            display_name: "Hy-MT2 1.8B 翻译（GGUF）".into(),
+            purpose: "translation".into(),
+            hf_repo: "tencent/Hy-MT2-1.8B-GGUF".into(),
+            modelscope_repo: None,
+            file_count: None,
+            total_size_bytes: None,
+            default_files: Vec::new(),
+            notes: "仅使用标准 Q8_0 / Q4_K_M 量化；禁用 1.25Bit / 2Bit STQ 权重（标准 llama.cpp 会崩溃）。".into(),
+        },
+        ModelEntry {
+            id: "ggml-org/GLM-OCR-GGUF".into(),
+            display_name: "GLM-OCR（GGUF Q8_0）".into(),
+            purpose: "ocr_vlm_alt".into(),
+            hf_repo: "ggml-org/GLM-OCR-GGUF".into(),
+            modelscope_repo: Some("ggml-org/GLM-OCR-GGUF".into()),
+            file_count: Some(2),
+            total_size_bytes: None,
+            default_files: vec![
+                ModelFileSpec {
+                    filename: "GLM-OCR-Q8_0.gguf".into(),
+                    size_bytes: None,
+                    sha256: None,
+                },
+                ModelFileSpec {
+                    filename: "mmproj-GLM-OCR-Q8_0.gguf".into(),
+                    size_bytes: None,
+                    sha256: None,
+                },
+            ],
+            notes: "可选本地 GGUF 视觉 OCR 后端。".into(),
+        },
+    ]
+}
+
+pub fn find_model_entry(model_id: &str) -> Option<ModelEntry> {
+    model_registry().into_iter().find(|m| m.id == model_id)
+}
+
+/// Reject STQ 1.25Bit / 2Bit quants that require custom `llama.cpp` PR #22836 kernels.
+pub fn is_safe_gguf_quant(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    !(lower.contains("1.25bit")
+        || lower.contains("2bit")
+        || lower.contains("stq_0")
+        || lower.contains("stq1_0"))
+}
+
+/// Resolve direct file download URL for the configured `ModelSource`.
+pub fn resolve_download_url(
+    entry: &ModelEntry,
+    filename: &str,
+    source: ModelSource,
+) -> Result<String, ModelHubError> {
+    let clean_file = filename.trim_start_matches('/');
+    if !is_safe_gguf_quant(clean_file) {
+        return Err(ModelHubError::UnsafeQuantization(clean_file.to_string()));
+    }
+
+    match source {
+        ModelSource::Huggingface => Ok(format!(
+            "https://huggingface.co/{}/resolve/main/{}",
+            entry.hf_repo, clean_file
+        )),
+        ModelSource::HfMirror => Ok(format!(
+            "https://hf-mirror.com/{}/resolve/main/{}",
+            entry.hf_repo, clean_file
+        )),
+        ModelSource::Modelscope => {
+            let repo = entry
+                .modelscope_repo
+                .as_deref()
+                .ok_or_else(|| ModelHubError::ModelScopeUnavailable {
+                    model_id: entry.id.clone(),
+                })?;
+            Ok(format!(
+                "https://modelscope.cn/models/{repo}/resolve/master/{clean_file}"
+            ))
+        }
+        ModelSource::Local => Err(ModelHubError::LocalModeRefusesRemote {
+            model_id: entry.id.clone(),
+        }),
+    }
+}
+
+/// Return mirror and MinerU environment variables required for `source`.
+///
+/// Injects `HF_ENDPOINT=https://hf-mirror.com` and `HF_HUB_DISABLE_XET=1` for
+/// `hf_mirror` to prevent Xet LFS stalls at 0%.
+pub fn mirror_env_vars(source: ModelSource) -> Vec<(String, String)> {
+    match source {
+        ModelSource::Huggingface => vec![("MINERU_MODEL_SOURCE".into(), "huggingface".into())],
+        ModelSource::HfMirror => vec![
+            ("HF_ENDPOINT".into(), "https://hf-mirror.com".into()),
+            ("HF_HUB_DISABLE_XET".into(), "1".into()),
+            ("MINERU_MODEL_SOURCE".into(), "huggingface".into()),
+        ],
+        ModelSource::Modelscope => vec![("MINERU_MODEL_SOURCE".into(), "modelscope".into())],
+        ModelSource::Local => vec![("MINERU_MODEL_SOURCE".into(), "local".into())],
+    }
+}
+
+/// Check if a model directory appears installed (contains `.mineru_complete` or non-empty files).
+pub fn is_model_installed(model_dir: &Path, entry: &ModelEntry) -> bool {
+    let dir_name = entry.id.replace('/', "--");
+    let candidate_a = model_dir.join(&entry.id);
+    let candidate_b = model_dir.join(&dir_name);
+    for dir in [candidate_a, candidate_b] {
+        if dir.join(".mineru_complete").is_file() {
+            return true;
+        }
+        if let Ok(mut rd) = std::fs::read_dir(&dir) {
+            if let Some(Ok(first)) = rd.next() {
+                if first.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Build catalog status list for UI display without hitting the network.
+pub fn list_model_catalog_status(model_dir: &Path, source: ModelSource) -> Vec<ModelCatalogStatus> {
+    let env = mirror_env_vars(source);
+    model_registry()
+        .into_iter()
+        .map(|entry| {
+            let installed = is_model_installed(model_dir, &entry);
+            let sample_file = entry
+                .default_files
+                .first()
+                .map(|f| f.filename.as_str())
+                .unwrap_or("config.json");
+            let resolved_sample_url = resolve_download_url(&entry, sample_file, source).ok();
+            let local_path = model_dir
+                .join(entry.id.replace('/', "--"))
+                .display()
+                .to_string();
+            ModelCatalogStatus {
+                entry,
+                installed,
+                local_path,
+                resolved_sample_url,
+                mirror_env: env.clone(),
+            }
+        })
+        .collect()
+}
+
+/// Atomically download a single file via `HttpClient` (strictly honoring offline lock):
+/// 1. Refuses `ModelSource::Local`.
+/// 2. Streams into `<target>.part` while computing streaming `SHA-256` and exact byte size.
+/// 3. Deletes `.part` on any checksum/size mismatch, HTTP error, or cancellation.
+/// 4. Fsyncs and atomically renames `<target>.part` -> `<target>` on success.
+pub async fn download_verified_file(
+    http: &HttpClient,
+    source: ModelSource,
+    url: &str,
+    target_path: &Path,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
+    cancel: CancellationToken,
+) -> Result<DownloadOutcome, ModelHubError> {
+    if source == ModelSource::Local {
+        return Err(ModelHubError::LocalModeRefusesRemote {
+            model_id: target_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unknown")
+                .to_string(),
+        });
+    }
+
+    if let Some(name) = target_path.file_name().and_then(|n| n.to_str()) {
+        if !is_safe_gguf_quant(name) {
+            return Err(ModelHubError::UnsafeQuantization(name.to_string()));
+        }
+    }
+
+    // Strict offline lock check via single HTTP gateway before opening any file.
+    http.parse_and_check(url)?;
+
+    if let Some(parent) = target_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+    }
+
+    let part_path = target_path.with_extension(match target_path.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() => format!("{ext}.part"),
+        _ => "part".to_string(),
+    });
+
+    let resp = http.get(url).await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(ModelHubError::HttpStatus {
+            status: status.as_u16(),
+            url: url.to_string(),
+        });
+    }
+
+    let result = stream_to_part_and_verify(
+        resp,
+        &part_path,
+        expected_size,
+        expected_sha256,
+        cancel,
+    )
+    .await;
+
+    match result {
+        Ok((bytes_written, sha256)) => {
+            if let Err(err) = tokio::fs::rename(&part_path, target_path).await {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(err.into());
+            }
+            Ok(DownloadOutcome {
+                target_path: target_path.to_path_buf(),
+                bytes_written,
+                sha256,
+            })
+        }
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            Err(err)
+        }
+    }
+}
+
+async fn stream_to_part_and_verify(
+    resp: reqwest::Response,
+    part_path: &Path,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
+    cancel: CancellationToken,
+) -> Result<(u64, String), ModelHubError> {
+    let mut file = tokio::fs::File::create(part_path).await?;
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    let mut stream = resp.bytes_stream();
+
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                return Err(ModelHubError::Canceled);
+            }
+            next = stream.next() => {
+                match next {
+                    Some(Ok(chunk)) => {
+                        file.write_all(&chunk).await?;
+                        hasher.update(&chunk);
+                        total = total.saturating_add(chunk.len() as u64);
+                    }
+                    Some(Err(err)) => return Err(err.into()),
+                    None => break,
+                }
+            }
+        }
+    }
+
+    file.flush().await?;
+    file.sync_all().await?;
+    drop(file);
+
+    if let Some(exp) = expected_size {
+        if total != exp {
+            return Err(ModelHubError::SizeMismatch {
+                expected: exp,
+                actual: total,
+            });
+        }
+    }
+
+    let digest_hex = hex::encode(hasher.finalize());
+    if let Some(exp_sha) = expected_sha256 {
+        let normalized_exp = exp_sha.trim().to_ascii_lowercase();
+        if digest_hex != normalized_exp {
+            return Err(ModelHubError::ChecksumMismatch {
+                expected: normalized_exp,
+                actual: digest_hex,
+            });
+        }
+    }
+
+    Ok((total, digest_hex))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn registry_and_urls_match_survey_specs() {
+        let torch = find_model_entry("MinerU-4.5_models_torch").unwrap();
+        assert_eq!(torch.file_count, Some(15));
+        assert_eq!(torch.total_size_bytes, Some(411_642_191));
+        assert_eq!(
+            resolve_download_url(&torch, "config.json", ModelSource::Huggingface).unwrap(),
+            "https://huggingface.co/opendatalab/MinerU-4.5_models_torch/resolve/main/config.json"
+        );
+        assert_eq!(
+            resolve_download_url(&torch, "config.json", ModelSource::HfMirror).unwrap(),
+            "https://hf-mirror.com/opendatalab/MinerU-4.5_models_torch/resolve/main/config.json"
+        );
+        assert_eq!(
+            resolve_download_url(&torch, "config.json", ModelSource::Modelscope).unwrap(),
+            "https://modelscope.cn/models/OpenDataLab/MinerU-4.5_models_torch/resolve/master/config.json"
+        );
+        assert!(matches!(
+            resolve_download_url(&torch, "config.json", ModelSource::Local),
+            Err(ModelHubError::LocalModeRefusesRemote { .. })
+        ));
+
+        let onnx = find_model_entry("MinerU-4.5_models_onnx").unwrap();
+        assert_eq!(onnx.total_size_bytes, Some(433_220_824));
+
+        // Unverified ModelScope slugs must remain None and refuse fake URLs
+        let gemma = find_model_entry("google/embeddinggemma-2").unwrap();
+        assert!(gemma.modelscope_repo.is_none());
+        assert!(matches!(
+            resolve_download_url(&gemma, "config.json", ModelSource::Modelscope),
+            Err(ModelHubError::ModelScopeUnavailable { .. })
+        ));
+
+        // Reject STQ 1.25Bit / 2Bit quants
+        let hymt = find_model_entry("tencent/Hy-MT2-1.8B-GGUF").unwrap();
+        assert!(hymt.modelscope_repo.is_none());
+        assert!(matches!(
+            resolve_download_url(&hymt, "Hy-MT2-1.8B-1.25Bit.gguf", ModelSource::Huggingface),
+            Err(ModelHubError::UnsafeQuantization(_))
+        ));
+        assert!(resolve_download_url(&hymt, "Hy-MT2-1.8B-Q8_0.gguf", ModelSource::Huggingface).is_ok());
+    }
+
+    #[test]
+    fn mirror_env_injects_hf_hub_disable_xet_for_hf_mirror() {
+        let env = mirror_env_vars(ModelSource::HfMirror);
+        assert!(env.contains(&("HF_ENDPOINT".into(), "https://hf-mirror.com".into())));
+        assert!(env.contains(&("HF_HUB_DISABLE_XET".into(), "1".into())));
+        assert!(env.contains(&("MINERU_MODEL_SOURCE".into(), "huggingface".into())));
+
+        let local_env = mirror_env_vars(ModelSource::Local);
+        assert_eq!(local_env, vec![("MINERU_MODEL_SOURCE".into(), "local".into())]);
+    }
+
+    async fn serve_bytes_once(payload: &'static [u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            sock.write_all(header.as_bytes()).await.unwrap();
+            sock.write_all(payload).await.unwrap();
+        });
+        format!("http://{addr}/model.bin")
+    }
+
+    #[tokio::test]
+    async fn atomic_verified_download_renames_on_match_and_cleans_part_on_mismatch() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("model_hub_{}", uuid::Uuid::new_v4()));
+        let http = HttpClient::new(Arc::new(AtomicBool::new(false))).unwrap();
+
+        let body = b"folio-verified-model-weights-v1";
+        let expected_sha = hex::encode(Sha256::digest(body));
+
+        // 1. Valid checksum & size -> atomic rename succeeds
+        let url_ok = serve_bytes_once(body).await;
+        let target_ok = dir.join("ok.gguf");
+        let part_ok = dir.join("ok.gguf.part");
+        let out = download_verified_file(
+            &http,
+            ModelSource::Huggingface,
+            &url_ok,
+            &target_ok,
+            Some(body.len() as u64),
+            Some(&expected_sha),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.bytes_written, body.len() as u64);
+        assert_eq!(out.sha256, expected_sha);
+        assert!(target_ok.is_file());
+        assert!(!part_ok.exists());
+
+        // 2. Corrupted SHA-256 -> error & .part deleted
+        let url_bad_sha = serve_bytes_once(body).await;
+        let target_bad = dir.join("bad_sha.gguf");
+        let part_bad = dir.join("bad_sha.gguf.part");
+        let err = download_verified_file(
+            &http,
+            ModelSource::Huggingface,
+            &url_bad_sha,
+            &target_bad,
+            Some(body.len() as u64),
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ModelHubError::ChecksumMismatch { .. }));
+        assert!(!target_bad.exists());
+        assert!(!part_bad.exists());
+
+        // 3. Size mismatch -> error & .part deleted
+        let url_bad_sz = serve_bytes_once(body).await;
+        let target_sz = dir.join("bad_sz.gguf");
+        let err = download_verified_file(
+            &http,
+            ModelSource::Huggingface,
+            &url_bad_sz,
+            &target_sz,
+            Some((body.len() as u64) + 10),
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ModelHubError::SizeMismatch { .. }));
+        assert!(!target_sz.exists());
+
+        // 4. Local mode refuses remote download even with loopback server
+        let err = download_verified_file(
+            &http,
+            ModelSource::Local,
+            "https://huggingface.co/opendatalab/MinerU-4.5_models_torch/resolve/main/a.bin",
+            &dir.join("local.bin"),
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ModelHubError::LocalModeRefusesRemote { .. }));
+
+        // 5. Offline lock blocks remote model downloads before touching disk
+        let locked_http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
+        let err = download_verified_file(
+            &locked_http,
+            ModelSource::HfMirror,
+            "https://hf-mirror.com/opendatalab/MinerU-4.5_models_torch/resolve/main/a.bin",
+            &dir.join("blocked.bin"),
+            None,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ModelHubError::Http(HttpError::BlockedByOfflineLock { .. })));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,57 @@
+{
+  "job_id": "reducto-job-001",
+  "result": {
+    "type": "full",
+    "chunks": [
+      {
+        "content": "# Reducto Title\n\nNormalized coordinates.",
+        "embed": "Reducto Title. Normalized coordinates.",
+        "blocks": [
+          {
+            "type": "Title",
+            "content": "Reducto Title",
+            "bbox": {
+              "left": 0.1,
+              "top": 0.05,
+              "width": 0.35,
+              "height": 0.04,
+              "page": 1,
+              "original_page": 1
+            },
+            "confidence": "high"
+          },
+          {
+            "type": "Text",
+            "content": "Normalized coordinates.",
+            "bbox": {
+              "left": 0.1,
+              "top": 0.12,
+              "width": 0.8,
+              "height": 0.08,
+              "page": 1,
+              "original_page": 1
+            },
+            "confidence": "high"
+          },
+          {
+            "type": "Formula",
+            "content": "\\alpha + \\beta = \\gamma",
+            "bbox": {
+              "left": 0.2,
+              "top": 0.25,
+              "width": 0.4,
+              "height": 0.05,
+              "page": 2,
+              "original_page": 2
+            },
+            "confidence": "high"
+          }
+        ]
+      }
+    ]
+  },
+  "usage": {
+    "num_pages": 2,
+    "credits": 2.0
+  }
+}
