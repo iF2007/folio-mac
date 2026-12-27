@@ -8,13 +8,13 @@ use std::sync::{Arc, Mutex};
 use folio_core::{
     active_cloud_count, default_app_settings, download_verified_file, existing_download_outcome,
     expand_user_path, find_model_entry, is_mineru_pack, is_model_installed,
-    list_model_catalog_status_with_mineru, mineru_models_dir, provider_presets,
-    resolve_download_url, resolve_model_target_path, sample_system_pressure, scene_preset_config,
-    sync_mineru_packs, validate_model_filename, AppSettings, DbHandle, DownloadOutcome, HttpClient,
-    JobSnapshot, KeyStatus, McpServerConfig, McpServerHandle, MdxDictionary, MemoryBudgetReport,
-    MemoryGuard, MinerUHealthStatus, MinerUManager, ModelCatalogStatus, ModelSource,
-    NativePdfBackend, PresetId, PriorityScheduler, ProviderProfile, SecretVault, ServiceHubConfig,
-    TileCache,
+    list_model_catalog_status_with_mineru, load_or_create_engine_config, mineru_models_dir,
+    provider_presets, resolve_download_url, resolve_model_target_path, sample_system_pressure,
+    save_engine_config, scene_preset_config, sync_mineru_packs, validate_model_filename,
+    AppSettings, DbHandle, DownloadOutcome, HttpClient, JobSnapshot, KeyStatus, McpServerConfig,
+    McpServerHandle, MdxDictionary, MemoryBudgetReport, MemoryGuard, MinerUHealthStatus,
+    MinerUManager, ModelCatalogStatus, ModelSource, NativePdfBackend, PresetId, PriorityScheduler,
+    ProviderProfile, SecretVault, ServiceHubConfig, TileCache,
 };
 use serde::Serialize;
 use tauri::State;
@@ -129,18 +129,21 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, Str
                         .map_err(|e| e.to_string())?;
                 }
                 overlay_live_memory_budget(&mut settings);
+                overlay_engine_config(&state, &mut settings);
                 Ok(settings)
             }
             Err(err) => {
                 tracing::warn!(error = %err, "设置 JSON 损坏，回退到默认设置以免阻塞书库加载");
                 let mut settings = default_app_settings();
                 overlay_live_memory_budget(&mut settings);
+                overlay_engine_config(&state, &mut settings);
                 Ok(settings)
             }
         },
         None => {
             let mut settings = default_app_settings();
             overlay_live_memory_budget(&mut settings);
+            overlay_engine_config(&state, &mut settings);
             Ok(settings)
         }
     }
@@ -162,17 +165,20 @@ pub async fn load_app_settings(state: &AppState) -> Result<AppSettings, String> 
                         .map_err(|e| e.to_string())?;
                 }
                 overlay_live_memory_budget(&mut settings);
+                overlay_engine_config(state, &mut settings);
                 Ok(settings)
             }
             Err(_) => {
                 let mut settings = default_app_settings();
                 overlay_live_memory_budget(&mut settings);
+                overlay_engine_config(state, &mut settings);
                 Ok(settings)
             }
         },
         None => {
             let mut settings = default_app_settings();
             overlay_live_memory_budget(&mut settings);
+            overlay_engine_config(state, &mut settings);
             Ok(settings)
         }
     }
@@ -212,6 +218,7 @@ pub async fn save_settings(
     if !target_lock {
         state.http.set_offline_lock(false);
     }
+    persist_engine_fields_from_settings(&state, &settings)?;
     apply_runtime_settings(&state, &settings).await;
     Ok(settings)
 }
@@ -221,14 +228,43 @@ pub async fn apply_runtime_settings(state: &AppState, settings: &AppSettings) {
         .scheduler
         .set_preload_radius(u32::from(settings.typography.preload_pages));
     let mineru_home = state.data_dir.join("mineru");
-    let cfg = mineru_launch_config(mineru_home, settings);
+    let cfg = mineru_launch_config(mineru_home, settings, &state.data_dir);
     let mut mgr = state.mineru.lock().await;
     mgr.set_config(cfg);
+}
+
+fn overlay_engine_config(state: &AppState, settings: &mut AppSettings) {
+    let Ok(engine) = load_or_create_engine_config(&state.data_dir) else {
+        return;
+    };
+    settings.service_hub.image_analysis_enabled = engine.mineru.image_analysis;
+    settings.service_hub.memory_budget.pdf_render_dpi = engine.mineru.pdf_render_dpi;
+    settings.service_hub.memory_budget.auto_upscale = engine.mineru.auto_upscale;
+    settings.service_hub.memory_budget.processing_window_size =
+        engine.mineru.processing_window_size;
+    settings.service_hub.memory_budget.max_concurrent_windows =
+        engine.mineru.max_concurrent_windows;
+}
+
+fn persist_engine_fields_from_settings(
+    state: &AppState,
+    settings: &AppSettings,
+) -> Result<(), String> {
+    let mut engine = load_or_create_engine_config(&state.data_dir).map_err(|e| e.to_string())?;
+    engine.mineru.image_analysis = settings.service_hub.image_analysis_enabled;
+    engine.mineru.pdf_render_dpi = settings.service_hub.memory_budget.pdf_render_dpi;
+    engine.mineru.auto_upscale = settings.service_hub.memory_budget.auto_upscale;
+    engine.mineru.processing_window_size =
+        settings.service_hub.memory_budget.processing_window_size;
+    engine.mineru.max_concurrent_windows =
+        settings.service_hub.memory_budget.max_concurrent_windows;
+    save_engine_config(&state.data_dir, &engine).map_err(|e| e.to_string())
 }
 
 pub fn mineru_launch_config(
     mineru_home: std::path::PathBuf,
     settings: &AppSettings,
+    data_dir: &std::path::Path,
 ) -> folio_core::MinerULaunchConfig {
     let mut cfg = folio_core::MinerULaunchConfig::default_m1_pro_16gb(mineru_home, String::new());
     cfg.binary_path = folio_core::resolve_mineru_api_binary();
@@ -240,6 +276,10 @@ pub fn mineru_launch_config(
     cfg.auto_upscale = settings.service_hub.memory_budget.auto_upscale;
     cfg.processing_window_size = settings.service_hub.memory_budget.processing_window_size;
     cfg.max_concurrent_windows = settings.service_hub.memory_budget.max_concurrent_windows;
+    match load_or_create_engine_config(data_dir) {
+        Ok(engine) => cfg.apply_engine_config(&engine),
+        Err(err) => tracing::warn!(error = %err, "folio.yaml 无效，继续使用内置 MinerU 默认值"),
+    }
     cfg
 }
 
