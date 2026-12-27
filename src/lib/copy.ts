@@ -122,6 +122,7 @@ export const SERVICE_HUB_COPY = {
   saveKey: '保存密钥',
   deleteKey: '删除密钥',
   downloadModel: '下载模型',
+  downloadAll: '下载全部',
   cancelDownload: '取消下载',
   testConnection: '测试连接',
   enableOfflineLock: '开启离线锁',

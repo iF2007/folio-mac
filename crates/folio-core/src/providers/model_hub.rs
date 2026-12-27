@@ -94,8 +94,84 @@ pub fn model_registry() -> Vec<ModelEntry> {
             modelscope_repo: Some("OpenDataLab/MinerU-4.5_models_torch".into()),
             file_count: Some(15),
             total_size_bytes: Some(411_642_191), // 392.6 MiB / 411.6 MB
-            default_files: Vec::new(),
-            notes: "15 个文件，411.6 MB（392.6 MiB），16GB M1 Pro 默认小模型后端。".into(),
+            default_files: vec![
+                ModelFileSpec {
+                    filename: "Layout/PP-DocLayoutV4/config.json".into(),
+                    size_bytes: Some(4_811),
+                    sha256: Some("e127db48760be55219b4873cd0e01e2284f4a6539193967b50dbf81014cf0aae".into()),
+                },
+                ModelFileSpec {
+                    filename: "Layout/PP-DocLayoutV4/inference.yml".into(),
+                    size_bytes: Some(1_482),
+                    sha256: Some("12073ce49d0f7c96fc5ad5ebda2098267913b6b4a21fe453a9085765034ee408".into()),
+                },
+                ModelFileSpec {
+                    filename: "Layout/PP-DocLayoutV4/model.safetensors".into(),
+                    size_bytes: Some(137_713_624),
+                    sha256: Some("93a2f6c7a0bdfe5c1d362d8494f042529fe62418967adeaa9126450a48cc38ee".into()),
+                },
+                ModelFileSpec {
+                    filename: "Layout/PP-DocLayoutV4/preprocessor_config.json".into(),
+                    size_bytes: Some(323),
+                    sha256: Some("48755e11ce7ce77d0a9438cc85d1f2350ec3d37d2fbacff82f38e0150d747f29".into()),
+                },
+                ModelFileSpec {
+                    filename: "MFR/pp_formulanet_plus_m_lite/PP-FormulaNet_plus-M.safetensors".into(),
+                    size_bytes: Some(166_586_082),
+                    sha256: Some("dab6f2b433a6288a8961f4e51b5a4c9eca75ce761727cd5d1556081d89b7ccf8".into()),
+                },
+                ModelFileSpec {
+                    filename: "MFR/pp_formulanet_plus_m_lite/PP-FormulaNet_plus-M_inference.json".into(),
+                    size_bytes: Some(1_392_609),
+                    sha256: Some("abbfa10f81f12305dda7c51a84e618571347043ef926586e38fcc4703b05cfdb".into()),
+                },
+                ModelFileSpec {
+                    filename: "MFR/pp_formulanet_plus_m_lite/original_ids.npy".into(),
+                    size_bytes: Some(102_528),
+                    sha256: Some("2876bd8e458e778dd5a789a650e3a20ea5bdaadb1568ef062ed9a9ca3d25b7fc".into()),
+                },
+                ModelFileSpec {
+                    filename: "MFR/pp_formulanet_plus_m_lite/plus_m_draft.safetensors".into(),
+                    size_bytes: Some(2_190_968),
+                    sha256: Some("10999d4642e9fd36bbfd0e285b82f52c54085a94533fa8f6f5164cc1c7f1be4c".into()),
+                },
+                ModelFileSpec {
+                    filename: "OCR/paddleocr/ch_PP-OCRv6_small_det_infer.safetensors".into(),
+                    size_bytes: Some(9_938_124),
+                    sha256: Some("89a96a8adc4e9cd0c994098edc76022e496d35844392562b4694c8fbc583f2da".into()),
+                },
+                ModelFileSpec {
+                    filename: "OCR/paddleocr/ch_PP-OCRv6_small_rec_infer.safetensors".into(),
+                    size_bytes: Some(21_204_736),
+                    sha256: Some("f65a332afe5aa663f0b9d5706f4ae8457b5b4058a842d5c1eb22df505c27d642".into()),
+                },
+                ModelFileSpec {
+                    filename: "OCR/paddleocr/ch_PP-OCRv6_tiny_det_infer.safetensors".into(),
+                    size_bytes: Some(1_786_412),
+                    sha256: Some("cae3c88d2a9902fd0293e6b17990428f54bfa7ec98f800a4368e95423a754d16".into()),
+                },
+                ModelFileSpec {
+                    filename: "OCR/paddleocr/seal_PP-OCRv4_det_infer.safetensors".into(),
+                    size_bytes: Some(14_402_056),
+                    sha256: Some("cf82892e710ecc8d6093f13478a72a41605c861e594ec6a49f7fefa9215236f2".into()),
+                },
+                ModelFileSpec {
+                    filename: "Table/LynxTSR/eyes_splitter.onnx".into(),
+                    size_bytes: Some(43_789_130),
+                    sha256: Some("49fce9ac7aed286352c6590e5e3fd954039b309ada764f92d6a0c49566402198".into()),
+                },
+                ModelFileSpec {
+                    filename: "Table/LynxTSR/head.onnx".into(),
+                    size_bytes: Some(4_194_299),
+                    sha256: Some("f1e88cd6255c7083ce0a49fbd0210949686a0be921984e21e5507d9b114103bb".into()),
+                },
+                ModelFileSpec {
+                    filename: "Table/unet.onnx".into(),
+                    size_bytes: Some(8_335_007),
+                    sha256: Some("0ea48d3a17e35ef5c2e498a5e799566073234d39b1079ca21d9f4fafe73c6d20".into()),
+                },
+            ],
+            notes: "15 个文件，411.6 MB（392.6 MiB），PyTorch MPS 小模型包。".into(),
         },
         ModelEntry {
             id: "MinerU-4.5_models_onnx".into(),
@@ -182,7 +258,7 @@ pub fn model_registry() -> Vec<ModelEntry> {
                     sha256: Some("0ea48d3a17e35ef5c2e498a5e799566073234d39b1079ca21d9f4fafe73c6d20".into()),
                 },
             ],
-            notes: "15 个文件，433.2 MB（413.2 MiB），跨平台 CPU/WebGPU 回退后端（含实测 SHA-256）。".into(),
+            notes: "15 个文件，433.2 MB（413.2 MiB），Folio 启动 MinerU 时使用的小模型后端（含实测 SHA-256）。".into(),
         },
         ModelEntry {
             id: "MinerU2.5-Pro-2605-1.2B".into(),
@@ -206,12 +282,12 @@ pub fn model_registry() -> Vec<ModelEntry> {
             default_files: vec![
                 ModelFileSpec {
                     filename: "MinerU2.5-Pro-2605-1.2B-Q8_0.gguf".into(),
-                    size_bytes: None,
+                    size_bytes: Some(531_066_496),
                     sha256: None,
                 },
                 ModelFileSpec {
                     filename: "mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf".into(),
-                    size_bytes: None,
+                    size_bytes: Some(709_409_600),
                     sha256: None,
                 },
             ],
@@ -288,6 +364,125 @@ pub fn model_registry() -> Vec<ModelEntry> {
 
 pub fn find_model_entry(model_id: &str) -> Option<ModelEntry> {
     model_registry().into_iter().find(|m| m.id == model_id)
+}
+
+/// MinerU packs that the local `mineru-api` process loads from its models directory.
+pub fn is_mineru_pack(model_id: &str) -> bool {
+    matches!(
+        model_id,
+        "MinerU-4.5_models_torch"
+            | "MinerU-4.5_models_onnx"
+            | "MinerU2.5-Pro-2605-1.2B"
+            | "MinerU2.5-Pro-2605-1.2B-GGUF"
+    )
+}
+
+/// Expand a leading `~/` against `$HOME`. Other paths are returned unchanged.
+pub fn expand_user_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+/// Default Folio model directory used by the service hub.
+pub fn default_folio_model_dir() -> PathBuf {
+    expand_user_path("~/Library/Application Support/Folio/models")
+}
+
+/// MinerU home: `$MINERU_HOME` when set, otherwise `~/.mineru`.
+pub fn mineru_home_dir() -> PathBuf {
+    if let Ok(configured) = std::env::var("MINERU_HOME") {
+        let trimmed = configured.trim();
+        if !trimmed.is_empty() {
+            return expand_user_path(trimmed);
+        }
+    }
+    expand_user_path("~/.mineru")
+}
+
+/// Directory MinerU reads model packs from (`$MINERU_HOME/models` by default).
+pub fn mineru_models_dir() -> PathBuf {
+    mineru_home_dir().join("models")
+}
+
+/// Hard-link or copy MinerU packs from `source_root` into `dest_root` when the
+/// destination file is missing. Existing destination files are left untouched.
+pub fn sync_mineru_packs(source_root: &Path, dest_root: &Path) -> std::io::Result<()> {
+    if source_root == dest_root || !source_root.is_dir() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dest_root)?;
+    for entry in model_registry() {
+        if !is_mineru_pack(&entry.id) {
+            continue;
+        }
+        let src_dir = source_root.join(&entry.id);
+        if !src_dir.is_dir() {
+            continue;
+        }
+        let dest_dir = dest_root.join(&entry.id);
+        sync_model_tree(&src_dir, &dest_dir)?;
+    }
+    Ok(())
+}
+
+fn sync_model_tree(src_dir: &Path, dest_dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dest_dir)?;
+    let mut stack = vec![src_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for ent in std::fs::read_dir(&dir)? {
+            let ent = ent?;
+            let src = ent.path();
+            let meta = std::fs::symlink_metadata(&src)?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let rel = src.strip_prefix(src_dir).unwrap_or(src.as_path());
+            let dest = dest_dir.join(rel);
+            if meta.is_dir() {
+                std::fs::create_dir_all(&dest)?;
+                stack.push(src);
+                continue;
+            }
+            if !meta.is_file() || dest.exists() {
+                continue;
+            }
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if std::fs::hard_link(&src, &dest).is_err() {
+                std::fs::copy(&src, &dest)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Return an existing download when the target already matches the pinned size.
+pub fn existing_download_outcome(
+    target_path: &Path,
+    expected_size: Option<u64>,
+) -> Option<DownloadOutcome> {
+    let meta = std::fs::metadata(target_path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if let Some(expected) = expected_size {
+        if meta.len() != expected {
+            return None;
+        }
+    } else if meta.len() == 0 {
+        return None;
+    }
+    let sha256 = crate::sha256_file_hex(target_path).ok()?;
+    Some(DownloadOutcome {
+        target_path: target_path.to_path_buf(),
+        bytes_written: meta.len(),
+        sha256,
+    })
 }
 
 fn matches_bounded_pattern(bytes: &[u8], pattern: &[u8]) -> bool {
@@ -653,11 +848,22 @@ fn scan_regular_model_files(root: &Path) -> (u32, u64) {
 
 /// Build catalog status list for UI display without hitting the network.
 pub fn list_model_catalog_status(model_dir: &Path, source: ModelSource) -> Vec<ModelCatalogStatus> {
+    list_model_catalog_status_with_mineru(model_dir, &mineru_models_dir(), source)
+}
+
+/// Catalog status that also treats MinerU packs already present under `mineru_models_dir`
+/// as installed, so an existing MinerU download is visible before Folio copies it.
+pub fn list_model_catalog_status_with_mineru(
+    model_dir: &Path,
+    mineru_models_dir: &Path,
+    source: ModelSource,
+) -> Vec<ModelCatalogStatus> {
     let env = mirror_env_vars(source);
     model_registry()
         .into_iter()
         .map(|entry| {
-            let installed = is_model_installed(model_dir, &entry);
+            let installed = is_model_installed(model_dir, &entry)
+                || (is_mineru_pack(&entry.id) && is_model_installed(mineru_models_dir, &entry));
             let sample_file = entry
                 .default_files
                 .first()
@@ -837,6 +1043,17 @@ mod tests {
         let torch = find_model_entry("MinerU-4.5_models_torch").unwrap();
         assert_eq!(torch.file_count, Some(15));
         assert_eq!(torch.total_size_bytes, Some(411_642_191));
+        assert_eq!(torch.default_files.len(), 15);
+        let torch_sum: u64 = torch
+            .default_files
+            .iter()
+            .map(|f| f.size_bytes.expect("verified size"))
+            .sum();
+        assert_eq!(torch_sum, 411_642_191);
+        assert!(torch
+            .default_files
+            .iter()
+            .all(|f| f.sha256.as_ref().is_some_and(|h| h.len() == 64)));
         assert_eq!(
             resolve_download_url(&torch, "config.json", ModelSource::Huggingface).unwrap(),
             "https://huggingface.co/opendatalab/MinerU-4.5_models_torch/resolve/main/config.json"
@@ -1298,6 +1515,42 @@ mod tests {
         );
         std::fs::write(emb_dir.join("config.json"), vec![b'a'; 2048]).unwrap();
         assert!(is_model_installed(&root, &emb));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mineru_pack_sync_and_catalog_see_existing_mineru_models() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("mhub_sync_{}", uuid::Uuid::new_v4()));
+        let mineru_models = root.join("mineru-models");
+        let folio_models = root.join("folio-models");
+        let torch = find_model_entry("MinerU-4.5_models_torch").unwrap();
+        let spec = &torch.default_files[0];
+        let src = mineru_models.join(&torch.id).join(&spec.filename);
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, vec![b'x'; spec.size_bytes.unwrap() as usize]).unwrap();
+        for file in torch.default_files.iter().skip(1) {
+            let path = mineru_models.join(&torch.id).join(&file.filename);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, vec![b'y'; file.size_bytes.unwrap() as usize]).unwrap();
+        }
+
+        assert!(is_model_installed(&mineru_models, &torch));
+        assert!(!is_model_installed(&folio_models, &torch));
+        let before = list_model_catalog_status_with_mineru(
+            &folio_models,
+            &mineru_models,
+            ModelSource::Huggingface,
+        );
+        let torch_status = before
+            .iter()
+            .find(|item| item.entry.id == torch.id)
+            .unwrap();
+        assert!(torch_status.installed);
+
+        sync_mineru_packs(&mineru_models, &folio_models).unwrap();
+        assert!(is_model_installed(&folio_models, &torch));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -349,7 +349,15 @@ export function App() {
     let cancelled = false
     listenParseJobUpdated((evt) => {
       if (cancelled) return
-      void ipc.listBooks().then(setBooks).catch(() => {})
+      void ipc.listBooks().then((loadedBooks) => {
+        if (cancelled) return
+        setBooks(loadedBooks)
+        const current = activeBookRef.current
+        const updated = current
+          ? loadedBooks.find((book) => book.id === current.id)
+          : undefined
+        if (updated) setActiveBook(updated)
+      }).catch(() => {})
       const current = activeBookRef.current
       if (!current || current.id !== evt.book_id) return
       void ipc.getBookBlocks(current.id, null).then((rows) => {
@@ -931,6 +939,27 @@ export function App() {
         ...res.blocks,
       ])
       setSnapshots(res.snapshots)
+      try {
+        const loadedBooks = await ipc.listBooks()
+        setBooks(loadedBooks)
+        const updated = loadedBooks.find((item) => item.id === book.id)
+        if (updated && activeBookRef.current?.id === book.id) {
+          setActiveBook(updated)
+        }
+      } catch {
+        setActiveBook((prev) =>
+          prev && prev.id === book.id
+            ? { ...prev, parse_tier: res.tier, engine_id: res.engine_id }
+            : prev,
+        )
+        setBooks((prev) =>
+          prev.map((item) =>
+            item.id === book.id
+              ? { ...item, parse_tier: res.tier, engine_id: res.engine_id }
+              : item,
+          ),
+        )
+      }
       toast.success(`第 ${targetPage + 1} 页已按 ${res.tier} 档重排（${res.blocks.length} 块）`)
     } catch (err: unknown) {
       toast.error(ipcErrorMessage(err, '重排当前页失败。'))

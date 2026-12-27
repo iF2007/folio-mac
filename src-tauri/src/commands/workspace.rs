@@ -33,6 +33,20 @@ pub fn is_image_format(fmt: &str) -> bool {
     matches!(fmt, "png" | "jpg" | "jpeg" | "webp")
 }
 
+fn parsed_has_searchable_text(doc: &folio_core::ParsedDocument) -> bool {
+    doc.pages.iter().any(|page| {
+        page.blocks.iter().any(|block| {
+            block
+                .text
+                .chars()
+                .filter(|ch| ch.is_alphanumeric())
+                .take(8)
+                .count()
+                >= 8
+        })
+    })
+}
+
 pub fn mime_for_book_format(fmt: &str) -> String {
     match fmt {
         "pdf" => "application/pdf".to_string(),
@@ -423,6 +437,25 @@ pub async fn reparse_page_inner(
         .clone()
         .unwrap_or_else(|| profile.base_url.clone());
 
+    if chosen_provider == "mineru_local" {
+        let mut mgr = state.mineru.lock().await;
+        if !mgr.is_running() {
+            mgr.start().map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("No such file") || msg.contains("not found") || msg.contains("os error 2")
+                {
+                    "未找到 mineru-api。请先安装 MinerU 4.5.5，并确认 mineru-api 在 PATH 中。"
+                        .to_string()
+                } else {
+                    format!("MinerU 启动失败：{msg}")
+                }
+            })?;
+            mgr.wait_ready(&state.http, std::time::Duration::from_secs(90))
+                .await
+                .map_err(|e| format!("MinerU 健康检查未通过：{e}"))?;
+        }
+    }
+
     let (mut parsed, raw_snapshot_bytes) = match chosen_provider.as_str() {
         "mineru_local" | "mineru_cloud" => {
             let file_bytes = tokio::fs::read(&book.file_path)
@@ -458,6 +491,15 @@ pub async fn reparse_page_inner(
                 .parse_with_assets(req.clone(), &state.http, CancellationToken::new())
                 .await
             {
+                Ok(parsed)
+                    if req.tier != ParseTier::Flash && !parsed_has_searchable_text(&parsed.0) =>
+                {
+                    let mut fallback = req;
+                    fallback.tier = ParseTier::Flash;
+                    drv.parse_with_assets(fallback, &state.http, CancellationToken::new())
+                        .await
+                        .map_err(|e| e.to_string())?
+                }
                 Ok(parsed) => parsed,
                 Err(err)
                     if req.tier != ParseTier::Flash
@@ -469,6 +511,22 @@ pub async fn reparse_page_inner(
                     let mut fallback = req;
                     fallback.tier = ParseTier::Flash;
                     drv.parse_with_assets(fallback, &state.http, CancellationToken::new())
+                        .await
+                        .map_err(|e| e.to_string())?
+                }
+                Err(err)
+                    if chosen_provider == "mineru_local"
+                        && err.to_string().to_ascii_lowercase().contains("broken pipe") =>
+                {
+                    {
+                        let mut mgr = state.mineru.lock().await;
+                        mgr.stop().await;
+                        mgr.start().map_err(|e| format!("MinerU 启动失败：{e}"))?;
+                        mgr.wait_ready(&state.http, std::time::Duration::from_secs(90))
+                            .await
+                            .map_err(|e| format!("MinerU 健康检查未通过：{e}"))?;
+                    }
+                    drv.parse_with_assets(req, &state.http, CancellationToken::new())
                         .await
                         .map_err(|e| e.to_string())?
                 }
@@ -631,7 +689,7 @@ pub async fn reparse_page_inner(
         blocks: rows,
         snapshots,
         engine_id: chosen_provider,
-        tier,
+        tier: parsed.tier,
     })
 }
 
@@ -1711,5 +1769,41 @@ mod tests {
         assert!(!is_supported_import_ext("txt"));
         assert_eq!(mime_for_book_format("jpg"), "image/jpeg");
         assert_eq!(mime_for_book_format("png"), "image/png");
+    }
+
+    #[test]
+    fn searchable_text_requires_a_real_ocr_span() {
+        let empty = folio_core::ParsedDocument {
+            schema_version: "2.0".into(),
+            doc_id: "doc".into(),
+            tier: folio_core::ParseTier::Medium,
+            parse_mode: folio_core::ParseMode::Ocr,
+            engine_id: "mineru_local".into(),
+            pages: vec![folio_core::ParsedPage {
+                page_idx: 0,
+                width_pt: None,
+                height_pt: None,
+                blocks: vec![folio_core::DocumentBlock {
+                    id: "b1".into(),
+                    page_idx: 0,
+                    index: 0,
+                    block_type: folio_core::BlockType::Text,
+                    bbox: folio_core::NormalizedRect {
+                        x0: 0.0,
+                        y0: 0.0,
+                        x1: 1.0,
+                        y1: 1.0,
+                    },
+                    content_html: None,
+                    text: "—".into(),
+                    latex: None,
+                    image_path: None,
+                    level: None,
+                    rotation_deg: 0.0,
+                    spans: Vec::new(),
+                }],
+            }],
+        };
+        assert!(!parsed_has_searchable_text(&empty));
     }
 }

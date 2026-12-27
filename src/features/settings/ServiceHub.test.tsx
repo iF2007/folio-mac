@@ -28,6 +28,8 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(FALLBACK_PROVIDERS).toHaveLength(29)
     expect(FALLBACK_PROVIDERS.some((p) => p.id === 'custom_local')).toBe(true)
     expect(FALLBACK_MODELS).toHaveLength(9)
+    expect(FALLBACK_MODELS.find((m) => m.entry.id === 'MinerU-4.5_models_torch')?.entry.default_files).toHaveLength(15)
+    expect(FALLBACK_MODELS.find((m) => m.entry.id === 'MinerU-4.5_models_onnx')?.entry.default_files).toHaveLength(15)
     expect(filterModelsForProvider('mdx_local', FALLBACK_MODELS)).toHaveLength(0)
     expect(filterModelsForProvider('ollama', FALLBACK_MODELS)).toHaveLength(0)
     expect(filterModelsForProvider('mineru_local', FALLBACK_MODELS).length).toBeGreaterThan(0)
