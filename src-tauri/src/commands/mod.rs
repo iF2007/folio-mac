@@ -14,9 +14,9 @@ use folio_core::{
     sample_system_pressure, save_engine_config, scene_preset_config, sync_mineru_packs,
     validate_model_filename, AppSettings, DbHandle, DownloadOutcome, HfModelPreview, HttpClient,
     JobSnapshot, KeyStatus, LocalRuntimeStatus, McpServerConfig, McpServerHandle, MdxDictionary,
-    MemoryBudgetReport, MemoryGuard, MinerUHealthStatus, MinerUManager, ModelCatalogStatus,
-    ModelSource, NativePdfBackend, PresetId, PriorityScheduler, ProviderProfile, SecretVault,
-    ServiceHubConfig, TileCache,
+    MemoryBudgetReport, MemoryGuard, MinerUHealthStatus, MinerUManager, MinerUPackChoice,
+    ModelCatalogStatus, ModelSource, NativePdfBackend, PresetId, PriorityScheduler,
+    ProviderProfile, SecretVault, ServiceHubConfig, TileCache,
 };
 use serde::Serialize;
 use tauri::State;
@@ -39,6 +39,8 @@ pub struct AppState {
     pub mcp_config: Arc<Mutex<McpServerConfig>>,
     pub mcp_server: Arc<tokio::sync::Mutex<Option<McpServerHandle>>>,
     pub download_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    /// Serializes MinerU pack sync so parallel downloads cannot race on hard links.
+    pub pack_sync: Arc<Mutex<()>>,
     /// book_id -> absolute source path, used by `folio://tile` to reopen PDFs after restart.
     pub book_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
     /// Last source file read for page parse. Keyed by path, mtime, and length.
@@ -451,6 +453,7 @@ pub async fn download_model(
     let spec = entry.default_files.iter().find(|f| f.filename == filename);
     let model_dir = expand_model_dir(&settings.service_hub.model_dir);
     if is_mineru_pack(&entry.id) {
+        let _sync = state.pack_sync.lock().unwrap_or_else(|e| e.into_inner());
         let _ = sync_mineru_packs(&mineru_models_dir(), &model_dir);
     }
     let target =
@@ -615,7 +618,10 @@ pub struct SetupStatus {
 }
 
 #[tauri::command]
-pub async fn get_setup_status(state: State<'_, AppState>) -> Result<SetupStatus, String> {
+pub async fn get_setup_status(
+    state: State<'_, AppState>,
+    pack_choice: Option<MinerUPackChoice>,
+) -> Result<SetupStatus, String> {
     let settings = get_settings(state.clone()).await?;
     let engine = load_or_create_engine_config(&state.data_dir).unwrap_or_default();
     let model_dir = expand_model_dir(&settings.service_hub.model_dir);
@@ -623,7 +629,7 @@ pub async fn get_setup_status(state: State<'_, AppState>) -> Result<SetupStatus,
         &model_dir,
         &engine,
         settings.service_hub.default_parse_tier,
-        settings.setup.pack_choice,
+        pack_choice.unwrap_or(settings.setup.pack_choice),
     );
     let mineru_reachable = {
         let mgr = state.mineru.lock().await;

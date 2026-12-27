@@ -263,6 +263,40 @@ export function App() {
     )
   }, [])
 
+  const refreshChatModelConfigured = useCallback(async (settings: AppSettings) => {
+    const chatRoute = settings.service_hub.routes.find((r) => r.capability === 'chat')
+    if (!chatRoute?.enabled || chatRoute.target === 'disabled' || !chatRoute.provider_id) {
+      setChatModelConfigured(false)
+      return
+    }
+    try {
+      const providers = await ipc.listProviders()
+      const profile = providers.find((p) => p.id === chatRoute.provider_id)
+      const usableModel =
+        chatRoute.model_id ||
+        profile?.default_models.find((id) => !/embed/i.test(id)) ||
+        null
+      if (!usableModel) {
+        setChatModelConfigured(false)
+        return
+      }
+      if (chatRoute.target === 'cloud') {
+        const keyId = profile?.secret_key_id ?? chatRoute.provider_id
+        const statuses = await ipc.getSecretStatus([keyId])
+        const configured = Boolean(statuses[0]?.configured)
+        setHasConfiguredCloudKey(configured)
+        setChatModelConfigured(profile?.requires_api_key === false ? true : configured)
+        return
+      }
+      if (chatRoute.target === 'local') {
+        await ipc.testProviderConnection(chatRoute.provider_id)
+      }
+      setChatModelConfigured(true)
+    } catch {
+      setChatModelConfigured(false)
+    }
+  }, [])
+
   // Hydrate AppSettings (theme, typography, service_hub), workspace data, and readiness probes on mount.
   useEffect(() => {
     if (!desktopConnected) return
@@ -310,6 +344,7 @@ export function App() {
         const chatRoute = settings.service_hub.routes.find((r) => r.capability === 'chat')
         try {
           const providers = await ipc.listProviders()
+          if (!cancelled) await refreshChatModelConfigured(settings)
           if (chatRoute?.target === 'cloud' && chatRoute.provider_id) {
             const profile = providers.find((p) => p.id === chatRoute.provider_id)
             const keyId = profile?.secret_key_id ?? chatRoute.provider_id
@@ -317,9 +352,6 @@ export function App() {
             if (!cancelled) {
               const configured = Boolean(statuses[0]?.configured)
               setHasConfiguredCloudKey(configured)
-              if (profile?.requires_api_key !== false) {
-                setChatModelConfigured(configured && Boolean(chatRoute.model_id || profile?.default_models.length))
-              }
             }
           } else {
             const keyIds = providers
@@ -376,7 +408,7 @@ export function App() {
     return () => {
       cancelled = true
     }
-  }, [desktopConnected, syncSettingsSummary])
+  }, [desktopConnected, syncSettingsSummary, refreshChatModelConfigured])
 
   useEffect(() => {
     if (!desktopConnected) return
@@ -1178,8 +1210,17 @@ export function App() {
                 onOfflineLockSync={setOfflineLock}
                 onActiveCloudCountChange={setActiveCloudCount}
                 onTypographyChange={handleTypographyChange}
-                onSettingsLoaded={syncSettingsSummary}
+                onSettingsLoaded={(settings) => {
+                  syncSettingsSummary(settings)
+                  void refreshChatModelConfigured(settings)
+                }}
                 onLibraryRestored={() => void refreshWorkspaceAfterRestore()}
+                setupNeeded={Boolean(
+                  setupStatus &&
+                    setupStatus.local_ocr &&
+                    !setupStatus.runtime.runtime_ready,
+                )}
+                onOpenSetup={() => setSetupOpen(true)}
               />
             ) : activeNav === 'library' ? (
               <LibraryView

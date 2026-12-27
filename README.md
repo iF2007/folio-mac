@@ -25,15 +25,19 @@ Presets: `local_offline`, `hybrid_fast`, `cloud_lite`, `custom`.
 
 ## First launch
 
-On startup Folio checks whether `mineru-api` is installed and whether the default models are present.
+On startup Folio checks Python, `mineru-api`, and the models required by the saved pack.
 
-- If MinerU and the recommended packs are already installed, Folio starts `mineru-api` and opens the library.
-- If something is missing, Folio opens **准备本地解析**. You can install MinerU, choose the recommended pack or the small-model pack, download the files, or choose **稍后配置**.
-- After you choose **稍后配置**, Folio does not reopen the sheet on every launch. The library strip keeps **完成本地解析设置**.
-- Later launches reuse the saved choice and start MinerU when the local runtime is ready.
+1. If Python 3.11 to 3.14, MinerU, and the selected packs are present, Folio starts `mineru-api` and opens the library.
+2. If something is missing, Folio opens **准备本地解析**. The sheet shows three steps: check Python, install MinerU 4.5.6 into `~/mineru-venv`, then choose a pack and download it.
+3. Copy the install command from the sheet. After the command finishes, click **重新检查**.
+4. Choose the download source before the first model download. Hugging Face is the default. Use HF-Mirror when Hugging Face is slow. Folio downloads the files of the selected pack together, up to four at a time.
+5. **稍后配置** closes the sheet and leaves **完成本地解析设置** on the library strip. Folio does not reopen the sheet on every launch.
+6. Later launches reuse the saved pack and start MinerU when that pack is ready.
 
-Recommended pack: MinerU 4.5 `MinerU-4.5_models_onnx` and the MinerU 4.5 VLM `MinerU2.5-Pro-2605-1.2B-GGUF`.
+Recommended pack: `MinerU-4.5_models_onnx` and `MinerU2.5-Pro-2605-1.2B-GGUF`.
 Small-model pack: `MinerU-4.5_models_onnx` only. Folio then defaults to `medium`.
+
+Chip-specific model advice is in [`docs/HARDWARE_MODEL_GUIDE.md`](docs/HARDWARE_MODEL_GUIDE.md).
 
 Engine defaults live in `folio.yaml` in the app data directory. The template is [`config/folio.yaml`](config/folio.yaml). Default ceiling is `--tier standard`, small backend is `onnx`, VLM engine is `llama-cpp`.
 
@@ -82,6 +86,7 @@ CI runs on `ubuntu-24.04` and `macos-15`. Tag `v*` builds the release assets.
 | Document | Contents |
 | :--- | :--- |
 | [`PROJECT.md`](PROJECT.md) | Current architecture and dependency pins |
+| [`docs/HARDWARE_MODEL_GUIDE.md`](docs/HARDWARE_MODEL_GUIDE.md) | Model choices for representative M-series chips |
 | [`config/folio.yaml`](config/folio.yaml) | Default MinerU engine config |
 | [`docs/OCR_BENCHMARK.md`](docs/OCR_BENCHMARK.md) | MinerU 4.5.3 CPU ONNX baseline |
 | [`docs/PACKAGING_MACOS.md`](docs/PACKAGING_MACOS.md) | Signing, quarantine, Linux bundles |

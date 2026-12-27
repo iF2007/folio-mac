@@ -1,6 +1,7 @@
 //! First-run and startup checks for the local MinerU runtime.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +17,7 @@ const TORCH_PACK: &str = "MinerU-4.5_models_torch";
 const GGUF_PACK: &str = "MinerU2.5-Pro-2605-1.2B-GGUF";
 const MLX_PACK: &str = "MinerU2.5-Pro-2605-1.2B";
 const MINERU_VERSION: &str = "4.5.6";
+const MINERU_VENV: &str = "~/mineru-venv";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupDownloadItem {
@@ -29,7 +31,10 @@ pub struct SetupDownloadItem {
 pub struct LocalRuntimeStatus {
     pub mineru_api_found: bool,
     pub mineru_api_path: Option<String>,
+    pub mineru_version: Option<String>,
     pub python_found: bool,
+    pub python_version: Option<String>,
+    pub python_ok: bool,
     pub uv_found: bool,
     pub onnx_ready: bool,
     pub torch_ready: bool,
@@ -45,14 +50,21 @@ pub struct LocalRuntimeStatus {
     pub install_hint: String,
 }
 
+pub fn effective_pack_choice(pack_choice: MinerUPackChoice) -> MinerUPackChoice {
+    match pack_choice {
+        MinerUPackChoice::Later => MinerUPackChoice::Recommended,
+        other => other,
+    }
+}
+
 pub fn required_mineru_model_ids(
     engine: &FolioEngineConfig,
     default_tier: ParseTier,
     pack_choice: MinerUPackChoice,
 ) -> Vec<&'static str> {
     let mut ids = Vec::new();
-    match pack_choice {
-        MinerUPackChoice::Later => return ids,
+    match effective_pack_choice(pack_choice) {
+        MinerUPackChoice::Later => {}
         MinerUPackChoice::SmallOnly => {
             ids.push(small_pack_id(engine.mineru.small_backend));
         }
@@ -100,6 +112,7 @@ pub fn inspect_local_runtime(
 
     let binary = resolve_mineru_api_binary();
     let mineru_api_found = binary.is_file();
+    let pack_choice = effective_pack_choice(pack_choice);
     let required = required_mineru_model_ids(engine, default_tier, pack_choice);
     let mut missing = Vec::new();
     let mut downloads = Vec::new();
@@ -131,12 +144,27 @@ pub fn inspect_local_runtime(
         }
     }
 
+    let python = find_python();
+    let python_found = python.is_some();
+    let python_version = python.as_ref().and_then(|(_, version)| version.clone());
+    let python_ok = python
+        .as_ref()
+        .map(|(_, version)| python_version_supported(version.as_deref()))
+        .unwrap_or(false);
+    let uv_found = find_command("uv").is_some();
+    let mineru_version = mineru_api_found
+        .then(|| mineru_version_near(&binary))
+        .flatten();
+
     let runtime_ready = mineru_api_found && missing.is_empty();
     LocalRuntimeStatus {
         mineru_api_found,
         mineru_api_path: mineru_api_found.then(|| binary.display().to_string()),
-        python_found: command_on_path("python3") || command_on_path("python"),
-        uv_found: command_on_path("uv"),
+        mineru_version,
+        python_found,
+        python_version,
+        python_ok,
+        uv_found,
         onnx_ready: model_ready(model_dir, &mineru_models, ONNX_PACK),
         torch_ready: model_ready(model_dir, &mineru_models, TORCH_PACK),
         gguf_ready: model_ready(model_dir, &mineru_models, GGUF_PACK),
@@ -161,7 +189,7 @@ pub fn inspect_local_runtime(
         missing_models: missing,
         downloads,
         runtime_ready,
-        install_hint: install_hint(),
+        install_hint: install_hint(uv_found),
     }
 }
 
@@ -192,28 +220,124 @@ fn file_ready(model_dir: &Path, model_id: &str, filename: &str, size_bytes: Opti
     false
 }
 
-fn command_on_path(name: &str) -> bool {
+fn candidate_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
     if let Some(path_os) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_os) {
-            if dir.join(name).is_file() {
-                return true;
-            }
-        }
+        dirs.extend(std::env::split_paths(&path_os));
     }
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
-        if home.join(".local/bin").join(name).is_file() {
-            return true;
-        }
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join("mineru-venv/bin"));
+        dirs.push(home.join(".venv/bin"));
     }
-    false
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs.push(PathBuf::from("/usr/bin"));
+    dirs
 }
 
-fn install_hint() -> String {
-    if command_on_path("uv") {
-        format!("uv pip install -U mineru=={MINERU_VERSION}")
+fn find_command(name: &str) -> Option<PathBuf> {
+    candidate_dirs()
+        .into_iter()
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+}
+
+fn find_python() -> Option<(PathBuf, Option<String>)> {
+    let mut fallback = None;
+    for name in ["python3.12", "python3", "python"] {
+        for dir in candidate_dirs() {
+            let path = dir.join(name);
+            if !path.is_file() {
+                continue;
+            }
+            let version = read_python_version(&path);
+            if python_version_supported(version.as_deref()) {
+                return Some((path, version));
+            }
+            if fallback.is_none() {
+                fallback = Some((path, version));
+            }
+        }
+    }
+    fallback
+}
+
+fn read_python_version(bin: &Path) -> Option<String> {
+    let output = Command::new(bin)
+        .args([
+            "-c",
+            "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let version = text.trim();
+    if version.is_empty() {
+        None
     } else {
-        format!("python3 -m pip install -U mineru=={MINERU_VERSION}")
+        Some(version.to_string())
+    }
+}
+
+fn python_version_supported(version: Option<&str>) -> bool {
+    let Some(version) = version else {
+        return true;
+    };
+    let mut parts = version.split('.');
+    let major = parts.next().and_then(|part| part.parse::<u32>().ok());
+    let minor = parts.next().and_then(|part| part.parse::<u32>().ok());
+    matches!((major, minor), (Some(3), Some(minor)) if (11..15).contains(&minor))
+}
+
+fn mineru_version_near(api_bin: &Path) -> Option<String> {
+    let venv = api_bin.parent()?.parent()?;
+    let lib = venv.join("lib");
+    let entries = std::fs::read_dir(&lib).ok()?;
+    for entry in entries.flatten() {
+        let site = entry.path().join("site-packages");
+        let Ok(packages) = std::fs::read_dir(&site) else {
+            continue;
+        };
+        for package in packages.flatten() {
+            let name = package.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("mineru-") && name.ends_with(".dist-info") {
+                if let Some(version) = read_dist_version(&package.path().join("METADATA")) {
+                    return Some(version);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_dist_version(metadata: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(metadata).ok()?;
+    for line in text.lines() {
+        if let Some(version) = line.strip_prefix("Version: ") {
+            let version = version.trim();
+            if !version.is_empty() {
+                return Some(version.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn install_hint(uv_found: bool) -> String {
+    if uv_found {
+        format!(
+            "uv venv --python 3.12 {MINERU_VENV} && uv pip install --python {MINERU_VENV}/bin/python -U mineru=={MINERU_VERSION}"
+        )
+    } else {
+        format!(
+            "python3 -m venv {MINERU_VENV} && {MINERU_VENV}/bin/pip install -U mineru=={MINERU_VERSION}"
+        )
     }
 }
 
@@ -251,9 +375,29 @@ mod tests {
     }
 
     #[test]
-    fn later_pack_choice_requires_no_download() {
+    fn later_pack_choice_still_requires_recommended_models() {
         let ids =
             required_mineru_model_ids(&default_engine(), ParseTier::High, MinerUPackChoice::Later);
-        assert!(ids.is_empty());
+        assert_eq!(ids, vec![ONNX_PACK, GGUF_PACK]);
+    }
+
+    #[test]
+    fn install_hint_creates_the_venv_folio_searches() {
+        let hint = install_hint(true);
+        assert!(hint.contains("~/mineru-venv"), "{hint}");
+        assert!(hint.contains("mineru==4.5.6"), "{hint}");
+        let pip_hint = install_hint(false);
+        assert!(
+            pip_hint.contains("python3 -m venv ~/mineru-venv"),
+            "{pip_hint}"
+        );
+    }
+
+    #[test]
+    fn python_version_gate_accepts_mineru_range() {
+        assert!(python_version_supported(Some("3.12")));
+        assert!(python_version_supported(Some("3.11")));
+        assert!(!python_version_supported(Some("3.9")));
+        assert!(!python_version_supported(Some("3.15")));
     }
 }

@@ -26,6 +26,39 @@ use super::{load_app_settings, AppState, MCP_CONFIG_DB_KEY, SETTINGS_DB_KEY};
 
 const MAX_REPARSE_FILE_BYTES: u64 = 200 * 1024 * 1024; // 200 MiB cap for HTTP upload
 
+fn is_embedding_model_id(model_id: &str) -> bool {
+    model_id.to_ascii_lowercase().contains("embed")
+}
+
+fn resolve_generation_model_id(
+    route_model: Option<String>,
+    profile: &ProviderProfile,
+) -> Option<String> {
+    if let Some(model_id) = route_model.filter(|id| !id.trim().is_empty()) {
+        return Some(model_id);
+    }
+    profile
+        .default_models
+        .iter()
+        .find(|id| !is_embedding_model_id(id))
+        .cloned()
+}
+
+fn localize_model_runtime_error(provider_id: &str, err: impl std::fmt::Display) -> String {
+    let message = err.to_string();
+    let unreachable = message.contains("error sending request")
+        || message.contains("Connection refused")
+        || message.contains("tcp connect")
+        || message.contains("dns error");
+    if unreachable {
+        format!(
+            "本地模型服务 {provider_id} 未启动或不可达。请前往「设置 → 服务与模型」启动该引擎，或改用已保存密钥的云端供应商。"
+        )
+    } else {
+        message
+    }
+}
+
 async fn read_source_bytes(state: &AppState, path: &str) -> Result<Arc<Vec<u8>>, String> {
     let path_buf = PathBuf::from(path);
     let meta = tokio::fs::metadata(&path_buf)
@@ -1210,8 +1243,9 @@ pub async fn ask_companion(
     let (profile, api_key, base_override) = resolve_provider_and_key(&state, &provider_id).await?;
     let model_id = args
         .model_id
-        .or_else(|| effective_route.and_then(|r| r.model_id.clone()))
-        .or_else(|| profile.default_models.first().cloned())
+        .or_else(|| {
+            resolve_generation_model_id(effective_route.and_then(|r| r.model_id.clone()), &profile)
+        })
         .ok_or_else(|| "未选择可用模型，请前往「设置 → 服务与模型」配置。".to_string())?;
 
     let retrieval_query = match args
@@ -1305,6 +1339,7 @@ pub async fn ask_companion(
     let (tx, mut rx) = mpsc::channel::<StreamEvent>(64);
     let conv_for_evt = conv_id.clone();
     let app_for_evt = app.clone();
+    let provider_for_evt = provider_id.clone();
     let forwarder = tokio::spawn(async move {
         while let Some(evt) = rx.recv().await {
             let payload = match evt {
@@ -1329,7 +1364,7 @@ pub async fn ask_companion(
                 StreamEvent::Error { message } => CompanionStreamEventPayload {
                     conversation_id: conv_for_evt.clone(),
                     kind: "error".into(),
-                    text: Some(message),
+                    text: Some(localize_model_runtime_error(&provider_for_evt, message)),
                     finish_reason: None,
                 },
             };
@@ -1342,7 +1377,7 @@ pub async fn ask_companion(
         .stream_chat(req, &state.http, tx, CancellationToken::new())
         .await;
     let _ = forwarder.await;
-    let resp = resp_res.map_err(|e| e.to_string())?;
+    let resp = resp_res.map_err(|e| localize_model_runtime_error(&provider_id, e))?;
 
     let allowed: HashSet<u32> = citations.iter().map(|c| c.ref_id).collect();
     let validated = if settings.service_hub.citation_validation_enabled {
@@ -1441,10 +1476,9 @@ pub async fn translate_blocks(
         .and_then(|r| r.provider_id.clone())
         .unwrap_or_else(|| "omlx".to_string());
     let (profile, api_key, base_override) = resolve_provider_and_key(&state, &provider_id).await?;
-    let model_id = effective
-        .and_then(|r| r.model_id.clone())
-        .or_else(|| profile.default_models.first().cloned())
-        .ok_or_else(|| "未配置翻译模型，请前往「设置 → 服务与模型」设置。".to_string())?;
+    let model_id =
+        resolve_generation_model_id(effective.and_then(|r| r.model_id.clone()), &profile)
+            .ok_or_else(|| "未配置翻译模型，请前往「设置 → 服务与模型」设置。".to_string())?;
     let inner_gw = build_llm_gateway(profile, api_key, base_override);
     let ov = settings.service_hub.provider_overrides.get(&provider_id);
     let gw = OverrideLlmGateway {
@@ -1467,7 +1501,7 @@ pub async fn translate_blocks(
         CancellationToken::new(),
     )
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| localize_model_runtime_error(&provider_id, e))
 }
 
 // ---- Excerpts ----
@@ -1885,6 +1919,25 @@ mod tests {
         assert!(!is_supported_import_ext("txt"));
         assert_eq!(mime_for_book_format("jpg"), "image/jpeg");
         assert_eq!(mime_for_book_format("png"), "image/png");
+    }
+
+    #[test]
+    fn chat_does_not_fall_back_to_an_embedding_default_model() {
+        let profile = provider_presets()
+            .into_iter()
+            .find(|item| item.id == "omlx")
+            .expect("omlx preset");
+        assert_eq!(resolve_generation_model_id(None, &profile), None);
+        assert_eq!(
+            resolve_generation_model_id(Some("qwen3-chat".into()), &profile).as_deref(),
+            Some("qwen3-chat")
+        );
+        let refused = localize_model_runtime_error(
+            "omlx",
+            "HTTP 请求失败: 请求失败: error sending request for url (http://127.0.0.1:8088/v1/chat/completions)",
+        );
+        assert!(refused.contains("未启动或不可达"), "{refused}");
+        assert!(!refused.contains("127.0.0.1:8088"), "{refused}");
     }
 
     #[test]

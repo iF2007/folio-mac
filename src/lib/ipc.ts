@@ -120,7 +120,10 @@ export interface SetupDownloadItem {
 export interface LocalRuntimeStatus {
   mineru_api_found: boolean
   mineru_api_path?: string | null
+  mineru_version?: string | null
   python_found: boolean
+  python_version?: string | null
+  python_ok: boolean
   uv_found: boolean
   onnx_ready: boolean
   torch_ready: boolean
@@ -309,7 +312,11 @@ export const ipc = {
   cancelParseJob: (jobId: string) => invokeTauri<boolean>('cancel_parse_job', { jobId }),
   updateViewportPriority: (bookId: string, visiblePages: number[]) =>
     invokeTauri<void>('update_viewport_priority', { bookId, visiblePages }),
-  getSetupStatus: () => invokeTauri<SetupStatus>('get_setup_status'),
+  getSetupStatus: (packChoice?: MinerUPackChoice) =>
+    invokeTauri<SetupStatus>(
+      'get_setup_status',
+      packChoice ? { packChoice } : undefined,
+    ),
   checkMineruHealth: () => invokeTauri<MinerUHealthStatus>('check_mineru_health'),
   startMineru: () => invokeTauri<MinerUHealthStatus>('start_mineru'),
   stopMineru: () => invokeTauri<void>('stop_mineru'),

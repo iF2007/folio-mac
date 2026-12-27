@@ -93,6 +93,12 @@ pub fn resolve_mineru_api_binary() -> PathBuf {
             }
         }
     }
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let candidate = PathBuf::from(dir).join("mineru-api");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
     PathBuf::from("mineru-api")
 }
 

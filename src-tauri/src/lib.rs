@@ -94,6 +94,7 @@ pub fn run() {
                 mcp_config: Arc::new(Mutex::new(folio_core::McpServerConfig::default())),
                 mcp_server: Arc::new(tokio::sync::Mutex::new(None)),
                 download_tokens: Arc::new(Mutex::new(HashMap::new())),
+                pack_sync: Arc::new(Mutex::new(())),
                 book_paths: Arc::new(Mutex::new(HashMap::new())),
                 source_bytes: Mutex::new(None),
             });
