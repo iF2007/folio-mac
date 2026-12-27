@@ -11,6 +11,7 @@ import {
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
+import { ModelSourceSelector, PypiMirrorSelector } from '@/components/NetworkSourceControls'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Select } from '@/components/ui/select'
@@ -22,6 +23,7 @@ import {
   MODE_META,
   MODEL_SOURCE_META,
   PRESET_META,
+  PYPI_MIRROR_META,
   SERVICE_HUB_COPY,
   SERVICE_HUB_TABS,
   STATUS_COPY,
@@ -30,15 +32,18 @@ import {
   type ServiceHubTab,
 } from '@/lib/copy'
 import {
+  applyPresetToConfig,
   DEFAULT_TYPOGRAPHY,
   ipc,
   ipcErrorMessage,
   isMineruModelId,
   isTauriRuntime,
+  listenModelDownloadProgress,
   migrateLegacyModelId,
   normalizeParseTier,
   PARSE_TIERS,
   restartMineruIfRunning,
+  withSyncedParseTier,
   type AppSettings,
   type CapabilityId,
   type CapabilityRoute,
@@ -52,11 +57,13 @@ import {
   type PresetId,
   type ProviderOverride,
   type ProviderProfile,
+  type PypiMirror,
   type ReaderTypography,
   type RouteTargetKind,
   type ServiceHubConfig,
   type ViewMode,
 } from '@/lib/ipc'
+import { mapPool, SETUP_DOWNLOAD_CONCURRENCY } from '@/lib/downloadPool'
 import { cn } from '@/lib/utils'
 import {
   computeActiveCloudCount,
@@ -66,7 +73,11 @@ import {
   FALLBACK_PROVIDERS,
   filterModelsForProvider,
 } from './defaults'
-import { ProviderEditor, type ConnectionTestResult } from './ProviderEditor'
+import {
+  ProviderEditor,
+  type ConnectionTestResult,
+  type FileDownloadProgress,
+} from './ProviderEditor'
 import { SystemToolsSection } from './SystemToolsSection'
 
 const DEDICATED_OCR_IDS = new Set([
@@ -91,6 +102,8 @@ export interface ServiceHubProps {
   onSettingsLoaded?: (settings: AppSettings) => void
   onSecretsChanged?: () => void
   onLibraryRestored?: () => void
+  onMineruHealthChange?: (health: MinerUHealthStatus) => void
+  onModelsChanged?: () => void
   setupNeeded?: boolean
   onOpenSetup?: () => void
 }
@@ -143,12 +156,34 @@ function clampBudgetInt(raw: string, min: number, max: number, fallback: number)
 function normalizeServiceHubConfig(cfg: ServiceHubConfig): ServiceHubConfig {
   return {
     ...cfg,
+    pypi_mirror: cfg.pypi_mirror ?? 'aliyun',
     default_parse_tier: normalizeParseTier(cfg.default_parse_tier),
     routes: cfg.routes.map((r) =>
       r.model_id ? { ...r, model_id: migrateLegacyModelId(r.model_id) } : r,
     ),
   }
 }
+
+type BudgetNumericKey =
+  | 'processing_window_size'
+  | 'max_concurrent_windows'
+  | 'llama_parallel'
+  | 'pdf_render_dpi'
+  | 'vlm_idle_unload_secs'
+
+const ADVANCED_TUNING_FIELDS: ReadonlyArray<{
+  key: BudgetNumericKey
+  label: string
+  min: number
+  max: number
+  fallback: number
+}> = [
+  { key: 'processing_window_size', label: '滑动窗口页数', min: 4, max: 64, fallback: 16 },
+  { key: 'max_concurrent_windows', label: '并发窗口数', min: 1, max: 2, fallback: 1 },
+  { key: 'llama_parallel', label: 'llama.cpp --parallel', min: 1, max: 8, fallback: 2 },
+  { key: 'pdf_render_dpi', label: 'PDF 渲染 DPI', min: 72, max: 300, fallback: 168 },
+  { key: 'vlm_idle_unload_secs', label: 'VLM 空闲卸载（秒）', min: 15, max: 600, fallback: 90 },
+]
 
 function groupLabelFor(p: ProviderProfile): 'local' | 'cn' | 'us' | 'ocr' {
   if (p.kind === 'local') return 'local'
@@ -175,6 +210,8 @@ export function ServiceHub({
   onSettingsLoaded,
   onSecretsChanged,
   onLibraryRestored,
+  onMineruHealthChange,
+  onModelsChanged,
   setupNeeded = false,
   onOpenSetup,
 }: ServiceHubProps) {
@@ -198,11 +235,16 @@ export function ServiceHub({
   const [selectedProviderId, setSelectedProviderId] = useState<string>(initialProviderId)
   const [providerQuery, setProviderQuery] = useState('')
   const [activeDownloads, setActiveDownloads] = useState<Record<string, boolean>>({})
+  const [downloadProgress, setDownloadProgress] = useState<Record<string, FileDownloadProgress>>({})
+  const [batchDownloadingModels, setBatchDownloadingModels] = useState<Record<string, boolean>>({})
   const [testResults, setTestResults] = useState<Record<string, ConnectionTestResult>>({})
   const [testingProviderId, setTestingProviderId] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [modelDrafts, setModelDrafts] = useState<Record<string, string>>({})
+  const [budgetDrafts, setBudgetDrafts] = useState<Partial<Record<BudgetNumericKey, string>>>({})
 
+  const batchDownloadingRef = useRef(batchDownloadingModels)
+  batchDownloadingRef.current = batchDownloadingModels
   const configRef = useRef(config)
   configRef.current = config
   const appSettingsRef = useRef(appSettings)
@@ -229,6 +271,29 @@ export function ServiceHub({
   useEffect(() => {
     onActiveCloudCountChange(computeActiveCloudCount(config))
   }, [config, onActiveCloudCountChange])
+
+  useEffect(() => {
+    if (!desktopConnected) return
+    let cancelled = false
+    let unlisten: (() => void) | null = null
+    listenModelDownloadProgress((evt) => {
+      if (cancelled) return
+      const key = `${evt.model_id}::${evt.filename}`
+      setDownloadProgress((prev) => ({
+        ...prev,
+        [key]: { downloaded: evt.downloaded_bytes, total: evt.total_bytes ?? prev[key]?.total ?? null },
+      }))
+    })
+      .then((fn) => {
+        if (cancelled) fn()
+        else unlisten = fn
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+      unlisten?.()
+    }
+  }, [desktopConnected])
 
   useEffect(() => {
     if (!desktopConnected) return
@@ -277,6 +342,7 @@ export function ServiceHub({
         }
         if (healthRes.status === 'fulfilled') {
           setMineruHealth(healthRes.value)
+          onMineruHealthChange?.(healthRes.value)
         }
       })
       .catch((err: unknown) => {
@@ -302,7 +368,7 @@ export function ServiceHub({
 
   function persistConfig(
     nextConfig: ServiceHubConfig,
-    opts?: { successNotice?: string; syncOfflineLock?: boolean },
+    opts?: { successNotice?: string; syncOfflineLock?: boolean; refreshCatalog?: boolean },
   ): Promise<void> {
     configRef.current = nextConfig
     setConfig(nextConfig)
@@ -343,6 +409,10 @@ export function ServiceHub({
         }
         const budget = await ipc.getMemoryBudget()
         setMemoryReport(budget)
+        if (opts?.refreshCatalog) {
+          setModels(await ipc.listModelCatalog())
+          onModelsChanged?.()
+        }
         if (opts?.successNotice) notify(opts.successNotice, 'ok')
       } catch (err: unknown) {
         const rollback = appSettingsRef.current?.service_hub
@@ -380,14 +450,7 @@ export function ServiceHub({
       await persistConfig({ ...current, preset: 'custom' })
       return
     }
-    const template = presets[presetId]
-    const nextConfig: ServiceHubConfig = {
-      ...template,
-      model_dir: current.model_dir,
-      model_source: current.model_source,
-      provider_overrides: current.provider_overrides,
-      preset: presetId,
-    }
+    const nextConfig = applyPresetToConfig(current, presets[presetId], presetId)
     await persistConfig(nextConfig, {
       syncOfflineLock: true,
       successNotice: `已切换预设：${PRESET_META.find((p) => p.id === presetId)?.label ?? presetId}`,
@@ -432,14 +495,18 @@ export function ServiceHub({
     })
   }
 
-  async function handleModelSourceChange(source: ModelSource) {
-    const nextConfig = { ...configRef.current, model_source: source }
+  async function updateNetworkSetting(
+    patch: Partial<Pick<ServiceHubConfig, 'model_source' | 'pypi_mirror'>>,
+    persistRemote: () => Promise<ServiceHubConfig>,
+    opts: { successMsg: string; errorMsg: string; refreshCatalog?: boolean },
+  ) {
+    const nextConfig = { ...configRef.current, ...patch }
     configRef.current = nextConfig
     setConfig(nextConfig)
     if (!desktopConnected) return
     await enqueuePersist(async () => {
       try {
-        const updated = await ipc.setModelSource(source)
+        const updated = await persistRemote()
         configRef.current = updated
         setConfig(updated)
         if (appSettingsRef.current) {
@@ -448,17 +515,42 @@ export function ServiceHub({
           setAppSettings(nextSettings)
           onSettingsLoaded?.(nextSettings)
         }
-        setModels(await ipc.listModelCatalog())
-        notify(`已切换下载源：${MODEL_SOURCE_META.find((m) => m.id === source)?.label ?? source}`, 'ok')
+        if (opts.refreshCatalog) {
+          setModels(await ipc.listModelCatalog())
+        }
+        notify(opts.successMsg, 'ok')
       } catch (err: unknown) {
         const rollback = appSettingsRef.current?.service_hub
         if (rollback) {
           configRef.current = rollback
           setConfig(rollback)
         }
-        notify(ipcErrorMessage(err, '切换下载源失败。'), 'error')
+        notify(ipcErrorMessage(err, opts.errorMsg), 'error')
       }
     })
+  }
+
+  function handleModelSourceChange(source: ModelSource) {
+    return updateNetworkSetting(
+      { model_source: source },
+      () => ipc.setModelSource(source),
+      {
+        successMsg: `已切换下载源：${MODEL_SOURCE_META.find((m) => m.id === source)?.label ?? source}`,
+        errorMsg: '切换下载源失败。',
+        refreshCatalog: true,
+      },
+    )
+  }
+
+  function handlePypiMirrorChange(mirror: PypiMirror) {
+    return updateNetworkSetting(
+      { pypi_mirror: mirror },
+      () => ipc.setPypiMirror(mirror),
+      {
+        successMsg: `已切换 PyPI 镜像：${PYPI_MIRROR_META.find((m) => m.id === mirror)?.label ?? mirror}`,
+        errorMsg: '切换 PyPI 镜像失败。',
+      },
+    )
   }
 
   async function handleSaveKey(keyId: string, value: string) {
@@ -494,7 +586,10 @@ export function ServiceHub({
   async function handleRestartMineruAfterDownload() {
     try {
       const health = await restartMineruIfRunning()
-      if (health) setMineruHealth(health)
+      if (health) {
+        setMineruHealth(health)
+        onMineruHealthChange?.(health)
+      }
     } catch (err: unknown) {
       notify(ipcErrorMessage(err, '模型已下载，但重启 MinerU 失败，请手动重启。'), 'error')
     }
@@ -524,8 +619,11 @@ export function ServiceHub({
       const out = await task()
       notify(`下载完成：${filename}（${(out.bytes_written / 1_000_000).toFixed(1)} MB）。`, 'ok')
       setModels(await ipc.listModelCatalog())
-      if (!skipRestart && isMineruModelId(catalogModelId)) {
-        await handleRestartMineruAfterDownload()
+      if (!skipRestart) {
+        onModelsChanged?.()
+        if (isMineruModelId(catalogModelId)) {
+          await handleRestartMineruAfterDownload()
+        }
       }
       return true
     } catch (err: unknown) {
@@ -535,6 +633,44 @@ export function ServiceHub({
       setActiveDownloads((prev) => {
         const next = { ...prev }
         delete next[dlKey]
+        return next
+      })
+      setDownloadProgress((prev) => {
+        if (!(dlKey in prev)) return prev
+        const next = { ...prev }
+        delete next[dlKey]
+        return next
+      })
+    }
+  }
+
+  async function handleDownloadModelBatch(
+    modelId: string,
+    files: ModelCatalogStatus['entry']['default_files'],
+  ) {
+    if (batchDownloadingRef.current[modelId]) return
+    setBatchDownloadingModels((prev) => ({ ...prev, [modelId]: true }))
+    let anySucceeded = false
+    try {
+      await mapPool(files, SETUP_DOWNLOAD_CONCURRENCY, async (file) => {
+        const ok = await handleDownloadModel(modelId, file.filename, { skipRestart: true })
+        if (!ok) {
+          throw new Error(`下载失败：${file.filename}`)
+        }
+        anySucceeded = true
+      })
+    } catch {
+      // Individual errors are already surfaced by runTrackedDownload.
+    } finally {
+      if (anySucceeded) {
+        onModelsChanged?.()
+        if (isMineruModelId(modelId)) {
+          await handleRestartMineruAfterDownload()
+        }
+      }
+      setBatchDownloadingModels((prev) => {
+        const next = { ...prev }
+        delete next[modelId]
         return next
       })
     }
@@ -568,19 +704,13 @@ export function ServiceHub({
     }
   }
 
-  async function handleOpenModelDir(pathHint?: string) {
+  async function handleOpenModelDir() {
     if (!desktopConnected) {
       notify(SERVICE_HUB_COPY.previewModeHint, 'info')
       return
     }
-    const target = pathHint && !pathHint.startsWith('~') ? pathHint : config.model_dir
-    if (target.startsWith('~')) {
-      notify('模型目录为相对主目录路径，请填写绝对路径后打开。', 'info')
-      return
-    }
     try {
-      const { revealItemInDir } = await import('@tauri-apps/plugin-opener')
-      await revealItemInDir(target)
+      await ipc.openModelDir()
     } catch (err: unknown) {
       notify(ipcErrorMessage(err, '打开模型目录失败。'), 'error')
     }
@@ -593,6 +723,7 @@ export function ServiceHub({
       if (providerId === 'mineru_local' && desktopConnected) {
         const health = await ipc.checkMineruHealth()
         setMineruHealth(health)
+        onMineruHealthChange?.(health)
         const latencyMs = Math.round(performance.now() - start)
         const result: ConnectionTestResult = health.reachable
           ? { ok: true, text: `MinerU 本地服务正常（${health.version ?? '4.5.6'}）。`, latencyMs }
@@ -673,14 +804,22 @@ export function ServiceHub({
       if (action === 'check') {
         const health = await ipc.checkMineruHealth()
         setMineruHealth(health)
+        onMineruHealthChange?.(health)
         notify(health.reachable ? 'MinerU 运行正常。' : `MinerU 未就绪：${health.status}`, health.reachable ? 'ok' : 'info')
       } else if (action === 'start') {
         const health = await ipc.startMineru()
         setMineruHealth(health)
+        onMineruHealthChange?.(health)
         notify(health.reachable ? 'MinerU 服务已启动。' : `已发起启动，当前状态：${health.status}`, health.reachable ? 'ok' : 'info')
       } else {
         await ipc.stopMineru()
-        setMineruHealth({ reachable: false, status: 'stopped', endpoint: 'http://127.0.0.1:8000/v1' })
+        const stopped: MinerUHealthStatus = {
+          reachable: false,
+          status: 'stopped',
+          endpoint: 'http://127.0.0.1:8000/v1',
+        }
+        setMineruHealth(stopped)
+        onMineruHealthChange?.(stopped)
         notify('MinerU 服务已停止。', 'ok')
       }
     } catch (err: unknown) {
@@ -947,7 +1086,7 @@ export function ServiceHub({
               <div className="space-y-1">
                 <h2 className="text-xs font-semibold text-ink">本地解析准备</h2>
                 <p className="text-[11px] text-ink-muted">
-                  首次使用先安装 MinerU 4.5.6，再下载模型。下载源对 Hugging Face、HF-Mirror 和 ModelScope 生效。
+                  首次使用先安装 MinerU 4.5.6，再下载模型。默认优先使用 ModelScope 与阿里云 PyPI 镜像，可按需切换。
                 </p>
               </div>
               {setupNeeded && onOpenSetup && (
@@ -956,42 +1095,51 @@ export function ServiceHub({
                 </Button>
               )}
             </div>
-            <div
-              className="flex flex-wrap items-center gap-1.5"
-              role="group"
-              aria-label={SERVICE_HUB_COPY.modelSourceTitle}
-            >
-              <span className="text-[11px] text-ink-muted">{SERVICE_HUB_COPY.modelSourceTitle}</span>
-              {MODEL_SOURCE_META.map((src) => (
-                <Button
-                  key={src.id}
-                  size="sm"
-                  variant={config.model_source === src.id ? 'default' : 'secondary'}
-                  onClick={() => void handleModelSourceChange(src.id)}
-                  data-testid={`overview-model-source-${src.id}`}
-                >
-                  {src.label}
-                </Button>
-              ))}
+            <div className="space-y-2">
+              <ModelSourceSelector
+                value={config.model_source}
+                onChange={(src) => void handleModelSourceChange(src)}
+                testIdPrefix="overview-model-source"
+              />
+              <PypiMirrorSelector
+                value={config.pypi_mirror ?? 'aliyun'}
+                onChange={(mirror) => void handlePypiMirrorChange(mirror)}
+                testIdPrefix="overview-pypi-mirror"
+              />
             </div>
           </section>
 
           {/* Local MinerU Process Card */}
           <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-hairline bg-surface p-4">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 text-xs font-semibold text-ink">
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-ink">
                 <span>MinerU 4.5.6 本地服务</span>
                 <Badge tone={mineruHealth?.reachable ? 'ok' : 'neutral'} data-testid="mineru-status-badge">
                   {mineruHealth?.reachable
                     ? `运行中${mineruHealth.version ? ` · ${mineruHealth.version}` : ''}`
-                    : mineruHealth?.status ?? '未检测'}
+                    : !mineruHealth
+                      ? '未检测'
+                      : mineruHealth.status === 'stopped'
+                        ? '已停止'
+                        : '未启动'}
                 </Badge>
               </div>
-              <p className="text-[11px] text-ink-muted font-mono">
+              <p className="font-mono text-[11px] text-ink-muted">
                 {mineruHealth?.endpoint ?? 'http://127.0.0.1:8000/v1'} · 小模型 ONNX + 可选 VLM 精排
               </p>
+              {mineruHealth &&
+                !mineruHealth.reachable &&
+                mineruHealth.status &&
+                mineruHealth.status !== 'stopped' && (
+                  <p
+                    data-testid="mineru-status-detail"
+                    className="break-words text-[11px] text-ink-secondary"
+                  >
+                    {mineruHealth.status}
+                  </p>
+                )}
             </div>
-            <div className="flex items-center gap-1.5">
+            <div className="flex shrink-0 items-center gap-1.5">
               <Button size="sm" variant="secondary" disabled={mineruBusy} onClick={() => void handleMineruAction('check')}>
                 <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                 检查状态
@@ -1046,23 +1194,26 @@ export function ServiceHub({
                 return (
                   <div
                     key={r.capability}
-                    className="grid items-center gap-3 px-4 py-3 md:grid-cols-[minmax(180px,1.2fr)_124px_minmax(170px,1.1fr)_minmax(160px,1fr)_auto]"
+                    className="grid items-center gap-2.5 px-4 py-3 md:grid-cols-[minmax(156px,1.15fr)_112px_minmax(152px,1.05fr)_minmax(144px,1fr)_80px]"
                     data-testid={`route-row-${r.capability}`}
                   >
-                    <div className="space-y-0.5">
+                    <div className="min-w-0 space-y-0.5">
                       <div className="text-xs font-medium text-ink">{meta.label}</div>
                       <div className="text-[11px] text-ink-muted">{meta.note}</div>
                     </div>
 
-                    <Select
-                      ariaLabel={`${meta.label}运行位置`}
-                      size="sm"
-                      value={r.target}
-                      options={targetOptions}
-                      onValueChange={(next) => handleTargetChange(r.capability, next)}
-                    />
+                    <div className="min-w-0">
+                      <Select
+                        ariaLabel={`${meta.label}运行位置`}
+                        size="sm"
+                        className="w-full"
+                        value={r.target}
+                        options={targetOptions}
+                        onValueChange={(next) => handleTargetChange(r.capability, next)}
+                      />
+                    </div>
 
-                    <div>
+                    <div className="min-w-0">
                       {r.target === 'follow_chat' ? (
                         <Badge tone="neutral">{SERVICE_HUB_COPY.followChat}</Badge>
                       ) : r.target === 'disabled' ? (
@@ -1094,7 +1245,7 @@ export function ServiceHub({
                       )}
                     </div>
 
-                    <div>
+                    <div className="min-w-0">
                       {r.enabled && activeProvider && activeProvider.id !== 'mdx_local' ? (
                         <>
                           <input
@@ -1160,7 +1311,7 @@ export function ServiceHub({
 
         {/* Tab 3: Grouped, Searchable Provider Pool + Single ProviderEditor */}
         <TabsPanel value="providers" className="space-y-4">
-          <div className="grid gap-4 lg:grid-cols-[248px_minmax(0,1fr)]">
+          <div className="grid gap-4 md:grid-cols-[220px_minmax(0,1fr)] lg:grid-cols-[248px_minmax(0,1fr)]">
             <aside className="rounded-lg border border-hairline bg-surface p-2.5 flex flex-col gap-2.5">
               <div className="relative">
                 <Search
@@ -1182,7 +1333,7 @@ export function ServiceHub({
                 role="tablist"
                 aria-label={SERVICE_HUB_COPY.poolTitle}
                 aria-orientation="vertical"
-                className="folio-scroll max-h-[540px] space-y-3 overflow-y-auto pr-0.5"
+                className="folio-scroll max-h-52 space-y-3 overflow-y-auto pr-0.5 md:max-h-[460px] lg:max-h-[540px]"
               >
                 {groupedProviders.map((group) => (
                   <div key={group.id} className="space-y-1">
@@ -1262,6 +1413,8 @@ export function ServiceHub({
                 models={scopedModels}
                 offlineLock={offlineLock}
                 activeDownloads={activeDownloads}
+                downloadProgress={downloadProgress}
+                downloadingAllModels={batchDownloadingModels}
                 connectionTestResult={testResults[selectedProvider.id] ?? null}
                 testingConnection={testingProviderId === selectedProvider.id}
                 onModelDirChange={(dir) => {
@@ -1277,7 +1430,7 @@ export function ServiceHub({
                   if (!desktopConnected && trimmed === configRef.current.model_dir.trim()) return
                   void persistConfig(
                     { ...configRef.current, model_dir: trimmed },
-                    { successNotice: '已保存模型目录。' },
+                    { successNotice: '已保存模型目录。', refreshCatalog: true },
                   )
                 }}
                 onOpenModelDir={handleOpenModelDir}
@@ -1286,6 +1439,7 @@ export function ServiceHub({
                 onDeleteKey={handleDeleteKey}
                 onSaveConfig={handleSaveProviderConfig}
                 onDownloadModel={handleDownloadModel}
+                onDownloadAllModels={handleDownloadModelBatch}
                 onAfterModelBatchDownload={async (modelId) => {
                   if (isMineruModelId(modelId)) {
                     await handleRestartMineruAfterDownload()
@@ -1406,7 +1560,7 @@ export function ServiceHub({
                     label: TIER_META[t].label,
                   }))}
                   onValueChange={(default_parse_tier) =>
-                    void persistConfig({ ...configRef.current, default_parse_tier })
+                    void persistConfig(withSyncedParseTier(configRef.current, default_parse_tier))
                   }
                 />
               </div>
@@ -1489,35 +1643,47 @@ export function ServiceHub({
           <details className="rounded-lg border border-hairline bg-surface p-4">
             <summary className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-ink select-none">
               <SlidersHorizontal className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />
-              <span>MinerU / M1 Pro 16GB 性能调参</span>
+              <span>
+                MinerU / {memoryReport?.device_profile ?? config.memory_budget.device_profile} 性能调参
+              </span>
             </summary>
             <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3 text-xs">
-              {(
-                [
-                  { key: 'processing_window_size', label: '滑动窗口页数', min: 4, max: 64, fallback: 16 },
-                  { key: 'max_concurrent_windows', label: '并发窗口数', min: 1, max: 2, fallback: 1 },
-                  { key: 'llama_parallel', label: 'llama.cpp --parallel', min: 1, max: 8, fallback: 2 },
-                  { key: 'pdf_render_dpi', label: 'PDF 渲染 DPI', min: 72, max: 300, fallback: 168 },
-                  { key: 'vlm_idle_unload_secs', label: 'VLM 空闲卸载（秒）', min: 15, max: 600, fallback: 90 },
-                ] as const
-              ).map((f) => (
-                <label key={f.key} className="space-y-1">
-                  <span className="text-ink-secondary">{f.label}</span>
-                  <input
-                    type="number"
-                    min={f.min}
-                    max={f.max}
-                    value={config.memory_budget[f.key]}
-                    onChange={(e) =>
-                      updateBudgetField(
-                        f.key,
-                        clampBudgetInt(e.target.value, f.min, f.max, f.fallback),
-                      )
-                    }
-                    className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-ink"
-                  />
-                </label>
-              ))}
+              {ADVANCED_TUNING_FIELDS.map((f) => {
+                const draftValue =
+                  f.key in budgetDrafts ? budgetDrafts[f.key] ?? '' : String(config.memory_budget[f.key])
+                return (
+                  <label key={f.key} className="space-y-1">
+                    <span className="text-ink-secondary">{f.label}</span>
+                    <input
+                      type="number"
+                      min={f.min}
+                      max={f.max}
+                      value={draftValue}
+                      onChange={(e) =>
+                        setBudgetDrafts((prev) => ({ ...prev, [f.key]: e.target.value }))
+                      }
+                      onBlur={(e) => {
+                        const clamped = clampBudgetInt(e.target.value, f.min, f.max, f.fallback)
+                        setBudgetDrafts((prev) => {
+                          const next = { ...prev }
+                          delete next[f.key]
+                          return next
+                        })
+                        if (clamped !== config.memory_budget[f.key]) {
+                          updateBudgetField(f.key, clamped)
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                          e.currentTarget.blur()
+                        }
+                      }}
+                      className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-ink"
+                    />
+                  </label>
+                )
+              })}
               <div className="flex items-center justify-between gap-2 pt-4">
                 <span className="text-ink-secondary">低分扫描页自动超分</span>
                 <Switch

@@ -30,9 +30,11 @@ import {
   type ServiceHubTab,
 } from '@/lib/copy'
 import {
+  applyPresetToConfig,
   cleanLookupPhrase,
   computeActiveCloudCount,
   DEFAULT_TYPOGRAPHY,
+  hasLocalMineruOcrRoute,
   ipc,
   ipcErrorMessage,
   isTauriRuntime,
@@ -103,6 +105,10 @@ function formatChatRouteLabel(settings: AppSettings): string {
   return chatRoute?.enabled
     ? `${chatRoute.provider_id ?? '未指定'} · ${chatRoute.model_id ?? '默认'}`
     : '未启用'
+}
+
+function setupSyncKey(settings: AppSettings): string {
+  return `${hasLocalMineruOcrRoute(settings.service_hub) ? '1' : '0'}::${settings.service_hub.model_dir}::${settings.setup?.pack_choice ?? ''}`
 }
 
 export function App() {
@@ -177,6 +183,9 @@ export function App() {
   const pageIdxRef = useRef(pageIdx)
   pageIdxRef.current = pageIdx
   const loadSeqRef = useRef(0)
+  const pageSeqRef = useRef(0)
+  const setupRefreshSeqRef = useRef(0)
+  const setupSyncKeyRef = useRef<string | null>(null)
 
   useEffect(() => {
     setEffectiveTheme(applyTheme(theme))
@@ -297,29 +306,55 @@ export function App() {
     [applyChatReadiness],
   )
 
+  const refreshSetupStatus = useCallback(async () => {
+    if (!desktopConnected) return
+    const seq = ++setupRefreshSeqRef.current
+    try {
+      const next = await ipc.getSetupStatus()
+      if (seq !== setupRefreshSeqRef.current) return
+      setSetupStatus(next)
+      setMineruReachable(next.mineru_reachable)
+    } catch {
+      // non-fatal setup status refresh
+    }
+  }, [desktopConnected])
+
+  const syncSettingsAndRefreshSetup = useCallback(
+    (settings: AppSettings) => {
+      const nextKey = setupSyncKey(settings)
+      const changed = setupSyncKeyRef.current !== null && setupSyncKeyRef.current !== nextKey
+      setupSyncKeyRef.current = nextKey
+      syncSettingsSummary(settings)
+      void refreshChatModelConfigured(settings)
+      if (changed) {
+        void refreshSetupStatus()
+      }
+    },
+    [syncSettingsSummary, refreshChatModelConfigured, refreshSetupStatus],
+  )
+
   // Hydrate AppSettings, workspace data, and readiness probes concurrently on mount (single IPC wave).
+  // Fast local queries update UI immediately without being blocked by slower readiness/health probes.
   useEffect(() => {
     if (!desktopConnected) return
     let cancelled = false
-    void (async () => {
-      const [
-        booksRes,
-        excerptsRes,
-        nativePdfRes,
-        infoRes,
-        settingsRes,
-        readinessRes,
-        setupRes,
-      ] = await Promise.allSettled([
-        ipc.listBooks(),
-        ipc.listExcerpts(),
-        ipc.getNativePdfAvailable(),
-        ipc.getAppInfo(),
-        ipc.getSettings(),
-        ipc.checkChatReadiness(),
-        ipc.getSetupStatus(),
-      ])
-      if (cancelled) return
+
+    const booksP = ipc.listBooks()
+    const excerptsP = ipc.listExcerpts()
+    const nativePdfP = ipc.getNativePdfAvailable()
+    const infoP = ipc.getAppInfo()
+    const settingsP = ipc.getSettings()
+    const readinessP = ipc.checkChatReadiness()
+    const setupP = ipc.getSetupStatus()
+
+    const settingsResolved = Promise.allSettled([
+      booksP,
+      excerptsP,
+      nativePdfP,
+      infoP,
+      settingsP,
+    ]).then(([booksRes, excerptsRes, nativePdfRes, infoRes, settingsRes]) => {
+      if (cancelled) return null
 
       let notice: string | null = null
       if (booksRes.status === 'fulfilled') setBooks(booksRes.value)
@@ -339,6 +374,7 @@ export function App() {
       let settings: AppSettings | null = null
       if (settingsRes.status === 'fulfilled') {
         settings = settingsRes.value
+        setupSyncKeyRef.current = setupSyncKey(settings)
         syncSettingsSummary(settings)
         setTheme(settings.theme)
       } else {
@@ -346,20 +382,29 @@ export function App() {
       }
 
       if (notice) setIpcNotice(notice)
+      return settings
+    })
 
-      if (settings) {
-        if (readinessRes.status === 'fulfilled') {
-          applyChatReadiness(readinessRes.value, settings)
-        } else {
-          setChatModelConfigured(false)
-        }
-      }
+    void readinessP
+      .then(async (readiness) => {
+        const settings = await settingsResolved
+        if (cancelled || !settings) return
+        applyChatReadiness(readiness, settings)
+      })
+      .catch(async () => {
+        const settings = await settingsResolved
+        if (cancelled || !settings) return
+        setChatModelConfigured(false)
+      })
 
-      if (setupRes.status === 'fulfilled') {
-        const status = setupRes.value
+    void setupP
+      .then(async (status) => {
+        if (cancelled) return
         setSetupStatus(status)
         setMineruReachable(status.mineru_reachable)
         if (status.show_setup) setSetupOpen(true)
+        const settings = await settingsResolved
+        if (cancelled) return
         if (status.runtime.runtime_ready && settings && !settings.setup?.completed) {
           try {
             const saved = await ipc.saveSettings({
@@ -373,17 +418,17 @@ export function App() {
               },
             })
             if (!cancelled) {
-              setAppSettings(saved)
-              appSettingsRef.current = saved
+              syncSettingsSummary(saved)
             }
           } catch {
             // non-fatal setup auto-completion persistence
           }
         }
-      } else {
-        setMineruReachable(false)
-      }
-    })()
+      })
+      .catch(() => {
+        if (!cancelled) setMineruReachable(false)
+      })
+
     return () => {
       cancelled = true
     }
@@ -428,21 +473,30 @@ export function App() {
       }).catch(() => {})
       const current = activeBookRef.current
       if (!current || current.id !== evt.book_id) return
+      const targetBookId = evt.book_id
       if (evt.page_idx == null) {
-        void ipc.getBookBlocks(current.id, null).then((rows) => {
-          if (!cancelled) setBlocks(rows)
-        }).catch(() => {})
+        void ipc
+          .getBookBlocks(targetBookId, null)
+          .then((rows) => {
+            if (cancelled || activeBookRef.current?.id !== targetBookId) return
+            setBlocks(rows)
+          })
+          .catch(() => {})
         return
       }
-      void ipc.getBookBlocks(current.id, evt.page_idx).then((rows) => {
-        if (cancelled) return
-        setBlocks((prev) => {
-          const kept = prev.filter((block) => block.page_idx !== evt.page_idx)
-          return [...kept, ...rows].sort((a, b) =>
-            a.page_idx === b.page_idx ? a.block_index - b.block_index : a.page_idx - b.page_idx,
-          )
+      const targetPageIdx = evt.page_idx
+      void ipc
+        .getBookBlocks(targetBookId, targetPageIdx)
+        .then((rows) => {
+          if (cancelled || activeBookRef.current?.id !== targetBookId) return
+          setBlocks((prev) => {
+            const kept = prev.filter((block) => block.page_idx !== targetPageIdx)
+            return [...kept, ...rows].sort((a, b) =>
+              a.page_idx === b.page_idx ? a.block_index - b.block_index : a.page_idx - b.page_idx,
+            )
+          })
         })
-      }).catch(() => {})
+        .catch(() => {})
       if (evt.status === 'failed' && evt.error) {
         toast.error(evt.error, { id: `parse-${evt.book_id}` })
       }
@@ -480,6 +534,9 @@ export function App() {
   const loadBookContext = useCallback(
     async (book: BookRecord, targetPage: number) => {
       const seq = ++loadSeqRef.current
+      pageSeqRef.current += 1
+      activeBookRef.current = book
+      pageIdxRef.current = targetPage
       setActiveBook(book)
       setPageIdx(targetPage)
       setActiveBlockId(null)
@@ -488,6 +545,9 @@ export function App() {
       setCompanionError(null)
       setTranslations({})
       setEpubHtml(undefined)
+      if (book.file_format.toLowerCase() === 'epub') {
+        setBilingualEnabled(false)
+      }
       if (!desktopConnected) return
       try {
         const isEpub = book.file_format === 'epub'
@@ -602,6 +662,34 @@ export function App() {
     }
   }, [desktopConnected, handleImportPath])
 
+  const handleToggleSplitPip = useCallback(() => {
+    const current = activeBookRef.current
+    if (current?.file_format.toLowerCase() === 'epub') {
+      toast.info('EPUB 文档使用单栏阅读，无需分屏或画中画。')
+      return
+    }
+    if (activeNavRef.current !== 'reader') {
+      if (!current) return
+      setActiveNav('reader')
+    }
+    handleTypographyChange({
+      view_mode: typographyRef.current.view_mode === 'split' ? 'pip' : 'split',
+    })
+  }, [handleTypographyChange])
+
+  const handleToggleBilingual = useCallback(() => {
+    const current = activeBookRef.current
+    if (current?.file_format.toLowerCase() === 'epub') {
+      toast.info('EPUB 章节暂不支持交错双语模式。')
+      return
+    }
+    if (!bilingualEnabled && blocks.length === 0) {
+      toast.info('当前文档还没有可翻译的文本。扫描件需要先完成解析。')
+      return
+    }
+    setBilingualEnabled((v) => !v)
+  }, [bilingualEnabled, blocks.length])
+
   // Global macOS shortcuts: Cmd+K palette, Cmd+O import, Cmd+, settings, Cmd+\ split/PiP, Cmd+L companion
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
@@ -617,14 +705,9 @@ export function App() {
         e.preventDefault()
         setActiveNav('settings')
       } else if (e.key === '\\') {
-        if (activeNavRef.current !== 'reader') {
-          if (!activeBookRef.current) return
-          setActiveNav('reader')
-        }
+        if (activeNavRef.current !== 'reader' && !activeBookRef.current) return
         e.preventDefault()
-        handleTypographyChange({
-          view_mode: typographyRef.current.view_mode === 'split' ? 'pip' : 'split',
-        })
+        handleToggleSplitPip()
       } else if (key === 'l') {
         if (activeNavRef.current !== 'reader') {
           if (!activeBookRef.current) return
@@ -636,7 +719,7 @@ export function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [handleImportBook, handleTypographyChange])
+  }, [handleImportBook, handleToggleSplitPip])
 
   async function handleToggleOfflineLock(checked: boolean) {
     setOfflineLock(checked)
@@ -672,15 +755,9 @@ export function App() {
     try {
       const bundle = await ipc.getPresets()
       const current = appSettingsRef.current ?? (await ipc.getSettings())
-      const nextHub = {
-        ...bundle[presetId],
-        model_dir: current.service_hub.model_dir,
-        model_source: current.service_hub.model_source,
-        provider_overrides: current.service_hub.provider_overrides,
-        preset: presetId,
-      }
+      const nextHub = applyPresetToConfig(current.service_hub, bundle[presetId], presetId)
       const saved = await ipc.saveSettings({ ...current, service_hub: nextHub })
-      syncSettingsSummary(saved)
+      syncSettingsAndRefreshSetup(saved)
       toast.success('已切换场景预设')
     } catch (err: unknown) {
       toast.error(ipcErrorMessage(err, '切换预设失败。'))
@@ -709,25 +786,36 @@ export function App() {
   }
 
   async function handleChangePage(nextPage: number) {
+    const targetBook = activeBookRef.current
+    const pageSeq = ++pageSeqRef.current
+    pageIdxRef.current = nextPage
     setPageIdx(nextPage)
-    if (!desktopConnected || !activeBook) return
-    void ipc.updateBookProgress(activeBook.id, nextPage)
+    if (!desktopConnected || !targetBook) return
+    const targetBookId = targetBook.id
+    void ipc.updateBookProgress(targetBookId, nextPage)
     setBooks((prev) =>
       prev.map((book) =>
-        book.id === activeBook.id
+        book.id === targetBookId
           ? { ...book, last_page_idx: nextPage, updated_at: Date.now() }
           : book,
       ),
     )
     setActiveBook((prev) =>
-      prev && prev.id === activeBook.id ? { ...prev, last_page_idx: nextPage } : prev,
+      prev && prev.id === targetBookId ? { ...prev, last_page_idx: nextPage } : prev,
     )
-    void ipc.updateViewportPriority(activeBook.id, [nextPage])
-    const isEpub = activeBook.file_format === 'epub'
+    void ipc.updateViewportPriority(targetBookId, [nextPage])
+    const isEpub = targetBook.file_format === 'epub'
     const [snapsRes, chapterRes] = await Promise.allSettled([
-      ipc.listPageSnapshots(activeBook.id, nextPage),
-      isEpub ? ipc.getEpubChapter(activeBook.id, nextPage) : Promise.resolve(null),
+      ipc.listPageSnapshots(targetBookId, nextPage),
+      isEpub ? ipc.getEpubChapter(targetBookId, nextPage) : Promise.resolve(null),
     ])
+    if (
+      pageSeq !== pageSeqRef.current ||
+      activeBookRef.current?.id !== targetBookId ||
+      pageIdxRef.current !== nextPage
+    ) {
+      return
+    }
     if (snapsRes.status === 'fulfilled') setSnapshots(snapsRes.value)
     if (isEpub) {
       if (chapterRes.status === 'fulfilled' && chapterRes.value) {
@@ -739,25 +827,30 @@ export function App() {
   }
 
   const handleRequestTranslateVisible = useCallback(
-    async (visibleBlocks: ParsedBlockRow[]) => {
-      if (!desktopConnected || !activeBook || visibleBlocks.length === 0) return
+    async (visibleBlocks: ParsedBlockRow[]): Promise<boolean> => {
+      const targetBook = activeBookRef.current
+      if (!desktopConnected || !targetBook || visibleBlocks.length === 0) return false
+      const targetBookId = targetBook.id
       try {
         const res = await ipc.translateBlocks(
-          activeBook.id,
+          targetBookId,
           visibleBlocks.map((b) => ({ block_id: b.id, page_idx: b.page_idx, text: b.text })),
           'en',
           'zh',
         )
+        if (activeBookRef.current?.id !== targetBookId) return false
         setTranslations((prev) => {
           const next = { ...prev }
           for (const item of res) next[item.block_id] = item
           return next
         })
+        return true
       } catch (err: unknown) {
         toast.error(ipcErrorMessage(err, '翻译请求失败。'))
+        return false
       }
     },
-    [desktopConnected, activeBook],
+    [desktopConnected],
   )
 
   async function handleSendCompanion(
@@ -918,24 +1011,24 @@ export function App() {
     }
   }
 
-  async function handleExportExcerpts() {
+  async function handleExportExcerpts(bookId: string | null) {
     if (!desktopConnected) {
       toast.info(PREVIEW_MODE_NOTICE)
       return
     }
     try {
-      const md = await ipc.exportExcerptsMarkdown(activeBook?.id ?? null)
-      const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = 'folio-excerpts.md'
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-      // Defer revoke so WKWebView finishes reading the download stream.
-      setTimeout(() => URL.revokeObjectURL(url), 1000)
-      toast.success('已导出摘录 Markdown')
+      const { save: saveDialog } = await import('@tauri-apps/plugin-dialog')
+      const targetBook = bookId ? books.find((b) => b.id === bookId) : undefined
+      const safeName = targetBook
+        ? `${targetBook.title.replace(/[/\\:*?"<>|]/g, '_').slice(0, 64)}-excerpts.md`
+        : 'folio-excerpts.md'
+      const outputPath = await saveDialog({
+        defaultPath: safeName,
+        filters: [{ name: 'Markdown', extensions: ['md'] }],
+      })
+      if (!outputPath) return
+      const count = await ipc.exportExcerptsToFile(bookId, outputPath)
+      toast.success(`已导出 ${count} 条摘录至本地文件`)
     } catch (err: unknown) {
       toast.error(ipcErrorMessage(err, '导出摘录失败。'))
     }
@@ -994,6 +1087,11 @@ export function App() {
       toast.info('请先打开文档')
       return
     }
+    const targetBookId = book.id
+    if (book.file_format.toLowerCase() === 'epub') {
+      toast.info('EPUB 文档已直接索引，无需重排。')
+      return
+    }
     if (!desktopConnected) {
       toast.info(`浏览器预览模式：已模拟第 ${targetPage + 1} 页 ${tier} 档重排。`)
       return
@@ -1003,28 +1101,47 @@ export function App() {
       const settings = await ipc.getSettings()
       syncSettingsSummary(settings)
       const mode = settings.service_hub.default_parse_mode
-      const res = await ipc.reparsePage(book.id, targetPage, tier, mode)
-      setBlocks((prev) => [
-        ...prev.filter((b) => b.page_idx !== targetPage),
-        ...res.blocks,
-      ])
-      setSnapshots(res.snapshots)
+      const res = await ipc.reparsePage(targetBookId, targetPage, tier, mode)
+      if (activeBookRef.current?.id === targetBookId) {
+        setBlocks((prev) => {
+          const staleIds = new Set(
+            prev.filter((b) => b.page_idx === targetPage).map((b) => b.id),
+          )
+          if (staleIds.size > 0) {
+            setTranslations((prevTr) => {
+              let changed = false
+              const nextTr = { ...prevTr }
+              for (const id of staleIds) {
+                if (id in nextTr) {
+                  delete nextTr[id]
+                  changed = true
+                }
+              }
+              return changed ? nextTr : prevTr
+            })
+          }
+          return [...prev.filter((b) => b.page_idx !== targetPage), ...res.blocks]
+        })
+        if (pageIdxRef.current === targetPage) {
+          setSnapshots(res.snapshots)
+        }
+      }
       try {
         const loadedBooks = await ipc.listBooks()
         setBooks(loadedBooks)
-        const updated = loadedBooks.find((item) => item.id === book.id)
-        if (updated && activeBookRef.current?.id === book.id) {
+        const updated = loadedBooks.find((item) => item.id === targetBookId)
+        if (updated && activeBookRef.current?.id === targetBookId) {
           setActiveBook(updated)
         }
       } catch {
         setActiveBook((prev) =>
-          prev && prev.id === book.id
+          prev && prev.id === targetBookId
             ? { ...prev, parse_tier: res.tier, engine_id: res.engine_id }
             : prev,
         )
         setBooks((prev) =>
           prev.map((item) =>
-            item.id === book.id
+            item.id === targetBookId
               ? { ...item, parse_tier: res.tier, engine_id: res.engine_id }
               : item,
           ),
@@ -1049,9 +1166,10 @@ export function App() {
 
   const section = SECTION_EMPTY_STATES[activeNav]
   const ThemeIcon = THEME_ICONS[theme]
-  const setupNeeded = Boolean(
-    setupStatus && setupStatus.local_ocr && !setupStatus.runtime.runtime_ready,
-  )
+  const liveLocalOcr = appSettings
+    ? hasLocalMineruOcrRoute(appSettings.service_hub)
+    : (setupStatus?.local_ocr ?? false)
+  const setupNeeded = Boolean(setupStatus && liveLocalOcr && !setupStatus.runtime.runtime_ready)
   const bookExcerpts = useMemo(
     () => (activeBook ? excerpts.filter((e) => e.book_id === activeBook.id) : []),
     [activeBook, excerpts],
@@ -1192,7 +1310,7 @@ export function App() {
                 setupNeeded={setupNeeded}
                 hasConfiguredCloudKey={hasConfiguredCloudKey}
                 onImport={() => void handleImportBook()}
-                onImportPath={(p) => void handleImportPath(p)}
+                onImportPath={handleImportPath}
                 onOpenBook={(book) => {
                   void loadBookContext(book, book.last_page_idx)
                   setActiveNav('reader')
@@ -1216,14 +1334,13 @@ export function App() {
                     onOfflineLockSync={setOfflineLock}
                     onActiveCloudCountChange={setActiveCloudCount}
                     onTypographyChange={handleTypographyChange}
-                    onSettingsLoaded={(settings) => {
-                      syncSettingsSummary(settings)
-                      void refreshChatModelConfigured(settings)
-                    }}
+                    onSettingsLoaded={syncSettingsAndRefreshSetup}
                     onSecretsChanged={() => {
                       void refreshChatModelConfigured(appSettingsRef.current ?? undefined)
                     }}
                     onLibraryRestored={() => void refreshWorkspaceAfterRestore()}
+                    onMineruHealthChange={(health) => setMineruReachable(health.reachable)}
+                    onModelsChanged={() => void refreshSetupStatus()}
                     setupNeeded={setupNeeded}
                     onOpenSetup={() => setSetupOpen(true)}
                   />
@@ -1239,6 +1356,11 @@ export function App() {
                     fileUrl={activeBookFileUrl}
                     epubHtml={epubHtml}
                     effectiveTheme={effectiveTheme}
+                    packChoice={
+                      appSettings?.setup?.pack_choice ??
+                      setupStatus?.setup.pack_choice ??
+                      'recommended'
+                    }
                     translations={translations}
                     bilingualEnabled={bilingualEnabled}
                     typography={typography}
@@ -1252,13 +1374,7 @@ export function App() {
                       setActiveBlockId(b.id)
                       if (b.page_idx !== pageIdx) void handleChangePage(b.page_idx)
                     }}
-                    onToggleBilingual={() => {
-                      if (!bilingualEnabled && blocks.length === 0) {
-                        toast.info('当前文档还没有可翻译的文本。扫描件需要先完成解析。')
-                        return
-                      }
-                      setBilingualEnabled((v) => !v)
-                    }}
+                    onToggleBilingual={handleToggleBilingual}
                     onTypographyChange={handleTypographyChange}
                     onToggleCompanion={() => setCompanionOpen((v) => !v)}
                     onReparsePage={(tier) => void handleReparsePage(tier)}
@@ -1329,7 +1445,7 @@ export function App() {
                     onJumpToExcerpt={handleJumpToExcerpt}
                     onSaveNote={handleSaveExcerptNote}
                     onDeleteExcerpt={(id) => void handleDeleteExcerpt(id)}
-                    onExportMarkdown={() => void handleExportExcerpts()}
+                    onExportMarkdown={(bookId) => void handleExportExcerpts(bookId)}
                     onOpenReader={() => setActiveNav('reader')}
                   />
                 )}
@@ -1344,6 +1460,7 @@ export function App() {
               open={paletteOpen}
               books={books}
               offlineLock={offlineLock}
+              activeBookFormat={activeBook?.file_format ?? null}
               onOpenChange={setPaletteOpen}
               onNavigate={setActiveNav}
               onImport={() => void handleImportBook()}
@@ -1352,13 +1469,8 @@ export function App() {
                 setActiveNav('reader')
               }}
               onToggleOfflineLock={() => void handleToggleOfflineLock(!offlineLock)}
-              onToggleSplitPip={() => {
-                if (activeNav !== 'reader' && activeBook) setActiveNav('reader')
-                handleTypographyChange({
-                  view_mode: typographyRef.current.view_mode === 'split' ? 'pip' : 'split',
-                })
-              }}
-              onToggleBilingual={() => setBilingualEnabled((v) => !v)}
+              onToggleSplitPip={handleToggleSplitPip}
+              onToggleBilingual={handleToggleBilingual}
               onToggleCompanion={() => {
                 if (activeNav !== 'reader' && activeBook) setActiveNav('reader')
                 setCompanionOpen((v) => !v)
@@ -1400,10 +1512,7 @@ export function App() {
                 setSetupStatus(next)
                 setMineruReachable(next.mineru_reachable)
               }}
-              onSettingsChange={(next) => {
-                setAppSettings(next)
-                appSettingsRef.current = next
-              }}
+              onSettingsChange={syncSettingsSummary}
             />
           </Suspense>
         )}

@@ -29,8 +29,9 @@ export function createDefaultServiceHubConfig(preset: PresetId = 'hybrid_fast'):
   const base: ServiceHubConfig = {
     preset,
     offline_lock: preset === 'local_offline',
-    model_dir: '~/Library/Application Support/Folio/models',
-    model_source: 'huggingface',
+    model_dir: '~/Library/Application Support/com.folio-mac.app/models',
+    model_source: 'modelscope',
+    pypi_mirror: 'aliyun',
     default_parse_tier: 'standard',
     default_parse_mode: 'auto',
     image_analysis_enabled: true,
@@ -211,51 +212,52 @@ function modelStatus(
   notes: string,
 ): ModelCatalogStatus {
   const slug = id.replace(/\//g, '--')
+  const sampleFile = default_files[0]?.filename ?? 'config.json'
   return {
     entry: { id, display_name, purpose, hf_repo, modelscope_repo, file_count, total_size_bytes, default_files, notes },
     installed: false,
-    local_path: `~/Library/Application Support/Folio/models/${slug}`,
-    resolved_sample_url: default_files[0]
-      ? `https://huggingface.co/${hf_repo}/resolve/main/${default_files[0].filename}`
-      : `https://huggingface.co/${hf_repo}/resolve/main/config.json`,
-    mirror_env: [['MINERU_MODEL_SOURCE', 'huggingface']],
+    local_path: `~/Library/Application Support/com.folio-mac.app/models/${slug}`,
+    resolved_sample_url: modelscope_repo
+      ? `https://modelscope.cn/models/${modelscope_repo}/resolve/master/${sampleFile}`
+      : `https://huggingface.co/${hf_repo}/resolve/main/${sampleFile}`,
+    mirror_env: [['MINERU_MODEL_SOURCE', 'modelscope']],
   }
 }
 
 const TORCH_FILES: ModelCatalogStatus['entry']['default_files'] = [
-  { filename: 'Layout/PP-DocLayoutV4/config.json', size_bytes: 4_811, sha256: 'e127db48760be55219b4873cd0e01e2284f4a6539193967b50dbf81014cf0aae' },
-  { filename: 'Layout/PP-DocLayoutV4/inference.yml', size_bytes: 1_482, sha256: '12073ce49d0f7c96fc5ad5ebda2098267913b6b4a21fe453a9085765034ee408' },
-  { filename: 'Layout/PP-DocLayoutV4/model.safetensors', size_bytes: 137_713_624, sha256: '93a2f6c7a0bdfe5c1d362d8494f042529fe62418967adeaa9126450a48cc38ee' },
-  { filename: 'Layout/PP-DocLayoutV4/preprocessor_config.json', size_bytes: 323, sha256: '48755e11ce7ce77d0a9438cc85d1f2350ec3d37d2fbacff82f38e0150d747f29' },
-  { filename: 'MFR/pp_formulanet_plus_m_lite/PP-FormulaNet_plus-M.safetensors', size_bytes: 166_586_082, sha256: 'dab6f2b433a6288a8961f4e51b5a4c9eca75ce761727cd5d1556081d89b7ccf8' },
-  { filename: 'MFR/pp_formulanet_plus_m_lite/PP-FormulaNet_plus-M_inference.json', size_bytes: 1_392_609, sha256: 'abbfa10f81f12305dda7c51a84e618571347043ef926586e38fcc4703b05cfdb' },
-  { filename: 'MFR/pp_formulanet_plus_m_lite/original_ids.npy', size_bytes: 102_528, sha256: '2876bd8e458e778dd5a789a650e3a20ea5bdaadb1568ef062ed9a9ca3d25b7fc' },
-  { filename: 'MFR/pp_formulanet_plus_m_lite/plus_m_draft.safetensors', size_bytes: 2_190_968, sha256: '10999d4642e9fd36bbfd0e285b82f52c54085a94533fa8f6f5164cc1c7f1be4c' },
-  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_det_infer.safetensors', size_bytes: 9_938_124, sha256: '89a96a8adc4e9cd0c994098edc76022e496d35844392562b4694c8fbc583f2da' },
-  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_rec_infer.safetensors', size_bytes: 21_204_736, sha256: 'f65a332afe5aa663f0b9d5706f4ae8457b5b4058a842d5c1eb22df505c27d642' },
-  { filename: 'OCR/paddleocr/ch_PP-OCRv6_tiny_det_infer.safetensors', size_bytes: 1_786_412, sha256: 'cae3c88d2a9902fd0293e6b17990428f54bfa7ec98f800a4368e95423a754d16' },
-  { filename: 'OCR/paddleocr/seal_PP-OCRv4_det_infer.safetensors', size_bytes: 14_402_056, sha256: 'cf82892e710ecc8d6093f13478a72a41605c861e594ec6a49f7fefa9215236f2' },
-  { filename: 'Table/LynxTSR/eyes_splitter.onnx', size_bytes: 43_789_130, sha256: '49fce9ac7aed286352c6590e5e3fd954039b309ada764f92d6a0c49566402198' },
-  { filename: 'Table/LynxTSR/head.onnx', size_bytes: 4_194_299, sha256: 'f1e88cd6255c7083ce0a49fbd0210949686a0be921984e21e5507d9b114103bb' },
-  { filename: 'Table/unet.onnx', size_bytes: 8_335_007, sha256: '0ea48d3a17e35ef5c2e498a5e799566073234d39b1079ca21d9f4fafe73c6d20' },
+  { filename: 'Layout/PP-DocLayoutV4/config.json', size_bytes: 4_811 },
+  { filename: 'Layout/PP-DocLayoutV4/inference.yml', size_bytes: 1_482 },
+  { filename: 'Layout/PP-DocLayoutV4/model.safetensors', size_bytes: 137_713_624 },
+  { filename: 'Layout/PP-DocLayoutV4/preprocessor_config.json', size_bytes: 323 },
+  { filename: 'MFR/pp_formulanet_plus_m_lite/PP-FormulaNet_plus-M.safetensors', size_bytes: 166_586_082 },
+  { filename: 'MFR/pp_formulanet_plus_m_lite/PP-FormulaNet_plus-M_inference.json', size_bytes: 1_392_609 },
+  { filename: 'MFR/pp_formulanet_plus_m_lite/original_ids.npy', size_bytes: 102_528 },
+  { filename: 'MFR/pp_formulanet_plus_m_lite/plus_m_draft.safetensors', size_bytes: 2_190_968 },
+  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_det_infer.safetensors', size_bytes: 9_938_124 },
+  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_rec_infer.safetensors', size_bytes: 21_204_736 },
+  { filename: 'OCR/paddleocr/ch_PP-OCRv6_tiny_det_infer.safetensors', size_bytes: 1_786_412 },
+  { filename: 'OCR/paddleocr/seal_PP-OCRv4_det_infer.safetensors', size_bytes: 14_402_056 },
+  { filename: 'Table/LynxTSR/eyes_splitter.onnx', size_bytes: 43_789_130 },
+  { filename: 'Table/LynxTSR/head.onnx', size_bytes: 4_194_299 },
+  { filename: 'Table/unet.onnx', size_bytes: 8_335_007 },
 ]
 
 const ONNX_FILES: ModelCatalogStatus['entry']['default_files'] = [
-  { filename: 'Layout/PP-DocLayoutV4/inference.onnx', size_bytes: 136_832_715, sha256: '47e158c877ba082674a00463e01a52aa84917f3ba5a2c77731688c85eb4b6e75' },
-  { filename: 'Layout/PP-DocLayoutV4/inference.yml', size_bytes: 1_482, sha256: '12073ce49d0f7c96fc5ad5ebda2098267913b6b4a21fe453a9085765034ee408' },
-  { filename: 'MFR/pp_formulanet_plus_m_lite/graphs.zip', size_bytes: 20_678_475, sha256: '531ad1c92aaa1fa84f7f0f30f5344bed5b085e021354a3fd73241b350162857d' },
-  { filename: 'MFR/pp_formulanet_plus_m_lite/weights.data', size_bytes: 181_646_464, sha256: '1a06e1d27c810ffece90908b51af070c5ee066280cc970939d62a7c00a3893dd' },
-  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_det_infer.onnx', size_bytes: 9_880_512, sha256: 'd73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e' },
-  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_det_inference.yml', size_bytes: 1_070, sha256: 'ec3a7a04155cfe4393d1cdac866da47cbfafc7f2ee202d684d04d281f80427c6' },
-  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_rec_infer.onnx', size_bytes: 21_159_378, sha256: '5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634' },
-  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_rec_inference.yml', size_bytes: 150_752, sha256: 'c0541b06832948d7d3052e9ac6b572c6063d79ecd800493f4ec14d1b901c16d7' },
-  { filename: 'OCR/paddleocr/ch_PP-OCRv6_tiny_det_infer.onnx', size_bytes: 1_780_590, sha256: '193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8' },
-  { filename: 'OCR/paddleocr/ch_PP-OCRv6_tiny_det_inference.yml', size_bytes: 1_068, sha256: 'a1fa68ab31e29252936328e728633180908f997023d9eacb81f175e326676554' },
-  { filename: 'OCR/paddleocr/seal_PP-OCRv4_det_infer.onnx', size_bytes: 4_769_171, sha256: '3e190df84542c2756975febe8f73603b587a23c7f7badfdd3fc8a986540d5bc0' },
-  { filename: 'OCR/paddleocr/seal_PP-OCRv4_det_inference.yml', size_bytes: 711, sha256: 'e5b8dd5a727602bdd526d9db152cc767bc761198c453460df7c8f7ae59d2ea3c' },
-  { filename: 'Table/LynxTSR/eyes_splitter.onnx', size_bytes: 43_789_130, sha256: '49fce9ac7aed286352c6590e5e3fd954039b309ada764f92d6a0c49566402198' },
-  { filename: 'Table/LynxTSR/head.onnx', size_bytes: 4_194_299, sha256: 'f1e88cd6255c7083ce0a49fbd0210949686a0be921984e21e5507d9b114103bb' },
-  { filename: 'Table/unet.onnx', size_bytes: 8_335_007, sha256: '0ea48d3a17e35ef5c2e498a5e799566073234d39b1079ca21d9f4fafe73c6d20' },
+  { filename: 'Layout/PP-DocLayoutV4/inference.onnx', size_bytes: 136_832_715 },
+  { filename: 'Layout/PP-DocLayoutV4/inference.yml', size_bytes: 1_482 },
+  { filename: 'MFR/pp_formulanet_plus_m_lite/graphs.zip', size_bytes: 20_678_475 },
+  { filename: 'MFR/pp_formulanet_plus_m_lite/weights.data', size_bytes: 181_646_464 },
+  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_det_infer.onnx', size_bytes: 9_880_512 },
+  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_det_inference.yml', size_bytes: 1_070 },
+  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_rec_infer.onnx', size_bytes: 21_159_378 },
+  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_rec_inference.yml', size_bytes: 150_752 },
+  { filename: 'OCR/paddleocr/ch_PP-OCRv6_tiny_det_infer.onnx', size_bytes: 1_780_590 },
+  { filename: 'OCR/paddleocr/ch_PP-OCRv6_tiny_det_inference.yml', size_bytes: 1_068 },
+  { filename: 'OCR/paddleocr/seal_PP-OCRv4_det_infer.onnx', size_bytes: 4_769_171 },
+  { filename: 'OCR/paddleocr/seal_PP-OCRv4_det_inference.yml', size_bytes: 711 },
+  { filename: 'Table/LynxTSR/eyes_splitter.onnx', size_bytes: 43_789_130 },
+  { filename: 'Table/LynxTSR/head.onnx', size_bytes: 4_194_299 },
+  { filename: 'Table/unet.onnx', size_bytes: 8_335_007 },
 ]
 
 /** Synced with `crates/folio-core/src/providers/model_hub.rs` (9 model entries). */
@@ -299,7 +301,7 @@ export function computeDynamicMemoryMb(
 ): { naiveMb: number; peakMb: number; mutualExcluded: boolean } {
   const map = new Map(providers.map((p) => [p.id, p]))
   const chat = config.routes.find((r) => r.capability === 'chat')
-  const active = new Map<string, ProviderProfile>()
+  const distinctLocal = new Map<string, { mb: number; caps: Set<CapabilityId> }>()
 
   for (const r of config.routes) {
     if (!r.enabled) continue
@@ -312,32 +314,51 @@ export function computeDynamicMemoryMb(
     if (!pid) continue
     const profile = map.get(pid)
     if (profile && profile.kind === 'local') {
-      active.set(profile.id, profile)
+      const entry = distinctLocal.get(profile.id) ?? {
+        mb: profile.estimated_memory_mb,
+        caps: new Set<CapabilityId>(),
+      }
+      entry.caps.add(r.capability)
+      distinctLocal.set(profile.id, entry)
     }
   }
 
   let naiveMb = 0
-  let heavyOcr = 0
-  let heavyLlm = 0
-  let shared = 0
+  let heavyOcrMax = 0
+  let heavyOcrCount = 0
+  let heavyLlmMax = 0
   let heavyLlmCount = 0
+  let shared = 0
 
-  for (const p of active.values()) {
-    naiveMb += p.estimated_memory_mb
-    if (p.capabilities.includes('ocr') && p.estimated_memory_mb >= 2800) {
-      heavyOcr = Math.max(heavyOcr, p.estimated_memory_mb)
-    } else if (
-      (p.capabilities.includes('chat') || p.capabilities.includes('translation')) &&
-      p.estimated_memory_mb >= 2800
-    ) {
-      heavyLlm = Math.max(heavyLlm, p.estimated_memory_mb)
+  for (const { mb, caps } of distinctLocal.values()) {
+    naiveMb += mb
+    const isHeavyOcr = caps.has('ocr') && mb >= 2800
+    const isHeavyLlm = (caps.has('chat') || caps.has('translation')) && mb >= 2800
+    if (isHeavyOcr) {
+      heavyOcrMax = Math.max(heavyOcrMax, mb)
+      heavyOcrCount += 1
+    } else if (isHeavyLlm) {
+      heavyLlmMax = Math.max(heavyLlmMax, mb)
       heavyLlmCount += 1
     } else {
-      shared += p.estimated_memory_mb
+      shared += mb
     }
   }
 
-  const mutualExcluded = (heavyOcr > 0 && heavyLlm > 0) || heavyLlmCount >= 2
-  const peakMb = mutualExcluded ? shared + Math.max(heavyOcr, heavyLlm) : naiveMb
-  return { naiveMb, peakMb, mutualExcluded }
+  const canMutuallyExclude = config.memory_budget.total_unified_memory_mb <= 16_384
+  if (canMutuallyExclude && heavyOcrCount > 0 && heavyLlmCount > 0) {
+    return {
+      naiveMb,
+      peakMb: shared + Math.max(heavyOcrMax, heavyLlmMax),
+      mutualExcluded: true,
+    }
+  }
+  if (canMutuallyExclude && heavyLlmCount >= 2) {
+    return {
+      naiveMb,
+      peakMb: shared + heavyLlmMax,
+      mutualExcluded: true,
+    }
+  }
+  return { naiveMb, peakMb: naiveMb, mutualExcluded: false }
 }

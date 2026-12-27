@@ -1,7 +1,7 @@
 {
   "name": "folio-mac",
   "private": true,
-  "version": "0.1.0-alpha.6",
+  "version": "0.1.0-alpha.7",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -24,7 +24,6 @@
     "dompurify": "^3.5.2",
     "katex": "^0.16.47",
     "lucide-react": "^1.96.0",
-    "pdfjs-dist": "^6.5.438",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "react-markdown": "^10.1.0",

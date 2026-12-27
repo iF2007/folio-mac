@@ -1,7 +1,8 @@
 use crate::core::types::{
     AppSettings, CapabilityId, CapabilityRoute, FallbackPolicy, MemoryBudget, ModelSource,
     ParseMode, ParseTier, PresetId, ProviderKind, ProviderProfile, ProviderProtocol,
-    ProviderRegion, ReaderTypography, RouteTargetKind, ServiceHubConfig, ThemeMode, ViewMode,
+    ProviderRegion, PypiMirror, ReaderTypography, RouteTargetKind, ServiceHubConfig, ThemeMode,
+    ViewMode,
 };
 
 /// Count how many enabled capability routes currently target a cloud provider.
@@ -269,8 +270,9 @@ pub fn default_service_hub_config() -> ServiceHubConfig {
     ServiceHubConfig {
         preset: PresetId::HybridFast,
         offline_lock: false,
-        model_dir: "~/Library/Application Support/Folio/models".to_string(),
-        model_source: ModelSource::Huggingface,
+        model_dir: "~/Library/Application Support/com.folio-mac.app/models".to_string(),
+        model_source: ModelSource::Modelscope,
+        pypi_mirror: PypiMirror::Aliyun,
         default_parse_tier: ParseTier::Standard,
         default_parse_mode: ParseMode::Auto,
         image_analysis_enabled: true,
@@ -823,7 +825,12 @@ mod tests {
         let hub = &settings.service_hub;
         assert_eq!(hub.preset, PresetId::HybridFast);
         assert!(!hub.offline_lock);
-        assert_eq!(hub.model_source, ModelSource::Huggingface);
+        assert_eq!(
+            hub.model_dir,
+            "~/Library/Application Support/com.folio-mac.app/models"
+        );
+        assert_eq!(hub.model_source, ModelSource::Modelscope);
+        assert_eq!(hub.pypi_mirror, PypiMirror::Aliyun);
         assert_eq!(hub.default_parse_tier, ParseTier::Standard);
         assert_eq!(hub.default_parse_mode, ParseMode::Auto);
         assert_eq!(hub.fallback_policy, FallbackPolicy::NeverEscalateToCloud);

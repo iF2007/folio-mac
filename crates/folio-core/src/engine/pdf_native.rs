@@ -710,7 +710,7 @@ fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&hasher.finalize().to_be_bytes());
 }
 
-/// Stub backend used on non-macOS targets (Linux CI uses `pdfjs-dist` fallback).
+/// Stub backend used on non-macOS targets.
 #[derive(Debug, Default)]
 pub struct FallbackPdfBackend;
 

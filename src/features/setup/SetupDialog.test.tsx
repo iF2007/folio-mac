@@ -263,6 +263,8 @@ describe('SetupDialog', () => {
       expect(spyHealth).toHaveBeenCalledTimes(1)
       expect(spyStop).toHaveBeenCalledTimes(1)
       expect(spyStart).toHaveBeenCalledTimes(1)
+      // B9: refresh() is called again after startMineru() so reachability updates immediately
+      expect(spyStatus.mock.calls.length).toBeGreaterThanOrEqual(4)
     } finally {
       delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
       spySave.mockRestore()
@@ -271,6 +273,199 @@ describe('SetupDialog', () => {
       spyHealth.mockRestore()
       spyStop.mockRestore()
       spyStart.mockRestore()
+    }
+  })
+
+  it('displays detected python_path/uv_path and incompatible python details (B1, B17)', () => {
+    const incompatibleStatus: SetupStatus = {
+      ...missingStatus,
+      runtime: {
+        ...missingStatus.runtime,
+        python_found: true,
+        python_version: '3.15.3',
+        python_path: '/opt/homebrew/bin/python3',
+        python_ok: false,
+        uv_found: true,
+        uv_path: '/opt/local/bin/uv',
+      },
+    }
+    render(
+      <SetupDialog
+        open
+        status={incompatibleStatus}
+        settings={settings}
+        offlineLock={false}
+        onOpenChange={vi.fn()}
+        onStatusChange={vi.fn()}
+        onSettingsChange={vi.fn()}
+      />,
+    )
+    expect(screen.getByText(SETUP_COPY.pythonOld)).toBeInTheDocument()
+    expect(screen.getByText('已检测到：Python 3.15.3（/opt/homebrew/bin/python3）')).toBeInTheDocument()
+    expect(screen.getByText(/\/opt\/local\/bin\/uv/)).toBeInTheDocument()
+    expect(screen.getByTestId('setup-install-mineru')).toBeDisabled()
+  })
+
+  it('supports switching PyPI mirror, one-click MinerU install, and cancellation recovery (B4, B12, L5)', async () => {
+    const installCtrl: { reject?: (err: Error) => void } = {}
+    const updatedHub = { ...settings.service_hub, pypi_mirror: 'tsinghua' as const }
+    const spyMirror = vi.spyOn(ipc, 'setPypiMirror').mockResolvedValue(updatedHub)
+    const spyStatus = vi.spyOn(ipc, 'getSetupStatus').mockResolvedValue({
+      ...missingStatus,
+      runtime: {
+        ...missingStatus.runtime,
+        install_hint: 'uv pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -U mineru==4.5.6',
+      },
+    })
+    const spyInstall = vi.spyOn(ipc, 'installMineru').mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          installCtrl.reject = reject
+        }),
+    )
+    const spyCancelInstall = vi.spyOn(ipc, 'cancelMineruInstall').mockResolvedValue(true)
+    const onStatusChange = vi.fn()
+    const onSettingsChange = vi.fn()
+
+    try {
+      render(
+        <SetupDialog
+          open
+          status={missingStatus}
+          settings={settings}
+          offlineLock={false}
+          onOpenChange={vi.fn()}
+          onStatusChange={onStatusChange}
+          onSettingsChange={onSettingsChange}
+        />,
+      )
+      fireEvent.click(screen.getByTestId('setup-pypi-mirror-tsinghua'))
+      await waitFor(() => {
+        expect(spyMirror).toHaveBeenCalledWith('tsinghua')
+        expect(spyStatus).toHaveBeenCalledTimes(1)
+      })
+
+      fireEvent.click(screen.getByTestId('setup-install-mineru'))
+      const cancelBtn = await screen.findByTestId('setup-cancel-install')
+      expect(spyInstall).toHaveBeenCalledTimes(1)
+
+      fireEvent.click(cancelBtn)
+      await waitFor(() => {
+        expect(spyCancelInstall).toHaveBeenCalledTimes(1)
+      })
+
+      installCtrl.reject?.(new Error('已取消 MinerU 安装。'))
+      expect(await screen.findByText(SETUP_COPY.installCanceled)).toBeInTheDocument()
+      await waitFor(() => {
+        expect(spyStatus).toHaveBeenCalledTimes(2)
+      })
+    } finally {
+      spyMirror.mockRestore()
+      spyStatus.mockRestore()
+      spyInstall.mockRestore()
+      spyCancelInstall.mockRestore()
+    }
+  })
+
+  it('refreshes status after handleStart and restores standard tier when upgrading from small_only to recommended (B3, B9)', async () => {
+    const basicSettings: AppSettings = {
+      ...settings,
+      service_hub: { ...settings.service_hub, default_parse_tier: 'basic' },
+      setup: { ...settings.setup!, pack_choice: 'small_only' },
+    }
+    const readyStatus: SetupStatus = {
+      ...makeStatusWithVersion('4.5.6', true),
+      runtime: {
+        ...makeStatusWithVersion('4.5.6', true).runtime,
+        missing_models: [],
+        downloads: [],
+        runtime_ready: true,
+      },
+      mineru_reachable: true,
+    }
+    const spyStart = vi.spyOn(ipc, 'startMineru').mockResolvedValue({
+      reachable: true,
+      status: 'ok',
+      version: '4.5.6',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+    const spyStatus = vi.spyOn(ipc, 'getSetupStatus').mockResolvedValue(readyStatus)
+    const savedHistory: AppSettings[] = []
+    const spySave = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
+      savedHistory.push(structuredClone(next))
+      return next
+    })
+    const onStatusChange = vi.fn()
+    const onOpenChange = vi.fn()
+
+    try {
+      render(
+        <SetupDialog
+          open
+          status={readyStatus}
+          settings={basicSettings}
+          offlineLock={false}
+          onOpenChange={onOpenChange}
+          onStatusChange={onStatusChange}
+          onSettingsChange={vi.fn()}
+        />,
+      )
+      fireEvent.click(screen.getByRole('radio', { name: /推荐：ONNX 小模型/ }))
+      fireEvent.click(screen.getByRole('button', { name: SETUP_COPY.start }))
+      await waitFor(() => {
+        expect(onOpenChange).toHaveBeenCalledWith(false)
+      })
+      expect(spyStart).toHaveBeenCalledTimes(1)
+      expect(onStatusChange).toHaveBeenLastCalledWith(readyStatus)
+      expect(savedHistory[0]?.service_hub.default_parse_tier).toBe('standard')
+    } finally {
+      spyStart.mockRestore()
+      spyStatus.mockRestore()
+      spySave.mockRestore()
+    }
+  })
+
+  it('allows canceling active model download batch in SetupDialog (U1)', async () => {
+    const readyMineruStatus = makeStatusWithVersion('4.5.6', true)
+    const downloadCtrl: { reject?: (err: Error) => void } = {}
+    const spySave = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => next)
+    const spyStatus = vi.spyOn(ipc, 'getSetupStatus').mockResolvedValue(readyMineruStatus)
+    const spyDownload = vi.spyOn(ipc, 'downloadModel').mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          downloadCtrl.reject = reject
+        }),
+    )
+    const spyCancel = vi.spyOn(ipc, 'cancelModelDownload').mockResolvedValue(true)
+
+    try {
+      render(
+        <SetupDialog
+          open
+          status={readyMineruStatus}
+          settings={settings}
+          offlineLock={false}
+          onOpenChange={vi.fn()}
+          onStatusChange={vi.fn()}
+          onSettingsChange={vi.fn()}
+        />,
+      )
+      fireEvent.click(screen.getByRole('button', { name: SETUP_COPY.download }))
+      const cancelBtn = await screen.findByTestId('setup-cancel-download')
+      expect(screen.getByTestId('setup-download-progress')).toBeInTheDocument()
+      fireEvent.click(cancelBtn)
+      await waitFor(() => {
+        expect(spyCancel).toHaveBeenCalledWith('MinerU-4.5_models_onnx', 'Table/unet.onnx')
+      })
+      downloadCtrl.reject?.(new Error('已取消下载'))
+      await waitFor(() => {
+        expect(screen.queryByTestId('setup-download-progress')).not.toBeInTheDocument()
+      })
+    } finally {
+      spySave.mockRestore()
+      spyStatus.mockRestore()
+      spyDownload.mockRestore()
+      spyCancel.mockRestore()
     }
   })
 })

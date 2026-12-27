@@ -15,7 +15,7 @@ interface ExcerptsViewProps {
   onJumpToExcerpt: (exc: ExcerptRecord) => void
   onSaveNote?: (excerpt: ExcerptRecord, noteText: string) => void | Promise<void>
   onDeleteExcerpt: (excerptId: string) => void
-  onExportMarkdown: () => void
+  onExportMarkdown: (bookId: string | null) => void
   onOpenReader: () => void
 }
 
@@ -39,6 +39,14 @@ export function ExcerptsView({
     for (const b of books) map.set(b.id, b.title)
     return map
   }, [books])
+
+  const targetBookId = bookFilter === 'all' ? null : bookFilter
+  const bookScopedCount = useMemo(
+    () => (targetBookId ? excerpts.filter((e) => e.book_id === targetBookId).length : excerpts.length),
+    [excerpts, targetBookId],
+  )
+  const selectedBookTitle = targetBookId ? bookTitles.get(targetBookId) ?? targetBookId : null
+  const exportLabel = targetBookId ? '导出当前文档 Markdown' : '导出全部 Markdown'
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -92,6 +100,7 @@ export function ExcerptsView({
 
           <Select
             ariaLabel="按文档筛选摘录"
+            className="max-w-[200px]"
             value={bookFilter}
             options={[
               { value: 'all', label: '全部文档' },
@@ -100,9 +109,19 @@ export function ExcerptsView({
             onValueChange={setBookFilter}
           />
 
-          <Button variant="secondary" onClick={onExportMarkdown} disabled={filtered.length === 0}>
+          <Button
+            variant="secondary"
+            data-testid="export-excerpts-btn"
+            title={
+              selectedBookTitle
+                ? `导出《${selectedBookTitle}》的 ${bookScopedCount} 条摘录`
+                : `导出全部文档的 ${bookScopedCount} 条摘录`
+            }
+            onClick={() => onExportMarkdown(targetBookId)}
+            disabled={bookScopedCount === 0}
+          >
             <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            导出 Markdown
+            {exportLabel}
           </Button>
         </div>
       </div>
@@ -114,7 +133,9 @@ export function ExcerptsView({
           description={
             excerpts.length === 0
               ? emptyMeta.description
-              : `未找到包含「${query}」的摘录或备注。`
+              : query.trim()
+                ? `未找到包含「${query.trim()}」的摘录或备注。`
+                : '当前所选文档暂无摘录记录。'
           }
           details={excerpts.length === 0 ? emptyMeta.details : undefined}
           actions={
@@ -177,7 +198,7 @@ export function ExcerptsView({
                   </div>
                 </div>
 
-                <blockquote className="border-l-2 border-amber-highlight pl-3 text-sm leading-relaxed text-ink">
+                <blockquote className="break-words border-l-2 border-amber-highlight pl-3 text-sm leading-relaxed text-ink">
                   {exc.quote_text}
                 </blockquote>
 
@@ -214,7 +235,7 @@ export function ExcerptsView({
                   </div>
                 ) : (
                   exc.note_text.trim() && (
-                    <p className="mt-2 text-xs text-ink-secondary whitespace-pre-wrap">
+                    <p className="mt-2 break-words text-xs text-ink-secondary whitespace-pre-wrap">
                       {exc.note_text}
                     </p>
                   )

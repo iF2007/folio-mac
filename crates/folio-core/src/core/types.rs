@@ -428,6 +428,41 @@ impl ModelSource {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum PypiMirror {
+    #[default]
+    Aliyun,
+    Tsinghua,
+    Official,
+}
+
+impl PypiMirror {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Aliyun => "aliyun",
+            Self::Tsinghua => "tsinghua",
+            Self::Official => "official",
+        }
+    }
+
+    pub const fn index_url(self) -> &'static str {
+        match self {
+            Self::Aliyun => "https://mirrors.aliyun.com/pypi/simple",
+            Self::Tsinghua => "https://pypi.tuna.tsinghua.edu.cn/simple",
+            Self::Official => "https://pypi.org/simple",
+        }
+    }
+
+    pub const fn host(self) -> &'static str {
+        match self {
+            Self::Aliyun => "mirrors.aliyun.com",
+            Self::Tsinghua => "pypi.tuna.tsinghua.edu.cn",
+            Self::Official => "pypi.org",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FallbackPolicy {
     #[default]
     NeverEscalateToCloud,
@@ -549,6 +584,8 @@ pub struct ServiceHubConfig {
     pub offline_lock: bool,
     pub model_dir: String,
     pub model_source: ModelSource,
+    #[serde(default)]
+    pub pypi_mirror: PypiMirror,
     pub default_parse_tier: ParseTier,
     pub default_parse_mode: ParseMode,
     pub image_analysis_enabled: bool,
@@ -702,6 +739,38 @@ mod tests {
         assert!(settings.setup.auto_start_mineru);
         assert_eq!(settings.setup.pack_choice, MinerUPackChoice::Recommended);
         assert_eq!(settings.service_hub.default_parse_tier, ParseTier::Standard);
+        assert_eq!(settings.service_hub.pypi_mirror, PypiMirror::Aliyun);
+    }
+
+    #[test]
+    fn pypi_mirror_serde_and_urls_match_contract() {
+        assert_eq!(PypiMirror::default(), PypiMirror::Aliyun);
+        for (mirror, wire, url, host) in [
+            (
+                PypiMirror::Aliyun,
+                "\"aliyun\"",
+                "https://mirrors.aliyun.com/pypi/simple",
+                "mirrors.aliyun.com",
+            ),
+            (
+                PypiMirror::Tsinghua,
+                "\"tsinghua\"",
+                "https://pypi.tuna.tsinghua.edu.cn/simple",
+                "pypi.tuna.tsinghua.edu.cn",
+            ),
+            (
+                PypiMirror::Official,
+                "\"official\"",
+                "https://pypi.org/simple",
+                "pypi.org",
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&mirror).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<PypiMirror>(wire).unwrap(), mirror);
+            assert_eq!(mirror.as_str(), wire.trim_matches('"'));
+            assert_eq!(mirror.index_url(), url);
+            assert_eq!(mirror.host(), host);
+        }
     }
 
     #[test]

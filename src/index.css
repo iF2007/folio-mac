@@ -81,31 +81,6 @@
   --folio-scrollbar-thumb: #8a8377;
 }
 
-@media (prefers-color-scheme: light) {
-  :root:has(> head > meta[name="color-scheme"][content="light dark"]):not([data-theme="dark"]) {
-    color-scheme: light;
-    --folio-canvas: #faf8f4;
-    --folio-surface: #f2efe9;
-    --folio-surface-elevated: #ffffff;
-    --folio-hairline: #e2ddd3;
-    --folio-ink: #1d1c1a;
-    --folio-ink-secondary: #53504a;
-    --folio-ink-muted: #635e56;
-    --folio-amber: #b87414;
-    --folio-amber-text: #8f5608;
-    --folio-amber-soft: oklch(0.72 0.14 70 / 0.15);
-    --folio-blue: #1d56d8;
-    --folio-blue-btn: #1d56d8;
-    --folio-blue-soft: oklch(0.55 0.2 260 / 0.11);
-    --folio-ok: #1b6f44;
-    --folio-warn: #8f5608;
-    --folio-danger: #b4232c;
-    --folio-danger-btn: #b4232c;
-    --folio-scrollbar-track: #f2efe9;
-    --folio-scrollbar-thumb: #8a8377;
-  }
-}
-
 html,
 body,
 #root {

@@ -42,7 +42,11 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     render(<Harness />)
 
     expect(screen.getByText('本地解析准备')).toBeInTheDocument()
+    expect(screen.getByTestId('overview-model-source-modelscope')).toBeInTheDocument()
     expect(screen.getByTestId('overview-model-source-hf_mirror')).toBeInTheDocument()
+    expect(screen.getByTestId('overview-pypi-mirror-aliyun')).toBeInTheDocument()
+    expect(screen.getByTestId('overview-pypi-mirror-tsinghua')).toBeInTheDocument()
+    expect(screen.getByTestId('overview-pypi-mirror-official')).toBeInTheDocument()
     expect(screen.getByTestId('preset-local_offline')).toBeInTheDocument()
     expect(screen.getByTestId('preset-hybrid_fast')).toBeInTheDocument()
     expect(screen.getByTestId('preset-cloud_lite')).toBeInTheDocument()
@@ -87,10 +91,17 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(screen.getByLabelText('OCR / 文档解析模型')).toBeInTheDocument()
   })
 
-  it('renders multi-file mmproj downloads, download sources, and cloud controls via ProviderEditor', () => {
+  it('renders multi-file mmproj downloads, download sources, ModelScope fallback hint, and cloud controls via ProviderEditor', () => {
     render(<Harness />)
     fireEvent.click(screen.getByTestId('settings-tab-providers'))
 
+    // Default model_source is ModelScope: embeddinggemma-2 has no ModelScope repo -> shows one-click switch to HF-Mirror (B4)
+    fireEvent.click(screen.getByTestId('provider-tab-omlx'))
+    expect(screen.getByTestId('modelscope-missing-google/embeddinggemma-2')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('switch-hf-mirror-google/embeddinggemma-2'))
+    expect(screen.queryByTestId('modelscope-missing-google/embeddinggemma-2')).not.toBeInTheDocument()
+
+    // With HF-Mirror active, alternate Hugging Face variant lookup is enabled
     fireEvent.click(screen.getByTestId('provider-tab-llama_cpp'))
     expect(screen.getByTestId('hf-repo-tencent/Hy-MT3-1.8B-GGUF')).toBeInTheDocument()
     fireEvent.click(screen.getByTestId('provider-tab-mineru_local'))
@@ -340,7 +351,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(pickDefaultModelForCapability(byId('mineru_local'), 'ocr')).toBe('MinerU-4.5-standard')
   })
 
-  it('clamps advanced tuning fields to Rust engine_config bounds (P0-7)', () => {
+  it('clamps advanced tuning fields to Rust engine_config bounds on blur without blocking multi-digit typing (P0-7, U2)', () => {
     render(<Harness />)
     fireEvent.click(screen.getByTestId('settings-tab-advanced'))
 
@@ -348,21 +359,180 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(concurrentInput.min).toBe('1')
     expect(concurrentInput.max).toBe('2')
     fireEvent.change(concurrentInput, { target: { value: '4' } })
+    expect(concurrentInput.value).toBe('4')
+    fireEvent.blur(concurrentInput)
     expect(concurrentInput.value).toBe('2')
 
     const dpiInput = screen.getByLabelText('PDF 渲染 DPI') as HTMLInputElement
     expect(dpiInput.min).toBe('72')
     expect(dpiInput.max).toBe('300')
     fireEvent.change(dpiInput, { target: { value: '600' } })
+    fireEvent.blur(dpiInput)
     expect(dpiInput.value).toBe('300')
     fireEvent.change(dpiInput, { target: { value: '20' } })
+    fireEvent.blur(dpiInput)
     expect(dpiInput.value).toBe('72')
 
     const windowInput = screen.getByLabelText('滑动窗口页数') as HTMLInputElement
     expect(windowInput.min).toBe('4')
     expect(windowInput.max).toBe('64')
     fireEvent.change(windowInput, { target: { value: '128' } })
+    fireEvent.blur(windowInput)
     expect(windowInput.value).toBe('64')
+  })
+
+  it('calls backend openModelDir for ~/ paths, persists pypi_mirror, and keeps MinerU badge compact (B4, B8, B13)', async () => {
+    const { FALLBACK_PRESETS, FALLBACK_MODELS } = await import('./defaults')
+    const { ipc } = await import('@/lib/ipc')
+
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
+    const longErr = 'MinerU 尚未启动或本地端口不可达：请检查 ~/mineru-venv 环境后重试'
+    const baseSettings: AppSettings = {
+      theme: 'dark',
+      locale: 'zh-CN',
+      typography: {
+        font_family: 'sans',
+        font_size_px: 16,
+        line_height: 1.75,
+        measure_ch: 68,
+        preload_pages: 2,
+        original_dark_invert: false,
+        view_mode: 'split',
+      },
+      service_hub: structuredClone(FALLBACK_PRESETS.hybrid_fast),
+    }
+
+    const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockResolvedValue(baseSettings)
+    const spyGetPresets = vi.spyOn(ipc, 'getPresets').mockResolvedValue(structuredClone(FALLBACK_PRESETS))
+    const spyListProviders = vi.spyOn(ipc, 'listProviders').mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
+    const spyListModels = vi.spyOn(ipc, 'listModelCatalog').mockResolvedValue(structuredClone(FALLBACK_MODELS))
+    const spyGetMemory = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
+      device_profile: 'Apple M5 16GB',
+      total_unified_memory_mb: 16384,
+      app_safe_limit_mb: 8704,
+      naive_sum_mb: 4180,
+      peak_active_mb: 4180,
+      resident_mb: 0,
+      active_local_providers: ['mineru_local', 'omlx', 'mdx_local'],
+      mutual_exclusion_groups: [],
+      over_safe_limit: false,
+      pressure_level: 'normal',
+      vlm_idle_unload_secs: 90,
+      translator_idle_unload_secs: 180,
+      summary: 'ok',
+    })
+    const spySecret = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: false,
+      status: longErr,
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+    const spySetPypi = vi.spyOn(ipc, 'setPypiMirror').mockResolvedValue({
+      ...baseSettings.service_hub,
+      pypi_mirror: 'tsinghua',
+    })
+    const spyOpenModelDir = vi
+      .spyOn(ipc, 'openModelDir')
+      .mockResolvedValue('/tmp/com.folio-mac.app/models')
+
+    try {
+      render(<Harness />)
+      await waitFor(() => {
+        expect(screen.getByTestId('mineru-status-detail')).toHaveTextContent(longErr)
+      })
+      // B13: Badge stays compact while full sentence wraps underneath
+      expect(screen.getByTestId('mineru-status-badge')).toHaveTextContent('未启动')
+
+      // B4: Overview PyPI mirror calls set_pypi_mirror
+      fireEvent.click(screen.getByTestId('overview-pypi-mirror-tsinghua'))
+      await waitFor(() => {
+        expect(spySetPypi).toHaveBeenCalledWith('tsinghua')
+      })
+
+      // B8: Opening ~/ model dir invokes open_model_dir directly
+      fireEvent.click(screen.getByTestId('settings-tab-providers'))
+      fireEvent.click(screen.getByRole('button', { name: '打开模型目录' }))
+      await waitFor(() => {
+        expect(spyOpenModelDir).toHaveBeenCalledTimes(1)
+      })
+
+      // U2: Advanced tuning title reflects live device_profile
+      fireEvent.click(screen.getByTestId('settings-tab-advanced'))
+      expect(screen.getByText('MinerU / Apple M5 16GB 性能调参')).toBeInTheDocument()
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      spyGetSettings.mockRestore()
+      spyGetPresets.mockRestore()
+      spyListProviders.mockRestore()
+      spyListModels.mockRestore()
+      spyGetMemory.mockRestore()
+      spySecret.mockRestore()
+      spyHealth.mockRestore()
+      spySetPypi.mockRestore()
+      spyOpenModelDir.mockRestore()
+    }
+  })
+
+  it('aligns defaults, isMineruModelId, applyPresetToConfig, and computeDynamicMemoryMb with Rust (D8, B16)', async () => {
+    const { FALLBACK_PRESETS, computeDynamicMemoryMb } = await import('./defaults')
+    const { applyPresetToConfig, hasLocalMineruOcrRoute, isMineruModelId, withSyncedParseTier } =
+      await import('@/lib/ipc')
+
+    expect(FALLBACK_PRESETS.hybrid_fast.model_source).toBe('modelscope')
+    expect(FALLBACK_PRESETS.hybrid_fast.pypi_mirror).toBe('aliyun')
+    expect(FALLBACK_PRESETS.hybrid_fast.model_dir).toBe(
+      '~/Library/Application Support/com.folio-mac.app/models',
+    )
+
+    expect(hasLocalMineruOcrRoute(FALLBACK_PRESETS.hybrid_fast)).toBe(true)
+    expect(hasLocalMineruOcrRoute(FALLBACK_PRESETS.cloud_lite)).toBe(false)
+
+    const syncedBasic = withSyncedParseTier(FALLBACK_PRESETS.hybrid_fast, 'basic')
+    expect(syncedBasic.default_parse_tier).toBe('basic')
+    expect(syncedBasic.routes.find((r) => r.capability === 'ocr')?.model_id).toBe('MinerU-4.5-basic')
+
+    const syncedCloud = withSyncedParseTier(FALLBACK_PRESETS.cloud_lite, 'basic')
+    expect(syncedCloud.default_parse_tier).toBe('basic')
+    expect(syncedCloud.routes.find((r) => r.capability === 'ocr')?.model_id).toBe('vlm')
+
+    expect(isMineruModelId('MinerU-4.5_models_onnx')).toBe(true)
+    expect(isMineruModelId('ggml-org/GLM-OCR-GGUF')).toBe(false)
+
+    const merged = applyPresetToConfig(
+      {
+        ...FALLBACK_PRESETS.hybrid_fast,
+        model_dir: '/custom/models',
+        model_source: 'hf_mirror',
+        pypi_mirror: 'tsinghua',
+        provider_overrides: { deepseek: { base_url: 'https://example.com/v1' } },
+      },
+      FALLBACK_PRESETS.local_offline,
+      'local_offline',
+    )
+    expect(merged.model_dir).toBe('/custom/models')
+    expect(merged.model_source).toBe('hf_mirror')
+    expect(merged.pypi_mirror).toBe('tsinghua')
+    expect(merged.provider_overrides?.deepseek?.base_url).toBe('https://example.com/v1')
+
+    // >16GB host disables mutual exclusion (matching Rust memory_guard.rs)
+    const heavyChatProvider = {
+      ...FALLBACK_PROVIDERS[1],
+      id: 'heavy_chat',
+      estimated_memory_mb: 3200,
+    }
+    const cfg16 = structuredClone(FALLBACK_PRESETS.hybrid_fast)
+    cfg16.routes = cfg16.routes.map((r) =>
+      r.capability === 'chat' ? { ...r, provider_id: 'heavy_chat' } : r,
+    )
+    const mem16 = computeDynamicMemoryMb(cfg16, [...FALLBACK_PROVIDERS, heavyChatProvider])
+    expect(mem16.mutualExcluded).toBe(true)
+    expect(mem16.peakMb).toBeLessThan(mem16.naiveMb)
+
+    const cfg32 = structuredClone(cfg16)
+    cfg32.memory_budget.total_unified_memory_mb = 32_768
+    const mem32 = computeDynamicMemoryMb(cfg32, [...FALLBACK_PROVIDERS, heavyChatProvider])
+    expect(mem32.mutualExcluded).toBe(false)
+    expect(mem32.peakMb).toBe(mem32.naiveMb)
   })
 
   it('normalizes legacy ParseTier values and MinerU model IDs (P0-8)', async () => {

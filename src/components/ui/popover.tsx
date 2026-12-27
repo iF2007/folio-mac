@@ -19,10 +19,10 @@ export function PopoverContent({
 }) {
   return (
     <BasePopover.Portal>
-      <BasePopover.Positioner side={side} align={align} sideOffset={sideOffset}>
+      <BasePopover.Positioner side={side} align={align} sideOffset={sideOffset} className="z-40">
         <BasePopover.Popup
           className={cn(
-            'z-40 rounded-lg border border-hairline bg-surface-elevated p-3 text-xs text-ink shadow-xl focus:outline-none',
+            'rounded-lg border border-hairline bg-surface-elevated p-3 text-xs text-ink shadow-xl focus:outline-none',
             className,
           )}
           {...props}

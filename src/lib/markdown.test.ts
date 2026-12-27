@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
 import {
-  __rejectPendingKatexJobsForTest,
   estimateBlockHeightPx,
   extractAndValidateCitations,
   prepareMarkdownWithCitations,
@@ -70,8 +69,11 @@ describe('markdown & safety pipeline', () => {
     ])
   })
 
-  it('rejects pending KaTeX worker jobs cleanly via error helper', () => {
-    expect(__rejectPendingKatexJobsForTest('boom')).toBe(0)
+  it('reuses cached KaTeX output across repeated synchronous renders', () => {
+    const first = renderLatexCached('x^2 + y^2 = z^2', true)
+    const second = renderLatexCached('x^2 + y^2 = z^2', true)
+    expect(first.ok).toBe(true)
+    expect(second).toBe(first)
   })
 
   it('estimates block heights from normalized bbox bounds', () => {

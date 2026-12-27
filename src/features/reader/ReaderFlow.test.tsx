@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { CompanionPanel } from '@/features/companion/CompanionPanel'
 import { ExcerptsView } from '@/features/excerpts/ExcerptsView'
@@ -6,7 +6,7 @@ import { LibraryView } from '@/features/library/LibraryView'
 import { DictPopover } from '@/features/reader/DictPopover'
 import { EpubSandbox } from '@/features/reader/EpubSandbox'
 import { OriginalPdfPane } from '@/features/reader/OriginalPdfPane'
-import { ReaderView } from '@/features/reader/ReaderView'
+import { ReaderView, resolveFormulaUpgradeTier } from '@/features/reader/ReaderView'
 import { ReflowPane, resolveBlockImageUrl } from '@/features/reader/ReflowPane'
 import { BANNED_COPY_WORDS, EXCLUDED_SCOPE_TERMS } from '@/lib/copy'
 import type { BookRecord, ExcerptRecord, ReaderTypography } from '@/lib/ipc'
@@ -183,6 +183,9 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     expect(screen.queryByText('第一章 第一章 本地阅读')).not.toBeInTheDocument()
     expect(screen.getByText('已索引')).toBeInTheDocument()
     expect(screen.queryByText('flash')).not.toBeInTheDocument()
+    // B14: EPUB hides split/PiP view-mode buttons and bilingual toggle
+    expect(screen.queryByTestId('view-mode-split')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '切换双语对照' })).not.toBeInTheDocument()
   })
 
   it('EpubSandbox isolates untrusted content without allow-same-origin and adapts to light theme', () => {
@@ -467,5 +470,185 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     expect(container.querySelector('canvas')).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: '定位块 1' }))
     expect(onSelect).toHaveBeenCalledWith(block)
+  })
+
+  it('computes formula upgrade tier from current tier and packChoice instead of hardcoding advanced (B15)', () => {
+    expect(resolveFormulaUpgradeTier('flash', 'small_only')).toBe('basic')
+    expect(resolveFormulaUpgradeTier('basic', 'small_only')).toBe('basic')
+    expect(resolveFormulaUpgradeTier('flash', 'recommended')).toBe('standard')
+    expect(resolveFormulaUpgradeTier('basic', 'recommended')).toBe('standard')
+    expect(resolveFormulaUpgradeTier('standard', 'recommended')).toBe('advanced')
+    expect(resolveFormulaUpgradeTier('advanced', 'recommended')).toBe('advanced')
+  })
+
+  it('ExcerptsView exports with bookFilter scope and disables export when filtered book has zero excerpts (B7)', async () => {
+    const onExport = vi.fn()
+    const otherBook: BookRecord = { ...sampleBook, id: 'bk_2', title: 'Empty Book' }
+    const exc: ExcerptRecord = {
+      id: 'e_scope',
+      book_id: 'bk_1',
+      page_idx: 0,
+      block_id: 'b0',
+      bbox_json: '{"x0":0.1,"y0":0.1,"x1":0.9,"y1":0.2}',
+      quote_text: 'Scoped excerpt quote',
+      note_text: '',
+      color: 'amber',
+      created_at: 1,
+      updated_at: 1,
+    }
+    render(
+      <ExcerptsView
+        excerpts={[exc]}
+        books={[sampleBook, otherBook]}
+        onJumpToExcerpt={vi.fn()}
+        onDeleteExcerpt={vi.fn()}
+        onExportMarkdown={onExport}
+        onOpenReader={vi.fn()}
+      />,
+    )
+    const exportBtn = screen.getByTestId('export-excerpts-btn')
+    expect(exportBtn).toHaveTextContent('导出全部 Markdown')
+    fireEvent.click(exportBtn)
+    expect(onExport).toHaveBeenCalledWith(null)
+
+    const selectBook = async (label: string) => {
+      const trigger = screen.getByRole('combobox', { name: '按文档筛选摘录' })
+      fireEvent.click(trigger)
+      const opt = await screen.findByRole('option', { name: label })
+      fireEvent.pointerDown(opt)
+      fireEvent.mouseDown(opt)
+      fireEvent.pointerUp(opt)
+      fireEvent.mouseUp(opt)
+      fireEvent.click(opt)
+    }
+
+    // Filter to bk_1 -> exports only bk_1
+    await selectBook(sampleBook.title)
+    await waitFor(() => {
+      expect(exportBtn).toHaveTextContent('导出当前文档 Markdown')
+    })
+    expect(exportBtn).not.toBeDisabled()
+    fireEvent.click(exportBtn)
+    expect(onExport).toHaveBeenCalledWith('bk_1')
+
+    // Filter to bk_2 (0 excerpts) -> export button disabled and clear empty copy
+    await selectBook(otherBook.title)
+    await waitFor(() => {
+      expect(exportBtn).toBeDisabled()
+    })
+    expect(screen.getByText('当前所选文档暂无摘录记录。')).toBeInTheDocument()
+  })
+
+  it('ReaderView syncs selectedTier on book switch and hides PDF-only controls for image books (U4)', async () => {
+    const imgBook: BookRecord = {
+      ...sampleBook,
+      id: 'bk_img',
+      title: 'Scan Page',
+      file_format: 'png',
+      page_count: 1,
+      parse_tier: 'basic',
+    }
+    const onReparse = vi.fn()
+    const baseProps = {
+      pageIdx: 0,
+      blocks: [],
+      toc: [],
+      excerpts: [],
+      snapshots: [],
+      nativePdfAvailable: false,
+      fileUrl: 'folio://localhost/bk_img/source.png',
+      translations: {},
+      bilingualEnabled: false,
+      typography: defaultTypography,
+      companionOpen: false,
+      activeBlockId: null,
+      dictState: { open: false, query: '', loading: false, result: null, error: null },
+      onChangePage: vi.fn(),
+      onSelectBlock: vi.fn(),
+      onToggleBilingual: vi.fn(),
+      onTypographyChange: vi.fn(),
+      onToggleCompanion: vi.fn(),
+      onReparsePage: onReparse,
+      onRequestTranslateVisible: vi.fn(),
+      onAskSelection: vi.fn(),
+      onSaveExcerptSelection: vi.fn(),
+      onLookupWord: vi.fn(),
+      onCloseDict: vi.fn(),
+      onExplainWordWithCompanion: vi.fn(),
+      onJumpToExcerpt: vi.fn(),
+      onBackToLibrary: vi.fn(),
+    }
+
+    const { rerender } = render(<ReaderView {...baseProps} book={{ ...sampleBook, parse_tier: 'flash' }} />)
+    fireEvent.click(screen.getByTestId('reader-more-trigger'))
+    fireEvent.click(await screen.findByRole('button', { name: '重排当前页' }))
+    expect(onReparse).toHaveBeenLastCalledWith('flash')
+    expect(screen.getByText('原版缩放')).toBeInTheDocument()
+
+    rerender(<ReaderView {...baseProps} book={imgBook} />)
+    await waitFor(() => {
+      expect(screen.queryByText('原版缩放')).not.toBeInTheDocument()
+    })
+    fireEvent.click(screen.getByRole('button', { name: '重排当前页' }))
+    expect(onReparse).toHaveBeenLastCalledWith('basic')
+  })
+
+  it('ReflowPane skips onSelectBlock when user finishes a text selection drag (U5)', () => {
+    const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { configurable: true, value: 800 })
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, value: 800 })
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      width: 640,
+      height: 800,
+      top: 0,
+      left: 0,
+      bottom: 800,
+      right: 640,
+      toJSON: () => {},
+    })
+    const onSelect = vi.fn()
+    const selSpy = vi
+      .spyOn(window, 'getSelection')
+      .mockReturnValue({ toString: () => 'selected phrase' } as Selection)
+    try {
+      render(
+        <ReflowPane
+          bookId="bk_1"
+          blocks={[
+            {
+              id: 'blk_sel',
+              book_id: 'bk_1',
+              page_idx: 0,
+              block_index: 0,
+              block_type: 'text',
+              bbox_json: '{"x0":0.1,"y0":0.1,"x1":0.9,"y1":0.2}',
+              text: 'Selectable paragraph text',
+              tokenized_text: 'Selectable paragraph text',
+            },
+          ]}
+          activeBlockId={null}
+          bilingualEnabled={false}
+          translations={{}}
+          fontFamily="sans"
+          fontSizePx={16}
+          lineHeight={1.75}
+          measureCh={68}
+          onSelectBlock={onSelect}
+          onUpgradeAdvanced={vi.fn()}
+        />,
+      )
+      fireEvent.click(screen.getByTestId('reflow-block-blk_sel'))
+      expect(onSelect).not.toHaveBeenCalled()
+    } finally {
+      selSpy.mockRestore()
+      if (origOffsetHeight) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).offsetHeight
+      if (origClientHeight) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight
+      rectSpy.mockRestore()
+    }
   })
 })

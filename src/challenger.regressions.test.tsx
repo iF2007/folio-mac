@@ -1,0 +1,2316 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { useState } from 'react'
+import { describe, expect, it, vi } from 'vitest'
+import App from '@/App'
+import { ExcerptsView } from '@/features/excerpts/ExcerptsView'
+import { ReaderView } from '@/features/reader/ReaderView'
+import {
+  FALLBACK_MODELS,
+  FALLBACK_PRESETS,
+  FALLBACK_PROVIDERS,
+} from '@/features/settings/defaults'
+import { ServiceHub } from '@/features/settings/ServiceHub'
+import { SetupDialog } from '@/features/setup/SetupDialog'
+import {
+  BANNED_COPY_WORDS,
+  EXCLUDED_SCOPE_TERMS,
+  SERVICE_HUB_COPY,
+  SETUP_COPY,
+} from '@/lib/copy'
+import {
+  ipc,
+  type AppSettings,
+  type BookRecord,
+  type ExcerptRecord,
+  type MinerUPackChoice,
+  type ParsedBlockRow,
+  type ReaderTypography,
+  type SetupDownloadItem,
+  type SetupStatus,
+} from '@/lib/ipc'
+
+const REPO_ROOT = path.resolve(process.cwd())
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+/** Deterministic in-memory Tauri 2 event bridge + desktop runtime marker. */
+function installMockTauriRuntime() {
+  let nextCbId = 1
+  let nextEventId = 1
+  const callbacks = new Map<number, (payload: unknown) => void>()
+  const eventListeners = new Map<string, Map<number, number>>()
+
+  ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+    transformCallback: (cb: (payload: unknown) => void) => {
+      const id = nextCbId++
+      callbacks.set(id, cb)
+      return id
+    },
+    unregisterCallback: (id: number) => {
+      callbacks.delete(id)
+    },
+    invoke: async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'plugin:event|listen' && args) {
+        const event = String(args.event)
+        const handlerId = Number(args.handler)
+        const eventId = nextEventId++
+        const bucket = eventListeners.get(event) ?? new Map<number, number>()
+        bucket.set(eventId, handlerId)
+        eventListeners.set(event, bucket)
+        return eventId
+      }
+      if (cmd === 'plugin:event|unlisten' && args) {
+        const event = String(args.event)
+        const eventId = Number(args.eventId)
+        eventListeners.get(event)?.delete(eventId)
+        return null
+      }
+      return 0
+    },
+  }
+
+  ;(window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener: (event: string, eventId: number) => {
+      eventListeners.get(event)?.delete(eventId)
+    },
+  }
+
+  return {
+    emit(event: string, payload: unknown) {
+      const bucket = eventListeners.get(event)
+      if (!bucket) return
+      for (const [id, cbId] of bucket.entries()) {
+        const cb = callbacks.get(cbId)
+        cb?.({ event, id, payload })
+      }
+    },
+    cleanup() {
+      callbacks.clear()
+      eventListeners.clear()
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      delete (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__
+    },
+  }
+}
+
+function mockVirtualizerLayout() {
+  const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')
+  const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+  Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { configurable: true, value: 800 })
+  Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, value: 800 })
+  const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+    x: 0,
+    y: 0,
+    width: 640,
+    height: 800,
+    top: 0,
+    left: 0,
+    bottom: 800,
+    right: 640,
+    toJSON: () => {},
+  })
+  return () => {
+    if (origOffsetHeight) {
+      Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight)
+    } else {
+      delete (HTMLElement.prototype as unknown as Record<string, unknown>).offsetHeight
+    }
+    if (origClientHeight) {
+      Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight)
+    } else {
+      delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight
+    }
+    rectSpy.mockRestore()
+  }
+}
+
+const BASE_TYPOGRAPHY: ReaderTypography = {
+  font_family: 'sans',
+  font_size_px: 16,
+  line_height: 1.75,
+  measure_ch: 68,
+  preload_pages: 2,
+  original_dark_invert: false,
+  view_mode: 'split',
+}
+
+function makeSettings(overrides?: Partial<AppSettings>): AppSettings {
+  return {
+    theme: 'dark',
+    locale: 'zh-CN',
+    typography: { ...BASE_TYPOGRAPHY },
+    service_hub: structuredClone(FALLBACK_PRESETS.hybrid_fast),
+    setup: {
+      completed: false,
+      deferred: false,
+      auto_start_mineru: true,
+      mineru_choice: 'local',
+      pack_choice: 'recommended',
+    },
+    ...overrides,
+  }
+}
+
+const ONNX_MODEL = FALLBACK_MODELS.find((m) => m.entry.id === 'MinerU-4.5_models_onnx')!
+const GGUF_MODEL = FALLBACK_MODELS.find((m) => m.entry.id === 'MinerU2.5-Pro-2605-1.2B-GGUF')!
+
+function makeDownloads(opts: {
+  packChoice: MinerUPackChoice
+  onnxInstalled: boolean
+  ggufInstalled: boolean
+}): SetupDownloadItem[] {
+  const onnxItems: SetupDownloadItem[] = ONNX_MODEL.entry.default_files.map((f) => ({
+    model_id: ONNX_MODEL.entry.id,
+    filename: f.filename,
+    size_bytes: f.size_bytes ?? 0,
+    installed: opts.onnxInstalled,
+  }))
+  if (opts.packChoice === 'small_only') {
+    return onnxItems
+  }
+  const ggufItems: SetupDownloadItem[] = GGUF_MODEL.entry.default_files.map((f) => ({
+    model_id: GGUF_MODEL.entry.id,
+    filename: f.filename,
+    size_bytes: f.size_bytes ?? 0,
+    installed: opts.ggufInstalled,
+  }))
+  return [...onnxItems, ...ggufItems]
+}
+
+function makeSetupStatus(opts: {
+  packChoice: MinerUPackChoice
+  mineruFound: boolean
+  onnxInstalled: boolean
+  ggufInstalled: boolean
+  reachable?: boolean
+  localOcr?: boolean
+  showSetup?: boolean
+}): SetupStatus {
+  const downloads = makeDownloads(opts)
+  const missing: string[] = []
+  if (!opts.onnxInstalled) missing.push(ONNX_MODEL.entry.id)
+  if (opts.packChoice !== 'small_only' && !opts.ggufInstalled) missing.push(GGUF_MODEL.entry.id)
+  const runtimeReady = opts.mineruFound && missing.length === 0
+  return {
+    runtime: {
+      mineru_api_found: opts.mineruFound,
+      mineru_api_path: opts.mineruFound ? '/Users/tester/mineru-venv/bin/mineru-api' : null,
+      mineru_version: opts.mineruFound ? '4.5.6' : null,
+      mineru_version_ok: opts.mineruFound,
+      python_found: true,
+      python_version: '3.12.12',
+      python_path: '/opt/homebrew/bin/python3.12',
+      python_ok: true,
+      uv_found: true,
+      uv_path: '/Users/tester/.local/bin/uv',
+      onnx_ready: opts.onnxInstalled,
+      torch_ready: false,
+      gguf_ready: opts.ggufInstalled,
+      mlx_ready: false,
+      small_backend: 'onnx',
+      vlm_engine: 'llama-cpp',
+      default_tier: opts.packChoice === 'small_only' ? 'basic' : 'standard',
+      required_models:
+        opts.packChoice === 'small_only'
+          ? [ONNX_MODEL.entry.id]
+          : [ONNX_MODEL.entry.id, GGUF_MODEL.entry.id],
+      missing_models: missing,
+      downloads,
+      runtime_ready: runtimeReady,
+      install_hint:
+        'uv venv --clear --python /opt/homebrew/bin/python3.12 --no-python-downloads ~/mineru-venv && uv pip install --python ~/mineru-venv/bin/python -i https://mirrors.aliyun.com/pypi/simple -U mineru==4.5.6',
+    },
+    setup: {
+      completed: false,
+      deferred: false,
+      auto_start_mineru: true,
+      mineru_choice: 'local',
+      pack_choice: opts.packChoice,
+    },
+    mineru_reachable: opts.reachable ?? false,
+    local_ocr: opts.localOcr ?? true,
+    show_setup: opts.showSetup ?? false,
+  }
+}
+
+function makeBook(overrides: Partial<BookRecord> & { id: string; title: string }): BookRecord {
+  return {
+    authors_json: '[]',
+    file_path: `/tmp/${overrides.id}.pdf`,
+    file_sha256: `sha_${overrides.id}`,
+    file_format: 'pdf',
+    page_count: 5,
+    last_page_idx: 0,
+    parse_tier: 'standard',
+    parse_mode: 'auto',
+    engine_id: 'mineru_local',
+    added_at: 1,
+    updated_at: 1,
+    ...overrides,
+  }
+}
+
+function makeBlock(
+  bookId: string,
+  id: string,
+  text: string,
+  pageIdx = 0,
+  extra?: Partial<ParsedBlockRow>,
+): ParsedBlockRow {
+  return {
+    id,
+    book_id: bookId,
+    page_idx: pageIdx,
+    block_index: 0,
+    block_type: 'text',
+    bbox_json: '{"x0":0.1,"y0":0.1,"x1":0.9,"y1":0.25}',
+    text,
+    tokenized_text: text,
+    ...extra,
+  }
+}
+
+function walkFiles(dir: string, filterFn: (fullPath: string) => boolean = () => true): string[] {
+  const out: string[] = []
+  if (!fs.existsSync(dir)) return out
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name)
+    if (entry.isDirectory()) {
+      out.push(...walkFiles(full, filterFn))
+    } else if (filterFn(full)) {
+      out.push(full)
+    }
+  }
+  return out
+}
+
+// ============================================================================
+// Suite 1: SetupDialog 状态机对抗探针回归
+// ============================================================================
+describe('Challenger Suite 1: SetupDialog state machine adversarial regressions', () => {
+  it('persists pack_choice="small_only" and default_parse_tier="basic" BEFORE start_mineru when ONNX is ready without GGUF (F1)', async () => {
+    const runtime = installMockTauriRuntime()
+    const initialSettings = makeSettings()
+    const initialRecommendedStatus = makeSetupStatus({
+      packChoice: 'recommended',
+      mineruFound: true,
+      onnxInstalled: true,
+      ggufInstalled: false,
+    })
+    const smallOnlyReadyStatus = makeSetupStatus({
+      packChoice: 'small_only',
+      mineruFound: true,
+      onnxInstalled: true,
+      ggufInstalled: false,
+    })
+    const smallOnlyRunningStatus = makeSetupStatus({
+      packChoice: 'small_only',
+      mineruFound: true,
+      onnxInstalled: true,
+      ggufInstalled: false,
+      reachable: true,
+    })
+
+    const callOrder: Array<{
+      op: 'saveSettings' | 'startMineru'
+      packChoice?: MinerUPackChoice
+      defaultTier?: string
+    }> = []
+    let persisted = structuredClone(initialSettings)
+    let started = false
+
+    const spySave = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
+      persisted = structuredClone(next)
+      callOrder.push({
+        op: 'saveSettings',
+        packChoice: next.setup?.pack_choice,
+        defaultTier: next.service_hub.default_parse_tier,
+      })
+      return structuredClone(persisted)
+    })
+    const spyStart = vi.spyOn(ipc, 'startMineru').mockImplementation(async () => {
+      started = true
+      callOrder.push({
+        op: 'startMineru',
+        packChoice: persisted.setup?.pack_choice,
+        defaultTier: persisted.service_hub.default_parse_tier,
+      })
+      return {
+        reachable: true,
+        status: 'ok',
+        version: '4.5.6',
+        endpoint: 'http://127.0.0.1:8000/v1',
+      }
+    })
+    const spyStatus = vi.spyOn(ipc, 'getSetupStatus').mockImplementation(async (pack) => {
+      const effective = pack ?? persisted.setup?.pack_choice ?? 'recommended'
+      if (effective === 'small_only') {
+        return started ? smallOnlyRunningStatus : smallOnlyReadyStatus
+      }
+      return initialRecommendedStatus
+    })
+
+    function ControlledSetup() {
+      const [open, setOpen] = useState(true)
+      const [st, setSt] = useState(initialRecommendedStatus)
+      const [cfg, setCfg] = useState(initialSettings)
+      return open ? (
+        <SetupDialog
+          open={open}
+          status={st}
+          settings={cfg}
+          offlineLock={false}
+          onOpenChange={setOpen}
+          onStatusChange={setSt}
+          onSettingsChange={setCfg}
+        />
+      ) : (
+        <div data-testid="setup-closed" />
+      )
+    }
+
+    try {
+      render(<ControlledSetup />)
+      // Switch to small_only -> ONNX is already present so button switches to "启动 MinerU"
+      fireEvent.click(screen.getByRole('radio', { name: /仅小模型/ }))
+      const startBtn = await screen.findByRole('button', { name: SETUP_COPY.start })
+      fireEvent.click(startBtn)
+
+      await waitFor(() => {
+        expect(screen.getByTestId('setup-closed')).toBeInTheDocument()
+      })
+
+      const startIdx = callOrder.findIndex((c) => c.op === 'startMineru')
+      expect(startIdx).toBeGreaterThan(-1)
+      const saveBeforeStart = callOrder
+        .slice(0, startIdx)
+        .filter((c) => c.op === 'saveSettings')
+      expect(
+        saveBeforeStart.length,
+        'saveSettings MUST run before startMineru so backend launches with small_only/basic',
+      ).toBeGreaterThan(0)
+      expect(callOrder[startIdx].packChoice).toBe('small_only')
+      expect(callOrder[startIdx].defaultTier).toBe('basic')
+      expect(persisted.setup?.pack_choice).toBe('small_only')
+      expect(persisted.service_hub.default_parse_tier).toBe('basic')
+    } finally {
+      cleanup()
+      spySave.mockRestore()
+      spyStart.mockRestore()
+      spyStatus.mockRestore()
+      runtime.cleanup()
+    }
+  })
+
+  it('keeps small_only 15-file ONNX checklist after one-click MinerU install instead of drifting back to recommended (17 files with GGUF) (F2)', async () => {
+    const runtime = installMockTauriRuntime()
+    let persisted = makeSettings() // persisted pack_choice is still 'recommended'
+
+    const missingRecommended = makeSetupStatus({
+      packChoice: 'recommended',
+      mineruFound: false,
+      onnxInstalled: false,
+      ggufInstalled: false,
+    })
+    const missingSmallOnly = makeSetupStatus({
+      packChoice: 'small_only',
+      mineruFound: false,
+      onnxInstalled: false,
+      ggufInstalled: false,
+    })
+    const installedSmallOnly = makeSetupStatus({
+      packChoice: 'small_only',
+      mineruFound: true,
+      onnxInstalled: false,
+      ggufInstalled: false,
+    })
+    const installedRecommended = makeSetupStatus({
+      packChoice: 'recommended',
+      mineruFound: true,
+      onnxInstalled: false,
+      ggufInstalled: false,
+    })
+
+    let mineruInstalled = false
+    const spySave = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
+      persisted = structuredClone(next)
+      return structuredClone(persisted)
+    })
+    const spyStatus = vi.spyOn(ipc, 'getSetupStatus').mockImplementation(async (pack) => {
+      const effective = pack ?? persisted.setup?.pack_choice ?? 'recommended'
+      if (effective === 'small_only') {
+        return mineruInstalled ? installedSmallOnly : missingSmallOnly
+      }
+      return mineruInstalled ? installedRecommended : missingRecommended
+    })
+    // Mirror real Rust `install_mineru` (`src-tauri/src/commands/mod.rs:1627`), which returns
+    // `get_setup_status_inner(&state, None)` using persisted `settings.setup.pack_choice`.
+    const spyInstall = vi.spyOn(ipc, 'installMineru').mockImplementation(async () => {
+      mineruInstalled = true
+      return persisted.setup?.pack_choice === 'small_only'
+        ? installedSmallOnly
+        : installedRecommended
+    })
+
+    function ControlledSetup() {
+      const [st, setSt] = useState(missingRecommended)
+      const [cfg, setCfg] = useState(persisted)
+      return (
+        <SetupDialog
+          open
+          status={st}
+          settings={cfg}
+          offlineLock={false}
+          onOpenChange={vi.fn()}
+          onStatusChange={setSt}
+          onSettingsChange={setCfg}
+        />
+      )
+    }
+
+    try {
+      render(<ControlledSetup />)
+
+      // Step 1: User selects small_only (15 files, no GGUF)
+      fireEvent.click(screen.getByRole('radio', { name: /仅小模型/ }))
+      await waitFor(() => {
+        expect(screen.getByText(/待下载 15 个文件/)).toBeInTheDocument()
+      })
+      expect(screen.queryByText(/MinerU2\.5-Pro-2605-1\.2B-GGUF/)).not.toBeInTheDocument()
+
+      // Step 2: User clicks one-click install MinerU 4.5.6
+      fireEvent.click(screen.getByTestId('setup-install-mineru'))
+      await waitFor(() => {
+        expect(screen.getByText(/已找到 mineru-api/)).toBeInTheDocument()
+      })
+
+      // Checklist MUST remain on small_only (15 files, zero GGUF), NOT drift back to recommended (17 files)
+      expect(screen.getByRole('radio', { name: /仅小模型/ })).toBeChecked()
+      expect(screen.getByText(/待下载 15 个文件/)).toBeInTheDocument()
+      expect(screen.queryByText(/待下载 17 个文件/)).not.toBeInTheDocument()
+      expect(screen.queryByText(/MinerU2\.5-Pro-2605-1\.2B-GGUF/)).not.toBeInTheDocument()
+    } finally {
+      cleanup()
+      spySave.mockRestore()
+      spyStatus.mockRestore()
+      spyInstall.mockRestore()
+      runtime.cleanup()
+    }
+  })
+
+  it('prevents closing/unmounting SetupDialog on Escape while MinerU installation is in flight (F3a)', async () => {
+    const runtime = installMockTauriRuntime()
+    const installPending = deferred<SetupStatus>()
+
+    const missingMineru = makeSetupStatus({
+      packChoice: 'small_only',
+      mineruFound: false,
+      onnxInstalled: false,
+      ggufInstalled: false,
+    })
+
+    const spyInstall = vi.spyOn(ipc, 'installMineru').mockReturnValue(installPending.promise)
+
+    function InstallHarness() {
+      const [open, setOpen] = useState(true)
+      return open ? (
+        <SetupDialog
+          open={open}
+          status={missingMineru}
+          settings={makeSettings()}
+          offlineLock={false}
+          onOpenChange={setOpen}
+          onStatusChange={vi.fn()}
+          onSettingsChange={vi.fn()}
+        />
+      ) : (
+        <div data-testid="unmounted-install" />
+      )
+    }
+
+    try {
+      render(<InstallHarness />)
+      fireEvent.click(screen.getByTestId('setup-install-mineru'))
+      expect(await screen.findByTestId('setup-cancel-install')).toBeInTheDocument()
+
+      fireEvent.keyDown(document, { key: 'Escape' })
+      expect(screen.queryByTestId('unmounted-install')).not.toBeInTheDocument()
+      expect(screen.getByTestId('setup-dialog')).toBeInTheDocument()
+      expect(screen.getByTestId('setup-cancel-install')).toBeInTheDocument()
+    } finally {
+      cleanup()
+      await act(async () => {
+        installPending.reject(new Error('cleanup'))
+        await installPending.promise.catch(() => {})
+      })
+      spyInstall.mockRestore()
+      runtime.cleanup()
+    }
+  })
+
+  it('prevents closing/unmounting SetupDialog on Escape while model download is in flight (F3b)', async () => {
+    const runtime = installMockTauriRuntime()
+    const downloadPending = deferred<{ target_path: string; bytes_written: number; sha256: string }>()
+
+    const readyMineruMissingModels = makeSetupStatus({
+      packChoice: 'small_only',
+      mineruFound: true,
+      onnxInstalled: false,
+      ggufInstalled: false,
+    })
+
+    const spySave = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => next)
+    const spyStatus = vi.spyOn(ipc, 'getSetupStatus').mockResolvedValue(readyMineruMissingModels)
+    const spyDownload = vi.spyOn(ipc, 'downloadModel').mockReturnValue(downloadPending.promise)
+
+    function DownloadHarness() {
+      const [open, setOpen] = useState(true)
+      return open ? (
+        <SetupDialog
+          open={open}
+          status={readyMineruMissingModels}
+          settings={makeSettings()}
+          offlineLock={false}
+          onOpenChange={setOpen}
+          onStatusChange={vi.fn()}
+          onSettingsChange={vi.fn()}
+        />
+      ) : (
+        <div data-testid="unmounted-download" />
+      )
+    }
+
+    try {
+      render(<DownloadHarness />)
+      fireEvent.click(screen.getByRole('button', { name: SETUP_COPY.download }))
+      expect(await screen.findByTestId('setup-cancel-download')).toBeInTheDocument()
+
+      fireEvent.keyDown(document, { key: 'Escape' })
+      expect(screen.queryByTestId('unmounted-download')).not.toBeInTheDocument()
+      expect(screen.getByTestId('setup-dialog')).toBeInTheDocument()
+      expect(screen.getByTestId('setup-cancel-download')).toBeInTheDocument()
+    } finally {
+      cleanup()
+      await act(async () => {
+        downloadPending.reject(new Error('cleanup'))
+        await downloadPending.promise.catch(() => {})
+      })
+      spySave.mockRestore()
+      spyStatus.mockRestore()
+      spyDownload.mockRestore()
+      runtime.cleanup()
+    }
+  })
+
+  it('upgrades cleanly from small_only to recommended: downloads missing GGUF, restores standard tier before starting MinerU, refreshes status, and closes', async () => {
+    const runtime = installMockTauriRuntime()
+    let persisted = makeSettings({
+      service_hub: { ...structuredClone(FALLBACK_PRESETS.hybrid_fast), default_parse_tier: 'basic' },
+      setup: {
+        completed: true,
+        deferred: false,
+        auto_start_mineru: true,
+        mineru_choice: 'local',
+        pack_choice: 'small_only',
+      },
+    })
+
+    const smallReady = makeSetupStatus({
+      packChoice: 'small_only',
+      mineruFound: true,
+      onnxInstalled: true,
+      ggufInstalled: false,
+      reachable: true,
+    })
+    const recMissingGguf = makeSetupStatus({
+      packChoice: 'recommended',
+      mineruFound: true,
+      onnxInstalled: true,
+      ggufInstalled: false,
+      reachable: true,
+    })
+    const recAllReady = makeSetupStatus({
+      packChoice: 'recommended',
+      mineruFound: true,
+      onnxInstalled: true,
+      ggufInstalled: true,
+      reachable: true,
+    })
+
+    let ggufDownloadedCount = 0
+    const downloadedFiles: string[] = []
+    const timeline: string[] = []
+
+    const spySave = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
+      persisted = structuredClone(next)
+      timeline.push(
+        `save:${next.setup?.pack_choice}:${next.service_hub.default_parse_tier}:completed=${String(next.setup?.completed)}`,
+      )
+      return structuredClone(persisted)
+    })
+    const spyStatus = vi.spyOn(ipc, 'getSetupStatus').mockImplementation(async (pack) => {
+      const effective = pack ?? persisted.setup?.pack_choice ?? 'recommended'
+      if (effective === 'small_only') return smallReady
+      return ggufDownloadedCount >= 2 ? recAllReady : recMissingGguf
+    })
+    const spyDownload = vi.spyOn(ipc, 'downloadModel').mockImplementation(async (modelId, filename) => {
+      downloadedFiles.push(`${modelId}::${filename}`)
+      ggufDownloadedCount += 1
+      runtime.emit('model-download-progress', {
+        model_id: modelId,
+        filename,
+        downloaded_bytes: 531_066_496,
+        total_bytes: 531_066_496,
+      })
+      return { target_path: `/tmp/${filename}`, bytes_written: 531_066_496, sha256: 'ok' }
+    })
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: true,
+      status: 'ok',
+      version: '4.5.6',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+    const spyStop = vi.spyOn(ipc, 'stopMineru').mockImplementation(async () => {
+      timeline.push('stopMineru')
+    })
+    const spyStart = vi.spyOn(ipc, 'startMineru').mockImplementation(async () => {
+      timeline.push(`startMineru:${persisted.service_hub.default_parse_tier}`)
+      return {
+        reachable: true,
+        status: 'ok',
+        version: '4.5.6',
+        endpoint: 'http://127.0.0.1:8000/v1',
+      }
+    })
+
+    function UpgradeHarness() {
+      const [open, setOpen] = useState(true)
+      const [st, setSt] = useState(smallReady)
+      const [cfg, setCfg] = useState(persisted)
+      return open ? (
+        <SetupDialog
+          open={open}
+          status={st}
+          settings={cfg}
+          offlineLock={false}
+          onOpenChange={setOpen}
+          onStatusChange={setSt}
+          onSettingsChange={setCfg}
+        />
+      ) : (
+        <div data-testid="upgrade-done" />
+      )
+    }
+
+    try {
+      render(<UpgradeHarness />)
+      expect(screen.getByRole('radio', { name: /仅小模型/ })).toBeChecked()
+
+      fireEvent.click(screen.getByRole('radio', { name: /推荐：ONNX 小模型/ }))
+      const dlBtn = await screen.findByRole('button', { name: SETUP_COPY.download })
+      fireEvent.click(dlBtn)
+
+      await waitFor(() => {
+        expect(screen.getByTestId('upgrade-done')).toBeInTheDocument()
+      })
+
+      expect(downloadedFiles).toEqual([
+        'MinerU2.5-Pro-2605-1.2B-GGUF::MinerU2.5-Pro-2605-1.2B-Q8_0.gguf',
+        'MinerU2.5-Pro-2605-1.2B-GGUF::mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf',
+      ])
+      expect(timeline).toContain('startMineru:standard')
+      expect(persisted.setup?.pack_choice).toBe('recommended')
+      expect(persisted.setup?.completed).toBe(true)
+      expect(persisted.service_hub.default_parse_tier).toBe('standard')
+      expect(spyStop).toHaveBeenCalledTimes(1)
+      expect(spyStart).toHaveBeenCalledTimes(1)
+    } finally {
+      cleanup()
+      spySave.mockRestore()
+      spyStatus.mockRestore()
+      spyDownload.mockRestore()
+      spyHealth.mockRestore()
+      spyStop.mockRestore()
+      spyStart.mockRestore()
+      runtime.cleanup()
+    }
+  })
+})
+
+// ============================================================================
+// Suite 2: ServiceHub / ProviderEditor / App 竞态与状态同步探针回归
+// ============================================================================
+describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurrency races', () => {
+  it('clears setupNeeded promptly in App after switching to cloud_lite preset (F4)', async () => {
+    const runtime = installMockTauriRuntime()
+    let persisted = makeSettings()
+
+    const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([])
+    const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
+    const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
+    const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
+      name: 'Folio',
+      version: '0.1.0-alpha.7',
+      platform: 'macos',
+      arch: 'aarch64',
+      target_baseline: 'M1 Pro 16GB',
+      active_cloud_count: 0,
+      offline_lock: false,
+    })
+    const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockImplementation(async () =>
+      structuredClone(persisted),
+    )
+    const spySaveSettings = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
+      persisted = structuredClone(next)
+      return structuredClone(persisted)
+    })
+    const spyPresets = vi.spyOn(ipc, 'getPresets').mockResolvedValue(structuredClone(FALLBACK_PRESETS))
+    const spyProviders = vi
+      .spyOn(ipc, 'listProviders')
+      .mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
+    const spyCatalog = vi
+      .spyOn(ipc, 'listModelCatalog')
+      .mockResolvedValue(structuredClone(FALLBACK_MODELS))
+    const spyBudget = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
+      device_profile: 'M1 Pro 16GB',
+      total_unified_memory_mb: 16_384,
+      app_safe_limit_mb: 8_704,
+      naive_sum_mb: 24,
+      peak_active_mb: 24,
+      resident_mb: 0,
+      active_local_providers: ['mdx_local'],
+      mutual_exclusion_groups: [],
+      over_safe_limit: false,
+      pressure_level: 'normal',
+      vlm_idle_unload_secs: 90,
+      translator_idle_unload_secs: 180,
+      summary: 'ok',
+    })
+    const spySecrets = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+    const spyChatReadiness = vi.spyOn(ipc, 'checkChatReadiness').mockResolvedValue({
+      configured: true,
+      provider_id: 'deepseek',
+      model_id: 'deepseek-v4-pro',
+      has_cloud_key: true,
+    })
+    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockImplementation(async () => {
+      const localOcr = persisted.service_hub.routes.some(
+        (r) => r.capability === 'ocr' && r.enabled && r.provider_id === 'mineru_local',
+      )
+      return makeSetupStatus({
+        packChoice: 'recommended',
+        mineruFound: false,
+        onnxInstalled: false,
+        ggufInstalled: false,
+        localOcr,
+        showSetup: false,
+      })
+    })
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: false,
+      status: 'stopped',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+    const spyJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+
+    try {
+      render(<App />)
+      // Initially hybrid_fast (local_ocr = true, runtime_ready = false) -> setup button visible on Library
+      expect(await screen.findByRole('button', { name: '完成本地解析设置' })).toBeInTheDocument()
+
+      // Switch to Settings -> click cloud_lite preset
+      fireEvent.click(screen.getByRole('button', { name: '设置' }))
+      const cloudLiteBtn = await screen.findByTestId('preset-cloud_lite')
+      fireEvent.click(cloudLiteBtn)
+
+      await waitFor(() => {
+        expect(persisted.service_hub.preset).toBe('cloud_lite')
+      })
+
+      // setupNeeded MUST clear now that OCR routes to mineru_cloud
+      await waitFor(() => {
+        expect(screen.queryByTestId('open-setup')).not.toBeInTheDocument()
+      })
+
+      fireEvent.click(screen.getByRole('button', { name: '书库' }))
+      await waitFor(() => {
+        expect(screen.queryByRole('button', { name: '完成本地解析设置' })).not.toBeInTheDocument()
+      })
+    } finally {
+      cleanup()
+      spyListBooks.mockRestore()
+      spyListExcerpts.mockRestore()
+      spyNativePdf.mockRestore()
+      spyAppInfo.mockRestore()
+      spyGetSettings.mockRestore()
+      spySaveSettings.mockRestore()
+      spyPresets.mockRestore()
+      spyProviders.mockRestore()
+      spyCatalog.mockRestore()
+      spyBudget.mockRestore()
+      spySecrets.mockRestore()
+      spyChatReadiness.mockRestore()
+      spySetupStatus.mockRestore()
+      spyHealth.mockRestore()
+      spyJobs.mockRestore()
+      runtime.cleanup()
+    }
+  })
+
+  it('refreshes setupNeeded in App after changing model_dir to a ready directory (F4b)', async () => {
+    const runtime = installMockTauriRuntime()
+    let persisted = makeSettings()
+
+    const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([])
+    const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
+    const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
+    const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
+      name: 'Folio',
+      version: '0.1.0-alpha.7',
+      platform: 'macos',
+      arch: 'aarch64',
+      target_baseline: 'M1 Pro 16GB',
+      active_cloud_count: 0,
+      offline_lock: false,
+    })
+    const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockImplementation(async () =>
+      structuredClone(persisted),
+    )
+    const spySaveSettings = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
+      persisted = structuredClone(next)
+      return structuredClone(persisted)
+    })
+    const spyPresets = vi.spyOn(ipc, 'getPresets').mockResolvedValue(structuredClone(FALLBACK_PRESETS))
+    const spyProviders = vi
+      .spyOn(ipc, 'listProviders')
+      .mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
+    const spyCatalog = vi
+      .spyOn(ipc, 'listModelCatalog')
+      .mockResolvedValue(structuredClone(FALLBACK_MODELS))
+    const spyBudget = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
+      device_profile: 'M1 Pro 16GB',
+      total_unified_memory_mb: 16_384,
+      app_safe_limit_mb: 8_704,
+      naive_sum_mb: 4_180,
+      peak_active_mb: 4_180,
+      resident_mb: 0,
+      active_local_providers: ['mineru_local'],
+      mutual_exclusion_groups: [],
+      over_safe_limit: false,
+      pressure_level: 'normal',
+      vlm_idle_unload_secs: 90,
+      translator_idle_unload_secs: 180,
+      summary: 'ok',
+    })
+    const spySecrets = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+    const spyChatReadiness = vi.spyOn(ipc, 'checkChatReadiness').mockResolvedValue({
+      configured: true,
+      provider_id: 'omlx',
+      model_id: null,
+      has_cloud_key: false,
+    })
+    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockImplementation(async () => {
+      const readyDir = persisted.service_hub.model_dir === '/Volumes/SSD/ready-models'
+      return makeSetupStatus({
+        packChoice: 'recommended',
+        mineruFound: true,
+        onnxInstalled: readyDir,
+        ggufInstalled: readyDir,
+        localOcr: true,
+        showSetup: false,
+      })
+    })
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: false,
+      status: 'stopped',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+    const spyJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+
+    try {
+      render(<App />)
+      expect(await screen.findByRole('button', { name: '完成本地解析设置' })).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('button', { name: '设置' }))
+      fireEvent.click(await screen.findByTestId('settings-tab-providers'))
+      const dirInput = await screen.findByLabelText(SERVICE_HUB_COPY.modelDirLabel)
+      fireEvent.change(dirInput, { target: { value: '/Volumes/SSD/ready-models' } })
+      fireEvent.blur(dirInput)
+
+      await waitFor(() => {
+        expect(persisted.service_hub.model_dir).toBe('/Volumes/SSD/ready-models')
+      })
+
+      fireEvent.click(screen.getByRole('button', { name: '书库' }))
+      await waitFor(() => {
+        expect(screen.queryByRole('button', { name: '完成本地解析设置' })).not.toBeInTheDocument()
+      })
+    } finally {
+      cleanup()
+      spyListBooks.mockRestore()
+      spyListExcerpts.mockRestore()
+      spyNativePdf.mockRestore()
+      spyAppInfo.mockRestore()
+      spyGetSettings.mockRestore()
+      spySaveSettings.mockRestore()
+      spyPresets.mockRestore()
+      spyProviders.mockRestore()
+      spyCatalog.mockRestore()
+      spyBudget.mockRestore()
+      spySecrets.mockRestore()
+      spyChatReadiness.mockRestore()
+      spySetupStatus.mockRestore()
+      spyHealth.mockRestore()
+      spyJobs.mockRestore()
+      runtime.cleanup()
+    }
+  })
+
+  it('refreshes listModelCatalog() immediately after editing and blurring model_dir in ServiceHub (F5)', async () => {
+    const runtime = installMockTauriRuntime()
+    let persisted = makeSettings()
+
+    const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockImplementation(async () =>
+      structuredClone(persisted),
+    )
+    const spySaveSettings = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
+      persisted = structuredClone(next)
+      return structuredClone(persisted)
+    })
+    const spyPresets = vi.spyOn(ipc, 'getPresets').mockResolvedValue(structuredClone(FALLBACK_PRESETS))
+    const spyProviders = vi
+      .spyOn(ipc, 'listProviders')
+      .mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
+    const spyCatalog = vi.spyOn(ipc, 'listModelCatalog').mockImplementation(async () => {
+      const readyDir = persisted.service_hub.model_dir === '/Volumes/SSD/ready-models'
+      return FALLBACK_MODELS.map((m) =>
+        m.entry.id === 'MinerU-4.5_models_onnx'
+          ? {
+              ...m,
+              installed: readyDir,
+              local_path: `${persisted.service_hub.model_dir}/${m.entry.id}`,
+            }
+          : m,
+      )
+    })
+    const spyBudget = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
+      device_profile: 'M1 Pro 16GB',
+      total_unified_memory_mb: 16_384,
+      app_safe_limit_mb: 8_704,
+      naive_sum_mb: 4_180,
+      peak_active_mb: 4_180,
+      resident_mb: 0,
+      active_local_providers: ['mineru_local'],
+      mutual_exclusion_groups: [],
+      over_safe_limit: false,
+      pressure_level: 'normal',
+      vlm_idle_unload_secs: 90,
+      translator_idle_unload_secs: 180,
+      summary: 'ok',
+    })
+    const spySecrets = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: false,
+      status: 'stopped',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+
+    try {
+      render(
+        <ServiceHub
+          offlineLock={false}
+          initialTab="providers"
+          initialProviderId="mineru_local"
+          onOfflineLockChange={vi.fn()}
+          onActiveCloudCountChange={vi.fn()}
+        />,
+      )
+
+      await waitFor(() => {
+        expect(spyCatalog).toHaveBeenCalledTimes(1)
+      })
+      const modelDirInput = screen.getByLabelText(SERVICE_HUB_COPY.modelDirLabel)
+      fireEvent.change(modelDirInput, { target: { value: '/Volumes/SSD/ready-models' } })
+      fireEvent.blur(modelDirInput)
+
+      await waitFor(() => {
+        expect(persisted.service_hub.model_dir).toBe('/Volumes/SSD/ready-models')
+      })
+
+      // listModelCatalog MUST be re-queried after model_dir change so installed badges refresh
+      await waitFor(() => {
+        expect(spyCatalog.mock.calls.length).toBeGreaterThanOrEqual(2)
+      })
+      expect(screen.getAllByText(SERVICE_HUB_COPY.installed).length).toBeGreaterThan(0)
+    } finally {
+      cleanup()
+      spyGetSettings.mockRestore()
+      spySaveSettings.mockRestore()
+      spyPresets.mockRestore()
+      spyProviders.mockRestore()
+      spyCatalog.mockRestore()
+      spyBudget.mockRestore()
+      spySecrets.mockRestore()
+      spyHealth.mockRestore()
+      runtime.cleanup()
+    }
+  })
+
+  it('drops stale out-of-order getBookBlocks response during rapid book switching (loadBookContext)', async () => {
+    const runtime = installMockTauriRuntime()
+    const restoreLayout = mockVirtualizerLayout()
+    const bookA = makeBook({ id: 'bk_a', title: 'Alpha Paper' })
+    const bookB = makeBook({ id: 'bk_b', title: 'Beta Paper' })
+    const blocksADef = deferred<ParsedBlockRow[]>()
+    const blocksBDef = deferred<ParsedBlockRow[]>()
+
+    const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([bookA, bookB])
+    const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
+    const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
+    const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
+      name: 'Folio',
+      version: '0.1.0-alpha.7',
+      platform: 'macos',
+      arch: 'aarch64',
+      target_baseline: 'M1 Pro 16GB',
+      active_cloud_count: 0,
+      offline_lock: false,
+    })
+    const spySettings = vi.spyOn(ipc, 'getSettings').mockResolvedValue(
+      makeSettings({
+        setup: {
+          completed: true,
+          deferred: false,
+          auto_start_mineru: true,
+          mineru_choice: 'local',
+          pack_choice: 'recommended',
+        },
+      }),
+    )
+    const spyChatReadiness = vi.spyOn(ipc, 'checkChatReadiness').mockResolvedValue({
+      configured: true,
+      provider_id: 'omlx',
+      model_id: null,
+      has_cloud_key: false,
+    })
+    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockResolvedValue(
+      makeSetupStatus({
+        packChoice: 'recommended',
+        mineruFound: true,
+        onnxInstalled: true,
+        ggufInstalled: true,
+        showSetup: false,
+      }),
+    )
+    const spyJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+    const spyGetBlocks = vi.spyOn(ipc, 'getBookBlocks').mockImplementation((bookId) => {
+      if (bookId === 'bk_a') return blocksADef.promise
+      return blocksBDef.promise
+    })
+    const spyToc = vi.spyOn(ipc, 'getBookToc').mockResolvedValue([])
+    const spySnaps = vi.spyOn(ipc, 'listPageSnapshots').mockResolvedValue([])
+    const spyConvs = vi.spyOn(ipc, 'listConversations').mockResolvedValue([])
+    const spyViewport = vi.spyOn(ipc, 'updateViewportPriority').mockResolvedValue()
+
+    try {
+      render(<App />)
+      const cardA = await screen.findByTestId('book-card-bk_a')
+      fireEvent.click(within(cardA).getByRole('button', { name: '打开阅读' }))
+
+      // Immediately switch back to Library and open Book B while Book A blocks are still pending
+      fireEvent.click(screen.getByRole('button', { name: '书库' }))
+      const cardB = await screen.findByTestId('book-card-bk_b')
+      fireEvent.click(within(cardB).getByRole('button', { name: '打开阅读' }))
+
+      await act(async () => {
+        blocksBDef.resolve([makeBlock('bk_b', 'blk_b_0', 'Book B Fresh Paragraph')])
+      })
+      expect(await screen.findByText('Book B Fresh Paragraph')).toBeInTheDocument()
+
+      // Now stale Book A resolves out of order -> MUST be ignored
+      await act(async () => {
+        blocksADef.resolve([makeBlock('bk_a', 'blk_a_0', 'Book A Stale Paragraph')])
+      })
+      expect(screen.getByText('Book B Fresh Paragraph')).toBeInTheDocument()
+      expect(screen.queryByText('Book A Stale Paragraph')).not.toBeInTheDocument()
+    } finally {
+      cleanup()
+      restoreLayout()
+      spyListBooks.mockRestore()
+      spyListExcerpts.mockRestore()
+      spyNativePdf.mockRestore()
+      spyAppInfo.mockRestore()
+      spySettings.mockRestore()
+      spyChatReadiness.mockRestore()
+      spySetupStatus.mockRestore()
+      spyJobs.mockRestore()
+      spyGetBlocks.mockRestore()
+      spyToc.mockRestore()
+      spySnaps.mockRestore()
+      spyConvs.mockRestore()
+      spyViewport.mockRestore()
+      runtime.cleanup()
+    }
+  })
+
+  it('drops stale out-of-order EPUB chapter & snapshot responses on rapid page flipping (handleChangePage) (F6a)', async () => {
+    const runtime = installMockTauriRuntime()
+    const epubBook = makeBook({
+      id: 'bk_epub_race',
+      title: 'Race EPUB',
+      file_format: 'epub',
+      page_count: 5,
+      last_page_idx: 0,
+    })
+
+    const ch1Def = deferred<{
+      index: number
+      title: string
+      html: string
+      text: string
+      page_count: number
+    }>()
+    const ch2Def = deferred<{
+      index: number
+      title: string
+      html: string
+      text: string
+      page_count: number
+    }>()
+    const snap1Def = deferred<
+      Array<{
+        book_id: string
+        page_idx: number
+        tier: string
+        engine_id: string
+        schema_version: string
+        updated_at: number
+      }>
+    >()
+    const snap2Def = deferred<
+      Array<{
+        book_id: string
+        page_idx: number
+        tier: string
+        engine_id: string
+        schema_version: string
+        updated_at: number
+      }>
+    >()
+
+    const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([epubBook])
+    const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
+    const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
+    const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
+      name: 'Folio',
+      version: '0.1.0-alpha.7',
+      platform: 'macos',
+      arch: 'aarch64',
+      target_baseline: 'M1 Pro 16GB',
+      active_cloud_count: 0,
+      offline_lock: false,
+    })
+    const spySettings = vi.spyOn(ipc, 'getSettings').mockResolvedValue(
+      makeSettings({
+        setup: {
+          completed: true,
+          deferred: false,
+          auto_start_mineru: true,
+          mineru_choice: 'local',
+          pack_choice: 'recommended',
+        },
+      }),
+    )
+    const spyChatReadiness = vi.spyOn(ipc, 'checkChatReadiness').mockResolvedValue({
+      configured: true,
+      provider_id: 'omlx',
+      model_id: null,
+      has_cloud_key: false,
+    })
+    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockResolvedValue(
+      makeSetupStatus({
+        packChoice: 'recommended',
+        mineruFound: true,
+        onnxInstalled: true,
+        ggufInstalled: true,
+        showSetup: false,
+      }),
+    )
+    const spyJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+    const spyGetBlocks = vi.spyOn(ipc, 'getBookBlocks').mockResolvedValue([])
+    const spyToc = vi.spyOn(ipc, 'getBookToc').mockResolvedValue([])
+    const spyConvs = vi.spyOn(ipc, 'listConversations').mockResolvedValue([])
+    const spyViewport = vi.spyOn(ipc, 'updateViewportPriority').mockResolvedValue()
+    const spyProgress = vi.spyOn(ipc, 'updateBookProgress').mockResolvedValue()
+    const spyChapter = vi.spyOn(ipc, 'getEpubChapter').mockImplementation(async (_bookId, page) => {
+      if (page === 0) {
+        return { index: 0, title: 'Ch1', html: '<p>Chapter 1 Initial</p>', text: 'Ch1', page_count: 5 }
+      }
+      if (page === 1) return ch1Def.promise
+      return ch2Def.promise
+    })
+    const spySnaps = vi.spyOn(ipc, 'listPageSnapshots').mockImplementation(async (_bookId, page) => {
+      if (page === 0) return []
+      if (page === 1) return snap1Def.promise
+      return snap2Def.promise
+    })
+
+    try {
+      render(<App />)
+      const card = await screen.findByTestId('book-card-bk_epub_race')
+      fireEvent.click(within(card).getByRole('button', { name: '打开阅读' }))
+
+      await waitFor(() => {
+        const iframe = screen.getByTestId('epub-sandbox-iframe')
+        expect(iframe.getAttribute('srcdoc') ?? '').toContain('Chapter 1 Initial')
+      })
+
+      // Rapidly click Next Page twice (page 0 -> page 1 -> page 2)
+      const nextBtn = screen.getByRole('button', { name: '下一页' })
+      fireEvent.click(nextBtn)
+      fireEvent.click(nextBtn)
+
+      // Page 2 resolves FIRST
+      await act(async () => {
+        ch2Def.resolve({
+          index: 2,
+          title: 'Ch3',
+          html: '<p>Chapter 3 Fresh Target</p>',
+          text: 'Ch3',
+          page_count: 5,
+        })
+        snap2Def.resolve([
+          {
+            book_id: 'bk_epub_race',
+            page_idx: 2,
+            tier: 'basic',
+            engine_id: 'fresh_engine_p2',
+            schema_version: '1',
+            updated_at: 2,
+          },
+        ])
+      })
+
+      await waitFor(() => {
+        expect(screen.getByTestId('epub-sandbox-iframe').getAttribute('srcdoc') ?? '').toContain(
+          'Chapter 3 Fresh Target',
+        )
+      })
+
+      // Stale Page 1 resolves LATE -> MUST NOT overwrite Page 2 chapter or snapshots
+      await act(async () => {
+        ch1Def.resolve({
+          index: 1,
+          title: 'Ch2',
+          html: '<p>Chapter 2 STALE OVERWRITE</p>',
+          text: 'Ch2',
+          page_count: 5,
+        })
+        snap1Def.resolve([
+          {
+            book_id: 'bk_epub_race',
+            page_idx: 1,
+            tier: 'flash',
+            engine_id: 'stale_engine_p1',
+            schema_version: '1',
+            updated_at: 1,
+          },
+        ])
+      })
+
+      const srcDoc = screen.getByTestId('epub-sandbox-iframe').getAttribute('srcdoc') ?? ''
+      expect(srcDoc).toContain('Chapter 3 Fresh Target')
+      expect(srcDoc).not.toContain('Chapter 2 STALE OVERWRITE')
+      expect(screen.queryByText(/stale_engine_p1/)).not.toBeInTheDocument()
+    } finally {
+      cleanup()
+      spyListBooks.mockRestore()
+      spyListExcerpts.mockRestore()
+      spyNativePdf.mockRestore()
+      spyAppInfo.mockRestore()
+      spySettings.mockRestore()
+      spyChatReadiness.mockRestore()
+      spySetupStatus.mockRestore()
+      spyJobs.mockRestore()
+      spyGetBlocks.mockRestore()
+      spyToc.mockRestore()
+      spyConvs.mockRestore()
+      spyViewport.mockRestore()
+      spyProgress.mockRestore()
+      spyChapter.mockRestore()
+      spySnaps.mockRestore()
+      runtime.cleanup()
+    }
+  })
+
+  it('ignores delayed parse-job-updated getBookBlocks response for previous book after switching books (F6b)', async () => {
+    const runtime = installMockTauriRuntime()
+    const restoreLayout = mockVirtualizerLayout()
+    const bookA = makeBook({ id: 'bk_evt_a', title: 'Book Event A' })
+    const bookB = makeBook({ id: 'bk_evt_b', title: 'Book Event B' })
+    const staleEventBlocksDef = deferred<ParsedBlockRow[]>()
+
+    const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([bookA, bookB])
+    const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
+    const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
+    const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
+      name: 'Folio',
+      version: '0.1.0-alpha.7',
+      platform: 'macos',
+      arch: 'aarch64',
+      target_baseline: 'M1 Pro 16GB',
+      active_cloud_count: 0,
+      offline_lock: false,
+    })
+    const spySettings = vi.spyOn(ipc, 'getSettings').mockResolvedValue(
+      makeSettings({
+        setup: {
+          completed: true,
+          deferred: false,
+          auto_start_mineru: true,
+          mineru_choice: 'local',
+          pack_choice: 'recommended',
+        },
+      }),
+    )
+    const spyChatReadiness = vi.spyOn(ipc, 'checkChatReadiness').mockResolvedValue({
+      configured: true,
+      provider_id: 'omlx',
+      model_id: null,
+      has_cloud_key: false,
+    })
+    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockResolvedValue(
+      makeSetupStatus({
+        packChoice: 'recommended',
+        mineruFound: true,
+        onnxInstalled: true,
+        ggufInstalled: true,
+        showSetup: false,
+      }),
+    )
+    const spyJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+    const spyGetBlocks = vi.spyOn(ipc, 'getBookBlocks').mockImplementation((bookId, pageIdx) => {
+      if (bookId === 'bk_evt_a' && pageIdx === 0) {
+        return staleEventBlocksDef.promise
+      }
+      if (bookId === 'bk_evt_a') {
+        return Promise.resolve([makeBlock('bk_evt_a', 'a_init', 'Book A Initial Content')])
+      }
+      return Promise.resolve([makeBlock('bk_evt_b', 'b_init', 'Book B Active Content')])
+    })
+    const spyToc = vi.spyOn(ipc, 'getBookToc').mockResolvedValue([])
+    const spySnaps = vi.spyOn(ipc, 'listPageSnapshots').mockResolvedValue([])
+    const spyConvs = vi.spyOn(ipc, 'listConversations').mockResolvedValue([])
+    const spyViewport = vi.spyOn(ipc, 'updateViewportPriority').mockResolvedValue()
+
+    try {
+      render(<App />)
+      // Open Book A
+      const cardA = await screen.findByTestId('book-card-bk_evt_a')
+      fireEvent.click(within(cardA).getByRole('button', { name: '打开阅读' }))
+      expect(await screen.findByText('Book A Initial Content')).toBeInTheDocument()
+
+      // Backend emits parse-job-updated for Book A page 0 -> kicks off delayed getBookBlocks('bk_evt_a', 0)
+      act(() => {
+        runtime.emit('parse-job-updated', {
+          book_id: 'bk_evt_a',
+          page_idx: 0,
+          status: 'completed',
+        })
+      })
+
+      // Before that response arrives, user switches to Book B
+      fireEvent.click(screen.getByRole('button', { name: '书库' }))
+      const cardB = await screen.findByTestId('book-card-bk_evt_b')
+      fireEvent.click(within(cardB).getByRole('button', { name: '打开阅读' }))
+      expect(await screen.findByText('Book B Active Content')).toBeInTheDocument()
+
+      // Now delayed parse-job-updated response for Book A arrives -> MUST NOT overwrite Book B!
+      await act(async () => {
+        staleEventBlocksDef.resolve([
+          makeBlock('bk_evt_a', 'a_stale_evt', 'Book A STALE EVENT OVERWRITE'),
+        ])
+      })
+
+      expect(screen.getByText('Book B Active Content')).toBeInTheDocument()
+      expect(screen.queryByText('Book A STALE EVENT OVERWRITE')).not.toBeInTheDocument()
+    } finally {
+      cleanup()
+      restoreLayout()
+      spyListBooks.mockRestore()
+      spyListExcerpts.mockRestore()
+      spyNativePdf.mockRestore()
+      spyAppInfo.mockRestore()
+      spySettings.mockRestore()
+      spyChatReadiness.mockRestore()
+      spySetupStatus.mockRestore()
+      spyJobs.mockRestore()
+      spyGetBlocks.mockRestore()
+      spyToc.mockRestore()
+      spySnaps.mockRestore()
+      spyConvs.mockRestore()
+      spyViewport.mockRestore()
+      runtime.cleanup()
+    }
+  })
+
+  it('ignores delayed reparsePage response for previous book after switching books (F6c)', async () => {
+    const runtime = installMockTauriRuntime()
+    const restoreLayout = mockVirtualizerLayout()
+    const bookA = makeBook({ id: 'bk_rep_a', title: 'Reparse Book A' })
+    const bookB = makeBook({ id: 'bk_rep_b', title: 'Reparse Book B' })
+    const reparseDef = deferred<{
+      blocks: ParsedBlockRow[]
+      snapshots: Array<{
+        book_id: string
+        page_idx: number
+        tier: string
+        engine_id: string
+        schema_version: string
+        updated_at: number
+      }>
+      engine_id: string
+      tier: 'standard'
+    }>()
+
+    const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([bookA, bookB])
+    const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
+    const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
+    const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
+      name: 'Folio',
+      version: '0.1.0-alpha.7',
+      platform: 'macos',
+      arch: 'aarch64',
+      target_baseline: 'M1 Pro 16GB',
+      active_cloud_count: 0,
+      offline_lock: false,
+    })
+    const spySettings = vi.spyOn(ipc, 'getSettings').mockResolvedValue(
+      makeSettings({
+        setup: {
+          completed: true,
+          deferred: false,
+          auto_start_mineru: true,
+          mineru_choice: 'local',
+          pack_choice: 'recommended',
+        },
+      }),
+    )
+    const spyChatReadiness = vi.spyOn(ipc, 'checkChatReadiness').mockResolvedValue({
+      configured: true,
+      provider_id: 'omlx',
+      model_id: null,
+      has_cloud_key: false,
+    })
+    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockResolvedValue(
+      makeSetupStatus({
+        packChoice: 'recommended',
+        mineruFound: true,
+        onnxInstalled: true,
+        ggufInstalled: true,
+        showSetup: false,
+      }),
+    )
+    const spyJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+    const spyGetBlocks = vi.spyOn(ipc, 'getBookBlocks').mockImplementation(async (bookId) => {
+      if (bookId === 'bk_rep_a') return [makeBlock('bk_rep_a', 'ra_0', 'Reparse A Initial')]
+      return [makeBlock('bk_rep_b', 'rb_0', 'Reparse B Clean Content')]
+    })
+    const spyToc = vi.spyOn(ipc, 'getBookToc').mockResolvedValue([])
+    const spySnaps = vi.spyOn(ipc, 'listPageSnapshots').mockResolvedValue([])
+    const spyConvs = vi.spyOn(ipc, 'listConversations').mockResolvedValue([])
+    const spyViewport = vi.spyOn(ipc, 'updateViewportPriority').mockResolvedValue()
+    const spyReparse = vi.spyOn(ipc, 'reparsePage').mockReturnValue(reparseDef.promise)
+
+    try {
+      render(<App />)
+      const cardA = await screen.findByTestId('book-card-bk_rep_a')
+      fireEvent.click(within(cardA).getByRole('button', { name: '打开阅读' }))
+      expect(await screen.findByText('Reparse A Initial')).toBeInTheDocument()
+
+      // Trigger reparse on Book A
+      fireEvent.click(screen.getByTestId('reader-more-trigger'))
+      fireEvent.click(await screen.findByRole('button', { name: '重排当前页' }))
+      await waitFor(() => {
+        expect(spyReparse).toHaveBeenCalledTimes(1)
+      })
+
+      // Switch to Book B while Book A reparse is still in flight
+      fireEvent.click(screen.getByRole('button', { name: '书库' }))
+      const cardB = await screen.findByTestId('book-card-bk_rep_b')
+      fireEvent.click(within(cardB).getByRole('button', { name: '打开阅读' }))
+      expect(await screen.findByText('Reparse B Clean Content')).toBeInTheDocument()
+
+      // Book A reparse finishes late -> MUST NOT overwrite Book B blocks or snapshots
+      await act(async () => {
+        reparseDef.resolve({
+          blocks: [makeBlock('bk_rep_a', 'ra_new', 'Reparse A STALE OVERWRITE')],
+          snapshots: [
+            {
+              book_id: 'bk_rep_a',
+              page_idx: 0,
+              tier: 'standard',
+              engine_id: 'stale_reparse_engine',
+              schema_version: '1',
+              updated_at: 99,
+            },
+          ],
+          engine_id: 'stale_reparse_engine',
+          tier: 'standard',
+        })
+      })
+
+      expect(screen.getByText('Reparse B Clean Content')).toBeInTheDocument()
+      expect(screen.queryByText('Reparse A STALE OVERWRITE')).not.toBeInTheDocument()
+      expect(screen.queryByText(/stale_reparse_engine/)).not.toBeInTheDocument()
+    } finally {
+      cleanup()
+      restoreLayout()
+      spyListBooks.mockRestore()
+      spyListExcerpts.mockRestore()
+      spyNativePdf.mockRestore()
+      spyAppInfo.mockRestore()
+      spySettings.mockRestore()
+      spyChatReadiness.mockRestore()
+      spySetupStatus.mockRestore()
+      spyJobs.mockRestore()
+      spyGetBlocks.mockRestore()
+      spyToc.mockRestore()
+      spySnaps.mockRestore()
+      spyConvs.mockRestore()
+      spyViewport.mockRestore()
+      spyReparse.mockRestore()
+      runtime.cleanup()
+    }
+  })
+
+  it('prevents bypassing download-all re-entrancy guard when switching providers and switching back (F7)', async () => {
+    const runtime = installMockTauriRuntime()
+    const pendingDownloads: Array<ReturnType<typeof deferred<{ target_path: string; bytes_written: number; sha256: string }>>> = []
+
+    const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockResolvedValue(makeSettings())
+    const spyPresets = vi.spyOn(ipc, 'getPresets').mockResolvedValue(structuredClone(FALLBACK_PRESETS))
+    const spyProviders = vi
+      .spyOn(ipc, 'listProviders')
+      .mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
+    const spyCatalog = vi
+      .spyOn(ipc, 'listModelCatalog')
+      .mockResolvedValue(structuredClone(FALLBACK_MODELS))
+    const spyBudget = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
+      device_profile: 'M1 Pro 16GB',
+      total_unified_memory_mb: 16_384,
+      app_safe_limit_mb: 8_704,
+      naive_sum_mb: 4_180,
+      peak_active_mb: 4_180,
+      resident_mb: 0,
+      active_local_providers: ['mineru_local'],
+      mutual_exclusion_groups: [],
+      over_safe_limit: false,
+      pressure_level: 'normal',
+      vlm_idle_unload_secs: 90,
+      translator_idle_unload_secs: 180,
+      summary: 'ok',
+    })
+    const spySecrets = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: false,
+      status: 'stopped',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+    const spyDownload = vi.spyOn(ipc, 'downloadModel').mockImplementation(() => {
+      const d = deferred<{ target_path: string; bytes_written: number; sha256: string }>()
+      pendingDownloads.push(d)
+      return d.promise
+    })
+
+    try {
+      render(
+        <ServiceHub
+          offlineLock={false}
+          initialTab="providers"
+          initialProviderId="mineru_local"
+          onOfflineLockChange={vi.fn()}
+          onActiveCloudCountChange={vi.fn()}
+        />,
+      )
+
+      await waitFor(() => {
+        expect(spyGetSettings).toHaveBeenCalledTimes(1)
+      })
+
+      const dlAllBtn = screen.getByTestId(
+        'download-all-MinerU2.5-Pro-2605-1.2B-GGUF',
+      ) as HTMLButtonElement
+      fireEvent.click(dlAllBtn)
+
+      await waitFor(() => {
+        expect(spyDownload).toHaveBeenCalledTimes(2)
+        expect(dlAllBtn).toBeDisabled()
+      })
+
+      // Switch to another provider and immediately switch back to mineru_local
+      fireEvent.click(screen.getByTestId('provider-tab-ollama'))
+      fireEvent.click(screen.getByTestId('provider-tab-mineru_local'))
+
+      const dlAllBtnAfterSwitch = screen.getByTestId(
+        'download-all-MinerU2.5-Pro-2605-1.2B-GGUF',
+      ) as HTMLButtonElement
+      expect(
+        dlAllBtnAfterSwitch,
+        'download-all button MUST stay disabled while batch files are still actively downloading',
+      ).toBeDisabled()
+
+      fireEvent.click(dlAllBtnAfterSwitch)
+      expect(spyDownload).toHaveBeenCalledTimes(2)
+    } finally {
+      cleanup()
+      await act(async () => {
+        for (const d of pendingDownloads) {
+          d.reject(new Error('cleanup'))
+          await d.promise.catch(() => {})
+        }
+      })
+      spyGetSettings.mockRestore()
+      spyPresets.mockRestore()
+      spyProviders.mockRestore()
+      spyCatalog.mockRestore()
+      spyBudget.mockRestore()
+      spySecrets.mockRestore()
+      spyHealth.mockRestore()
+      spyDownload.mockRestore()
+      runtime.cleanup()
+    }
+  })
+
+  it('exposes real-time byte progress and cancel control during AlternateVersionDownload HF download (F8)', async () => {
+    const runtime = installMockTauriRuntime()
+    const hfPending = deferred<{ target_path: string; bytes_written: number; sha256: string }>()
+
+    const hfSettings = makeSettings({
+      service_hub: {
+        ...structuredClone(FALLBACK_PRESETS.hybrid_fast),
+        model_source: 'hf_mirror',
+      },
+    })
+
+    const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockResolvedValue(hfSettings)
+    const spyPresets = vi.spyOn(ipc, 'getPresets').mockResolvedValue(structuredClone(FALLBACK_PRESETS))
+    const spyProviders = vi
+      .spyOn(ipc, 'listProviders')
+      .mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
+    const spyCatalog = vi
+      .spyOn(ipc, 'listModelCatalog')
+      .mockResolvedValue(structuredClone(FALLBACK_MODELS))
+    const spyBudget = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
+      device_profile: 'M1 Pro 16GB',
+      total_unified_memory_mb: 16_384,
+      app_safe_limit_mb: 8_704,
+      naive_sum_mb: 4_180,
+      peak_active_mb: 4_180,
+      resident_mb: 0,
+      active_local_providers: ['mineru_local'],
+      mutual_exclusion_groups: [],
+      over_safe_limit: false,
+      pressure_level: 'normal',
+      vlm_idle_unload_secs: 90,
+      translator_idle_unload_secs: 180,
+      summary: 'ok',
+    })
+    const spySecrets = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: false,
+      status: 'stopped',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+    const spyPreviewHf = vi.spyOn(ipc, 'previewHfModelVariant').mockResolvedValue({
+      repo: 'tencent/Hy-MT3-1.8B-GGUF',
+      series_match: true,
+      files: [{ filename: 'Hy-MT3-1.8B-Q4_K_M.gguf', size_bytes: 1_200_000_000 }],
+    })
+    const spyDownloadHf = vi.spyOn(ipc, 'downloadHfModelFile').mockReturnValue(hfPending.promise)
+    const spyCancel = vi.spyOn(ipc, 'cancelModelDownload').mockResolvedValue(true)
+
+    try {
+      render(
+        <ServiceHub
+          offlineLock={false}
+          initialTab="providers"
+          initialProviderId="llama_cpp"
+          onOfflineLockChange={vi.fn()}
+          onActiveCloudCountChange={vi.fn()}
+        />,
+      )
+
+      const repoInput = await screen.findByTestId('hf-repo-tencent/Hy-MT3-1.8B-GGUF')
+      fireEvent.change(repoInput, { target: { value: 'tencent/Hy-MT3-1.8B-GGUF' } })
+      fireEvent.click(screen.getByTestId('hf-lookup-tencent/Hy-MT3-1.8B-GGUF'))
+
+      const hfDlBtn = await screen.findByTestId(
+        'hf-download-tencent/Hy-MT3-1.8B-GGUF-Hy-MT3-1.8B-Q4_K_M.gguf',
+      )
+      fireEvent.click(hfDlBtn)
+
+      await waitFor(() => {
+        expect(spyDownloadHf).toHaveBeenCalledTimes(1)
+      })
+
+      // Backend emits model-download-progress with token_model_id = repo
+      act(() => {
+        runtime.emit('model-download-progress', {
+          model_id: 'tencent/Hy-MT3-1.8B-GGUF',
+          filename: 'Hy-MT3-1.8B-Q4_K_M.gguf',
+          downloaded_bytes: 300_000_000,
+          total_bytes: 1_200_000_000,
+        })
+      })
+
+      // MUST display live progress and expose cancel button that calls cancelModelDownload(repo, filename)
+      expect(await screen.findByText(/300\.0 MB/)).toBeInTheDocument()
+      const cancelBtn = screen.getByRole('button', { name: /取消下载/ })
+      fireEvent.click(cancelBtn)
+      await waitFor(() => {
+        expect(spyCancel).toHaveBeenCalledWith(
+          'tencent/Hy-MT3-1.8B-GGUF',
+          'Hy-MT3-1.8B-Q4_K_M.gguf',
+        )
+      })
+    } finally {
+      cleanup()
+      await act(async () => {
+        hfPending.reject(new Error('cleanup'))
+        await hfPending.promise.catch(() => {})
+      })
+      spyGetSettings.mockRestore()
+      spyPresets.mockRestore()
+      spyProviders.mockRestore()
+      spyCatalog.mockRestore()
+      spyBudget.mockRestore()
+      spySecrets.mockRestore()
+      spyHealth.mockRestore()
+      spyPreviewHf.mockRestore()
+      spyDownloadHf.mockRestore()
+      spyCancel.mockRestore()
+      runtime.cleanup()
+    }
+  })
+})
+
+// ============================================================================
+// Suite 3: ExcerptsView & ReaderView + CommandPalette 边界回归
+// ============================================================================
+describe('Challenger Suite 3: ExcerptsView, ReaderView & CommandPalette boundary contracts', () => {
+  it('ExcerptsView enforces bookFilter export bookId and disables export when filtered book has 0 excerpts despite non-empty total', async () => {
+    const bookWithExcerpts = makeBook({ id: 'bk_has', title: 'Annotated Paper' })
+    const bookEmpty = makeBook({ id: 'bk_zero', title: 'Clean Paper' })
+    const excerpts: ExcerptRecord[] = [
+      {
+        id: 'exc_1',
+        book_id: 'bk_has',
+        page_idx: 0,
+        block_id: 'b0',
+        bbox_json: '{"x0":0.1,"y0":0.1,"x1":0.9,"y1":0.2}',
+        quote_text: 'Excerpt one',
+        note_text: '',
+        color: 'amber',
+        created_at: 1,
+        updated_at: 1,
+      },
+      {
+        id: 'exc_2',
+        book_id: 'bk_has',
+        page_idx: 2,
+        block_id: 'b2',
+        bbox_json: '{"x0":0.1,"y0":0.2,"x1":0.9,"y1":0.3}',
+        quote_text: 'Excerpt two',
+        note_text: 'note',
+        color: 'amber',
+        created_at: 2,
+        updated_at: 2,
+      },
+    ]
+    const onExport = vi.fn()
+
+    render(
+      <ExcerptsView
+        excerpts={excerpts}
+        books={[bookWithExcerpts, bookEmpty]}
+        onJumpToExcerpt={vi.fn()}
+        onDeleteExcerpt={vi.fn()}
+        onExportMarkdown={onExport}
+        onOpenReader={vi.fn()}
+      />,
+    )
+
+    const exportBtn = screen.getByTestId('export-excerpts-btn')
+    expect(exportBtn).not.toBeDisabled()
+    fireEvent.click(exportBtn)
+    expect(onExport).toHaveBeenLastCalledWith(null)
+
+    const pickBook = async (label: string) => {
+      fireEvent.click(screen.getByRole('combobox', { name: '按文档筛选摘录' }))
+      const option = await screen.findByRole('option', { name: label })
+      fireEvent.pointerDown(option)
+      fireEvent.mouseDown(option)
+      fireEvent.pointerUp(option)
+      fireEvent.mouseUp(option)
+      fireEvent.click(option)
+    }
+
+    await pickBook('Clean Paper')
+    await waitFor(() => {
+      expect(exportBtn).toBeDisabled()
+    })
+    fireEvent.click(exportBtn)
+    expect(onExport).toHaveBeenCalledTimes(1)
+
+    await pickBook('Annotated Paper')
+    await waitFor(() => {
+      expect(exportBtn).not.toBeDisabled()
+    })
+    fireEvent.click(exportBtn)
+    expect(onExport).toHaveBeenLastCalledWith('bk_has')
+
+    await pickBook('全部文档')
+    await waitFor(() => {
+      expect(exportBtn).toHaveTextContent('导出全部 Markdown')
+    })
+    fireEvent.click(exportBtn)
+    expect(onExport).toHaveBeenLastCalledWith(null)
+  })
+
+  it('EPUB mode completely prevents bilingual and split/PiP via ReaderView toolbar, CommandPalette, and Cmd+\\ shortcut', async () => {
+    const runtime = installMockTauriRuntime()
+    const epubBook = makeBook({
+      id: 'bk_epub_guard',
+      title: 'Guarded EPUB',
+      file_format: 'epub',
+      page_count: 3,
+    })
+
+    const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([epubBook])
+    const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
+    const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
+    const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
+      name: 'Folio',
+      version: '0.1.0-alpha.7',
+      platform: 'macos',
+      arch: 'aarch64',
+      target_baseline: 'M1 Pro 16GB',
+      active_cloud_count: 0,
+      offline_lock: false,
+    })
+    const spySettings = vi.spyOn(ipc, 'getSettings').mockResolvedValue(
+      makeSettings({
+        setup: {
+          completed: true,
+          deferred: false,
+          auto_start_mineru: true,
+          mineru_choice: 'local',
+          pack_choice: 'recommended',
+        },
+      }),
+    )
+    const spySave = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => next)
+    const spyChatReadiness = vi.spyOn(ipc, 'checkChatReadiness').mockResolvedValue({
+      configured: true,
+      provider_id: 'omlx',
+      model_id: null,
+      has_cloud_key: false,
+    })
+    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockResolvedValue(
+      makeSetupStatus({
+        packChoice: 'recommended',
+        mineruFound: true,
+        onnxInstalled: true,
+        ggufInstalled: true,
+        showSetup: false,
+      }),
+    )
+    const spyJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+    const spyGetBlocks = vi.spyOn(ipc, 'getBookBlocks').mockResolvedValue([])
+    const spyToc = vi.spyOn(ipc, 'getBookToc').mockResolvedValue([])
+    const spySnaps = vi.spyOn(ipc, 'listPageSnapshots').mockResolvedValue([])
+    const spyConvs = vi.spyOn(ipc, 'listConversations').mockResolvedValue([])
+    const spyViewport = vi.spyOn(ipc, 'updateViewportPriority').mockResolvedValue()
+    const spyChapter = vi.spyOn(ipc, 'getEpubChapter').mockResolvedValue({
+      index: 0,
+      title: 'Intro',
+      html: '<p>EPUB body paragraph</p>',
+      text: 'EPUB body paragraph',
+      page_count: 3,
+    })
+
+    try {
+      render(<App />)
+      const card = await screen.findByTestId('book-card-bk_epub_guard')
+      fireEvent.click(within(card).getByRole('button', { name: '打开阅读' }))
+
+      await waitFor(() => {
+        expect(screen.getByTestId('epub-sandbox-iframe')).toBeInTheDocument()
+      })
+
+      // Toolbar: 4 view-mode buttons and bilingual toggle MUST be absent
+      for (const mode of ['original', 'split', 'pip', 'reflow']) {
+        expect(screen.queryByTestId(`view-mode-${mode}`)).not.toBeInTheDocument()
+      }
+      expect(screen.queryByRole('button', { name: '切换双语对照' })).not.toBeInTheDocument()
+
+      // Cmd+\ shortcut MUST NOT toggle split/PiP typography
+      const saveCallsBefore = spySave.mock.calls.length
+      fireEvent.keyDown(window, { key: '\\', metaKey: true })
+      expect(spySave.mock.calls.length).toBe(saveCallsBefore)
+      expect(screen.queryByTestId('pip-verify-window')).not.toBeInTheDocument()
+
+      // CommandPalette (Cmd+K): split/PiP, bilingual, and reparse commands MUST be hidden
+      fireEvent.keyDown(window, { key: 'k', metaKey: true })
+      expect(await screen.findByTestId('command-palette')).toBeInTheDocument()
+      expect(screen.queryByText('切换分屏/画中画')).not.toBeInTheDocument()
+      expect(screen.queryByText('切换交错双语')).not.toBeInTheDocument()
+      expect(screen.queryByText('重排当前页')).not.toBeInTheDocument()
+    } finally {
+      cleanup()
+      spyListBooks.mockRestore()
+      spyListExcerpts.mockRestore()
+      spyNativePdf.mockRestore()
+      spyAppInfo.mockRestore()
+      spySettings.mockRestore()
+      spySave.mockRestore()
+      spyChatReadiness.mockRestore()
+      spySetupStatus.mockRestore()
+      spyJobs.mockRestore()
+      spyGetBlocks.mockRestore()
+      spyToc.mockRestore()
+      spySnaps.mockRestore()
+      spyConvs.mockRestore()
+      spyViewport.mockRestore()
+      spyChapter.mockRestore()
+      runtime.cleanup()
+    }
+  })
+
+  it('small_only formula card upgrade never emits advanced or standard across all parse_tier values', () => {
+    const restoreLayout = mockVirtualizerLayout()
+    const eqBlock = makeBlock('bk_eq', 'eq_0', '', 0, {
+      block_type: 'equation',
+      latex: null,
+      image_path: 'images/eq_0.webp',
+    })
+
+    try {
+      for (const tier of ['flash', 'basic', 'standard', 'advanced', 'high', 'xhigh']) {
+        const onReparse = vi.fn()
+        const { unmount } = render(
+          <ReaderView
+            book={makeBook({ id: 'bk_eq', title: 'Math Paper', parse_tier: tier })}
+            pageIdx={0}
+            blocks={[eqBlock]}
+            toc={[]}
+            excerpts={[]}
+            snapshots={[]}
+            nativePdfAvailable={false}
+            fileUrl={null}
+            packChoice="small_only"
+            translations={{}}
+            bilingualEnabled={false}
+            typography={{ ...BASE_TYPOGRAPHY, view_mode: 'reflow' }}
+            companionOpen={false}
+            activeBlockId={null}
+            dictState={{ open: false, query: '', loading: false, result: null, error: null }}
+            onChangePage={vi.fn()}
+            onSelectBlock={vi.fn()}
+            onToggleBilingual={vi.fn()}
+            onTypographyChange={vi.fn()}
+            onToggleCompanion={vi.fn()}
+            onReparsePage={onReparse}
+            onRequestTranslateVisible={vi.fn()}
+            onAskSelection={vi.fn()}
+            onSaveExcerptSelection={vi.fn()}
+            onLookupWord={vi.fn()}
+            onCloseDict={vi.fn()}
+            onExplainWordWithCompanion={vi.fn()}
+            onJumpToExcerpt={vi.fn()}
+            onBackToLibrary={vi.fn()}
+          />,
+        )
+
+        fireEvent.click(screen.getByRole('button', { name: '升档重排' }))
+        expect(onReparse).toHaveBeenCalledTimes(1)
+        const requestedTier = onReparse.mock.calls[0][0]
+        expect(requestedTier, `small_only with book tier=${tier} must only request basic`).toBe('basic')
+        expect(requestedTier).not.toBe('standard')
+        expect(requestedTier).not.toBe('advanced')
+        unmount()
+      }
+    } finally {
+      restoreLayout()
+    }
+  })
+})
+
+// ============================================================================
+// Suite 4: 构建产物、IPC 跨端契约与文案禁词静态完整性回归
+// ============================================================================
+describe('Challenger Suite 4: Build artifacts, IPC contract & copy hygiene regressions', () => {
+  const distDir = path.join(REPO_ROOT, 'dist')
+  const hasDist = fs.existsSync(path.join(distDir, 'index.html'))
+
+  it.skipIf(!hasDist)(
+    'dist/assets/*.css url(...) references all resolve to existing files or valid woff2 data URIs with zero .ttf/.woff residue',
+    () => {
+      const distFiles = walkFiles(distDir)
+      const totalBytes = distFiles.reduce((sum, f) => sum + fs.statSync(f).size, 0)
+      expect(totalBytes, 'dist/ must stay <= 2.0 MiB').toBeLessThanOrEqual(2 * 1024 * 1024)
+
+      const legacyFontFiles = distFiles.filter((f) => /\.(ttf|woff)$/i.test(f))
+      expect(legacyFontFiles).toEqual([])
+
+      const cssFiles = distFiles.filter((f) => f.endsWith('.css'))
+      expect(cssFiles.length).toBeGreaterThan(0)
+
+      const urlRe = /url\(([^)]+)\)/g
+      let totalUrls = 0
+      const broken: string[] = []
+      const legacyUrls: string[] = []
+
+      for (const cssFile of cssFiles) {
+        const content = fs.readFileSync(cssFile, 'utf8')
+        let match: RegExpExecArray | null
+        while ((match = urlRe.exec(content)) !== null) {
+          totalUrls += 1
+          const raw = match[1].trim().replace(/^['"]|['"]$/g, '')
+          if (raw.startsWith('data:')) {
+            if (!/^data:(?:font\/woff2|image\/[^;]+);base64,[A-Za-z0-9+/=]+$/.test(raw)) {
+              broken.push(`${path.relative(REPO_ROOT, cssFile)} -> ${raw.slice(0, 64)}`)
+            }
+            if (/font\/woff;|truetype|\.ttf|\.woff(?!2)/i.test(raw)) {
+              legacyUrls.push(raw.slice(0, 64))
+            }
+          } else {
+            const clean = raw.split(/[?#]/)[0]
+            if (/\.(ttf|woff)$/i.test(clean)) {
+              legacyUrls.push(raw)
+            }
+            const target = clean.startsWith('/')
+              ? path.join(distDir, clean.slice(1))
+              : path.resolve(path.dirname(cssFile), clean)
+            if (!fs.existsSync(target)) {
+              broken.push(`${path.relative(REPO_ROOT, cssFile)} -> ${raw}`)
+            }
+          }
+        }
+      }
+
+      expect(totalUrls).toBeGreaterThan(0)
+      expect(broken).toEqual([])
+      expect(legacyUrls).toEqual([])
+    },
+  )
+
+  it.skipIf(!hasDist)(
+    'dist/index.html script/link references all exist and dist/ has zero pdfjs-dist or katex.worker residue',
+    () => {
+      const indexHtml = fs.readFileSync(path.join(distDir, 'index.html'), 'utf8')
+      const refRe = /(?:src|href)=["']([^"']+)["']/g
+      const missing: string[] = []
+      let refCount = 0
+      let match: RegExpExecArray | null
+      while ((match = refRe.exec(indexHtml)) !== null) {
+        refCount += 1
+        const ref = match[1]
+        if (ref.startsWith('data:')) continue
+        const target = ref.startsWith('/')
+          ? path.join(distDir, ref.slice(1))
+          : path.resolve(distDir, ref)
+        if (!fs.existsSync(target)) missing.push(ref)
+      }
+      expect(refCount).toBeGreaterThan(0)
+      expect(missing).toEqual([])
+
+      const distFiles = walkFiles(distDir)
+      const residue: string[] = []
+      for (const file of distFiles) {
+        if (/pdfjs|katex\.worker/i.test(path.basename(file))) {
+          residue.push(path.relative(REPO_ROOT, file))
+        }
+        if (!/\.(js|css|html)$/i.test(file)) continue
+        const content = fs.readFileSync(file, 'utf8')
+        if (/pdfjs-dist|pdf\.worker|katex\.worker/i.test(content)) {
+          residue.push(path.relative(REPO_ROOT, file))
+        }
+      }
+      expect(residue).toEqual([])
+    },
+  )
+
+  it('src/lib/ipc.ts commands, parameter keys, and Tauri events match src-tauri/src/lib.rs 100%', () => {
+    const libRs = fs.readFileSync(path.join(REPO_ROOT, 'src-tauri/src/lib.rs'), 'utf8')
+    const handlerBlock = libRs.match(/tauri::generate_handler!\[([\s\S]*?)\]/)?.[1] ?? ''
+    const rustCommands = new Set(
+      handlerBlock
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((s) => s.split('::').pop()!),
+    )
+    expect(rustCommands.size).toBeGreaterThanOrEqual(65)
+
+    // Parse all #[tauri::command] signatures for parameter name validation
+    const rustParams = new Map<string, Array<{ camel: string; optional: boolean }>>()
+    for (const rsFile of walkFiles(path.join(REPO_ROOT, 'src-tauri/src/commands'), (f) =>
+      f.endsWith('.rs'),
+    )) {
+      const content = fs.readFileSync(rsFile, 'utf8')
+      const cmdRe = /#\[tauri::command\]\s*pub\s+(?:async\s+)?fn\s+(\w+)\s*\(([\s\S]*?)\)\s*(?:->|\{)/g
+      let m: RegExpExecArray | null
+      while ((m = cmdRe.exec(content)) !== null) {
+        const params: Array<{ camel: string; optional: boolean }> = []
+        for (const part of m[2].split(',')) {
+          const p = part.trim()
+          const idx = p.indexOf(':')
+          if (idx === -1) continue
+          const pName = p.slice(0, idx).replace(/^mut\s+/, '').trim()
+          const pType = p.slice(idx + 1).trim()
+          if (pType.includes('State<') || pType.includes('AppHandle') || pType.includes('Window')) {
+            continue
+          }
+          params.push({
+            camel: pName.replace(/_([a-z])/g, (_, ch: string) => ch.toUpperCase()),
+            optional: pType.startsWith('Option<'),
+          })
+        }
+        rustParams.set(m[1], params)
+      }
+    }
+
+    const tsSrcFiles = walkFiles(
+      path.join(REPO_ROOT, 'src'),
+      (f) => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'),
+    )
+    const missingInRust: string[] = []
+    const argMismatches: string[] = []
+    const seenTsCommands = new Set<string>()
+
+    for (const tsFile of tsSrcFiles) {
+      const content = fs.readFileSync(tsFile, 'utf8')
+      const invokeRe =
+        /invoke(?:Tauri)?(?:<[^>]+>)?\(\s*'([^']+)'(?:\s*,\s*(\{[\s\S]*?\}|[^)]+))?\)/g
+      let m: RegExpExecArray | null
+      while ((m = invokeRe.exec(content)) !== null) {
+        const cmd = m[1]
+        seenTsCommands.add(cmd)
+        if (!rustCommands.has(cmd)) {
+          missingInRust.push(`${path.relative(REPO_ROOT, tsFile)}:${cmd}`)
+          continue
+        }
+        const expected = rustParams.get(cmd)
+        if (!expected) {
+          argMismatches.push(`${cmd}: missing Rust signature`)
+          continue
+        }
+        const rawArgs = (m[2] ?? '').trim()
+        const required = expected.filter((p) => !p.optional).map((p) => p.camel)
+        const allowed = new Set(expected.map((p) => p.camel))
+        if (rawArgs.startsWith('{')) {
+          const keys = rawArgs
+            .slice(1, -1)
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+            .map((s) => s.split(':')[0].trim())
+          for (const req of required) {
+            if (!keys.includes(req)) argMismatches.push(`${cmd}: missing required arg ${req}`)
+          }
+          for (const k of keys) {
+            if (!allowed.has(k)) argMismatches.push(`${cmd}: unknown arg ${k}`)
+          }
+        } else if (required.length > 0) {
+          argMismatches.push(`${cmd}: missing object args for required [${required.join(', ')}]`)
+        }
+      }
+    }
+
+    expect(seenTsCommands.size).toBeGreaterThanOrEqual(64)
+    expect(missingInRust).toEqual([])
+    expect(argMismatches).toEqual([])
+
+    // Verify all emitted Tauri event names match listened event names 1:1
+    const rustEvents = new Set<string>()
+    for (const rsFile of walkFiles(path.join(REPO_ROOT, 'src-tauri/src'), (f) => f.endsWith('.rs'))) {
+      const content = fs.readFileSync(rsFile, 'utf8')
+      const re = /\.emit\(\s*"([^"]+)"/g
+      let m: RegExpExecArray | null
+      while ((m = re.exec(content)) !== null) rustEvents.add(m[1])
+    }
+    const tsEvents = new Set<string>()
+    for (const tsFile of tsSrcFiles) {
+      const content = fs.readFileSync(tsFile, 'utf8')
+      const re = /listen(?:<[^>]+>)?\(\s*'([^']+)'/g
+      let m: RegExpExecArray | null
+      while ((m = re.exec(content)) !== null) tsEvents.add(m[1])
+    }
+    expect([...tsEvents].sort()).toEqual([...rustEvents].sort())
+  })
+
+  it('all Chinese user-visible text across src/, Rust sources, and docs contains zero BANNED_COPY_WORDS or EXCLUDED_SCOPE_TERMS', () => {
+    const forbidden = [...BANNED_COPY_WORDS, ...EXCLUDED_SCOPE_TERMS]
+    const violations: string[] = []
+
+    const checkText = (relPath: string, text: string) => {
+      const lines = text.split('\n')
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i]
+        for (const word of forbidden) {
+          if (line.includes(word)) {
+            violations.push(`${relPath}:${i + 1} [${word}] ${line.trim().slice(0, 100)}`)
+          }
+        }
+      }
+    }
+
+    // 1. copy.ts (excluding the BANNED_COPY_WORDS / EXCLUDED_SCOPE_TERMS definitions)
+    const copyContent = fs.readFileSync(path.join(REPO_ROOT, 'src/lib/copy.ts'), 'utf8')
+    const cutoff = copyContent.indexOf('export const BANNED_COPY_WORDS')
+    expect(cutoff).toBeGreaterThan(0)
+    checkText('src/lib/copy.ts', copyContent.slice(0, cutoff))
+
+    // 2. All non-test TS/TSX source files
+    for (const file of walkFiles(
+      path.join(REPO_ROOT, 'src'),
+      (f) => /\.(ts|tsx)$/.test(f) && !f.includes('.test.') && !f.endsWith('/copy.ts'),
+    )) {
+      checkText(path.relative(REPO_ROOT, file), fs.readFileSync(file, 'utf8'))
+    }
+
+    // 3. Rust non-test source lines (strip trailing #[cfg(test)] mod tests sections)
+    for (const relDir of ['src-tauri/src', 'crates/folio-core/src']) {
+      for (const file of walkFiles(path.join(REPO_ROOT, relDir), (f) => f.endsWith('.rs'))) {
+        const raw = fs.readFileSync(file, 'utf8')
+        const testIdx = raw.indexOf('#[cfg(test)]')
+        const prodPart = testIdx >= 0 ? raw.slice(0, testIdx) : raw
+        checkText(path.relative(REPO_ROOT, file), prodPart)
+      }
+    }
+
+    // 4. Repository docs (README.md, PROJECT.md, docs/*.md)
+    const docFiles = [
+      path.join(REPO_ROOT, 'README.md'),
+      path.join(REPO_ROOT, 'PROJECT.md'),
+      ...walkFiles(path.join(REPO_ROOT, 'docs'), (f) => f.endsWith('.md')),
+    ].filter((f) => fs.existsSync(f))
+    for (const file of docFiles) {
+      checkText(path.relative(REPO_ROOT, file), fs.readFileSync(file, 'utf8'))
+    }
+
+    expect(violations).toEqual([])
+  })
+})

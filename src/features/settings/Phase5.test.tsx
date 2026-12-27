@@ -36,6 +36,36 @@ describe('Phase 5 CommandPalette and SystemToolsSection', () => {
     expect(onNavigate).toHaveBeenCalledWith('settings')
   })
 
+  it('CommandPalette hides PDF-only split/bilingual/reparse actions when reading an EPUB (B14)', () => {
+    render(
+      <CommandPalette
+        open
+        books={[]}
+        offlineLock={false}
+        activeBookFormat="epub"
+        onOpenChange={vi.fn()}
+        onNavigate={vi.fn()}
+        onImport={vi.fn()}
+        onOpenBook={vi.fn()}
+        onToggleOfflineLock={vi.fn()}
+        onToggleSplitPip={vi.fn()}
+        onToggleBilingual={vi.fn()}
+        onToggleCompanion={vi.fn()}
+        onCycleTheme={vi.fn()}
+        onSetTheme={vi.fn()}
+        onApplyPreset={vi.fn()}
+        onToggleFont={vi.fn()}
+        onReparseCurrentPage={vi.fn()}
+        onSearchDocument={vi.fn()}
+      />,
+    )
+    expect(screen.queryByText('切换分屏/画中画')).not.toBeInTheDocument()
+    expect(screen.queryByText('切换交错双语')).not.toBeInTheDocument()
+    expect(screen.queryByText('重排当前页')).not.toBeInTheDocument()
+    expect(screen.getByText('开关伴读面板')).toBeInTheDocument()
+    expect(screen.getByText('切换字体')).toBeInTheDocument()
+  })
+
   it('SystemToolsSection shows live MCP badge and real MinerU stage placeholder', () => {
     render(<SystemToolsSection onNotice={vi.fn()} />)
     const mcpSwitch = screen.getByRole('switch', { name: '切换本机只读 MCP 服务' })

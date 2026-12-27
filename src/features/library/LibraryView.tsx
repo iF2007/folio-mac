@@ -1,5 +1,5 @@
 import { BookOpen, CheckCircle2, FileUp, KeyRound, Loader2, Search, Trash2, X } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/dialog'
@@ -16,6 +16,14 @@ import { ipc, normalizeParseTier, type BookRecord, type JobSnapshot, type Preset
 import { cn } from '@/lib/utils'
 
 type FormatFilter = 'all' | 'pdf' | 'epub' | 'image' | 'flash'
+
+const FORMAT_FILTER_LABELS: Record<FormatFilter, string> = {
+  all: '全部',
+  pdf: 'PDF',
+  epub: 'EPUB',
+  image: '图片',
+  flash: '待精排',
+}
 
 const IMPORTABLE_EXT = /\.(pdf|epub|png|jpe?g|webp)$/i
 type SortOrder = 'updated' | 'title'
@@ -59,6 +67,11 @@ export function LibraryView({
   const [draggingOver, setDraggingOver] = useState(false)
   const [pendingDeleteBook, setPendingDeleteBook] = useState<BookRecord | null>(null)
   const [jobs, setJobs] = useState<JobSnapshot[]>([])
+  const onImportPathRef = useRef(onImportPath)
+  onImportPathRef.current = onImportPath
+  const onDragDropNoticeRef = useRef(onDragDropNotice)
+  onDragDropNoticeRef.current = onDragDropNotice
+  const hasImportPath = Boolean(onImportPath)
 
   // Poll active parse jobs only while desktop has queued/running jobs (checks once on mount).
   useEffect(() => {
@@ -88,7 +101,7 @@ export function LibraryView({
 
   // Subscribe to native Tauri file drag-and-drop so macOS drops import directly.
   useEffect(() => {
-    if (!desktopConnected || !onImportPath) return
+    if (!desktopConnected || !hasImportPath) return
     let unlisten: (() => void) | null = null
     let cancelled = false
     import('@tauri-apps/api/webviewWindow')
@@ -103,9 +116,9 @@ export function LibraryView({
             setDraggingOver(false)
             for (const p of event.payload.paths) {
               if (IMPORTABLE_EXT.test(p)) {
-                onImportPath(p)
+                onImportPathRef.current?.(p)
               } else {
-                onDragDropNotice?.('仅支持导入 PDF、EPUB、PNG、JPG 或 WEBP。')
+                onDragDropNoticeRef.current?.('仅支持导入 PDF、EPUB、PNG、JPG 或 WEBP。')
               }
             }
           }
@@ -122,7 +135,7 @@ export function LibraryView({
       cancelled = true
       unlisten?.()
     }
-  }, [desktopConnected, onImportPath])
+  }, [desktopConnected, hasImportPath])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -346,7 +359,7 @@ export function LibraryView({
           description={
             books.length === 0
               ? emptyMeta.description
-              : `当前筛选条件下未找到匹配「${query || formatFilter}」的条目。`
+              : `当前筛选条件下未找到匹配「${query.trim() || FORMAT_FILTER_LABELS[formatFilter]}」的条目。`
           }
           details={books.length === 0 ? emptyMeta.details : undefined}
           actions={
@@ -385,8 +398,12 @@ export function LibraryView({
               >
                 <div className="space-y-2.5">
                   <div className="flex items-start justify-between gap-2">
-                    <h2 className="line-clamp-2 text-sm font-medium text-ink">{book.title}</h2>
-                    <Badge tone="neutral">{book.file_format.toUpperCase()}</Badge>
+                    <h2 className="min-w-0 line-clamp-2 break-words text-sm font-medium text-ink">
+                      {book.title}
+                    </h2>
+                    <Badge tone="neutral" className="shrink-0">
+                      {book.file_format.toUpperCase()}
+                    </Badge>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Badge tone={!isEpub && normalizedTier === 'flash' ? 'amber' : 'neutral'}>

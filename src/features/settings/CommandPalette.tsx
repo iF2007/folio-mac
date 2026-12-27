@@ -26,6 +26,7 @@ export interface CommandPaletteProps {
   open: boolean
   books: BookRecord[]
   offlineLock: boolean
+  activeBookFormat?: string | null
   onOpenChange: (open: boolean) => void
   onNavigate: (nav: 'library' | 'reader' | 'excerpts' | 'settings') => void
   onImport: () => void
@@ -49,6 +50,7 @@ export function CommandPalette({
   open,
   books,
   offlineLock,
+  activeBookFormat = null,
   onOpenChange,
   onNavigate,
   onImport,
@@ -68,6 +70,7 @@ export function CommandPalette({
     fn()
     onOpenChange(false)
   }
+  const isEpub = activeBookFormat?.toLowerCase() === 'epub'
 
   return (
     <Dialog open={open} onOpenChange={(next) => onOpenChange(next)}>
@@ -84,7 +87,7 @@ export function CommandPalette({
               className="w-full bg-transparent text-sm text-ink placeholder:text-ink-muted focus:outline-none"
             />
           </div>
-          <Command.List className="folio-scroll max-h-[380px] overflow-y-auto p-2 text-xs">
+          <Command.List className="folio-scroll max-h-[min(380px,62vh)] overflow-y-auto p-2 text-xs">
             <Command.Empty className="py-6 text-center text-ink-muted">
               无匹配命令。
             </Command.Empty>
@@ -121,27 +124,31 @@ export function CommandPalette({
                   <span className="ml-auto text-[10px] text-ink-muted">Cmd+F</span>
                 </Command.Item>
               )}
-              <Command.Item onSelect={() => run(onToggleSplitPip)} className={ITEM_CLASS}>
-                <PictureInPicture2 className="h-3.5 w-3.5" aria-hidden="true" />
-                切换分屏/画中画
-                <span className="ml-auto text-[10px] text-ink-muted">Cmd+\</span>
-              </Command.Item>
+              {!isEpub && (
+                <Command.Item onSelect={() => run(onToggleSplitPip)} className={ITEM_CLASS}>
+                  <PictureInPicture2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  切换分屏/画中画
+                  <span className="ml-auto text-[10px] text-ink-muted">Cmd+\</span>
+                </Command.Item>
+              )}
               <Command.Item onSelect={() => run(onToggleCompanion)} className={ITEM_CLASS}>
-                  <MessageSquareText className="h-3.5 w-3.5" aria-hidden="true" />
-                  开关伴读面板
-                  <span className="ml-auto text-[10px] text-ink-muted">Cmd+L</span>
+                <MessageSquareText className="h-3.5 w-3.5" aria-hidden="true" />
+                开关伴读面板
+                <span className="ml-auto text-[10px] text-ink-muted">Cmd+L</span>
               </Command.Item>
-              <Command.Item onSelect={() => run(onToggleBilingual)} className={ITEM_CLASS}>
-                <Languages className="h-3.5 w-3.5" aria-hidden="true" />
-                切换交错双语
-              </Command.Item>
+              {!isEpub && (
+                <Command.Item onSelect={() => run(onToggleBilingual)} className={ITEM_CLASS}>
+                  <Languages className="h-3.5 w-3.5" aria-hidden="true" />
+                  切换交错双语
+                </Command.Item>
+              )}
               {onToggleFont && (
                 <Command.Item onSelect={() => run(onToggleFont)} className={ITEM_CLASS}>
                   <Type className="h-3.5 w-3.5" aria-hidden="true" />
                   切换字体
                 </Command.Item>
               )}
-              {onReparseCurrentPage && (
+              {onReparseCurrentPage && !isEpub && (
                 <Command.Item onSelect={() => run(onReparseCurrentPage)} className={ITEM_CLASS}>
                   <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                   重排当前页

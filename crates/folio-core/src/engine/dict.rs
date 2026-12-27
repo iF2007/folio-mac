@@ -418,7 +418,11 @@ impl MdxDictionary {
             let Some(&meta) = self.record_blocks.get(idx) else {
                 return Err(DictError::InvalidFormat("记录块索引超出范围".into()));
             };
-            let local_start = cursor.saturating_sub(meta.decomp_start) as usize;
+            let local_start_u64 = cursor
+                .checked_sub(meta.decomp_start)
+                .ok_or_else(|| DictError::InvalidFormat("记录块解压长度与偏移不连续".into()))?;
+            let local_start = usize::try_from(local_start_u64)
+                .map_err(|_| DictError::InvalidFormat("记录块内偏移溢出".into()))?;
 
             // Fast path: slice directly from bounded in-memory decompressed block cache.
             let cached_step = {
@@ -455,6 +459,11 @@ impl MdxDictionary {
                 meta.decomp_size as usize,
                 &mut decomp,
             )?;
+            if decomp.len() as u64 != meta.decomp_size {
+                return Err(DictError::InvalidFormat(
+                    "记录块实际解压长度与声明不符".into(),
+                ));
+            }
             let next_cursor = append_record_slice(
                 &decomp,
                 meta.decomp_start,
@@ -507,7 +516,14 @@ fn append_record_slice(
     }
     let block_end_global = decomp_start.saturating_add(decomp.len() as u64);
     let take_until_global = target_end.min(block_end_global);
-    let local_end = (take_until_global - decomp_start) as usize;
+    let local_end_u64 = take_until_global
+        .checked_sub(decomp_start)
+        .ok_or_else(|| DictError::InvalidFormat("记录块偏移倒挂".into()))?;
+    let local_end = usize::try_from(local_end_u64)
+        .map_err(|_| DictError::InvalidFormat("记录块结束偏移溢出".into()))?;
+    if local_end <= local_start || local_end > decomp.len() {
+        return Err(DictError::InvalidFormat("记录块切片范围无效".into()));
+    }
     if raw.len().saturating_add(local_end - local_start) > MAX_DICT_BLOCK_BYTES {
         return Err(DictError::Decompress("词条内容超过 16 MiB 上限".into()));
     }
@@ -544,7 +560,7 @@ fn decode_block_into(
         2 => {
             let cap = expected_decomp.clamp(64, MAX_DICT_BLOCK_BYTES);
             if out.capacity() < cap {
-                out.reserve(cap - out.capacity());
+                out.reserve(cap);
             }
             let mut decoder = ZlibDecoder::new(payload.as_ref());
             let mut limited = (&mut decoder).take((MAX_DICT_BLOCK_BYTES as u64) + 1);

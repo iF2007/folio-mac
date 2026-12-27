@@ -15,13 +15,11 @@ tokio = { version = "1.55.0", features = [
   "process",
   "sync",
   "time",
-  "signal",
   "net",
 ] }
 tokio-util = "0.7.20"
 zip = { version = "9.10.1", default-features = false, features = [
   "deflate-flate2-zlib-rs",
-  "zstd-rs",
 ] }
 flate2 = "1.1.11"
 crc32fast = "1.5.6"
@@ -39,7 +37,6 @@ reqwest = { version = "0.13.5", default-features = false, features = [
   "system-proxy",
   "json",
   "stream",
-  "multipart",
   "gzip",
   "zstd",
 ] }
@@ -49,13 +46,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 serde_yaml = "0.9.34"
 sonic-rs = "0.5.12"
-rusqlite = { version = "0.44.0", features = [
-  "bundled",
-  "backup",
-  "functions",
-  "hooks",
-  "limits",
-] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 zstd = "0.14.6"
 
 aes-gcm = "0.11.1"

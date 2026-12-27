@@ -34,6 +34,7 @@ fn compile_swift_bridge() {
             "-target",
             swift_target,
             "-O",
+            "-whole-module-optimization",
             "-o",
         ])
         .arg(&lib_path)

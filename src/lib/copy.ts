@@ -13,6 +13,7 @@ import {
   type ParseMode,
   type ParseTier,
   type PresetId,
+  type PypiMirror,
   type ViewMode,
 } from './ipc'
 
@@ -88,9 +89,9 @@ export const SECTION_EMPTY_STATES: Record<
     description: '尚未导入文档。拖入 PDF / EPUB / 图片或点击导入；导入后先以预览档建索引，再精排当前页。',
     actionLabel: '导入文档',
     details: [
-      '默认解析档：MinerU 4.5.6（standard）',
+      '本地解析引擎：MinerU 4.5.6（支持 flash / basic / standard / advanced）',
       '滑动窗口：16 页 · 并发窗口：1',
-      '默认下载源：Hugging Face（支持切换 HF-Mirror / ModelScope / 本地）',
+      '默认下载源：ModelScope · 阿里云 PyPI 镜像（支持按需切换）',
     ],
   },
   reader: {
@@ -133,6 +134,7 @@ export const SERVICE_HUB_COPY = {
   poolTitle: '引擎与供应商池',
   memoryTitle: '统一内存预算',
   modelSourceTitle: '本地模型下载源',
+  pypiMirrorTitle: 'PyPI 安装镜像',
   modelDirLabel: '模型目录',
   saveConfig: '保存配置',
   saveKey: '保存密钥',
@@ -169,6 +171,8 @@ export const SERVICE_HUB_COPY = {
   memoryWarning: '当前峰值超过安全线，将触发互斥卸载。',
   localModeNoRemote: '当前为本地离线模式，拒绝发起网络下载。',
   hfMirrorEnvHint: '自动注入 HF_ENDPOINT=https://hf-mirror.com 与 HF_HUB_DISABLE_XET=1。',
+  modelscopeMissingRepo: 'ModelScope 暂无此模型镜像仓库，请切换至 HF-Mirror 或 Hugging Face。',
+  switchToHfMirror: '切换到 HF-Mirror',
   previewModeHint: PREVIEW_MODE_NOTICE,
 } as const
 
@@ -192,10 +196,36 @@ export const MODEL_SOURCE_META: ReadonlyArray<{
   label: string
   endpoint: string
 }> = [
-  { id: 'huggingface', label: 'Hugging Face', endpoint: 'huggingface.co' },
-  { id: 'hf_mirror', label: 'HF-Mirror', endpoint: 'hf-mirror.com' },
   { id: 'modelscope', label: 'ModelScope', endpoint: 'modelscope.cn' },
+  { id: 'hf_mirror', label: 'HF-Mirror', endpoint: 'hf-mirror.com' },
+  { id: 'huggingface', label: 'Hugging Face', endpoint: 'huggingface.co' },
   { id: 'local', label: '本地离线', endpoint: 'file://' },
+]
+
+export const PYPI_MIRROR_META: ReadonlyArray<{
+  id: PypiMirror
+  label: string
+  host: string
+  indexUrl: string
+}> = [
+  {
+    id: 'aliyun',
+    label: '阿里云',
+    host: 'mirrors.aliyun.com',
+    indexUrl: 'https://mirrors.aliyun.com/pypi/simple',
+  },
+  {
+    id: 'tsinghua',
+    label: '清华 TUNA',
+    host: 'pypi.tuna.tsinghua.edu.cn',
+    indexUrl: 'https://pypi.tuna.tsinghua.edu.cn/simple',
+  },
+  {
+    id: 'official',
+    label: 'PyPI 官方',
+    host: 'pypi.org',
+    indexUrl: 'https://pypi.org/simple',
+  },
 ]
 
 export const CAPABILITY_META: Record<CapabilityId, { label: string; note: string }> = {
@@ -229,22 +259,36 @@ export const SETUP_COPY = {
   mineruIncompatible: '当前版本低于 4.5.0，不兼容 Folio 所需的 v1 解析接口。请安装 MinerU 4.5.6 后再继续。',
   mineruUpgrade: '当前版本低于 4.5.6，建议重新执行安装命令升级到 4.5.6。',
   pythonReady: '已找到可用的 Python',
-  pythonMissing: '未找到 python3',
+  pythonMissing: '未找到受支持的 Python',
   pythonOld: '当前 Python 版本不能安装 MinerU。需要 3.11 到 3.14，推荐 3.12。',
+  pythonDetected: (version: string | null | undefined, path: string | null | undefined) =>
+    `已检测到：Python ${version ?? '未知'}${path ? `（${path}）` : ''}`,
   pythonHint: '可先安装 Python 3.12，再重新检查。Homebrew 可用 brew install python@3.12。',
   uvReady: '已找到 uv',
   uvMissing: '未找到 uv，将使用 python3 创建虚拟环境',
   modelsReady: '所选模型已就绪',
   modelsMissing: '还缺模型',
-  installHintLabel: '在终端运行这条命令，装到 Folio 会查找的 ~/mineru-venv',
+  pypiMirror: 'PyPI 镜像源',
+  installNow: '一键安装 MinerU 4.5.6',
+  reinstallNow: '重新安装 MinerU 4.5.6',
+  installing: '正在安装 MinerU 4.5.6…',
+  cancelInstall: '取消安装',
+  canceling: '正在取消…',
+  installCanceled: '已取消 MinerU 安装。',
+  installBlockedPython: '请先安装 Python 3.11–3.14，再使用应用内安装。',
+  installOffline: '离线锁已开启，无法联网安装 MinerU。',
+  installHintLabel: '也可在终端手动运行这条命令，装到 ~/mineru-venv',
   copyCommand: '复制命令',
   copied: '已复制安装命令',
   copyFailed: '复制失败，请手动选中命令。',
-  chinaMirror: '国内网络可在安装命令末尾加上 -i https://mirrors.aliyun.com/pypi/simple。',
   afterInstall: '安装完成后点重新检查。Folio 会查找 PATH、~/.local/bin 和 ~/mineru-venv。',
   downloadBlocked: '先安装 MinerU，再下载模型。',
   downloadBlockedVersion: '当前 MinerU 版本过旧（需 4.5.0 及以上），请先升级再下载模型。',
   downloadSource: '模型下载源',
+  cancelDownload: '取消下载',
+  downloadCanceled: '已取消模型下载。',
+  closeBlockedInstall: 'MinerU 正在安装中，请先点击「取消安装」再关闭窗口。',
+  closeBlockedDownload: '模型正在下载中，请先点击「取消下载」再关闭窗口。',
   recheck: '重新检查',
   recommended: '推荐：ONNX 小模型 + GGUF 视觉模型',
   recommendedNote: '约 1.7 GB。对应默认 standard 档，适合论文、扫描件和公式。',

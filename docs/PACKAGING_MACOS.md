@@ -1,20 +1,23 @@
-# macOS and Linux packaging
+# macOS packaging and signing
 
-`folio-mac` targets Apple Silicon macOS (`aarch64-apple-darwin`, macOS 14.0+) as its primary platform. Linux `x86_64` `.deb` and `.AppImage` packages use the `pdfjs-dist` fallback.
+`folio-mac` targets Apple Silicon macOS (`aarch64-apple-darwin`, macOS 14.0+).
 
 ## Prerequisites
 
-| Platform | Required Tools |
+| Target | Required tools |
 | :--- | :--- |
-| **macOS (`arm64`)** | macOS 14.0+, Xcode Command Line Tools (`xcode-select --install`), Rust (`aarch64-apple-darwin`), Node.js 22 + npm |
-| **macOS Notarization** | Apple Developer ID Application certificate + `xcrun notarytool` keychain profile |
-| **Linux (`ubuntu-24.04`)** | `libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf cmake libfuse2t64` |
+| macOS `arm64` build | macOS 14.0+, Xcode Command Line Tools (`xcode-select --install`), Rust (`aarch64-apple-darwin`), Node.js 22 + npm |
+| macOS notarization | Apple Developer ID Application certificate and `xcrun notarytool` keychain profile |
 
----
+## End-user launch for un-notarized builds
 
-## End-user launch for an un-notarized macOS build
+GitHub Release alpha builds are ad-hoc signed with `--pagesize=4096` and are not notarized yet. Verify the checksum before installing:
 
-GitHub Release alpha builds are ad-hoc signed with `--pagesize=4096` and are **not notarized** with Apple yet. After dragging `Folio.app` into `/Applications`, clear the Gatekeeper quarantine attribute before launching:
+```bash
+shasum -a 256 -c SHA256SUMS.txt
+```
+
+After dragging `Folio.app` into `/Applications`, clear the Gatekeeper quarantine attribute before launching:
 
 ```bash
 xattr -dr com.apple.quarantine /Applications/Folio.app
@@ -22,25 +25,17 @@ xattr -dr com.apple.quarantine /Applications/Folio.app
 xattr -cr /Applications/Folio.app
 ```
 
-Verify archive checksums before installing:
-
-```bash
-shasum -a 256 -c SHA256SUMS.txt
-```
-
----
-
-## Unsigned local macOS build and ad-hoc signing
+## Unsigned local build and ad-hoc signing
 
 ```bash
 npm ci
 npm run build
 npx tauri build --bundles app --target aarch64-apple-darwin
-# Or run checks, build, ad-hoc signing, and codesign verification in one step:
+# Or run checks, build, ad-hoc signing, and codesign verification in one command:
 ./scripts/verify_local_mac.sh --build-app
 ```
 
-macOS 26.5 and later enforce AMFI page-size checks that can send `SIGKILL` to binaries signed with the default 16 KB page size (`tauri#15801`). Pass `--pagesize=4096` when signing, and sign before creating `.dmg` or `.tar.gz` archives.
+macOS 26.5 and later enforce AMFI page-size checks that can send `SIGKILL` to binaries signed with the default 16 KB page size (`tauri#15801`). Pass `--pagesize=4096` when signing, and sign before creating `.dmg` or `.app.tar.gz` archives:
 
 ```bash
 APP_PATH="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Folio.app"
@@ -53,13 +48,13 @@ codesign --verify --deep --strict "$APP_PATH"
 codesign -dv --verbose=2 "$APP_PATH"
 ```
 
----
-
 ## Signed `.dmg` build and notarization
+
+Sign `Folio.app` with `--pagesize=4096` before packaging the `.dmg` so the notarized disk image carries the signed bundle:
 
 ```bash
 export APPLE_SIGNING_IDENTITY="Developer ID Application: Your Name (TEAMID)"
-npx tauri build --bundles app,dmg --target aarch64-apple-darwin
+CI=true npx tauri build --bundles app --target aarch64-apple-darwin
 
 APP_PATH="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Folio.app"
 [ -d "$APP_PATH" ] || APP_PATH="target/aarch64-apple-darwin/release/bundle/macos/Folio.app"
@@ -68,33 +63,26 @@ codesign --force --deep --options runtime --timestamp --pagesize=4096 \
   --sign "$APPLE_SIGNING_IDENTITY" "$APP_PATH"
 codesign --verify --deep --strict "$APP_PATH"
 
-DMG_PATH="$(find src-tauri/target target -path '*/aarch64-apple-darwin/release/bundle/dmg/Folio_*_aarch64.dmg' 2>/dev/null | head -n 1)"
+TAG="v$(node -p "require('./package.json').version")"
+DMG_PATH="Folio_${TAG}_aarch64.dmg"
+STAGING_DIR="$(mktemp -d)"
+trap 'rm -rf "$STAGING_DIR"' EXIT
+cp -R "$APP_PATH" "$STAGING_DIR/Folio.app"
+ln -s /Applications "$STAGING_DIR/Applications"
+hdiutil create -volname "Folio" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_PATH"
+hdiutil verify "$DMG_PATH"
+
+codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG_PATH"
 xcrun notarytool submit "$DMG_PATH" --keychain-profile "folio-notary" --wait
 xcrun stapler staple "$DMG_PATH"
 spctl --assess --type open --context context:primary-signature --verbose "$DMG_PATH"
 ```
 
----
-
 ## Keychain `-34018` and `FOLIO_ALLOW_FILE_DEK=1`
 
-| Symptom / Build | Behavior & Action |
+| Build / scenario | Behavior and action |
 | :--- | :--- |
-| **Release macOS build** | Stores one DEK in Keychain (`service: com.folio-mac.app`, `account: master-dek-v1`) using `apple-native-keyring-store`'s `keychain` feature (not `protected`) to avoid entitlement error `-34018` on ad-hoc/local builds. |
-| **Headless / ad-hoc Keychain failure** | If Keychain denies access, Folio reuses an existing `master.dek`, falls back when the secrets table is empty, or honors `FOLIO_ALLOW_FILE_DEK=1` for unsigned builds (do not enable for shared/production machines). |
-| **Repeated prompts on upgrades** | Sign consistently with the same Developer ID Application certificate. |
-| **Linux / debug builds** | Automatically use the `0600` file-backed DEK store in the app data directory. |
-
----
-
-## Linux `x86_64` packaging
-
-Linux builds use `pdfjs-dist` instead of native `CoreGraphics`/`PDFKit` and do not include MPS or Metal acceleration. On Ubuntu 24.04, set `APPIMAGE_EXTRACT_AND_RUN=1` (no FUSE mount required on CI) and `NO_STRIP=true` (avoids `linuxdeploy` `strip` failures on `.relr.dyn` ELF sections):
-
-```bash
-npm ci
-npm run build
-APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=true npx tauri build --bundles deb,appimage
-```
-
-Outputs land in `target/release/bundle/{deb,appimage}/` (or `src-tauri/target/release/bundle/{deb,appimage}/`).
+| Release macOS build | Stores one DEK in Keychain (`service: com.folio-mac.app`, `account: master-dek-v1`) using `apple-native-keyring-store`'s `keychain` feature (not `protected`) to avoid entitlement error `-34018` on ad-hoc builds. |
+| Headless or ad-hoc Keychain failure | If Keychain denies access, Folio reuses an existing `master.dek`, falls back when the secrets table is empty, or honors `FOLIO_ALLOW_FILE_DEK=1` for unsigned builds (do not enable on shared machines). |
+| Repeated prompts on upgrades | Sign consistently with the same Developer ID Application certificate. |
+| Debug builds | Use the `0600` file-backed DEK store in `~/Library/Application Support/com.folio-mac.app/`. |

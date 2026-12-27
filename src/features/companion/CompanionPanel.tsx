@@ -94,12 +94,12 @@ export function CompanionPanel({
   return (
     <div className="flex h-full flex-col" data-testid="companion-panel">
       {/* Header */}
-      <div className="flex h-10 shrink-0 items-center justify-between gap-1.5 border-b border-hairline px-3">
+      <div className="flex h-10 shrink-0 items-center justify-between gap-1.5 border-b border-hairline px-2.5">
         <div className="flex min-w-0 items-center gap-1.5">
           <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent-blue" aria-hidden="true" />
           <span className="shrink-0 text-xs font-semibold text-ink">伴读</span>
           {bookTitle && (
-            <Badge tone="neutral" className="max-w-[116px] truncate" title={bookTitle}>
+            <Badge tone="neutral" className="max-w-[96px] truncate" title={bookTitle}>
               <span className="truncate">{bookTitle}</span>
             </Badge>
           )}
@@ -112,7 +112,7 @@ export function CompanionPanel({
               onClick={onNewConversation}
               aria-label="新对话"
               title="新对话"
-              className="rounded p-1 text-ink-muted hover:bg-surface-elevated hover:text-ink cursor-pointer"
+              className="shrink-0 rounded p-1 text-ink-muted hover:bg-surface-elevated hover:text-ink cursor-pointer"
             >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
@@ -125,7 +125,7 @@ export function CompanionPanel({
                     type="button"
                     aria-label="历史对话"
                     title="历史对话"
-                    className="rounded p-1 text-ink-muted hover:bg-surface-elevated hover:text-ink cursor-pointer"
+                    className="shrink-0 rounded p-1 text-ink-muted hover:bg-surface-elevated hover:text-ink cursor-pointer"
                   >
                     <History className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
@@ -177,7 +177,7 @@ export function CompanionPanel({
             ariaLabel="思考深度"
             size="sm"
             value={thinkingMode}
-            className="h-6 px-1.5 text-[10px]"
+            className="h-6 max-w-[88px] shrink-0 px-1.5 text-[10px]"
             options={[
               { value: 'default', label: '思考：中' },
               { value: 'enabled', label: '思考：高' },
@@ -190,7 +190,7 @@ export function CompanionPanel({
               type="button"
               onClick={onClose}
               aria-label="关闭伴读面板"
-              className="rounded p-1 text-ink-muted hover:bg-surface-elevated hover:text-ink cursor-pointer"
+              className="shrink-0 rounded p-1 text-ink-muted hover:bg-surface-elevated hover:text-ink cursor-pointer"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
             </button>

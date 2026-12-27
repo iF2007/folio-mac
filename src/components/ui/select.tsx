@@ -45,21 +45,24 @@ export function Select<T extends string = string>({
         aria-label={ariaLabel}
         data-testid={testId}
         className={cn(
-          'inline-flex items-center justify-between gap-2 rounded-md border border-hairline bg-surface-elevated text-ink transition-colors hover:border-ink-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer',
+          'inline-flex min-w-0 max-w-full items-center justify-between gap-2 overflow-hidden rounded-md border border-hairline bg-surface-elevated text-ink transition-colors hover:border-ink-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer',
           size === 'sm' ? 'h-7 px-2 text-[11px]' : 'h-8 px-2.5 text-xs',
           className,
         )}
       >
-        <BaseSelect.Value placeholder={placeholder}>
+        <BaseSelect.Value
+          placeholder={placeholder}
+          className="min-w-0 flex-1 truncate text-left whitespace-nowrap"
+        >
           {selectedLabel ?? placeholder}
         </BaseSelect.Value>
-        <BaseSelect.Icon className="text-ink-muted">
+        <BaseSelect.Icon className="shrink-0 text-ink-muted">
           <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
         </BaseSelect.Icon>
       </BaseSelect.Trigger>
       <BaseSelect.Portal>
-        <BaseSelect.Positioner sideOffset={4} alignItemWithTrigger={false}>
-          <BaseSelect.Popup className="z-50 max-h-64 min-w-[var(--anchor-width)] overflow-y-auto rounded-lg border border-hairline bg-surface-elevated p-1 text-xs text-ink shadow-xl folio-scroll focus:outline-none">
+        <BaseSelect.Positioner sideOffset={4} alignItemWithTrigger={false} className="z-50">
+          <BaseSelect.Popup className="max-h-64 min-w-[var(--anchor-width)] overflow-y-auto rounded-lg border border-hairline bg-surface-elevated p-1 text-xs text-ink shadow-xl folio-scroll focus:outline-none">
             {options.map((opt) => (
               <BaseSelect.Item
                 key={opt.value}

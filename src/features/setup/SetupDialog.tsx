@@ -1,4 +1,6 @@
-import { useMemo, useState } from 'react'
+import { Download, Loader2, X } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { ModelSourceSelector, PypiMirrorSelector } from '@/components/NetworkSourceControls'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -6,22 +8,29 @@ import {
   DialogDescription,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { MODEL_SOURCE_META, SETUP_COPY } from '@/lib/copy'
+import { SETUP_COPY } from '@/lib/copy'
 import { mapPool, SETUP_DOWNLOAD_CONCURRENCY } from '@/lib/downloadPool'
 import { formatModelBytes } from '@/lib/format'
 import {
   ipc,
   ipcErrorMessage,
+  listenMineruInstallProgress,
+  listenModelDownloadProgress,
   normalizeParseTier,
   restartMineruIfRunning,
+  withSyncedParseTier,
   type AppSettings,
   type MinerUPackChoice,
   type ModelSource,
+  type ParseTier,
+  type PypiMirror,
+  type SetupDownloadItem,
   type SetupStatus,
 } from '@/lib/ipc'
 
 const MIN_COMPATIBLE_MINERU: readonly [number, number, number] = [4, 5, 0]
 const RECOMMENDED_MINERU: readonly [number, number, number] = [4, 5, 6]
+const MAX_INSTALL_LOG_LINES = 40
 
 export function parseSemver(version: string | null | undefined): [number, number, number] | null {
   if (!version) return null
@@ -54,10 +63,45 @@ interface SetupDialogProps {
   onSettingsChange: (settings: AppSettings) => void
 }
 
+interface DownloadProgressState {
+  doneFiles: number
+  totalFiles: number
+  activeFile: string | null
+  downloadedBytes: number
+  totalBytes: number
+}
+
 function pendingBytes(status: SetupStatus): number {
   return status.runtime.downloads
     .filter((item) => !item.installed && item.filename)
     .reduce((sum, item) => sum + (item.size_bytes ?? 0), 0)
+}
+
+function resolveSetupParseTier(currentTier: ParseTier, packChoice: MinerUPackChoice): ParseTier {
+  if (packChoice === 'small_only') return 'basic'
+  return currentTier === 'basic' ? 'standard' : currentTier
+}
+
+function sumFileProgress(
+  map: Map<string, { downloaded: number; total: number }>,
+): { downloaded: number; total: number } {
+  let downloaded = 0
+  let total = 0
+  for (const entry of map.values()) {
+    downloaded += entry.downloaded
+    total += entry.total
+  }
+  return { downloaded, total }
+}
+
+function buildLocalSetupPrefs(packChoice: MinerUPackChoice, completed: boolean) {
+  return {
+    completed,
+    deferred: false,
+    auto_start_mineru: true,
+    mineru_choice: 'local' as const,
+    pack_choice: packChoice,
+  }
 }
 
 export function SetupDialog({
@@ -74,15 +118,88 @@ export function SetupDialog({
     savedPack === 'small_only' ? 'small_only' : 'recommended',
   )
   const [busy, setBusy] = useState(false)
-  const [progress, setProgress] = useState<string | null>(null)
+  const [installing, setInstalling] = useState(false)
+  const [cancelingInstall, setCancelingInstall] = useState(false)
+  const [installStageMessage, setInstallStageMessage] = useState<string | null>(null)
+  const [installLogs, setInstallLogs] = useState<string[]>([])
+  const [downloading, setDownloading] = useState(false)
+  const [downloadProgress, setDownloadProgress] = useState<DownloadProgressState | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
+
+  const cancelingInstallRef = useRef(false)
+  const downloadCanceledRef = useRef(false)
+  const inFlightDownloadsRef = useRef<SetupDownloadItem[]>([])
+  const fileProgressRef = useRef<Map<string, { downloaded: number; total: number }>>(new Map())
+  const downloadMetaRef = useRef<{ doneFiles: number; totalFiles: number; totalBytes: number }>({
+    doneFiles: 0,
+    totalFiles: 0,
+    totalBytes: 0,
+  })
+
+  useEffect(() => {
+    setCopied(false)
+  }, [status.runtime.install_hint])
+
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    let unlistenInstall: (() => void) | null = null
+    let unlistenDownload: (() => void) | null = null
+
+    listenMineruInstallProgress((evt) => {
+      if (cancelled) return
+      if (evt.message) setInstallStageMessage(evt.message)
+      if (evt.line && evt.line.trim()) {
+        setInstallLogs((prev) => [...prev.slice(-(MAX_INSTALL_LOG_LINES - 1)), evt.line!.trim()])
+      }
+    })
+      .then((fn) => {
+        if (cancelled) fn()
+        else unlistenInstall = fn
+      })
+      .catch(() => {})
+
+    listenModelDownloadProgress((evt) => {
+      if (cancelled) return
+      const key = `${evt.model_id}::${evt.filename}`
+      const prev = fileProgressRef.current.get(key)
+      const knownTotal = evt.total_bytes ?? prev?.total ?? 0
+      fileProgressRef.current.set(key, {
+        downloaded: evt.downloaded_bytes,
+        total: knownTotal,
+      })
+      const sums = sumFileProgress(fileProgressRef.current)
+      const meta = downloadMetaRef.current
+      if (meta.totalFiles > 0) {
+        setDownloadProgress({
+          doneFiles: meta.doneFiles,
+          totalFiles: meta.totalFiles,
+          activeFile: evt.filename,
+          downloadedBytes: sums.downloaded,
+          totalBytes: Math.max(meta.totalBytes, sums.total),
+        })
+      }
+    })
+      .then((fn) => {
+        if (cancelled) fn()
+        else unlistenDownload = fn
+      })
+      .catch(() => {})
+
+    return () => {
+      cancelled = true
+      unlistenInstall?.()
+      unlistenDownload?.()
+    }
+  }, [open])
 
   const pending = useMemo(
     () => status.runtime.downloads.filter((item) => !item.installed && item.filename),
     [status.runtime.downloads],
   )
   const pendingSize = formatModelBytes(pendingBytes(status))
+  const pypiMirror: PypiMirror = settings.service_hub.pypi_mirror ?? 'aliyun'
   const mineruVersion = status.runtime.mineru_version
   const parsedMineruVersion = parseSemver(mineruVersion)
   const mineruVersionOk =
@@ -101,6 +218,9 @@ export function SetupDialog({
       parsedMineruVersion !== null &&
       compareSemver(parsedMineruVersion, RECOMMENDED_MINERU) < 0,
   )
+  const showInstallSection =
+    !status.runtime.mineru_api_found || mineruIncompatible || mineruNeedsUpgrade
+  const controlsLocked = busy || installing || downloading
 
   async function persist(next: AppSettings) {
     const saved = await ipc.saveSettings(next)
@@ -108,8 +228,8 @@ export function SetupDialog({
     return saved
   }
 
-  async function refresh() {
-    const next = await ipc.getSetupStatus(packChoice)
+  async function refresh(targetPack: MinerUPackChoice = packChoice) {
+    const next = await ipc.getSetupStatus(targetPack)
     onStatusChange(next)
     return next
   }
@@ -126,8 +246,7 @@ export function SetupDialog({
   async function handlePackChange(next: MinerUPackChoice) {
     setPackChoice(next)
     try {
-      const status = await ipc.getSetupStatus(next)
-      onStatusChange(status)
+      await refresh(next)
     } catch {
       // Preview mode has no desktop runtime. Keep the last checklist.
     }
@@ -154,10 +273,79 @@ export function SetupDialog({
     })
   }
 
+  function handlePypiMirrorChange(mirror: PypiMirror) {
+    return runBusy('保存 PyPI 镜像源失败。', async () => {
+      const updated = await ipc.setPypiMirror(mirror)
+      onSettingsChange({ ...settings, service_hub: updated })
+      await refresh()
+    })
+  }
+
   function handleRecheck() {
     return runBusy('重新检查失败。', async () => {
       await refresh()
     })
+  }
+
+  async function handleInstallMineru() {
+    if (offlineLock) {
+      setError(SETUP_COPY.installOffline)
+      return
+    }
+    if (!status.runtime.python_ok) {
+      setError(SETUP_COPY.installBlockedPython)
+      return
+    }
+    setInstalling(true)
+    setCancelingInstall(false)
+    cancelingInstallRef.current = false
+    setError(null)
+    setInstallStageMessage(SETUP_COPY.installing)
+    setInstallLogs([])
+    try {
+      const updated = await ipc.installMineru()
+      try {
+        await refresh(packChoice)
+      } catch {
+        onStatusChange(updated)
+      }
+      setInstallStageMessage(null)
+    } catch (err: unknown) {
+      const msg = ipcErrorMessage(err, '安装 MinerU 失败。')
+      if (cancelingInstallRef.current || msg.includes('取消')) {
+        setError(SETUP_COPY.installCanceled)
+        try {
+          await refresh()
+        } catch {
+          // ignore follow-up status check failure
+        }
+      } else {
+        setError(msg)
+      }
+      setInstallStageMessage(null)
+    } finally {
+      setInstalling(false)
+      setCancelingInstall(false)
+      cancelingInstallRef.current = false
+    }
+  }
+
+  async function handleCancelInstall() {
+    setCancelingInstall(true)
+    cancelingInstallRef.current = true
+    try {
+      await ipc.cancelMineruInstall()
+    } catch {
+      // cancellation signal best-effort
+    }
+  }
+
+  async function handleCancelModelDownloads() {
+    downloadCanceledRef.current = true
+    const currentInFlight = [...inFlightDownloadsRef.current]
+    await Promise.allSettled(
+      currentInFlight.map((item) => ipc.cancelModelDownload(item.model_id, item.filename)),
+    )
   }
 
   async function handleDownload() {
@@ -165,49 +353,88 @@ export function SetupDialog({
       setError(SETUP_COPY.offline)
       return
     }
+    downloadCanceledRef.current = false
+    inFlightDownloadsRef.current = []
+    fileProgressRef.current.clear()
+    setDownloading(true)
     try {
       await runBusy('下载或启动失败。', async () => {
-        const latest = await persist({
+        const currentTier = normalizeParseTier(settings.service_hub.default_parse_tier)
+        const initialTier = packChoice === 'small_only' ? 'basic' : currentTier
+        let latest = await persist({
           ...settings,
-          service_hub: {
-            ...settings.service_hub,
-            default_parse_tier:
-              packChoice === 'small_only'
-                ? 'basic'
-                : normalizeParseTier(settings.service_hub.default_parse_tier),
-          },
-          setup: {
-            completed: false,
-            deferred: false,
-            auto_start_mineru: true,
-            mineru_choice: 'local',
-            pack_choice: packChoice,
-          },
+          service_hub: withSyncedParseTier(settings.service_hub, initialTier),
+          setup: buildLocalSetupPrefs(packChoice, false),
         })
         const current = await refresh()
         const files = current.runtime.downloads.filter((item) => !item.installed && item.filename)
-        let finished = 0
-        setProgress(SETUP_COPY.downloadingCount(0, files.length))
-        await mapPool(files, SETUP_DOWNLOAD_CONCURRENCY, async (item) => {
-          await ipc.downloadModel(item.model_id, item.filename)
-          finished += 1
-          setProgress(SETUP_COPY.downloadingCount(finished, files.length))
+        const expectedTotalBytes = files.reduce((sum, item) => sum + (item.size_bytes ?? 0), 0)
+        for (const item of files) {
+          fileProgressRef.current.set(`${item.model_id}::${item.filename}`, {
+            downloaded: 0,
+            total: item.size_bytes ?? 0,
+          })
+        }
+        downloadMetaRef.current = {
+          doneFiles: 0,
+          totalFiles: files.length,
+          totalBytes: expectedTotalBytes,
+        }
+        setDownloadProgress({
+          doneFiles: 0,
+          totalFiles: files.length,
+          activeFile: files[0]?.filename ?? null,
+          downloadedBytes: 0,
+          totalBytes: expectedTotalBytes,
         })
+
+        await mapPool(files, SETUP_DOWNLOAD_CONCURRENCY, async (item) => {
+          if (downloadCanceledRef.current) {
+            throw new Error(SETUP_COPY.downloadCanceled)
+          }
+          inFlightDownloadsRef.current.push(item)
+          try {
+            const out = await ipc.downloadModel(item.model_id, item.filename)
+            const key = `${item.model_id}::${item.filename}`
+            const doneSize = out.bytes_written || item.size_bytes || 0
+            fileProgressRef.current.set(key, {
+              downloaded: doneSize,
+              total: item.size_bytes ?? doneSize,
+            })
+            downloadMetaRef.current.doneFiles += 1
+            const sums = sumFileProgress(fileProgressRef.current)
+            setDownloadProgress({
+              doneFiles: downloadMetaRef.current.doneFiles,
+              totalFiles: files.length,
+              activeFile: item.filename,
+              downloadedBytes: sums.downloaded,
+              totalBytes: Math.max(expectedTotalBytes, sums.total),
+            })
+          } finally {
+            inFlightDownloadsRef.current = inFlightDownloadsRef.current.filter(
+              (entry) => !(entry.model_id === item.model_id && entry.filename === item.filename),
+            )
+          }
+        })
+
         const after = await refresh()
         if (after.runtime.runtime_ready) {
+          const finalTier = resolveSetupParseTier(currentTier, packChoice)
+          if (finalTier !== initialTier) {
+            latest = await persist({
+              ...latest,
+              service_hub: withSyncedParseTier(latest.service_hub, finalTier),
+            })
+          }
           const restarted = await restartMineruIfRunning()
           if (!restarted?.reachable) {
             await ipc.startMineru()
           }
+          await refresh()
           await persist({
             ...latest,
-            setup: {
-              completed: true,
-              deferred: false,
-              auto_start_mineru: true,
-              mineru_choice: 'local',
-              pack_choice: packChoice,
-            },
+            service_hub: withSyncedParseTier(latest.service_hub, finalTier),
+            setup: buildLocalSetupPrefs(packChoice, true),
           })
           onOpenChange(false)
         } else {
@@ -218,7 +445,11 @@ export function SetupDialog({
         }
       })
     } finally {
-      setProgress(null)
+      setDownloading(false)
+      setDownloadProgress(null)
+      inFlightDownloadsRef.current = []
+      fileProgressRef.current.clear()
+      downloadMetaRef.current = { doneFiles: 0, totalFiles: 0, totalBytes: 0 }
     }
   }
 
@@ -240,47 +471,95 @@ export function SetupDialog({
 
   function handleStart() {
     return runBusy('启动 MinerU 失败。', async () => {
+      const currentTier = normalizeParseTier(settings.service_hub.default_parse_tier)
+      const nextTier = resolveSetupParseTier(currentTier, packChoice)
+      const needsPrePersist =
+        nextTier !== currentTier || settings.setup?.pack_choice !== packChoice
+      let latest = settings
+      if (needsPrePersist) {
+        latest = await persist({
+          ...settings,
+          service_hub: withSyncedParseTier(settings.service_hub, nextTier),
+          setup: buildLocalSetupPrefs(packChoice, false),
+        })
+      }
       await ipc.startMineru()
+      await refresh()
       await persist({
-        ...settings,
-        setup: {
-          completed: true,
-          deferred: false,
-          auto_start_mineru: true,
-          mineru_choice: 'local',
-          pack_choice: packChoice,
-        },
+        ...latest,
+        service_hub: withSyncedParseTier(latest.service_hub, nextTier),
+        setup: buildLocalSetupPrefs(packChoice, true),
       })
       onOpenChange(false)
     })
   }
 
+  const downloadPct =
+    downloadProgress && downloadProgress.totalBytes > 0
+      ? Math.min(100, Math.round((downloadProgress.downloadedBytes / downloadProgress.totalBytes) * 100))
+      : null
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="w-[min(92vw,36rem)]" data-testid="setup-dialog">
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && (installing || downloading)) {
+          setError(installing ? SETUP_COPY.closeBlockedInstall : SETUP_COPY.closeBlockedDownload)
+          return
+        }
+        onOpenChange(next)
+      }}
+    >
+      <DialogContent className="w-[min(92vw,38rem)]" data-testid="setup-dialog">
         <DialogTitle>{SETUP_COPY.title}</DialogTitle>
         <DialogDescription>{SETUP_COPY.description}</DialogDescription>
 
-        <section className="mt-4 space-y-1.5">
+        {/* Step 1: Python & uv */}
+        <section className="mt-4 space-y-1">
           <h3 className="text-xs font-medium text-ink">{SETUP_COPY.stepPython}</h3>
-          <p className="text-xs text-ink-secondary">
-            {status.runtime.python_ok
-              ? `${SETUP_COPY.pythonReady}${status.runtime.python_version ? ` ${status.runtime.python_version}` : ''}`
-              : status.runtime.python_found
-                ? SETUP_COPY.pythonOld
-                : SETUP_COPY.pythonMissing}
+          <p className="break-words text-xs text-ink-secondary">
+            {status.runtime.python_ok ? (
+              <>
+                {SETUP_COPY.pythonReady}
+                {status.runtime.python_version ? ` ${status.runtime.python_version}` : ''}
+                {status.runtime.python_path ? (
+                  <span className="font-mono text-[11px] text-ink-muted">
+                    {` · ${status.runtime.python_path}`}
+                  </span>
+                ) : null}
+              </>
+            ) : status.runtime.python_found ? (
+              SETUP_COPY.pythonOld
+            ) : (
+              SETUP_COPY.pythonMissing
+            )}
           </p>
+          {!status.runtime.python_ok && status.runtime.python_found && (
+            <p className="break-words font-mono text-[11px] text-ink-muted">
+              {SETUP_COPY.pythonDetected(status.runtime.python_version, status.runtime.python_path)}
+            </p>
+          )}
           {!status.runtime.python_ok && (
             <p className="text-[11px] text-ink-muted">{SETUP_COPY.pythonHint}</p>
           )}
-          <p className="text-[11px] text-ink-muted">
-            {status.runtime.uv_found ? SETUP_COPY.uvReady : SETUP_COPY.uvMissing}
+          <p className="break-words text-[11px] text-ink-muted">
+            {status.runtime.uv_found ? (
+              <>
+                {SETUP_COPY.uvReady}
+                {status.runtime.uv_path ? (
+                  <span className="font-mono">{` · ${status.runtime.uv_path}`}</span>
+                ) : null}
+              </>
+            ) : (
+              SETUP_COPY.uvMissing
+            )}
           </p>
         </section>
 
-        <section className="mt-3 space-y-1.5">
+        {/* Step 2: MinerU 4.5.6 */}
+        <section className="mt-3 space-y-2">
           <h3 className="text-xs font-medium text-ink">{SETUP_COPY.stepMineru}</h3>
-          <p className="text-xs text-ink-secondary">
+          <p className="break-words text-xs text-ink-secondary">
             {status.runtime.mineru_api_found ? SETUP_COPY.mineruReady : SETUP_COPY.mineruMissing}
             {status.runtime.mineru_api_path ? ` · ${status.runtime.mineru_api_path}` : ''}
             {mineruVersion ? ` · ${SETUP_COPY.mineruVersion(mineruVersion)}` : ''}
@@ -293,45 +572,105 @@ export function SetupDialog({
           {mineruNeedsUpgrade && (
             <p className="text-[11px] text-status-warn">{SETUP_COPY.mineruUpgrade}</p>
           )}
-          {(!status.runtime.mineru_api_found || mineruIncompatible || mineruNeedsUpgrade) && (
-            <div className="rounded-md border border-hairline bg-surface px-3 py-2">
-              <div className="text-[11px] text-ink-muted">{SETUP_COPY.installHintLabel}</div>
-              <code className="mt-1 block break-all text-[11px] text-ink">
-                {status.runtime.install_hint}
-              </code>
-              <div className="mt-2 flex flex-wrap items-center gap-2">
-                <Button type="button" variant="secondary" size="sm" onClick={() => void handleCopy()}>
+
+          {showInstallSection && (
+            <div className="space-y-2.5 rounded-md border border-hairline bg-surface px-3 py-2.5">
+              <PypiMirrorSelector
+                value={pypiMirror}
+                onChange={(m) => void handlePypiMirrorChange(m)}
+                disabled={controlsLocked}
+                label={SETUP_COPY.pypiMirror}
+                testIdPrefix="setup-pypi-mirror"
+              />
+
+              <div className="flex flex-wrap items-center gap-2">
+                {installing ? (
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={cancelingInstall}
+                    data-testid="setup-cancel-install"
+                    onClick={() => void handleCancelInstall()}
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{cancelingInstall ? SETUP_COPY.canceling : SETUP_COPY.cancelInstall}</span>
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    variant="default"
+                    size="sm"
+                    disabled={busy || downloading || offlineLock || !status.runtime.python_ok}
+                    data-testid="setup-install-mineru"
+                    onClick={() => void handleInstallMineru()}
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      {status.runtime.mineru_api_found
+                        ? SETUP_COPY.reinstallNow
+                        : SETUP_COPY.installNow}
+                    </span>
+                  </Button>
+                )}
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={installing}
+                  onClick={() => void handleCopy()}
+                >
                   {copied ? SETUP_COPY.copied : SETUP_COPY.copyCommand}
                 </Button>
               </div>
-              <p className="mt-2 text-[11px] text-ink-muted">{SETUP_COPY.afterInstall}</p>
-              <p className="mt-1 text-[11px] text-ink-muted">{SETUP_COPY.chinaMirror}</p>
+
+              {installing && (
+                <div className="space-y-1.5 rounded border border-hairline bg-canvas p-2">
+                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-accent-blue">
+                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                    <span>{installStageMessage ?? SETUP_COPY.installing}</span>
+                  </div>
+                  {installLogs.length > 0 && (
+                    <pre
+                      data-testid="setup-install-logs"
+                      className="folio-scroll max-h-28 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed text-ink-secondary"
+                    >
+                      {installLogs.join('\n')}
+                    </pre>
+                  )}
+                </div>
+              )}
+
+              <div>
+                <div className="text-[11px] text-ink-muted">{SETUP_COPY.installHintLabel}</div>
+                <code
+                  data-testid="setup-install-command"
+                  className="folio-scroll mt-1 block overflow-x-auto whitespace-pre-wrap break-words rounded bg-canvas/70 px-2 py-1.5 font-mono text-[11px] text-ink"
+                >
+                  {status.runtime.install_hint}
+                </code>
+                <p className="mt-1.5 text-[11px] text-ink-muted">{SETUP_COPY.afterInstall}</p>
+              </div>
             </div>
           )}
         </section>
 
+        {/* Step 3: Models */}
         <section className="mt-3 space-y-2">
           <h3 className="text-xs font-medium text-ink">{SETUP_COPY.stepModels}</h3>
-          <p className="text-xs text-ink-secondary">
+          <p className="break-words text-xs text-ink-secondary">
             {status.runtime.missing_models.length === 0
               ? SETUP_COPY.modelsReady
               : `${SETUP_COPY.modelsMissing}：${status.runtime.missing_models.join('、')}`}
           </p>
-          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={SETUP_COPY.downloadSource}>
-            <span className="text-[11px] text-ink-muted">{SETUP_COPY.downloadSource}</span>
-            {MODEL_SOURCE_META.filter((src) => src.id !== 'local').map((src) => (
-              <Button
-                key={src.id}
-                type="button"
-                size="sm"
-                variant={settings.service_hub.model_source === src.id ? 'default' : 'secondary'}
-                disabled={busy}
-                onClick={() => void handleSourceChange(src.id)}
-              >
-                {src.label}
-              </Button>
-            ))}
-          </div>
+          <ModelSourceSelector
+            value={settings.service_hub.model_source}
+            onChange={(src) => void handleSourceChange(src)}
+            includeLocal={false}
+            disabled={controlsLocked}
+            label={SETUP_COPY.downloadSource}
+            testIdPrefix="setup-model-source"
+          />
           <fieldset className="space-y-2">
             {(
               [
@@ -347,6 +686,7 @@ export function SetupDialog({
                   type="radio"
                   name="mineru-pack"
                   className="mt-0.5"
+                  disabled={controlsLocked}
                   checked={packChoice === value}
                   onChange={() => void handlePackChange(value)}
                 />
@@ -360,7 +700,7 @@ export function SetupDialog({
         </section>
 
         {pending.length > 0 && (
-          <p className="mt-3 text-[11px] text-ink-muted">
+          <p className="mt-3 text-[11px] text-ink-muted tabular-nums">
             {SETUP_COPY.pendingFiles(pending.length, pendingSize)}
           </p>
         )}
@@ -369,7 +709,49 @@ export function SetupDialog({
         ) : !mineruVersionOk ? (
           <p className="mt-2 text-[11px] text-status-warn">{SETUP_COPY.downloadBlockedVersion}</p>
         ) : null}
-        {progress && <p className="mt-2 text-[11px] text-accent-blue">{progress}</p>}
+
+        {downloadProgress && (
+          <div
+            data-testid="setup-download-progress"
+            className="mt-2.5 space-y-1.5 rounded-md border border-accent-blue/30 bg-accent-blue-soft px-3 py-2 text-[11px]"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 text-accent-blue">
+              <span className="font-medium tabular-nums">
+                {SETUP_COPY.downloadingCount(downloadProgress.doneFiles, downloadProgress.totalFiles)}
+                {downloadProgress.totalBytes > 0
+                  ? ` · ${formatModelBytes(downloadProgress.downloadedBytes)} / ${formatModelBytes(downloadProgress.totalBytes)}`
+                  : downloadProgress.downloadedBytes > 0
+                    ? ` · ${formatModelBytes(downloadProgress.downloadedBytes)}`
+                    : ''}
+                {downloadPct !== null ? ` (${downloadPct}%)` : ''}
+              </span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                data-testid="setup-cancel-download"
+                onClick={() => void handleCancelModelDownloads()}
+              >
+                <X className="h-3 w-3" aria-hidden="true" />
+                <span>{SETUP_COPY.cancelDownload}</span>
+              </Button>
+            </div>
+            {downloadPct !== null && (
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface">
+                <div
+                  className="h-full bg-accent-blue transition-all"
+                  style={{ width: `${downloadPct}%` }}
+                />
+              </div>
+            )}
+            {downloadProgress.activeFile && (
+              <p className="truncate font-mono text-[10px] text-ink-secondary">
+                {downloadProgress.activeFile}
+              </p>
+            )}
+          </div>
+        )}
+
         {error && (
           <p role="alert" className="mt-2 text-[11px] text-status-warn">
             {error}
@@ -377,21 +759,40 @@ export function SetupDialog({
         )}
 
         <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
-          <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => void handleLater()}>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            disabled={controlsLocked}
+            onClick={() => void handleLater()}
+          >
             {SETUP_COPY.later}
           </Button>
-          <Button type="button" variant="secondary" size="sm" disabled={busy} onClick={() => void handleRecheck()}>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={controlsLocked}
+            onClick={() => void handleRecheck()}
+          >
             {SETUP_COPY.recheck}
           </Button>
           {status.runtime.runtime_ready ? (
-            <Button type="button" size="sm" disabled={busy} onClick={() => void handleStart()}>
+            <Button
+              type="button"
+              variant="default"
+              size="sm"
+              disabled={controlsLocked}
+              onClick={() => void handleStart()}
+            >
               {SETUP_COPY.start}
             </Button>
           ) : (
             <Button
               type="button"
+              variant="default"
               size="sm"
-              disabled={busy || !status.runtime.mineru_api_found || !mineruVersionOk}
+              disabled={controlsLocked || !status.runtime.mineru_api_found || !mineruVersionOk}
               onClick={() => void handleDownload()}
             >
               {SETUP_COPY.download}

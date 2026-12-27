@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { parseBbox } from '@/lib/bbox'
-import { ipcErrorMessage, type NormalizedRect, type ParsedBlockRow } from '@/lib/ipc'
+import type { NormalizedRect, ParsedBlockRow } from '@/lib/ipc'
 import { cn } from '@/lib/utils'
 
 function clientToNormalized(
@@ -65,9 +65,9 @@ async function fetchNativeCropBase64(
 }
 
 /**
- * Dual-backend original PDF pane:
- * - macOS: zero-copy `folio://tile/<doc_id>/<page_idx>?scale=...&dark=...`
- * - Linux / browser preview: `pdfjs-dist` canvas fallback with bundled worker + amber bbox overlay
+ * macOS native original PDF pane:
+ * - Desktop runtime: zero-copy PDFKit/CoreGraphics `folio://tile/<doc_id>/<page_idx>?scale=...&dark=...`
+ * - Non-desktop preview: lightweight placeholder card with amber bbox overlay
  */
 export function OriginalPdfPane({
   bookId,
@@ -75,7 +75,6 @@ export function OriginalPdfPane({
   scale,
   darkInvert,
   nativePdfAvailable,
-  fileUrl,
   blocks,
   activeBlockId,
   regionSelectMode = false,
@@ -84,9 +83,6 @@ export function OriginalPdfPane({
   onRegionSelect,
 }: OriginalPdfPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
-  const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const [pdfError, setPdfError] = useState<string | null>(null)
-  const [pdfLoading, setPdfLoading] = useState(false)
   const [tileNonce, setTileNonce] = useState(0)
   const [tileError, setTileError] = useState<string | null>(null)
   const tileRetriesRef = useRef(0)
@@ -106,31 +102,12 @@ export function OriginalPdfPane({
     return out
   }, [blocks, pageIdx])
 
-  const cropCanvasRegionBase64 = useCallback((r: NormalizedRect): string | undefined => {
-    const canvas = canvasRef.current
-    if (!canvas || canvas.width <= 0 || canvas.height <= 0) return undefined
-    try {
-      const sx = Math.floor(r.x0 * canvas.width)
-      const sy = Math.floor(r.y0 * canvas.height)
-      const sw = Math.max(1, Math.ceil((r.x1 - r.x0) * canvas.width))
-      const sh = Math.max(1, Math.ceil((r.y1 - r.y0) * canvas.height))
-      const off = document.createElement('canvas')
-      off.width = sw
-      off.height = sh
-      const ctx = off.getContext('2d')
-      if (!ctx) return undefined
-      ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh)
-      return off.toDataURL('image/png').split(',')[1]
-    } catch {
-      return undefined
-    }
-  }, [])
-
   useEffect(() => {
     tileRetriesRef.current = 0
     setTileNonce(0)
     setTileError(null)
   }, [bookId, pageIdx, scale, darkInvert])
+
   const crosshairActive = regionSelectMode || altHeld
 
   // Track Alt/Option modifier for subtle cursor hint & Escape to cancel selection mode
@@ -194,8 +171,7 @@ export function OriginalPdfPane({
             onExitRegionSelect?.()
           })
         } else {
-          const crop = cropCanvasRegionBase64(finalRect)
-          onRegionSelect(finalRect, pageIdx, crop)
+          onRegionSelect(finalRect, pageIdx, undefined)
           onExitRegionSelect?.()
         }
       }
@@ -207,69 +183,7 @@ export function OriginalPdfPane({
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
-  }, [
-    dragStart,
-    nativePdfAvailable,
-    bookId,
-    pageIdx,
-    onRegionSelect,
-    onExitRegionSelect,
-    cropCanvasRegionBase64,
-  ])
-
-  // Linux / non-macOS `pdfjs-dist` fallback renderer: lazy-loads both pdfjs-dist and its worker URL
-  // so macOS native PDFKit/CoreGraphics never loads pdfjs-dist on the hot path.
-  useEffect(() => {
-    if (nativePdfAvailable || !fileUrl) return
-    let cancelled = false
-    let loadingTask: { promise: Promise<any>; destroy: () => Promise<void> } | null = null
-    let renderTask: { promise: Promise<void>; cancel: () => void } | null = null
-    setPdfError(null)
-    setPdfLoading(true)
-    ;(async () => {
-      try {
-        const [pdfjs, workerMod] = await Promise.all([
-          import('pdfjs-dist'),
-          import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
-        ])
-        if (cancelled) return
-        pdfjs.GlobalWorkerOptions.workerSrc = workerMod.default
-        loadingTask = pdfjs.getDocument({ url: fileUrl })
-        const doc = await loadingTask.promise
-        if (cancelled) return
-        const page = await doc.getPage(pageIdx + 1)
-        const viewport = page.getViewport({ scale })
-        const canvas = canvasRef.current
-        if (!canvas || cancelled) return
-        const ctx = canvas.getContext('2d')
-        if (!ctx) return
-        canvas.width = Math.ceil(viewport.width)
-        canvas.height = Math.ceil(viewport.height)
-        renderTask = page.render({ canvas, canvasContext: ctx, viewport })
-        await renderTask?.promise
-        if (!cancelled) setPdfLoading(false)
-      } catch (err: unknown) {
-        if (!cancelled) {
-          setPdfLoading(false)
-          const msg = ipcErrorMessage(err, 'PDF 预览渲染失败。')
-          if (!msg.toLowerCase().includes('cancel')) {
-            setPdfError(msg)
-          }
-        }
-      }
-    })()
-    return () => {
-      cancelled = true
-      try {
-        renderTask?.cancel()
-      } catch {
-        // ignore cancellation errors
-      }
-      if (loadingTask) {
-        void loadingTask.destroy()
-      }
-    }
-  }, [nativePdfAvailable, fileUrl, pageIdx, scale])
+  }, [dragStart, nativePdfAvailable, bookId, pageIdx, onRegionSelect, onExitRegionSelect])
 
   return (
     <div className="folio-scroll relative flex h-full w-full items-start justify-center overflow-auto bg-canvas p-5">
@@ -320,27 +234,6 @@ export function OriginalPdfPane({
               }}
             />
           )
-        ) : fileUrl ? (
-          pdfError ? (
-            <div className="flex h-96 w-72 items-center justify-center p-4 text-center text-xs text-amber-text">
-              {pdfError}
-            </div>
-          ) : (
-            <div className="relative">
-              {pdfLoading && (
-                <div className="absolute inset-0 flex items-center justify-center bg-surface/80 text-xs text-ink-muted">
-                  正在渲染第 {pageIdx + 1} 页…
-                </div>
-              )}
-              <canvas
-                ref={canvasRef}
-                className={cn(
-                  'block max-w-full',
-                  darkInvert && 'invert-[0.9] hue-rotate-180',
-                )}
-              />
-            </div>
-          )
         ) : (
           <div
             className="flex h-[520px] w-[390px] flex-col justify-between p-6 text-xs text-ink-muted"
@@ -348,7 +241,9 @@ export function OriginalPdfPane({
           >
             <div className="space-y-1">
               <p className="font-medium text-ink-secondary">原版页面 · 第 {pageIdx + 1} 页</p>
-              <p className="text-[11px]">按住 Option 拖曳或从「⋯ → 框选截图」提问</p>
+              <p className="text-[11px]">
+                macOS 桌面端使用原生 PDFKit 渲染；按住 Option 拖曳或从「⋯ → 框选截图」提问
+              </p>
             </div>
             <span className="tabular-nums">渲染倍率 {Math.round(scale * 100)}%</span>
           </div>

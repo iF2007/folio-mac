@@ -1,13 +1,22 @@
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::sync::CancellationToken;
+
+const DOWNLOAD_WRITE_BUFFER_BYTES: usize = 256 * 1024;
+const DOWNLOAD_IO_TIMEOUT: Duration = Duration::from_secs(60);
+const DOWNLOAD_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
+const MAX_DOWNLOAD_RETRIES: usize = 2;
+const HF_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HF_LIST_BYTES: usize = 2_000_000;
+const UNPINNED_MIN_MODEL_FILE_BYTES: u64 = 1024;
 
 use crate::core::http::{HttpClient, HttpError};
 use crate::core::types::ModelSource;
@@ -46,6 +55,8 @@ pub enum ModelHubError {
     HfList(String),
     #[error("HTTP 状态异常: {status} ({url})")]
     HttpStatus { status: u16, url: String },
+    #[error("下载超时（{seconds} 秒无数据响应）: {url}")]
+    Timeout { url: String, seconds: u64 },
     #[error("网络错误: {0}")]
     Http(#[from] HttpError),
     #[error("响应流错误: {0}")]
@@ -413,9 +424,14 @@ pub fn expand_user_path(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// Default Folio model directory used by the service hub.
-pub fn default_folio_model_dir() -> PathBuf {
+/// Legacy Folio model directory used prior to `v0.1.0-alpha.7`.
+pub fn legacy_folio_model_dir() -> PathBuf {
     expand_user_path("~/Library/Application Support/Folio/models")
+}
+
+/// Default Folio model directory unified under the macOS bundle data directory.
+pub fn default_folio_model_dir() -> PathBuf {
+    expand_user_path("~/Library/Application Support/com.folio-mac.app/models")
 }
 
 /// MinerU home: `$MINERU_HOME` when set, otherwise `~/.mineru`.
@@ -434,31 +450,71 @@ pub fn mineru_models_dir() -> PathBuf {
     mineru_home_dir().join("models")
 }
 
-/// Hard-link or copy MinerU packs from `source_root` into `dest_root` when the
-/// destination file is missing. Existing destination files are left untouched.
+/// Hard-link or copy MinerU packs from each directory in `sources` into `dest_root`
+/// when the destination file is missing. Existing destination files are left untouched.
 ///
 /// Also ensures non-release-manifest MinerU packs (such as GGUF and MLX VLM packs)
 /// have a valid v1 `.mineru_complete` manifest under `dest_root` once all expected
 /// files are verified complete, so `source: local` strict offline mode succeeds.
-pub fn sync_mineru_packs(source_root: &Path, dest_root: &Path) -> std::io::Result<()> {
-    if source_root != dest_root && source_root.is_dir() {
+pub fn sync_mineru_packs_from_sources(sources: &[&Path], dest_root: &Path) -> std::io::Result<()> {
+    let mut seen: Vec<&Path> = Vec::with_capacity(sources.len());
+    let mineru_entries: Vec<ModelEntry> = model_registry()
+        .into_iter()
+        .filter(|e| is_mineru_pack(&e.id))
+        .collect();
+    if let Ok(dest_meta) = std::fs::symlink_metadata(dest_root) {
+        if dest_meta.file_type().is_symlink() || !dest_meta.is_dir() {
+            return Ok(());
+        }
+    }
+    for &source_root in sources {
+        if source_root == dest_root || seen.contains(&source_root) {
+            continue;
+        }
+        let Ok(src_root_meta) = std::fs::symlink_metadata(source_root) else {
+            continue;
+        };
+        if src_root_meta.file_type().is_symlink() || !src_root_meta.is_dir() {
+            continue;
+        }
+        seen.push(source_root);
         std::fs::create_dir_all(dest_root)?;
-        for entry in model_registry() {
-            if !is_mineru_pack(&entry.id) {
-                continue;
-            }
+        let canonical_dest_root = std::fs::canonicalize(dest_root)?;
+        for entry in &mineru_entries {
             let src_dir = source_root.join(&entry.id);
-            if !src_dir.is_dir() {
+            let Ok(src_meta) = std::fs::symlink_metadata(&src_dir) else {
+                continue;
+            };
+            if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
                 continue;
             }
             let dest_dir = dest_root.join(&entry.id);
-            sync_model_tree(&src_dir, &dest_dir)?;
+            if let Ok(dm) = std::fs::symlink_metadata(&dest_dir) {
+                if dm.file_type().is_symlink() || !dm.is_dir() {
+                    continue;
+                }
+            }
+            sync_model_tree(&src_dir, &dest_dir, &canonical_dest_root)?;
         }
     }
-    if dest_root.is_dir() {
-        ensure_mineru_complete_manifests(dest_root)?;
+    if let Ok(dest_meta) = std::fs::symlink_metadata(dest_root) {
+        if !dest_meta.file_type().is_symlink() && dest_meta.is_dir() {
+            ensure_mineru_complete_manifests(dest_root)?;
+        }
     }
     Ok(())
+}
+
+/// Hard-link or copy MinerU packs from `source_root` into `dest_root` when the
+/// destination file is missing. When `dest_root` is [`default_folio_model_dir()`],
+/// also reuses packs from [`legacy_folio_model_dir()`] via zero-copy hard links.
+pub fn sync_mineru_packs(source_root: &Path, dest_root: &Path) -> std::io::Result<()> {
+    if dest_root == default_folio_model_dir() {
+        let legacy = legacy_folio_model_dir();
+        sync_mineru_packs_from_sources(&[source_root, legacy.as_path()], dest_root)
+    } else {
+        sync_mineru_packs_from_sources(&[source_root], dest_root)
+    }
 }
 
 /// MinerU 4.5.6 completion marker filename (`mineru/model/_download_manifest.py`).
@@ -863,8 +919,95 @@ fn verified_full_repo_manifest_files(
     Ok(Some(files))
 }
 
-fn sync_model_tree(src_dir: &Path, dest_dir: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dest_dir)?;
+/// Ensure every path component of `rel` under `dest_base` is a real directory
+/// (never a symlink) whose canonical location remains strictly within `canonical_boundary`.
+fn ensure_safe_dest_subdir(
+    dest_base: &Path,
+    canonical_boundary: &Path,
+    rel: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    let mut cur = dest_base.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return Ok(None);
+        };
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Ok(None);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    let canonical_cur = std::fs::canonicalize(&cur)?;
+    if !canonical_cur.starts_with(canonical_boundary) {
+        return Ok(None);
+    }
+    Ok(Some(cur))
+}
+
+/// Atomically copy `src` to `dest` via a unique same-directory `.part` temp file,
+/// fsync, and rename, cleaning up the temp file on any failure.
+fn copy_file_atomic(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let tmp_path = unique_part_path(dest);
+    let res = (|| -> std::io::Result<()> {
+        let mut reader = std::fs::File::open(src)?;
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        std::io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+        drop(writer);
+        // Re-verify destination was not replaced by a symlink or existing file mid-copy.
+        match std::fs::symlink_metadata(dest) {
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        std::fs::rename(&tmp_path, dest)?;
+        Ok(())
+    })();
+    if res.is_err() || std::fs::symlink_metadata(&tmp_path).is_ok() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    res
+}
+
+fn sync_model_tree(
+    src_dir: &Path,
+    dest_dir: &Path,
+    canonical_dest_root: &Path,
+) -> std::io::Result<()> {
+    let Ok(src_meta) = std::fs::symlink_metadata(src_dir) else {
+        return Ok(());
+    };
+    if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+        return Ok(());
+    }
+    let canonical_src = std::fs::canonicalize(src_dir)?;
+
+    match std::fs::symlink_metadata(dest_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Ok(());
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(dest_dir)?;
+        }
+        Err(err) => return Err(err),
+    }
+    let canonical_dest = std::fs::canonicalize(dest_dir)?;
+    if !canonical_dest.starts_with(canonical_dest_root) {
+        return Ok(());
+    }
+
     let mut stack = vec![src_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
         for ent in std::fs::read_dir(&dir)? {
@@ -874,28 +1017,92 @@ fn sync_model_tree(src_dir: &Path, dest_dir: &Path) -> std::io::Result<()> {
             if meta.file_type().is_symlink() {
                 continue;
             }
-            let rel = src.strip_prefix(src_dir).unwrap_or(src.as_path());
-            let dest = dest_dir.join(rel);
+            let name = ent.file_name().to_string_lossy().to_string();
+            let Ok(rel) = src.strip_prefix(src_dir) else {
+                continue;
+            };
             if meta.is_dir() {
-                std::fs::create_dir_all(&dest)?;
-                stack.push(src);
+                if matches!(name.as_str(), ".cache" | "._____temp") {
+                    continue;
+                }
+                let canonical_sub = std::fs::canonicalize(&src)?;
+                if !canonical_sub.starts_with(&canonical_src) {
+                    continue;
+                }
+                if ensure_safe_dest_subdir(dest_dir, &canonical_dest, rel)?.is_some() {
+                    stack.push(src);
+                }
                 continue;
             }
-            if !meta.is_file() || dest.exists() {
+            if !meta.is_file() || name.ends_with(".part") {
                 continue;
             }
-            if ent.file_name().to_string_lossy().ends_with(".part") {
+            let canonical_file = std::fs::canonicalize(&src)?;
+            if !canonical_file.starts_with(&canonical_src) {
                 continue;
             }
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
+            let rel_parent = rel.parent().unwrap_or_else(|| Path::new(""));
+            let Some(safe_parent) = ensure_safe_dest_subdir(dest_dir, &canonical_dest, rel_parent)?
+            else {
+                continue;
+            };
+            let Some(leaf_name) = rel.file_name() else {
+                continue;
+            };
+            let dest = safe_parent.join(leaf_name);
+            // Use `symlink_metadata` (never `Path::exists()`) so dangling symlinks are
+            // detected and skipped instead of followed by `copy`.
+            match std::fs::symlink_metadata(&dest) {
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
             }
             if std::fs::hard_link(&src, &dest).is_err() {
-                std::fs::copy(&src, &dest)?;
+                copy_file_atomic(&src, &dest)?;
             }
         }
     }
     Ok(())
+}
+
+/// Return an existing download when the target already matches the pinned size
+/// (and optional SHA-256). When `expected_sha256` is `None`, skips full-file
+/// SHA-256 hashing so large GGUF weights are not re-hashed redundantly on disk.
+pub fn existing_download_outcome_checked(
+    target_path: &Path,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
+) -> Option<DownloadOutcome> {
+    let meta = std::fs::symlink_metadata(target_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    if let Some(expected) = expected_size {
+        if meta.len() != expected {
+            return None;
+        }
+    } else if expected_sha256.is_none() {
+        if meta.len() < UNPINNED_MIN_MODEL_FILE_BYTES {
+            return None;
+        }
+    } else if meta.len() == 0 {
+        return None;
+    }
+    let sha256 = match expected_sha256 {
+        Some(exp) => {
+            let actual = crate::sha256_file_hex(target_path).ok()?;
+            if actual != exp.trim().to_ascii_lowercase() {
+                return None;
+            }
+            actual
+        }
+        None => String::new(),
+    };
+    Some(DownloadOutcome {
+        target_path: target_path.to_path_buf(),
+        bytes_written: meta.len(),
+        sha256,
+    })
 }
 
 /// Return an existing download when the target already matches the pinned size.
@@ -903,8 +1110,8 @@ pub fn existing_download_outcome(
     target_path: &Path,
     expected_size: Option<u64>,
 ) -> Option<DownloadOutcome> {
-    let meta = std::fs::metadata(target_path).ok()?;
-    if !meta.is_file() {
+    let meta = std::fs::symlink_metadata(target_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
     if let Some(expected) = expected_size {
@@ -920,6 +1127,63 @@ pub fn existing_download_outcome(
         bytes_written: meta.len(),
         sha256,
     })
+}
+
+/// Check whether a single model file is present as a regular non-symlink file
+/// matching `size_bytes` (or `>= 1024` bytes when `size_bytes` is `None`) under
+/// `model_dir` (or `mineru_models` for MinerU packs).
+pub fn is_model_file_ready(
+    model_dir: &Path,
+    mineru_models: &Path,
+    model_id: &str,
+    filename: &str,
+    size_bytes: Option<u64>,
+) -> bool {
+    let Ok(dir_name) = safe_model_dir_name(model_id) else {
+        return false;
+    };
+    let Ok(rel) = validate_model_filename(filename) else {
+        return false;
+    };
+    let clean_rel = rel
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect::<Vec<_>>()
+        .join("/");
+    let roots: [&Path; 2] = [model_dir, mineru_models];
+    let root_count = if is_mineru_pack(model_id) && mineru_models != model_dir {
+        2
+    } else {
+        1
+    };
+    for &root in &roots[..root_count] {
+        let candidates = if dir_name == model_id {
+            vec![root.join(model_id)]
+        } else {
+            vec![root.join(model_id), root.join(&dir_name)]
+        };
+        for dir in candidates {
+            let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
+                continue;
+            };
+            if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+                continue;
+            }
+            let Ok(canonical_dir) = std::fs::canonicalize(&dir) else {
+                continue;
+            };
+            if let Some(len) = verify_regular_file_within(&dir, &canonical_dir, &clean_rel) {
+                let ok = match size_bytes {
+                    Some(expected) => len == expected,
+                    None => len >= 1024,
+                };
+                if ok {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn matches_bounded_pattern(bytes: &[u8], pattern: &[u8]) -> bool {
@@ -1257,20 +1521,40 @@ pub async fn list_hf_repo_files(
     let repo = normalize_hf_repo(repo)?;
     let host = hf_host(source)?;
     let url = format!("{host}/api/models/{repo}/tree/main?recursive=true");
-    let resp = http.get(&url).await?;
-    if !resp.status().is_success() {
-        return Err(ModelHubError::HfList(format!(
-            "HTTP {} ({url})",
-            resp.status().as_u16()
-        )));
-    }
-    let bytes = resp
-        .bytes()
+    let fetch_fut = async {
+        let resp = http
+            .request(reqwest::Method::GET, &url)?
+            .timeout(HF_LIST_TIMEOUT)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(ModelHubError::HfList(format!(
+                "HTTP {} ({url})",
+                resp.status().as_u16()
+            )));
+        }
+        if let Some(cl) = resp.content_length() {
+            if cl > MAX_HF_LIST_BYTES as u64 {
+                return Err(ModelHubError::HfList("文件列表过大".into()));
+            }
+        }
+        let mut stream = resp.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| ModelHubError::HfList(e.to_string()))?;
+            if bytes.len().saturating_add(chunk.len()) > MAX_HF_LIST_BYTES {
+                return Err(ModelHubError::HfList("文件列表过大".into()));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok::<Vec<u8>, ModelHubError>(bytes)
+    };
+    let bytes = tokio::time::timeout(HF_LIST_TIMEOUT, fetch_fut)
         .await
-        .map_err(|e| ModelHubError::HfList(e.to_string()))?;
-    if bytes.len() > 2_000_000 {
-        return Err(ModelHubError::HfList("文件列表过大".into()));
-    }
+        .map_err(|_| ModelHubError::Timeout {
+            url: url.clone(),
+            seconds: HF_LIST_TIMEOUT.as_secs(),
+        })??;
     let rows: Vec<serde_json::Value> =
         serde_json::from_slice(&bytes).map_err(|e| ModelHubError::HfList(e.to_string()))?;
     let mut files = Vec::new();
@@ -1504,9 +1788,13 @@ pub fn list_model_catalog_status_with_mineru(
 
 /// Atomically download a single file via `HttpClient` (strictly honoring offline lock):
 /// 1. Refuses `ModelSource::Local`.
-/// 2. Streams into a unique `<file>.<pid>.<seq>.<nonce>.part` temp file while computing streaming `SHA-256` and exact byte size.
-/// 3. Deletes the unique `.part` temp file on any checksum/size mismatch, HTTP error, or cancellation.
-/// 4. Fsyncs and atomically renames the unique `.part` temp file -> `<target>` on success.
+/// 2. Streams via a 256 KiB `BufWriter` into a unique `<file>.<pid>.<seq>.<nonce>.part`
+///    temp file while computing streaming `SHA-256` and exact byte size.
+/// 3. Enforces local 60s I/O timeouts on response headers and every stream chunk without
+///    imposing a global read timeout on the shared `HttpClient`.
+/// 4. Retries transient network/timeout/429/5xx failures up to 2 times with exponential backoff.
+/// 5. Deletes the unique `.part` temp file on any checksum/size mismatch, HTTP error, or cancellation.
+/// 6. Fsyncs and atomically renames the unique `.part` temp file -> `<target>` on success.
 pub async fn download_verified_file(
     http: &HttpClient,
     source: ModelSource,
@@ -1516,6 +1804,76 @@ pub async fn download_verified_file(
     expected_sha256: Option<&str>,
     cancel: CancellationToken,
 ) -> Result<DownloadOutcome, ModelHubError> {
+    download_verified_file_with_progress(
+        http,
+        source,
+        url,
+        target_path,
+        expected_size,
+        expected_sha256,
+        cancel,
+        |_, _| {},
+    )
+    .await
+}
+
+/// Same as [`download_verified_file`], invoking `on_progress(downloaded_bytes, total_bytes)`
+/// as chunks stream in.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_verified_file_with_progress<F>(
+    http: &HttpClient,
+    source: ModelSource,
+    url: &str,
+    target_path: &Path,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
+    cancel: CancellationToken,
+    on_progress: F,
+) -> Result<DownloadOutcome, ModelHubError>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    download_verified_file_inner(
+        http,
+        source,
+        url,
+        target_path,
+        expected_size,
+        expected_sha256,
+        cancel,
+        DOWNLOAD_IO_TIMEOUT,
+        DOWNLOAD_RETRY_BASE_DELAY,
+        on_progress,
+    )
+    .await
+}
+
+fn is_transient_download_error(err: &ModelHubError) -> bool {
+    match err {
+        ModelHubError::Timeout { .. }
+        | ModelHubError::Stream(_)
+        | ModelHubError::Http(HttpError::Request(_)) => true,
+        ModelHubError::HttpStatus { status, .. } => *status == 429 || (500..=599).contains(status),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_verified_file_inner<F>(
+    http: &HttpClient,
+    source: ModelSource,
+    url: &str,
+    target_path: &Path,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
+    cancel: CancellationToken,
+    io_timeout: Duration,
+    retry_base_delay: Duration,
+    mut on_progress: F,
+) -> Result<DownloadOutcome, ModelHubError>
+where
+    F: FnMut(u64, Option<u64>),
+{
     if source == ModelSource::Local {
         return Err(ModelHubError::LocalModeRefusesRemote {
             model_id: target_path
@@ -1548,7 +1906,71 @@ pub async fn download_verified_file(
         }
     }
 
-    let resp = http.get(url).await?;
+    let mut attempt = 0_usize;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(ModelHubError::Canceled);
+        }
+        // Re-check offline lock before every retry attempt.
+        http.parse_and_check(url)?;
+
+        let attempt_res = download_once(
+            http,
+            url,
+            target_path,
+            &target_label,
+            expected_size,
+            expected_sha256,
+            &cancel,
+            io_timeout,
+            &mut on_progress,
+        )
+        .await;
+
+        match attempt_res {
+            Ok(outcome) => return Ok(outcome),
+            Err(err) if attempt < MAX_DOWNLOAD_RETRIES && is_transient_download_error(&err) => {
+                let delay = retry_base_delay.saturating_mul(1_u32 << attempt);
+                attempt += 1;
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(ModelHubError::Canceled),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_once<F>(
+    http: &HttpClient,
+    url: &str,
+    target_path: &Path,
+    target_label: &str,
+    expected_size: Option<u64>,
+    expected_sha256: Option<&str>,
+    cancel: &CancellationToken,
+    io_timeout: Duration,
+    on_progress: &mut F,
+) -> Result<DownloadOutcome, ModelHubError>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let resp = tokio::select! {
+        _ = cancel.cancelled() => return Err(ModelHubError::Canceled),
+        res = tokio::time::timeout(io_timeout, http.get(url)) => match res {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => return Err(err.into()),
+            Err(_) => {
+                return Err(ModelHubError::Timeout {
+                    url: url.to_string(),
+                    seconds: io_timeout.as_secs().max(1),
+                });
+            }
+        }
+    };
+
     let status = resp.status();
     if !status.is_success() {
         return Err(ModelHubError::HttpStatus {
@@ -1564,12 +1986,21 @@ pub async fn download_verified_file(
         .open(&part_path)
         .await?;
 
-    let result =
-        stream_to_part_and_verify(resp, file, expected_size, expected_sha256, cancel).await;
+    let result = stream_to_part_and_verify(
+        resp,
+        file,
+        url,
+        expected_size,
+        expected_sha256,
+        cancel,
+        io_timeout,
+        on_progress,
+    )
+    .await;
 
     match result {
         Ok((bytes_written, sha256)) => {
-            if let Err(err) = reject_if_symlink(target_path, &target_label) {
+            if let Err(err) = reject_if_symlink(target_path, target_label) {
                 let _ = tokio::fs::remove_file(&part_path).await;
                 return Err(err);
             }
@@ -1590,37 +2021,56 @@ pub async fn download_verified_file(
     }
 }
 
-async fn stream_to_part_and_verify(
+#[allow(clippy::too_many_arguments)]
+async fn stream_to_part_and_verify<F>(
     resp: reqwest::Response,
-    mut file: tokio::fs::File,
+    file: tokio::fs::File,
+    url: &str,
     expected_size: Option<u64>,
     expected_sha256: Option<&str>,
-    cancel: CancellationToken,
-) -> Result<(u64, String), ModelHubError> {
+    cancel: &CancellationToken,
+    io_timeout: Duration,
+    on_progress: &mut F,
+) -> Result<(u64, String), ModelHubError>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let total_hint = expected_size.or_else(|| resp.content_length());
+    let mut writer = BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_BYTES, file);
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
     let mut stream = resp.bytes_stream();
+
+    on_progress(0, total_hint);
 
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
                 return Err(ModelHubError::Canceled);
             }
-            next = stream.next() => {
+            next = tokio::time::timeout(io_timeout, stream.next()) => {
                 match next {
-                    Some(Ok(chunk)) => {
-                        file.write_all(&chunk).await?;
+                    Ok(Some(Ok(chunk))) => {
+                        writer.write_all(&chunk).await?;
                         hasher.update(&chunk);
                         total = total.saturating_add(chunk.len() as u64);
+                        on_progress(total, total_hint);
                     }
-                    Some(Err(err)) => return Err(err.into()),
-                    None => break,
+                    Ok(Some(Err(err))) => return Err(err.into()),
+                    Ok(None) => break,
+                    Err(_) => {
+                        return Err(ModelHubError::Timeout {
+                            url: url.to_string(),
+                            seconds: io_timeout.as_secs().max(1),
+                        });
+                    }
                 }
             }
         }
     }
 
-    file.flush().await?;
+    writer.flush().await?;
+    let file = writer.into_inner();
     file.sync_all().await?;
     drop(file);
 
@@ -2445,5 +2895,311 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_and_legacy_model_dirs_and_multi_source_sync_respect_isolation() {
+        let def = default_folio_model_dir();
+        let legacy = legacy_folio_model_dir();
+        assert!(
+            def.ends_with("Library/Application Support/com.folio-mac.app/models"),
+            "unexpected default dir: {}",
+            def.display()
+        );
+        assert!(
+            legacy.ends_with("Library/Application Support/Folio/models"),
+            "unexpected legacy dir: {}",
+            legacy.display()
+        );
+        assert_ne!(def, legacy);
+
+        // Multi-source sync reuses packs from both mineru_models and a simulated legacy Folio dir
+        // without touching the real host legacy directory when dest != default_folio_model_dir().
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("mhub_multisrc_{}", uuid::Uuid::new_v4()));
+        let mineru_src = root.join("mineru-models");
+        let legacy_src = root.join("legacy-folio-models");
+        let dest = root.join("com-folio-models");
+
+        let gguf = find_model_entry("MinerU2.5-Pro-2605-1.2B-GGUF").unwrap();
+        let gguf_legacy_dir = legacy_src.join(&gguf.id);
+        std::fs::create_dir_all(&gguf_legacy_dir).unwrap();
+        for spec in &gguf.default_files {
+            std::fs::File::create(gguf_legacy_dir.join(&spec.filename))
+                .unwrap()
+                .set_len(spec.size_bytes.unwrap())
+                .unwrap();
+        }
+
+        // Plain sync_mineru_packs with only missing mineru_src leaves dest untouched (isolated).
+        sync_mineru_packs(&mineru_src, &dest).unwrap();
+        assert!(!is_model_installed(&dest, &gguf));
+
+        // Explicit multi-source sync copies/hardlinks from legacy_src and writes .mineru_complete.
+        sync_mineru_packs_from_sources(&[mineru_src.as_path(), legacy_src.as_path()], &dest)
+            .unwrap();
+        assert!(is_model_installed(&dest, &gguf));
+        assert!(dest.join(&gguf.id).join(MINERU_COMPLETE_MARKER).is_file());
+
+        // is_model_file_ready checks exact sizes and rejects traversal/symlinks.
+        let main_spec = &gguf.default_files[0];
+        assert!(is_model_file_ready(
+            &dest,
+            &mineru_src,
+            &gguf.id,
+            &main_spec.filename,
+            main_spec.size_bytes
+        ));
+        assert!(!is_model_file_ready(
+            &dest,
+            &mineru_src,
+            &gguf.id,
+            &main_spec.filename,
+            Some(main_spec.size_bytes.unwrap() + 1)
+        ));
+        assert!(!is_model_file_ready(
+            &dest,
+            &mineru_src,
+            &gguf.id,
+            "../escape.gguf",
+            None
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn existing_download_outcome_checked_skips_hash_when_unpinned_and_verifies_when_pinned() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("mhub_existing_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("weights.gguf");
+        let payload = b"gguf-binary-sample-content";
+        std::fs::write(&file, payload).unwrap();
+        let digest = hex::encode(Sha256::digest(payload));
+
+        // Unpinned SHA-256: returns immediately with empty sha256 when size matches.
+        let fast = existing_download_outcome_checked(&file, Some(payload.len() as u64), None)
+            .expect("expected hit without hashing");
+        assert_eq!(fast.bytes_written, payload.len() as u64);
+        assert!(fast.sha256.is_empty());
+
+        // Wrong size returns None.
+        assert!(existing_download_outcome_checked(&file, Some(999), None).is_none());
+
+        // Pinned SHA-256: verifies exact match and rejects mismatch.
+        let verified =
+            existing_download_outcome_checked(&file, Some(payload.len() as u64), Some(&digest))
+                .expect("expected pinned hit");
+        assert_eq!(verified.sha256, digest);
+        assert!(existing_download_outcome_checked(
+            &file,
+            Some(payload.len() as u64),
+            Some("0000000000000000000000000000000000000000000000000000000000000000")
+        )
+        .is_none());
+
+        // Unpinned size + unpinned SHA-256 enforces the same 1024-byte threshold as is_model_file_ready.
+        assert!(existing_download_outcome_checked(&file, None, None).is_none());
+        let big_file = root.join("large_unpinned.gguf");
+        std::fs::write(&big_file, vec![b'z'; 2048]).unwrap();
+        let big_hit = existing_download_outcome_checked(&big_file, None, None)
+            .expect("expected unpinned hit >= 1024 bytes");
+        assert_eq!(big_hit.bytes_written, 2048);
+        assert!(big_hit.sha256.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn download_with_progress_retries_transient_503_and_enforces_local_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("mhub_retry_{}", uuid::Uuid::new_v4()));
+        let http = HttpClient::new(Arc::new(AtomicBool::new(false))).unwrap();
+
+        // 1. Server returns 503 twice, then 200 with payload -> succeeds on 3rd attempt and reports progress.
+        let payload = b"retry-recovery-payload-0123456789";
+        let expected_sha = hex::encode(Sha256::digest(payload));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            for attempt in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                if attempt < 2 {
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                } else {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    sock.write_all(header.as_bytes()).await.unwrap();
+                    sock.write_all(payload).await.unwrap();
+                }
+            }
+        });
+
+        let mut progress_events: Vec<(u64, Option<u64>)> = Vec::new();
+        let target = dir.join("recovered.bin");
+        let out = download_verified_file_inner(
+            &http,
+            ModelSource::Modelscope,
+            &format!("http://{addr}/recovered.bin"),
+            &target,
+            Some(payload.len() as u64),
+            Some(&expected_sha),
+            CancellationToken::new(),
+            Duration::from_secs(2),
+            Duration::from_millis(10),
+            |done, total| progress_events.push((done, total)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(out.bytes_written, payload.len() as u64);
+        assert_eq!(out.sha256, expected_sha);
+        assert_eq!(
+            progress_events.first(),
+            Some(&(0, Some(payload.len() as u64)))
+        );
+        assert_eq!(
+            progress_events.last(),
+            Some(&(payload.len() as u64, Some(payload.len() as u64)))
+        );
+
+        // 2. Non-transient 404 fails immediately without retrying.
+        let listener404 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr404 = listener404.local_addr().unwrap();
+        let hits404 = Arc::new(AtomicUsize::new(0));
+        let hits404_bg = Arc::clone(&hits404);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener404.accept().await {
+                hits404_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let err404 = download_verified_file_inner(
+            &http,
+            ModelSource::Modelscope,
+            &format!("http://{addr404}/missing.bin"),
+            &dir.join("missing.bin"),
+            None,
+            None,
+            CancellationToken::new(),
+            Duration::from_secs(2),
+            Duration::from_millis(10),
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err404,
+            ModelHubError::HttpStatus { status: 404, .. }
+        ));
+        assert_eq!(hits404.load(Ordering::SeqCst), 1);
+
+        // 3. Stalled response stream triggers local Timeout error and cleans up .part.
+        let listener_stall = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_stall = listener_stall.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener_stall.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\nabc")
+                        .await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+        let err_timeout = download_verified_file_inner(
+            &http,
+            ModelSource::Modelscope,
+            &format!("http://{addr_stall}/stall.bin"),
+            &dir.join("stall.bin"),
+            Some(1024),
+            None,
+            CancellationToken::new(),
+            Duration::from_millis(80),
+            Duration::from_millis(10),
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err_timeout, ModelHubError::Timeout { .. }),
+            "expected Timeout, got {err_timeout:?}"
+        );
+        assert!(!dir.join("stall.bin").exists());
+        let stray_parts: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(stray_parts.is_empty(), "leftover .part: {stray_parts:?}");
+
+        // 4. Cancellation during retry backoff aborts promptly with Canceled.
+        let listener_cancel = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_cancel = listener_cancel.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener_cancel.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel_trigger.cancel();
+        });
+        let cancel_start = std::time::Instant::now();
+        let err_cancel = download_verified_file_inner(
+            &http,
+            ModelSource::Modelscope,
+            &format!("http://{addr_cancel}/rate-limited.bin"),
+            &dir.join("rate-limited.bin"),
+            None,
+            None,
+            cancel,
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err_cancel, ModelHubError::Canceled));
+        assert!(
+            cancel_start.elapsed() < Duration::from_secs(1),
+            "cancellation during retry backoff took {:?}",
+            cancel_start.elapsed()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -26,6 +26,7 @@ pub const MAX_ZIP_ENTRY_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB per file
 pub const MAX_ZIP_TOTAL_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB per archive
 pub const MAX_HTTP_JSON_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB JSON response cap
 pub const MAX_HTTP_ZIP_BYTES: u64 = MAX_ZIP_TOTAL_BYTES; // 128 MiB download cap
+const MINERU_CANCEL_TIMEOUT: Duration = Duration::from_secs(4);
 
 fn same_origin(base: &str, target: &str) -> bool {
     let (Ok(b), Ok(t)) = (Url::parse(base), Url::parse(target)) else {
@@ -44,6 +45,41 @@ async fn send_cancellable(
     tokio::select! {
         _ = cancel.cancelled() => Err(OcrError::Canceled),
         res = builder.send() => Ok(res?),
+    }
+}
+
+async fn send_cancellable_until(
+    builder: crate::core::http::HttpRequest,
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+    timeout_label: &str,
+) -> Result<reqwest::Response, OcrError> {
+    let remaining = deadline
+        .checked_duration_since(tokio::time::Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| OcrError::Timeout(timeout_label.to_string()))?;
+    match tokio::time::timeout_at(
+        deadline,
+        send_cancellable(builder.timeout(remaining), cancel),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(OcrError::Timeout(timeout_label.to_string())),
+    }
+}
+
+async fn send_and_read_ok_until(
+    builder: crate::core::http::HttpRequest,
+    max_bytes: u64,
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+    timeout_label: &str,
+) -> Result<Vec<u8>, OcrError> {
+    let resp = send_cancellable_until(builder, cancel, deadline, timeout_label).await?;
+    match tokio::time::timeout_at(deadline, read_ok_bytes(resp, max_bytes, cancel)).await {
+        Ok(res) => res,
+        Err(_) => Err(OcrError::Timeout(timeout_label.to_string())),
     }
 }
 
@@ -172,7 +208,7 @@ pub struct ExtractedMinerUZip {
     pub images: HashMap<String, Vec<u8>>,
 }
 
-/// Validate strict MinerU 4.5.3 `file_name` basename rule (no `/`, `\`, `:`, control chars, `.`, `..`, max 1024 chars).
+/// Validate strict MinerU 4.5.6 `file_name` basename rule (no `/`, `\`, `:`, control chars, `.`, `..`, max 1024 chars).
 pub fn validate_mineru_filename(file_name: &str) -> Result<(), OcrError> {
     if file_name.is_empty() || file_name == "." || file_name == ".." {
         return Err(OcrError::InvalidInput(format!("非法文件名: {file_name:?}")));
@@ -1083,7 +1119,7 @@ fn map_mineru_cloud_error(code: &str, msg: &str) -> OcrError {
 }
 
 /// MinerU driver supporting BOTH:
-/// - **Local 4.5.3 JSON Tasks API** (`POST /v1/tasks` -> `PUT /uploads/{file_id}` -> poll -> ZIP)
+/// - **Local 4.5.6 JSON Tasks API** (`POST /v1/tasks` -> `PUT /uploads/{file_id}` -> poll -> ZIP)
 /// - **Cloud `/api/v4` presigned batch API** (`POST /file-urls/batch` -> `PUT` -> poll -> `full_zip_url`)
 #[derive(Debug, Clone)]
 pub struct MinerUV1Driver {
@@ -1139,14 +1175,19 @@ impl MinerUV1Driver {
         }
     }
 
-    /// Cancel a running local MinerU 4.5.3 task via `POST /v1/tasks/{task_id}/cancel`.
+    /// Cancel a running local MinerU 4.5.6 task via `POST /v1/tasks/{task_id}/cancel`
+    /// under a strict bounded timeout so a stuck local server never deadlocks the queue.
     pub async fn cancel_task(&self, task_id: &str, http: &HttpClient) -> Result<(), OcrError> {
         let url = format!("{}/tasks/{task_id}/cancel", self.base_url);
-        let resp = self
-            .apply_auth(http.request(Method::POST, &url)?)
-            .send()
-            .await?;
-        read_ok_bytes(resp, MAX_HTTP_JSON_BYTES, &CancellationToken::new()).await?;
+        let deadline = tokio::time::Instant::now() + MINERU_CANCEL_TIMEOUT;
+        send_and_read_ok_until(
+            self.apply_auth(http.request(Method::POST, &url)?),
+            MAX_HTTP_JSON_BYTES,
+            &CancellationToken::new(),
+            deadline,
+            &format!("cancel {task_id}"),
+        )
+        .await?;
         Ok(())
     }
 
@@ -1207,12 +1248,15 @@ impl MinerUV1Driver {
         }
         create_body["files"] = json!([file_entry]);
 
-        let resp = send_cancellable(
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let created_bytes = send_and_read_ok_until(
             self.apply_auth(http.request(Method::POST, &create_url)?.json(&create_body)),
+            MAX_HTTP_JSON_BYTES,
             &cancel,
+            deadline,
+            &req.doc_id,
         )
         .await?;
-        let created_bytes = read_ok_bytes(resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
         let created: Value =
             serde_json::from_slice(&created_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
         let task_id = created
@@ -1244,12 +1288,10 @@ impl MinerUV1Driver {
                 .try_header("Content-Type", "application/octet-stream")?
                 .body(req.file_bytes.as_ref().clone()),
         );
-        let put_resp = send_cancellable(put_req, &cancel).await?;
-        read_ok_bytes(put_resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
+        send_and_read_ok_until(put_req, MAX_HTTP_JSON_BYTES, &cancel, deadline, &task_id).await?;
 
         // Step 3: Poll GET /v1/tasks/{task_id}
         let poll_url = format!("{}/tasks/{task_id}", self.base_url);
-        let deadline = tokio::time::Instant::now() + self.timeout;
         let result_url = loop {
             if cancel.is_cancelled() {
                 let _ = self.cancel_task(&task_id, http).await;
@@ -1258,12 +1300,14 @@ impl MinerUV1Driver {
             if tokio::time::Instant::now() >= deadline {
                 return Err(OcrError::Timeout(task_id));
             }
-            let poll_resp = send_cancellable(
+            let poll_bytes = send_and_read_ok_until(
                 self.apply_auth(http.request(Method::GET, &poll_url)?),
+                MAX_HTTP_JSON_BYTES,
                 &cancel,
+                deadline,
+                &task_id,
             )
             .await?;
-            let poll_bytes = read_ok_bytes(poll_resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
             let detail: Value =
                 serde_json::from_slice(&poll_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
             let status = detail.get("status").and_then(|v| v.as_str()).unwrap_or("");
@@ -1315,12 +1359,14 @@ impl MinerUV1Driver {
         };
 
         // Step 4: GET /v1/files/{file_id}/content ZIP -> bounded download -> extract
-        let zip_resp = send_cancellable(
+        let zip_bytes = send_and_read_ok_until(
             self.apply_auth_if_same_origin(&result_url, http.request(Method::GET, &result_url)?),
+            MAX_HTTP_ZIP_BYTES,
             &cancel,
+            deadline,
+            &task_id,
         )
         .await?;
-        let zip_bytes = read_ok_bytes(zip_resp, MAX_HTTP_ZIP_BYTES, &cancel).await?;
         let extracted = extract_mineru_zip(&zip_bytes)?;
         let doc =
             parse_docvortex_middle_json(&req.doc_id, &self.driver_id, &extracted.middle_json)?;
@@ -1349,12 +1395,15 @@ impl MinerUV1Driver {
             }]
         });
 
-        let resp = send_cancellable(
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let batch_bytes = send_and_read_ok_until(
             self.apply_auth(http.request(Method::POST, &batch_url)?.json(&body)),
+            MAX_HTTP_JSON_BYTES,
             &cancel,
+            deadline,
+            &req.doc_id,
         )
         .await?;
-        let batch_bytes = read_ok_bytes(resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
         let val: Value =
             serde_json::from_slice(&batch_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
         let code_str = val
@@ -1392,16 +1441,17 @@ impl MinerUV1Driver {
             .to_string();
 
         // Presigned PUT MUST omit Authorization header
-        let put_resp = send_cancellable(
+        send_and_read_ok_until(
             http.request(Method::PUT, &presigned_url)?
                 .body(req.file_bytes.as_ref().clone()),
+            MAX_HTTP_JSON_BYTES,
             &cancel,
+            deadline,
+            &batch_id,
         )
         .await?;
-        read_ok_bytes(put_resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
 
         let poll_url = format!("{}/extract-results/batch/{batch_id}", self.base_url);
-        let deadline = tokio::time::Instant::now() + self.timeout;
         let zip_url = loop {
             if cancel.is_cancelled() {
                 return Err(OcrError::Canceled);
@@ -1409,12 +1459,14 @@ impl MinerUV1Driver {
             if tokio::time::Instant::now() >= deadline {
                 return Err(OcrError::Timeout(batch_id));
             }
-            let pr = send_cancellable(
+            let poll_bytes = send_and_read_ok_until(
                 self.apply_auth(http.request(Method::GET, &poll_url)?),
+                MAX_HTTP_JSON_BYTES,
                 &cancel,
+                deadline,
+                &batch_id,
             )
             .await?;
-            let poll_bytes = read_ok_bytes(pr, MAX_HTTP_JSON_BYTES, &cancel).await?;
             let pv: Value =
                 serde_json::from_slice(&poll_bytes).map_err(|e| OcrError::Json(e.to_string()))?;
             let entry = pv
@@ -1452,8 +1504,14 @@ impl MinerUV1Driver {
             }
         };
 
-        let zip_resp = send_cancellable(http.request(Method::GET, &zip_url)?, &cancel).await?;
-        let zip_bytes = read_ok_bytes(zip_resp, MAX_HTTP_ZIP_BYTES, &cancel).await?;
+        let zip_bytes = send_and_read_ok_until(
+            http.request(Method::GET, &zip_url)?,
+            MAX_HTTP_ZIP_BYTES,
+            &cancel,
+            deadline,
+            &batch_id,
+        )
+        .await?;
         let extracted = extract_mineru_zip(&zip_bytes)?;
         let doc =
             parse_docvortex_middle_json(&req.doc_id, &self.driver_id, &extracted.middle_json)?;
@@ -2291,6 +2349,7 @@ impl DocumentParser for StructuredDocApiDriver {
         http: &HttpClient,
         cancel: CancellationToken,
     ) -> Result<ParsedDocument, OcrError> {
+        let deadline = tokio::time::Instant::now() + self.timeout;
         match self.kind {
             StructuredOcrKind::PaddleOcrVl => {
                 let url = format!("{}/layout-parsing", self.base_url);
@@ -2308,8 +2367,14 @@ impl DocumentParser for StructuredDocApiDriver {
                 if let Some(key) = &self.api_key {
                     builder = builder.bearer_auth(key);
                 }
-                let resp = send_cancellable(builder, &cancel).await?;
-                let bytes = read_ok_bytes(resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
+                let bytes = send_and_read_ok_until(
+                    builder,
+                    MAX_HTTP_JSON_BYTES,
+                    &cancel,
+                    deadline,
+                    &req.doc_id,
+                )
+                .await?;
                 normalize_paddleocr_vl(&req.doc_id, &bytes)
             }
             StructuredOcrKind::TextInXParse => {
@@ -2333,8 +2398,14 @@ impl DocumentParser for StructuredDocApiDriver {
                 if let Some(secret) = &self.api_key {
                     builder = builder.try_header("x-ti-secret-code", secret)?;
                 }
-                let resp = send_cancellable(builder, &cancel).await?;
-                let bytes = read_ok_bytes(resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
+                let bytes = send_and_read_ok_until(
+                    builder,
+                    MAX_HTTP_JSON_BYTES,
+                    &cancel,
+                    deadline,
+                    &req.doc_id,
+                )
+                .await?;
                 normalize_textin_xparse(&req.doc_id, &bytes)
             }
             StructuredOcrKind::LlamaParseV2 => {
@@ -2348,7 +2419,7 @@ impl DocumentParser for StructuredDocApiDriver {
                 let b64 =
                     base64::engine::general_purpose::STANDARD.encode(req.file_bytes.as_slice());
                 let submit_url = format!("{}/api/v2/parse", self.base_url);
-                let resp = send_cancellable(
+                let created_bytes = send_and_read_ok_until(
                     http.request(Method::POST, &submit_url)?
                         .bearer_auth(api_key)
                         .json(&json!({
@@ -2357,10 +2428,12 @@ impl DocumentParser for StructuredDocApiDriver {
                             "tier": tier,
                             "version": version
                         })),
+                    MAX_HTTP_JSON_BYTES,
                     &cancel,
+                    deadline,
+                    &req.doc_id,
                 )
                 .await?;
-                let created_bytes = read_ok_bytes(resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
                 let created: Value = serde_json::from_slice(&created_bytes)
                     .map_err(|e| OcrError::Json(e.to_string()))?;
                 let job_id = created
@@ -2374,7 +2447,6 @@ impl DocumentParser for StructuredDocApiDriver {
                     "{}/api/v2/parse/{job_id}?expand=markdown,items,images_content_metadata",
                     self.base_url
                 );
-                let deadline = tokio::time::Instant::now() + self.timeout;
                 loop {
                     if cancel.is_cancelled() {
                         return Err(OcrError::Canceled);
@@ -2382,12 +2454,14 @@ impl DocumentParser for StructuredDocApiDriver {
                     if tokio::time::Instant::now() >= deadline {
                         return Err(OcrError::Timeout(job_id));
                     }
-                    let pr = send_cancellable(
+                    let bytes = send_and_read_ok_until(
                         http.request(Method::GET, &poll_url)?.bearer_auth(api_key),
+                        MAX_HTTP_JSON_BYTES,
                         &cancel,
+                        deadline,
+                        &job_id,
                     )
                     .await?;
-                    let bytes = read_ok_bytes(pr, MAX_HTTP_JSON_BYTES, &cancel).await?;
                     let val: Value = serde_json::from_slice(&bytes)
                         .map_err(|e| OcrError::Json(e.to_string()))?;
                     let status = val
@@ -2435,14 +2509,16 @@ impl DocumentParser for StructuredDocApiDriver {
                     "include_image_base64": false,
                     "table_format": "html"
                 });
-                let resp = send_cancellable(
+                let bytes = send_and_read_ok_until(
                     http.request(Method::POST, &url)?
                         .bearer_auth(api_key)
                         .json(&body),
+                    MAX_HTTP_JSON_BYTES,
                     &cancel,
+                    deadline,
+                    &req.doc_id,
                 )
                 .await?;
-                let bytes = read_ok_bytes(resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
                 normalize_mistral_ocr_4_1(&req.doc_id, &bytes)
             }
             StructuredOcrKind::Reducto => {
@@ -2458,14 +2534,16 @@ impl DocumentParser for StructuredDocApiDriver {
                     "settings": { "model": req.model_override.as_deref().unwrap_or("r-1") },
                     "formatting": { "table_output_format": "html" }
                 });
-                let resp = send_cancellable(
+                let bytes = send_and_read_ok_until(
                     http.request(Method::POST, &url)?
                         .bearer_auth(api_key)
                         .json(&body),
+                    MAX_HTTP_JSON_BYTES,
                     &cancel,
+                    deadline,
+                    &req.doc_id,
                 )
                 .await?;
-                let bytes = read_ok_bytes(resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
                 let val: Value =
                     serde_json::from_slice(&bytes).map_err(|e| OcrError::Json(e.to_string()))?;
                 // Support Reducto `result.type == "url"` external JSON fetch (no Authorization forwarded).
@@ -2482,10 +2560,14 @@ impl DocumentParser for StructuredDocApiDriver {
                         .ok_or_else(|| {
                             OcrError::Json("result.type=url 但缺少 result.url".into())
                         })?;
-                    let fetched =
-                        send_cancellable(http.request(Method::GET, fetch_url)?, &cancel).await?;
-                    let fetched_bytes =
-                        read_ok_bytes(fetched, MAX_HTTP_JSON_BYTES, &cancel).await?;
+                    let fetched_bytes = send_and_read_ok_until(
+                        http.request(Method::GET, fetch_url)?,
+                        MAX_HTTP_JSON_BYTES,
+                        &cancel,
+                        deadline,
+                        &req.doc_id,
+                    )
+                    .await?;
                     return normalize_reducto_parse(&req.doc_id, &fetched_bytes);
                 }
                 normalize_reducto_parse(&req.doc_id, &bytes)
@@ -2501,18 +2583,25 @@ impl DocumentParser for StructuredDocApiDriver {
                     "{}/documentintelligence/documentModels/prebuilt-layout:analyze?api-version=2024-11-30",
                     self.base_url
                 );
-                let resp = send_cancellable(
+                let resp = send_cancellable_until(
                     http.request(Method::POST, &url)?
                         .try_header("Ocp-Apim-Subscription-Key", api_key)?
                         .json(&json!({ "base64Source": b64 })),
                     &cancel,
+                    deadline,
+                    &req.doc_id,
                 )
                 .await?;
                 let status = resp.status();
                 if !status.is_success() {
-                    let err_bytes = read_bounded_body(resp, 64 * 1024, &cancel)
-                        .await
-                        .unwrap_or_default();
+                    let err_bytes = tokio::time::timeout_at(
+                        deadline,
+                        read_bounded_body(resp, 64 * 1024, &cancel),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default();
                     return Err(OcrError::HttpStatus {
                         status: status.as_u16(),
                         body: String::from_utf8_lossy(&err_bytes).into_owned(),
@@ -2532,7 +2621,6 @@ impl DocumentParser for StructuredDocApiDriver {
                     });
                 }
 
-                let deadline = tokio::time::Instant::now() + self.timeout;
                 loop {
                     if cancel.is_cancelled() {
                         return Err(OcrError::Canceled);
@@ -2540,13 +2628,15 @@ impl DocumentParser for StructuredDocApiDriver {
                     if tokio::time::Instant::now() >= deadline {
                         return Err(OcrError::Timeout(op_loc));
                     }
-                    let pr = send_cancellable(
+                    let bytes = send_and_read_ok_until(
                         http.request(Method::GET, &op_loc)?
                             .try_header("Ocp-Apim-Subscription-Key", api_key)?,
+                        MAX_HTTP_JSON_BYTES,
                         &cancel,
+                        deadline,
+                        &op_loc,
                     )
                     .await?;
-                    let bytes = read_ok_bytes(pr, MAX_HTTP_JSON_BYTES, &cancel).await?;
                     let val: Value = serde_json::from_slice(&bytes)
                         .map_err(|e| OcrError::Json(e.to_string()))?;
                     match val.get("status").and_then(|v| v.as_str()).unwrap_or("") {
@@ -2784,37 +2874,91 @@ impl BboxAligner {
 /// Restore short native PDF spans that MinerU rewrote as inline math.
 /// Scanned pages have little or no native text, so they stay unchanged.
 pub fn repair_inline_math_from_native(text: &str, native: &str) -> String {
-    if native.chars().filter(|ch| ch.is_alphanumeric()).count() < 12 {
+    let Some(index) = NativePageIndex::build(native) else {
+        return text.to_string();
+    };
+    repair_inline_math_from_native_with_index(text, &index)
+}
+
+fn repair_inline_math_from_native_with_index(text: &str, index: &NativePageIndex) -> String {
+    if !text.contains('$') {
         return text.to_string();
     }
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::new();
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
     let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '$' && chars.get(i + 1) != Some(&'$') {
-            if let Some(end) = chars[i + 1..]
-                .iter()
-                .position(|ch| *ch == '$')
-                .map(|off| i + 1 + off)
-            {
-                if chars.get(end + 1) != Some(&'$') {
-                    let latex: String = chars[i + 1..end].iter().collect();
-                    let before: String = chars[..i].iter().collect();
-                    let after: String = chars[end + 1..].iter().collect();
-                    if let Some(replacement) =
-                        native_replacement_for_inline_math(&before, &after, &latex, native)
-                    {
-                        out.push_str(&replacement);
-                        i = end + 1;
-                        continue;
-                    }
+    while i < bytes.len() {
+        if bytes[i] == b'$' && !is_escaped_dollar(bytes, i) && bytes.get(i + 1) != Some(&b'$') {
+            if let Some(end) = find_single_dollar_close(bytes, i + 1) {
+                let latex = &text[i + 1..end];
+                let before = &text[..i];
+                let after = &text[end + 1..];
+                if let Some(replacement) = index.replacement_for_inline_math(before, after, latex) {
+                    out.push_str(&replacement);
+                    i = end + 1;
+                    continue;
                 }
             }
         }
-        out.push(chars[i]);
-        i += 1;
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
+}
+
+#[inline]
+fn is_escaped_dollar(bytes: &[u8], pos: usize) -> bool {
+    let mut backslashes = 0usize;
+    let mut k = pos;
+    while k > 0 && bytes[k - 1] == b'\\' {
+        backslashes += 1;
+        k -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+fn find_single_dollar_close(bytes: &[u8], after_open: usize) -> Option<usize> {
+    let mut j = after_open;
+    while j < bytes.len() {
+        if bytes[j] == b'\n' && bytes.get(j + 1) == Some(&b'\n') {
+            return None;
+        }
+        if bytes[j] == b'$' && !is_escaped_dollar(bytes, j) {
+            if bytes.get(j + 1) == Some(&b'$') {
+                return None;
+            }
+            if j > after_open {
+                return Some(j);
+            }
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+/// If `bytes[start]` starts a `$...$` or `$$...$$` math segment, return the byte index
+/// immediately after its closing delimiter.
+fn find_math_segment_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'$') || is_escaped_dollar(bytes, start) {
+        return None;
+    }
+    if bytes.get(start + 1) == Some(&b'$') {
+        let mut j = start + 2;
+        while j + 1 < bytes.len() {
+            if bytes[j] == b'$' && bytes[j + 1] == b'$' && !is_escaped_dollar(bytes, j) {
+                if j > start + 2 {
+                    return Some(j + 2);
+                }
+                return None;
+            }
+            j += 1;
+        }
+        None
+    } else {
+        find_single_dollar_close(bytes, start + 1).map(|close| close + 1)
+    }
 }
 
 fn is_cjk(ch: char) -> bool {
@@ -2874,22 +3018,56 @@ fn latin_run_len_after(chars: &[char], idx: usize) -> usize {
 /// Repair recognition slips that the local small OCR model makes on Chinese pages
 /// and page images: ASCII punctuation beside Chinese, corner-quoted semicolons,
 /// and dropped spaces between Chinese and Latin tokens.
+///
+/// Inline/display LaTeX segments (`$...$` and `$$...$$`) are preserved verbatim.
 pub fn repair_ocr_recognition_text(text: &str) -> String {
     if !text.chars().any(is_cjk) {
         return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    if !text.contains('$') {
+        repair_ocr_prose_into(text, &mut out);
+        return out;
+    }
+    let bytes = text.as_bytes();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            if let Some(math_end) = find_math_segment_end(bytes, i) {
+                if seg_start < i {
+                    repair_ocr_prose_into(&text[seg_start..i], &mut out);
+                }
+                out.push_str(&text[i..math_end]);
+                i = math_end;
+                seg_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if seg_start < text.len() {
+        repair_ocr_prose_into(&text[seg_start..], &mut out);
+    }
+    out
+}
+
+fn repair_ocr_prose_into(text: &str, out: &mut String) {
+    if !text.chars().any(is_cjk) {
+        out.push_str(text);
+        return;
     }
     let normalized = text
         .replace("「;」", "「；」")
         .replace("「:」", "「：」")
         .replace("「,」", "「，」");
     let chars: Vec<char> = normalized.chars().collect();
-    let mut out = String::with_capacity(normalized.len());
     for (idx, ch) in chars.iter().copied().enumerate() {
         let prev = idx.checked_sub(1).map(|i| chars[i]);
         let next = chars.get(idx + 1).copied();
         if let Some(wide) = widen_cjk_punct(ch) {
             let near_cjk = prev.is_some_and(is_cjk) || next.is_some_and(is_cjk);
-            let closes_widened_paren = ch == ')' && last_unmatched_opener(&out) == Some('（');
+            let closes_widened_paren = ch == ')' && last_unmatched_opener(out) == Some('（');
             if near_cjk || closes_widened_paren {
                 if let Some(p) = prev {
                     if needs_ocr_space(p, wide, &chars, idx) {
@@ -2907,7 +3085,6 @@ pub fn repair_ocr_recognition_text(text: &str) -> String {
         }
         out.push(ch);
     }
-    out
 }
 
 fn last_unmatched_opener(text: &str) -> Option<char> {
@@ -3055,7 +3232,8 @@ fn repair_ocr_recognition_text_preserving_entities(text: &str) -> String {
     out
 }
 
-/// Apply OCR text repair strictly to HTML text nodes, skipping `<...>` tags and `&...;` entities.
+/// Apply OCR text repair strictly to non-code HTML text nodes, skipping `<...>` tags,
+/// `<code>`/`<pre>` elements, and `&...;` entities.
 fn repair_ocr_recognition_html(html: &str) -> String {
     if !html.chars().any(is_cjk) {
         return html.to_string();
@@ -3063,6 +3241,7 @@ fn repair_ocr_recognition_html(html: &str) -> String {
     let bytes = html.as_bytes();
     let mut out = String::with_capacity(html.len());
     let mut text_start = 0_usize;
+    let mut code_depth = 0_usize;
     let mut i = 0_usize;
 
     while i < bytes.len() {
@@ -3087,11 +3266,16 @@ fn repair_ocr_recognition_html(html: &str) -> String {
             }
             if let Some(tag_end) = found_end {
                 if text_start < i {
-                    out.push_str(&repair_ocr_recognition_text_preserving_entities(
-                        &html[text_start..i],
-                    ));
+                    let node = &html[text_start..i];
+                    if code_depth > 0 {
+                        out.push_str(node);
+                    } else {
+                        out.push_str(&repair_ocr_recognition_text_preserving_entities(node));
+                    }
                 }
-                out.push_str(&html[i..=tag_end]);
+                let tag_slice = &html[i..=tag_end];
+                out.push_str(tag_slice);
+                update_html_code_depth(tag_slice, &mut code_depth);
                 i = tag_end + 1;
                 text_start = i;
                 continue;
@@ -3100,11 +3284,44 @@ fn repair_ocr_recognition_html(html: &str) -> String {
         i += 1;
     }
     if text_start < html.len() {
-        out.push_str(&repair_ocr_recognition_text_preserving_entities(
-            &html[text_start..],
-        ));
+        let node = &html[text_start..];
+        if code_depth > 0 {
+            out.push_str(node);
+        } else {
+            out.push_str(&repair_ocr_recognition_text_preserving_entities(node));
+        }
     }
     out
+}
+
+fn update_html_code_depth(tag: &str, code_depth: &mut usize) {
+    let inner = tag.trim_start_matches('<').trim_end_matches('>').trim();
+    if inner.ends_with('/') {
+        return;
+    }
+    let (closing, rest) = match inner.strip_prefix('/') {
+        Some(r) => (true, r.trim_start()),
+        None => (false, inner),
+    };
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if matches!(name.as_str(), "code" | "pre") {
+        if closing {
+            *code_depth = code_depth.saturating_sub(1);
+        } else {
+            *code_depth = code_depth.saturating_add(1);
+        }
+    }
+}
+
+fn is_non_prose_ocr_block(block_type: BlockType) -> bool {
+    matches!(
+        block_type,
+        BlockType::Code | BlockType::CodeBody | BlockType::AlgorithmBody | BlockType::Equation
+    )
 }
 
 fn repair_inline_spans(spans: &mut [InlineSpan]) {
@@ -3127,6 +3344,9 @@ fn repair_inline_spans(spans: &mut [InlineSpan]) {
 pub fn repair_parsed_document_ocr_text(doc: &mut crate::core::types::ParsedDocument) {
     for page in &mut doc.pages {
         for block in &mut page.blocks {
+            if is_non_prose_ocr_block(block.block_type) {
+                continue;
+            }
             let repaired = repair_ocr_recognition_text(&block.text);
             if repaired != block.text {
                 block.text = repaired;
@@ -3142,6 +3362,54 @@ pub fn repair_parsed_document_ocr_text(doc: &mut crate::core::types::ParsedDocum
     }
 }
 
+fn flatten_spans_context(spans: &[InlineSpan], out: &mut String) {
+    for span in spans {
+        match span {
+            InlineSpan::Text { content, .. }
+            | InlineSpan::CodeInline { content }
+            | InlineSpan::EquationInline { content } => out.push_str(content),
+            InlineSpan::Hyperlink { content, .. } => flatten_spans_context(content, out),
+        }
+    }
+}
+
+fn repair_spans_from_native(
+    spans: &mut [InlineSpan],
+    index: &NativePageIndex,
+    prefix: &str,
+    suffix: &str,
+) {
+    for idx in 0..spans.len() {
+        match &spans[idx] {
+            InlineSpan::EquationInline { content } => {
+                let mut before = String::from(prefix);
+                flatten_spans_context(&spans[..idx], &mut before);
+                let mut after = String::new();
+                flatten_spans_context(&spans[idx + 1..], &mut after);
+                after.push_str(suffix);
+                if let Some(restored) = index.replacement_for_inline_math(&before, &after, content)
+                {
+                    spans[idx] = InlineSpan::Text {
+                        content: restored,
+                        styles: Vec::new(),
+                    };
+                }
+            }
+            InlineSpan::Hyperlink { .. } => {
+                let mut before = String::from(prefix);
+                flatten_spans_context(&spans[..idx], &mut before);
+                let mut after = String::new();
+                flatten_spans_context(&spans[idx + 1..], &mut after);
+                after.push_str(suffix);
+                if let InlineSpan::Hyperlink { content, .. } = &mut spans[idx] {
+                    repair_spans_from_native(content, index, &before, &after);
+                }
+            }
+            InlineSpan::Text { .. } | InlineSpan::CodeInline { .. } => {}
+        }
+    }
+}
+
 pub fn repair_parsed_document_from_native(
     doc: &mut crate::core::types::ParsedDocument,
     native_by_page: &std::collections::HashMap<u32, String>,
@@ -3150,76 +3418,93 @@ pub fn repair_parsed_document_from_native(
         let Some(native) = native_by_page.get(&page.page_idx) else {
             continue;
         };
+        let Some(index) = NativePageIndex::build(native) else {
+            continue;
+        };
         for block in &mut page.blocks {
-            let repaired = repair_inline_math_from_native(&block.text, native);
+            if is_non_prose_ocr_block(block.block_type) {
+                continue;
+            }
+            let repaired = repair_inline_math_from_native_with_index(&block.text, &index);
             if repaired != block.text {
                 block.text = repaired;
-                for span in &mut block.spans {
-                    if let crate::core::types::InlineSpan::EquationInline { content } = span {
-                        let wrapped = format!("${content}$");
-                        let fixed = repair_inline_math_from_native(&wrapped, native);
-                        if fixed != wrapped {
-                            *span = crate::core::types::InlineSpan::Text {
-                                content: fixed,
-                                styles: Vec::new(),
-                            };
-                        }
-                    }
-                }
+            }
+            if !block.spans.is_empty() {
+                repair_spans_from_native(&mut block.spans, &index, "", "");
             }
         }
     }
 }
 
-fn native_replacement_for_inline_math(
-    before: &str,
-    after: &str,
-    latex: &str,
-    native: &str,
-) -> Option<String> {
-    let native_chars: Vec<char> = native.chars().collect();
-    let (compact, map) = compact_chars(&native_chars);
-    let mut matched = None;
-    for width in (2..=4).rev() {
-        let Some(left) = anchor_tail(before, width) else {
-            continue;
-        };
-        let Some(right) = anchor_head(after, width) else {
-            continue;
-        };
-        let left_c = compact_string(&left);
-        let right_c = compact_string(&right);
-        if left_c.is_empty() || right_c.is_empty() {
-            continue;
+struct NativePageIndex {
+    chars: Vec<char>,
+    compact: Vec<char>,
+    map: Vec<usize>,
+}
+
+impl NativePageIndex {
+    fn build(native: &str) -> Option<Self> {
+        if native.chars().filter(|ch| ch.is_alphanumeric()).count() < 12 {
+            return None;
         }
-        let Some(left_at) = find_compact(&compact, &left_c, 0) else {
-            continue;
-        };
-        let Some(right_at) = find_compact(&compact, &right_c, left_at + left_c.chars().count())
-        else {
-            continue;
-        };
-        matched = Some((left_c.chars().count(), left_at, right_at));
-        break;
+        let chars: Vec<char> = native.chars().collect();
+        let (compact, map) = compact_chars(&chars);
+        Some(Self {
+            chars,
+            compact,
+            map,
+        })
     }
-    let (left_len, left_at, right_at) = matched?;
-    let gap_start = map[left_at + left_len - 1] + 1;
-    let gap_end = map[right_at];
-    if gap_start > gap_end || gap_end > native_chars.len() {
-        return None;
+
+    fn replacement_for_inline_math(
+        &self,
+        before: &str,
+        after: &str,
+        latex: &str,
+    ) -> Option<String> {
+        let mut matched = None;
+        for width in (2..=4).rev() {
+            let Some(left) = anchor_tail(before, width) else {
+                continue;
+            };
+            let Some(right) = anchor_head(after, width) else {
+                continue;
+            };
+            let left_c = compact_string(&left);
+            let right_c = compact_string(&right);
+            if left_c.is_empty() || right_c.is_empty() {
+                continue;
+            }
+            let Some(left_at) = find_compact(&self.compact, &left_c, 0) else {
+                continue;
+            };
+            let Some(right_at) =
+                find_compact(&self.compact, &right_c, left_at + left_c.chars().count())
+            else {
+                continue;
+            };
+            matched = Some((left_c.chars().count(), left_at, right_at));
+            break;
+        }
+        let (left_len, left_at, right_at) = matched?;
+        let gap_start = self.map[left_at + left_len - 1] + 1;
+        let gap_end = self.map[right_at];
+        if gap_start > gap_end || gap_end > self.chars.len() {
+            return None;
+        }
+        let gap: String = self.chars[gap_start..gap_end].iter().collect();
+        let trimmed = gap.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 16 {
+            return None;
+        }
+        let gap_alnum: String = trimmed.chars().filter(|ch| ch.is_alphanumeric()).collect();
+        let latex_alnum: String = latex.chars().filter(|ch| ch.is_alphanumeric()).collect();
+        if gap_alnum.is_empty() && !latex_alnum.is_empty() {
+            let restored: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
+            return Some(restored);
+        }
+        None
     }
-    let gap: String = native_chars[gap_start..gap_end].iter().collect();
-    let trimmed = gap.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 16 {
-        return None;
-    }
-    let gap_alnum: String = trimmed.chars().filter(|ch| ch.is_alphanumeric()).collect();
-    let latex_alnum: String = latex.chars().filter(|ch| ch.is_alphanumeric()).collect();
-    if gap_alnum.is_empty() && !latex_alnum.is_empty() {
-        let restored: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
-        return Some(restored);
-    }
-    None
 }
 
 fn anchor_tail(text: &str, n: usize) -> Option<String> {

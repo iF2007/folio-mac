@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::params;
@@ -6,12 +6,15 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::core::db::{unix_now_ms, DbError, DbHandle};
+use crate::core::db::{replace_book_blocks_tx, unix_now_ms, DbError, DbHandle, ParsedBlockRow};
 use crate::core::types::{ParseTier, ParsedDocument};
 use crate::engine::rag::tokenize_for_fts;
 
 /// Default concurrency cap matching `MINERU_MAX_CONCURRENT_WINDOWS = 1` on 16GB M1 Pro.
 pub const DEFAULT_MAX_CONCURRENT_JOBS: usize = 1;
+
+/// Maximum number of non-in-flight finished jobs retained in memory for UI history.
+const MAX_FINISHED_JOBS: usize = 256;
 
 /// Sentinel `page_idx` used when persisting a single document-level `middle_json`
 /// snapshot for a multi-page document (avoids O(N^2) duplication per page).
@@ -134,7 +137,35 @@ struct SchedulerInner {
     /// worker releases its slot via `mark_completed`, `mark_failed`, `release_slot`,
     /// or dropping its `JobLease`.
     in_flight: HashSet<String>,
+    /// FIFO completion order of terminal non-in-flight job IDs for O(1) bounded pruning.
+    finished_order: VecDeque<String>,
     jobs: HashMap<String, JobEntry>,
+}
+
+impl SchedulerInner {
+    fn is_terminal(status: JobStatus) -> bool {
+        matches!(
+            status,
+            JobStatus::Completed | JobStatus::Failed | JobStatus::Canceled
+        )
+    }
+
+    fn record_finished(&mut self, job_id: String) {
+        self.finished_order.push_back(job_id);
+        while self.finished_order.len() > MAX_FINISHED_JOBS {
+            let Some(oldest) = self.finished_order.pop_front() else {
+                break;
+            };
+            if !self.in_flight.contains(&oldest)
+                && self
+                    .jobs
+                    .get(&oldest)
+                    .is_some_and(|e| Self::is_terminal(e.snapshot.status))
+            {
+                self.jobs.remove(&oldest);
+            }
+        }
+    }
 }
 
 /// Single viewport-preempting job scheduler enforcing bounded concurrency
@@ -162,6 +193,7 @@ impl PriorityScheduler {
                 active_book_id: None,
                 visible_pages: HashSet::new(),
                 in_flight: HashSet::new(),
+                finished_order: VecDeque::new(),
                 jobs: HashMap::new(),
             })),
             notify: Arc::new(Notify::new()),
@@ -367,6 +399,14 @@ impl PriorityScheduler {
     pub fn release_slot(&self, job_id: &str) -> bool {
         let mut inner = self.lock_inner();
         let removed = inner.in_flight.remove(job_id);
+        if removed
+            && inner
+                .jobs
+                .get(job_id)
+                .is_some_and(|e| SchedulerInner::is_terminal(e.snapshot.status))
+        {
+            inner.record_finished(job_id.to_string());
+        }
         drop(inner);
         if removed {
             self.notify.notify_waiters();
@@ -377,22 +417,32 @@ impl PriorityScheduler {
     pub fn mark_completed(&self, job_id: &str) -> bool {
         let mut inner = self.lock_inner();
         let released = inner.in_flight.remove(job_id);
-        let Some(entry) = inner.jobs.get_mut(job_id) else {
-            drop(inner);
-            if released {
-                self.notify.notify_waiters();
+        let is_canceled = match inner.jobs.get_mut(job_id) {
+            Some(entry) if entry.snapshot.status == JobStatus::Canceled => true,
+            Some(entry) => {
+                entry.snapshot.status = JobStatus::Completed;
+                entry.snapshot.updated_at_ms = unix_now_ms();
+                false
             }
-            return false;
+            None => {
+                drop(inner);
+                if released {
+                    self.notify.notify_waiters();
+                }
+                return false;
+            }
         };
-        if entry.snapshot.status == JobStatus::Canceled {
+        if is_canceled {
+            if released {
+                inner.record_finished(job_id.to_string());
+            }
             drop(inner);
             if released {
                 self.notify.notify_waiters();
             }
             return false;
         }
-        entry.snapshot.status = JobStatus::Completed;
-        entry.snapshot.updated_at_ms = unix_now_ms();
+        inner.record_finished(job_id.to_string());
         drop(inner);
         self.notify.notify_waiters();
         true
@@ -401,23 +451,33 @@ impl PriorityScheduler {
     pub fn mark_failed(&self, job_id: &str, error: impl Into<String>) -> bool {
         let mut inner = self.lock_inner();
         let released = inner.in_flight.remove(job_id);
-        let Some(entry) = inner.jobs.get_mut(job_id) else {
-            drop(inner);
-            if released {
-                self.notify.notify_waiters();
+        let is_canceled = match inner.jobs.get_mut(job_id) {
+            Some(entry) if entry.snapshot.status == JobStatus::Canceled => true,
+            Some(entry) => {
+                entry.snapshot.status = JobStatus::Failed;
+                entry.snapshot.error = Some(error.into());
+                entry.snapshot.updated_at_ms = unix_now_ms();
+                false
             }
-            return false;
+            None => {
+                drop(inner);
+                if released {
+                    self.notify.notify_waiters();
+                }
+                return false;
+            }
         };
-        if entry.snapshot.status == JobStatus::Canceled {
+        if is_canceled {
+            if released {
+                inner.record_finished(job_id.to_string());
+            }
             drop(inner);
             if released {
                 self.notify.notify_waiters();
             }
             return false;
         }
-        entry.snapshot.status = JobStatus::Failed;
-        entry.snapshot.error = Some(error.into());
-        entry.snapshot.updated_at_ms = unix_now_ms();
+        inner.record_finished(job_id.to_string());
         drop(inner);
         self.notify.notify_waiters();
         true
@@ -428,16 +488,16 @@ impl PriorityScheduler {
         let Some(entry) = inner.jobs.get_mut(job_id) else {
             return false;
         };
-        if matches!(
-            entry.snapshot.status,
-            JobStatus::Completed | JobStatus::Failed | JobStatus::Canceled
-        ) {
+        if SchedulerInner::is_terminal(entry.snapshot.status) {
             return false;
         }
         entry.snapshot.status = JobStatus::Canceled;
         entry.snapshot.updated_at_ms = unix_now_ms();
         entry.cancel_token.cancel();
         // Keep `in_flight` slot occupied until the winding-down worker explicitly releases it.
+        if !inner.in_flight.contains(job_id) {
+            inner.record_finished(job_id.to_string());
+        }
         drop(inner);
         self.notify.notify_waiters();
         true
@@ -446,8 +506,12 @@ impl PriorityScheduler {
     pub fn cancel_book(&self, book_id: &str) -> usize {
         let mut inner = self.lock_inner();
         let now = unix_now_ms();
+        let mut newly_finished = Vec::new();
         let mut count = 0;
-        for entry in inner.jobs.values_mut() {
+        let SchedulerInner {
+            jobs, in_flight, ..
+        } = &mut *inner;
+        for entry in jobs.values_mut() {
             if entry.snapshot.book_id == book_id
                 && matches!(
                     entry.snapshot.status,
@@ -457,8 +521,14 @@ impl PriorityScheduler {
                 entry.snapshot.status = JobStatus::Canceled;
                 entry.snapshot.updated_at_ms = now;
                 entry.cancel_token.cancel();
+                if !in_flight.contains(&entry.snapshot.id) {
+                    newly_finished.push(entry.snapshot.id.clone());
+                }
                 count += 1;
             }
+        }
+        for id in newly_finished {
+            inner.record_finished(id);
         }
         // Keep any `in_flight` slots occupied until winding-down workers finish.
         drop(inner);
@@ -499,6 +569,7 @@ impl PriorityScheduler {
             in_flight.contains(id)
                 || matches!(e.snapshot.status, JobStatus::Queued | JobStatus::Running)
         });
+        inner.finished_order.clear();
         before - inner.jobs.len()
     }
 }
@@ -579,125 +650,97 @@ pub async fn persist_parsed_document(
     doc: &ParsedDocument,
     raw_middle_json: &[u8],
 ) -> Result<usize, DbError> {
-    let now = unix_now_ms();
-    let compressed_snapshot = if !doc.pages.is_empty() && !raw_middle_json.is_empty() {
-        let snapshot_page_idx = if doc.pages.len() == 1 {
-            doc.pages[0].page_idx
-        } else {
-            DOC_SNAPSHOT_PAGE_IDX
-        };
-        Some((
-            snapshot_page_idx,
-            doc.tier.as_str().to_string(),
-            doc.engine_id.clone(),
-            doc.schema_version.clone(),
-            crate::core::db::compress_zstd(raw_middle_json)?,
-        ))
-    } else {
-        None
-    };
-
-    let total_blocks: usize = doc.pages.iter().map(|p| p.blocks.len()).sum();
-    let page_indices: Vec<u32> = doc.pages.iter().map(|p| p.page_idx).collect();
-    let mut prepared = Vec::with_capacity(total_blocks);
-
-    for page in &doc.pages {
-        for blk in &page.blocks {
-            let bbox_json =
-                serde_json::to_string(&blk.bbox).map_err(|e| DbError::Json(e.to_string()))?;
-            let has_text = !blk.text.trim().is_empty();
-            let tokenized = if has_text {
-                tokenize_for_fts(&blk.text)
-            } else {
-                String::new()
-            };
-            prepared.push((
-                page.page_idx,
-                blk.clone(),
-                blk.block_type.as_str(),
-                bbox_json,
-                tokenized,
-                has_text,
-            ));
-        }
+    if doc.pages.is_empty() && raw_middle_json.is_empty() {
+        return Ok(0);
     }
-
+    let now = unix_now_ms();
     let book_id = doc.doc_id.clone();
-    db.call(move |conn| {
-        let tx = conn.transaction()?;
-        {
-            if let Some((snapshot_page_idx, tier, engine_id, schema_version, compressed)) =
-                compressed_snapshot
-            {
-                tx.prepare_cached(
-                    "INSERT INTO parse_snapshots (book_id, page_idx, tier, engine_id, schema_version, payload_zstd, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                     ON CONFLICT(book_id, page_idx, tier, engine_id) DO UPDATE SET
-                       schema_version = excluded.schema_version,
-                       payload_zstd = excluded.payload_zstd,
-                       updated_at = excluded.updated_at",
-                )?
-                .execute(params![
-                    book_id,
+    let tier = doc.tier.as_str().to_string();
+    let engine_id = doc.engine_id.clone();
+    let schema_version = doc.schema_version.clone();
+    let pages_owned = doc.pages.clone();
+    let raw_snapshot = raw_middle_json.to_vec();
+
+    let (compressed_snapshot, prepared_pages, total_blocks) =
+        tokio::task::spawn_blocking(move || -> Result<_, DbError> {
+            let compressed_snapshot = if !pages_owned.is_empty() && !raw_snapshot.is_empty() {
+                let snapshot_page_idx = if pages_owned.len() == 1 {
+                    pages_owned[0].page_idx
+                } else {
+                    DOC_SNAPSHOT_PAGE_IDX
+                };
+                Some((
                     snapshot_page_idx,
                     tier,
                     engine_id,
                     schema_version,
-                    compressed,
-                    now,
-                ])?;
-            }
+                    crate::core::db::compress_zstd(&raw_snapshot)?,
+                ))
+            } else {
+                None
+            };
 
-            let mut del_fts =
-                tx.prepare_cached("DELETE FROM blocks_fts WHERE book_id = ?1 AND page_idx = ?2")?;
-            let mut del_tri = tx.prepare_cached(
-                "DELETE FROM blocks_trigram WHERE book_id = ?1 AND page_idx = ?2",
-            )?;
-            let mut del_blk =
-                tx.prepare_cached("DELETE FROM blocks WHERE book_id = ?1 AND page_idx = ?2")?;
-            for page_idx in page_indices {
-                del_fts.execute(params![book_id, page_idx])?;
-                del_tri.execute(params![book_id, page_idx])?;
-                del_blk.execute(params![book_id, page_idx])?;
-            }
-
-            let mut ins_blk = tx.prepare_cached(
-                "INSERT INTO blocks (
-                    id, book_id, page_idx, block_index, block_type, bbox_json,
-                    text, tokenized_text, content_html, latex, image_path, level, rotation_deg
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            )?;
-            let mut ins_fts = tx.prepare_cached(
-                "INSERT INTO blocks_fts (block_id, book_id, page_idx, content) VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            let mut ins_tri = tx.prepare_cached(
-                "INSERT INTO blocks_trigram (block_id, book_id, page_idx, content) VALUES (?1, ?2, ?3, ?4)",
-            )?;
-
-            for (page_idx, blk, block_type, bbox_json, tokenized, has_text) in &prepared {
-                ins_blk.execute(params![
-                    blk.id,
-                    book_id,
-                    page_idx,
-                    blk.index,
-                    block_type,
-                    bbox_json,
-                    blk.text,
-                    tokenized,
-                    blk.content_html,
-                    blk.latex,
-                    blk.image_path,
-                    blk.level.map(i64::from),
-                    blk.rotation_deg,
-                ])?;
-                if *has_text {
-                    if !tokenized.trim().is_empty() {
-                        ins_fts.execute(params![blk.id, book_id, page_idx, tokenized])?;
-                    }
-                    ins_tri.execute(params![blk.id, book_id, page_idx, blk.text])?;
+            let mut total_blocks = 0usize;
+            let mut prepared_pages = Vec::with_capacity(pages_owned.len());
+            for page in pages_owned {
+                let mut rows = Vec::with_capacity(page.blocks.len());
+                for blk in page.blocks {
+                    let bbox_json = serde_json::to_string(&blk.bbox)
+                        .map_err(|e| DbError::Json(e.to_string()))?;
+                    let tokenized_text = if !blk.text.trim().is_empty() {
+                        tokenize_for_fts(&blk.text)
+                    } else {
+                        String::new()
+                    };
+                    rows.push(ParsedBlockRow {
+                        id: blk.id,
+                        book_id: book_id.clone(),
+                        page_idx: page.page_idx,
+                        block_index: blk.index,
+                        block_type: blk.block_type.as_str().to_string(),
+                        bbox_json,
+                        text: blk.text,
+                        tokenized_text,
+                        content_html: blk.content_html,
+                        latex: blk.latex,
+                        image_path: blk.image_path,
+                        level: blk.level,
+                        rotation_deg: blk.rotation_deg,
+                    });
                 }
+                total_blocks += rows.len();
+                prepared_pages.push((page.page_idx, rows));
             }
+            Ok((compressed_snapshot, prepared_pages, total_blocks))
+        })
+        .await
+        .map_err(|e| DbError::ActorPanic(e.to_string()))??;
+
+    let book_id = doc.doc_id.clone();
+    db.call(move |conn| {
+        let tx = conn.transaction()?;
+        if let Some((snapshot_page_idx, tier, engine_id, schema_version, compressed)) =
+            compressed_snapshot
+        {
+            tx.prepare_cached(
+                "INSERT INTO parse_snapshots (book_id, page_idx, tier, engine_id, schema_version, payload_zstd, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(book_id, page_idx, tier, engine_id) DO UPDATE SET
+                   schema_version = excluded.schema_version,
+                   payload_zstd = excluded.payload_zstd,
+                   updated_at = excluded.updated_at",
+            )?
+            .execute(params![
+                book_id,
+                snapshot_page_idx,
+                tier,
+                engine_id,
+                schema_version,
+                compressed,
+                now,
+            ])?;
         }
+        replace_book_blocks_tx(&tx, &book_id, &prepared_pages)?;
         tx.commit()?;
         Ok(())
     })

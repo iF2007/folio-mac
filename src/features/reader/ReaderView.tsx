@@ -42,6 +42,7 @@ import {
   PARSE_TIERS,
   type BookRecord,
   type ExcerptRecord,
+  type MinerUPackChoice,
   type NormalizedRect,
   type ParsedBlockRow,
   type ParseTier,
@@ -68,6 +69,7 @@ interface ReaderViewProps {
   fileUrl: string | null
   epubHtml?: string
   effectiveTheme?: 'dark' | 'light'
+  packChoice?: MinerUPackChoice
   translations: Record<string, TranslateBlockResult>
   bilingualEnabled: boolean
   typography: ReaderTypography
@@ -88,7 +90,7 @@ interface ReaderViewProps {
   onTypographyChange: (patch: Partial<ReaderTypography>) => void
   onToggleCompanion: () => void
   onReparsePage: (tier: ParseTier) => void
-  onRequestTranslateVisible: (blocks: ParsedBlockRow[]) => void
+  onRequestTranslateVisible: (blocks: ParsedBlockRow[]) => void | Promise<boolean | void>
   onAskSelection: (text: string, block?: ParsedBlockRow) => void
   onSaveExcerptSelection: (text: string, block: ParsedBlockRow) => void
   onLookupWord: (word: string) => void
@@ -139,6 +141,16 @@ function TocTree({
   )
 }
 
+/** Compute the next parse tier when upgrading a formula card from its original image. */
+export function resolveFormulaUpgradeTier(
+  currentTier: ParseTier,
+  packChoice: MinerUPackChoice = 'recommended',
+): ParseTier {
+  if (packChoice === 'small_only') return 'basic'
+  if (currentTier === 'flash' || currentTier === 'basic') return 'standard'
+  return 'advanced'
+}
+
 export function ReaderView({
   book,
   pageIdx,
@@ -150,6 +162,7 @@ export function ReaderView({
   fileUrl,
   epubHtml,
   effectiveTheme = 'dark',
+  packChoice = 'recommended',
   translations,
   bilingualEnabled,
   typography,
@@ -178,7 +191,9 @@ export function ReaderView({
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [drawerTab, setDrawerTab] = useState<'toc' | 'excerpts'>('toc')
   const [scale, setScale] = useState(1.4)
-  const [selectedTier, setSelectedTier] = useState<ParseTier>('standard')
+  const [selectedTier, setSelectedTier] = useState<ParseTier>(() =>
+    book ? normalizeParseTier(book.parse_tier) : 'standard',
+  )
   const [pageInput, setPageInput] = useState(String(pageIdx + 1))
   const [regionSelectMode, setRegionSelectMode] = useState(false)
   const [pipExpanded, setPipExpanded] = useState(false)
@@ -200,6 +215,12 @@ export function ReaderView({
   useEffect(() => {
     setPageInput(String(pageIdx + 1))
   }, [pageIdx])
+
+  useEffect(() => {
+    if (book) {
+      setSelectedTier(normalizeParseTier(book.parse_tier))
+    }
+  }, [book?.id, book?.parse_tier])
 
   useEffect(() => {
     if (searchTrigger > 0 && book) {
@@ -354,7 +375,7 @@ export function ReaderView({
       onSelectBlock={onSelectBlock}
       onUpgradeAdvanced={(p) => {
         onChangePage(p)
-        onReparsePage('advanced')
+        onReparsePage(resolveFormulaUpgradeTier(normalizedTier, packChoice))
       }}
       onTextSelection={(text, block) => setSelectionBar({ text, block })}
       onRequestTranslateVisible={onRequestTranslateVisible}
@@ -465,42 +486,46 @@ export function ReaderView({
 
         {/* Right: Segmented View Modes + Bilingual + Companion + Overflow Popover */}
         <div className="flex shrink-0 items-center gap-1">
-          <div
-            className="inline-flex items-center rounded-md border border-hairline bg-canvas p-0.5"
-            role="group"
-            aria-label="阅读视图模式"
-          >
-            {(['original', 'split', 'pip', 'reflow'] as ViewMode[]).map((mode) => {
-              const active = viewMode === mode
-              return (
-                <button
-                  key={mode}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => onTypographyChange({ view_mode: mode })}
-                  data-testid={`view-mode-${mode}`}
-                  className={cn(
-                    'rounded px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer',
-                    active
-                      ? 'bg-surface-elevated text-ink shadow-xs'
-                      : 'text-ink-muted hover:text-ink',
-                  )}
-                >
-                  {VIEW_MODE_LABELS[mode]}
-                </button>
-              )
-            })}
-          </div>
+          {!isEpub && (
+            <>
+              <div
+                className="inline-flex items-center rounded-md border border-hairline bg-canvas p-0.5"
+                role="group"
+                aria-label="阅读视图模式"
+              >
+                {(['original', 'split', 'pip', 'reflow'] as ViewMode[]).map((mode) => {
+                  const active = viewMode === mode
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => onTypographyChange({ view_mode: mode })}
+                      data-testid={`view-mode-${mode}`}
+                      className={cn(
+                        'rounded px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer',
+                        active
+                          ? 'bg-surface-elevated text-ink shadow-xs'
+                          : 'text-ink-muted hover:text-ink',
+                      )}
+                    >
+                      {VIEW_MODE_LABELS[mode]}
+                    </button>
+                  )
+                })}
+              </div>
 
-          <Button
-            size="sm"
-            variant={bilingualEnabled ? 'secondary' : 'ghost'}
-            onClick={onToggleBilingual}
-            aria-label="切换双语对照"
-          >
-            <Languages className="h-3.5 w-3.5" aria-hidden="true" />
-            双语
-          </Button>
+              <Button
+                size="sm"
+                variant={bilingualEnabled ? 'secondary' : 'ghost'}
+                onClick={onToggleBilingual}
+                aria-label="切换双语对照"
+              >
+                <Languages className="h-3.5 w-3.5" aria-hidden="true" />
+                双语
+              </Button>
+            </>
+          )}
 
           <Button
             size="sm"
@@ -556,7 +581,7 @@ export function ReaderView({
               )}
 
               {/* Original PDF Tools */}
-              {!isEpub && (
+              {!isEpub && !isImage && (
                 <div className="space-y-2 border-b border-hairline pb-3">
                   <div className="flex items-center justify-between text-[11px]">
                     <span className="text-ink-secondary">原版缩放</span>
@@ -805,7 +830,7 @@ export function ReaderView({
                 <div
                   data-testid="pip-verify-window"
                   className={cn(
-                    'absolute bottom-4 right-4 z-20 overflow-hidden rounded-lg border border-hairline bg-surface shadow-2xl transition-all',
+                    'absolute bottom-4 right-4 z-20 max-w-[calc(100%-2rem)] overflow-hidden rounded-lg border border-hairline bg-surface shadow-2xl transition-all',
                     pipExpanded ? 'h-[420px] w-[360px]' : 'h-72 w-64',
                   )}
                 >
