@@ -34,6 +34,14 @@ pub enum ModelHubError {
     ChecksumMismatch { expected: String, actual: String },
     #[error("下载被取消")]
     Canceled,
+    #[error("请填写 Hugging Face 仓库名，例如 tencent/Hy-MT3-1.8B-GGUF。")]
+    InvalidHfRepo(String),
+    #[error("其他版本请使用 Hugging Face 或 HF-Mirror 下载。")]
+    CustomDownloadNeedsHf,
+    #[error("仓库名和当前模型对不上。确认它是同一系列、并且当前运行时能用之后再下载。")]
+    SeriesNeedsConfirm,
+    #[error("读取 Hugging Face 文件列表失败: {0}")]
+    HfList(String),
     #[error("HTTP 状态异常: {status} ({url})")]
     HttpStatus { status: u16, url: String },
     #[error("网络错误: {0}")]
@@ -341,7 +349,7 @@ pub fn model_registry() -> Vec<ModelEntry> {
                     "03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8".into(),
                 ),
             }],
-            notes: "Hy-MT3 是当前翻译系列。默认下载 Q8_0；同一仓库也提供 Q4_K_M。".into(),
+            notes: "Hy-MT3 最小规格，默认 Q8_0。其他参数量或量化可以从 Hugging Face 或 HF-Mirror 下载。".into(),
         },
         ModelEntry {
             id: "ggml-org/GLM-OCR-GGUF".into(),
@@ -712,6 +720,181 @@ pub fn resolve_model_target_path(
     }
 
     Ok(candidate)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HfRepoFile {
+    pub filename: String,
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HfModelPreview {
+    pub repo: String,
+    pub series_match: bool,
+    pub files: Vec<HfRepoFile>,
+}
+
+/// Accept `org/name` or a Hugging Face / HF-Mirror model URL.
+pub fn normalize_hf_repo(raw: &str) -> Result<String, ModelHubError> {
+    let mut repo = raw.trim().trim_end_matches('/').to_string();
+    for prefix in [
+        "https://huggingface.co/",
+        "http://huggingface.co/",
+        "https://hf-mirror.com/",
+        "http://hf-mirror.com/",
+    ] {
+        if let Some(rest) = repo.strip_prefix(prefix) {
+            repo = rest.to_string();
+            break;
+        }
+    }
+    if let Some((head, _)) = repo.split_once("/tree/") {
+        repo = head.to_string();
+    }
+    if let Some((head, _)) = repo.split_once("/resolve/") {
+        repo = head.to_string();
+    }
+    let repo = repo.trim_matches('/').to_string();
+    if repo.split('/').count() != 2 {
+        return Err(ModelHubError::InvalidHfRepo(raw.to_string()));
+    }
+    safe_model_dir_name(&repo)?;
+    Ok(repo)
+}
+
+fn series_key(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    const KEYS: [&str; 8] = [
+        "hy-mt3",
+        "hy-mt2",
+        "mineru2.5",
+        "mineru-4.5",
+        "embeddinggemma",
+        "qwen3-embedding",
+        "qwen3-reranker",
+        "glm-ocr",
+    ];
+    KEYS.into_iter().find(|key| lower.contains(key))
+}
+
+/// Loose name match. A shared series token is enough; the user can also confirm.
+pub fn loose_series_match(catalog_model_id: &str, repo: &str) -> bool {
+    match (series_key(catalog_model_id), series_key(repo)) {
+        (Some(left), Some(right)) => left == right || left.contains(right) || right.contains(left),
+        _ => {
+            let left = catalog_model_id
+                .rsplit('/')
+                .next()
+                .unwrap_or(catalog_model_id)
+                .to_ascii_lowercase();
+            let right = repo.rsplit('/').next().unwrap_or(repo).to_ascii_lowercase();
+            left.len() >= 4 && (right.contains(&left) || left.contains(&right))
+        }
+    }
+}
+
+fn hf_host(source: ModelSource) -> Result<&'static str, ModelHubError> {
+    match source {
+        ModelSource::Huggingface => Ok("https://huggingface.co"),
+        ModelSource::HfMirror => Ok("https://hf-mirror.com"),
+        ModelSource::Modelscope | ModelSource::Local => Err(ModelHubError::CustomDownloadNeedsHf),
+    }
+}
+
+fn is_listed_model_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.starts_with('.') || lower.contains("/.") {
+        return false;
+    }
+    [
+        ".gguf",
+        ".safetensors",
+        ".onnx",
+        ".bin",
+        ".json",
+        ".yml",
+        ".yaml",
+        ".model",
+        ".npz",
+        ".data",
+        ".zip",
+        ".npy",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+/// List downloadable files in a Hugging Face repo through the configured HF source.
+pub async fn list_hf_repo_files(
+    http: &HttpClient,
+    source: ModelSource,
+    repo: &str,
+) -> Result<Vec<HfRepoFile>, ModelHubError> {
+    let repo = normalize_hf_repo(repo)?;
+    let host = hf_host(source)?;
+    let url = format!("{host}/api/models/{repo}/tree/main?recursive=true");
+    let resp = http.get(&url).await?;
+    if !resp.status().is_success() {
+        return Err(ModelHubError::HfList(format!(
+            "HTTP {} ({url})",
+            resp.status().as_u16()
+        )));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| ModelHubError::HfList(e.to_string()))?;
+    if bytes.len() > 2_000_000 {
+        return Err(ModelHubError::HfList("文件列表过大".into()));
+    }
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&bytes).map_err(|e| ModelHubError::HfList(e.to_string()))?;
+    let mut files = Vec::new();
+    for row in rows {
+        if row.get("type").and_then(|v| v.as_str()) != Some("file") {
+            continue;
+        }
+        let Some(path) = row.get("path").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !is_listed_model_file(path) || validate_model_filename(path).is_err() {
+            continue;
+        }
+        if !is_safe_gguf_quant(path) {
+            continue;
+        }
+        let size_bytes = row
+            .get("lfs")
+            .and_then(|lfs| lfs.get("size"))
+            .and_then(|v| v.as_u64())
+            .or_else(|| row.get("size").and_then(|v| v.as_u64()));
+        files.push(HfRepoFile {
+            filename: path.to_string(),
+            size_bytes,
+        });
+    }
+    files.sort_by(|a, b| a.filename.cmp(&b.filename));
+    Ok(files)
+}
+
+pub fn resolve_hf_repo_file_url(
+    source: ModelSource,
+    repo: &str,
+    filename: &str,
+) -> Result<String, ModelHubError> {
+    let repo = normalize_hf_repo(repo)?;
+    let rel = validate_model_filename(filename)?;
+    let clean = rel
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect::<Vec<_>>()
+        .join("/");
+    if !is_safe_gguf_quant(&clean) {
+        return Err(ModelHubError::UnsafeQuantization(clean));
+    }
+    let host = hf_host(source)?;
+    Ok(format!("{host}/{repo}/resolve/main/{clean}"))
 }
 
 /// Resolve direct file download URL for the configured `ModelSource`.
@@ -1104,6 +1287,35 @@ mod tests {
         assert_eq!(
             resolve_download_url(&hymt, "Hy-MT3-1.8B-Q8_0.gguf", ModelSource::Modelscope).unwrap(),
             "https://modelscope.cn/models/Tencent-Hunyuan/Hy-MT3-1.8B-GGUF/resolve/master/Hy-MT3-1.8B-Q8_0.gguf"
+        );
+    }
+
+    #[test]
+    fn loose_series_match_accepts_same_family_and_hf_urls() {
+        assert!(loose_series_match(
+            "tencent/Hy-MT3-1.8B-GGUF",
+            "tencent/Hy-MT3-7B-GGUF"
+        ));
+        assert!(loose_series_match(
+            "tencent/Hy-MT3-1.8B-GGUF",
+            "Xylolabs/Hy-MT3-1.8B-GGUF"
+        ));
+        assert!(!loose_series_match(
+            "tencent/Hy-MT3-1.8B-GGUF",
+            "Qwen/Qwen3-Embedding-0.6B"
+        ));
+        assert_eq!(
+            normalize_hf_repo("https://hf-mirror.com/tencent/Hy-MT3-1.8B-GGUF/tree/main").unwrap(),
+            "tencent/Hy-MT3-1.8B-GGUF"
+        );
+        assert_eq!(
+            resolve_hf_repo_file_url(
+                ModelSource::HfMirror,
+                "tencent/Hy-MT3-1.8B-GGUF",
+                "Hy-MT3-1.8B-Q4_K_M.gguf"
+            )
+            .unwrap(),
+            "https://hf-mirror.com/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q4_K_M.gguf"
         );
     }
 

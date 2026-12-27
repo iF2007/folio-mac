@@ -118,6 +118,8 @@ pub fn run() {
             commands::list_model_catalog,
             commands::set_model_source,
             commands::download_model,
+            commands::preview_hf_model_variant,
+            commands::download_hf_model_file,
             commands::cancel_model_download,
             commands::list_parse_jobs,
             commands::cancel_parse_job,

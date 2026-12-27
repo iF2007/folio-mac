@@ -7,7 +7,7 @@ Current version: `0.1.0-alpha.3` until the next release bump.
 ## Layout
 
 - `crates/folio-core/`: domain logic. No Tauri or webkit2gtk dependency.
-- `src-tauri/`: Tauri 2.13.1 shell, 57 IPC commands, `folio://` protocol, macOS PDF bridge.
+- `src-tauri/`: Tauri 2.13.1 shell, 59 IPC commands, `folio://` protocol, macOS PDF bridge.
 - `src/`: React 19.3.1, Vite 8.4.6, Tailwind CSS v4.
 
 ## Runtime contracts

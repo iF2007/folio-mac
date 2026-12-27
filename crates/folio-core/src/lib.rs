@@ -94,11 +94,12 @@ pub use providers::mineru::{
 };
 pub use providers::model_hub::{
     default_folio_model_dir, download_verified_file, existing_download_outcome, expand_user_path,
-    find_model_entry, is_mineru_pack, is_model_installed, is_safe_gguf_quant,
-    list_model_catalog_status, list_model_catalog_status_with_mineru, mineru_home_dir,
-    mineru_models_dir, mirror_env_vars, model_registry, resolve_download_url,
-    resolve_model_target_path, safe_model_dir_name, sync_mineru_packs, validate_model_filename,
-    DownloadOutcome, ModelCatalogStatus, ModelEntry, ModelFileSpec, ModelHubError,
+    find_model_entry, is_mineru_pack, is_model_installed, is_safe_gguf_quant, list_hf_repo_files,
+    list_model_catalog_status, list_model_catalog_status_with_mineru, loose_series_match,
+    mineru_home_dir, mineru_models_dir, mirror_env_vars, model_registry, normalize_hf_repo,
+    resolve_download_url, resolve_hf_repo_file_url, resolve_model_target_path, safe_model_dir_name,
+    sync_mineru_packs, validate_model_filename, DownloadOutcome, HfModelPreview, HfRepoFile,
+    ModelCatalogStatus, ModelEntry, ModelFileSpec, ModelHubError,
 };
 pub use providers::ocr::{
     apply_source_transform_bbox, extract_mineru_zip, normalize_azure_v4, normalize_llamaparse_bbox,

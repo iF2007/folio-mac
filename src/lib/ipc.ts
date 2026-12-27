@@ -216,6 +216,17 @@ export interface DownloadOutcome {
   sha256: string
 }
 
+export interface HfRepoFile {
+  filename: string
+  size_bytes?: number | null
+}
+
+export interface HfModelPreview {
+  repo: string
+  series_match: boolean
+  files: HfRepoFile[]
+}
+
 export interface JobSnapshot {
   id: string
   book_id: string
@@ -283,6 +294,15 @@ export const ipc = {
   setModelSource: (source: ModelSource) => invokeTauri<ServiceHubConfig>('set_model_source', { source }),
   downloadModel: (modelId: string, filename: string) =>
     invokeTauri<DownloadOutcome>('download_model', { modelId, filename }),
+  previewHfModelVariant: (catalogModelId: string, repo: string) =>
+    invokeTauri<HfModelPreview>('preview_hf_model_variant', { catalogModelId, repo }),
+  downloadHfModelFile: (catalogModelId: string, repo: string, filename: string, confirmed: boolean) =>
+    invokeTauri<DownloadOutcome>('download_hf_model_file', {
+      catalogModelId,
+      repo,
+      filename,
+      confirmed,
+    }),
   cancelModelDownload: (modelId: string, filename: string) =>
     invokeTauri<boolean>('cancel_model_download', { modelId, filename }),
   listParseJobs: () => invokeTauri<JobSnapshot[]>('list_parse_jobs'),

@@ -89,6 +89,10 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     render(<Harness />)
     fireEvent.click(screen.getByTestId('settings-tab-providers'))
 
+    fireEvent.click(screen.getByTestId('provider-tab-llama_cpp'))
+    expect(screen.getByTestId('hf-repo-tencent/Hy-MT3-1.8B-GGUF')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('provider-tab-mineru_local'))
+
     // Multi-file download includes mmproj!
     expect(
       screen.getByTestId('download-MinerU2.5-Pro-2605-1.2B-GGUF-mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf'),

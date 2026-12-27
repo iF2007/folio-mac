@@ -15,7 +15,7 @@ Eight capabilities route independently in **设置 -> 服务与模型**:
 | OCR and layout | MinerU 4.5.6 | Local MinerU, `high` |
 | Chat | oMLX, llama.cpp, mlx-lm, Ollama, custom local gateway | Unset until a key or local runtime is ready |
 | Region vision Q&A | Same local runtimes as chat | Follows chat |
-| Translation | Hy-MT3 or the chat model | Follows chat |
+| Translation | Hy-MT3 1.8B, or the chat model | Follows chat. Other sizes and quants can be downloaded from Hugging Face or HF-Mirror |
 | Embeddings | EmbeddingGemma 2, Qwen3-Embedding-0.6B | On demand, FTS5 fallback |
 | Reranker | Qwen3-Reranker-0.6B | Off, RRF fusion |
 | Dictionary | Read-only `.mdx` | Local `.mdx` only |

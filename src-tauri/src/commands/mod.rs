@@ -8,11 +8,12 @@ use std::sync::{Arc, Mutex};
 use folio_core::{
     active_cloud_count, default_app_settings, download_verified_file, existing_download_outcome,
     expand_user_path, find_model_entry, inspect_local_runtime, is_mineru_pack, is_model_installed,
-    list_model_catalog_status_with_mineru, load_or_create_engine_config, migrate_legacy_model_id,
-    mineru_models_dir, provider_presets, resolve_download_url, resolve_model_target_path,
+    list_hf_repo_files, list_model_catalog_status_with_mineru, load_or_create_engine_config,
+    loose_series_match, migrate_legacy_model_id, mineru_models_dir, normalize_hf_repo,
+    provider_presets, resolve_download_url, resolve_hf_repo_file_url, resolve_model_target_path,
     sample_system_pressure, save_engine_config, scene_preset_config, sync_mineru_packs,
-    validate_model_filename, AppSettings, DbHandle, DownloadOutcome, HttpClient, JobSnapshot,
-    KeyStatus, LocalRuntimeStatus, McpServerConfig, McpServerHandle, MdxDictionary,
+    validate_model_filename, AppSettings, DbHandle, DownloadOutcome, HfModelPreview, HttpClient,
+    JobSnapshot, KeyStatus, LocalRuntimeStatus, McpServerConfig, McpServerHandle, MdxDictionary,
     MemoryBudgetReport, MemoryGuard, MinerUHealthStatus, MinerUManager, ModelCatalogStatus,
     ModelSource, NativePdfBackend, PresetId, PriorityScheduler, ProviderProfile, SecretVault,
     ServiceHubConfig, TileCache,
@@ -494,6 +495,76 @@ pub async fn download_model(
         }
     }
     Ok(outcome)
+}
+
+#[tauri::command]
+pub async fn preview_hf_model_variant(
+    state: State<'_, AppState>,
+    catalog_model_id: String,
+    repo: String,
+) -> Result<HfModelPreview, String> {
+    let settings = get_settings(state.clone()).await?;
+    let repo = normalize_hf_repo(&repo).map_err(|e| e.to_string())?;
+    let files = list_hf_repo_files(&state.http, settings.service_hub.model_source, &repo)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(HfModelPreview {
+        series_match: loose_series_match(&catalog_model_id, &repo),
+        repo,
+        files,
+    })
+}
+
+#[tauri::command]
+pub async fn download_hf_model_file(
+    state: State<'_, AppState>,
+    catalog_model_id: String,
+    repo: String,
+    filename: String,
+    confirmed: bool,
+) -> Result<DownloadOutcome, String> {
+    let _validated = validate_model_filename(&filename).map_err(|e| e.to_string())?;
+    let settings = get_settings(state.clone()).await?;
+    let repo = normalize_hf_repo(&repo).map_err(|e| e.to_string())?;
+    if !confirmed && !loose_series_match(&catalog_model_id, &repo) {
+        return Err(folio_core::ModelHubError::SeriesNeedsConfirm.to_string());
+    }
+    let url = resolve_hf_repo_file_url(settings.service_hub.model_source, &repo, &filename)
+        .map_err(|e| e.to_string())?;
+    let model_dir = expand_model_dir(&settings.service_hub.model_dir);
+    let target =
+        resolve_model_target_path(&model_dir, &repo, &filename).map_err(|e| e.to_string())?;
+    if let Some(existing) = existing_download_outcome(&target, None) {
+        return Ok(existing);
+    }
+
+    let key = download_key(&repo, &filename);
+    let cancel = CancellationToken::new();
+    {
+        let mut map = state
+            .download_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = map.insert(key.clone(), cancel.clone()) {
+            prev.cancel();
+        }
+    }
+    let _guard = DownloadTokenGuard {
+        tokens: Arc::clone(&state.download_tokens),
+        key,
+    };
+
+    download_verified_file(
+        &state.http,
+        settings.service_hub.model_source,
+        &url,
+        &target,
+        None,
+        None,
+        cancel,
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

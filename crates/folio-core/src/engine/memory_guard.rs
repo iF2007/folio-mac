@@ -809,19 +809,18 @@ mod tests {
         let guard = MemoryGuard::new_m1_pro_16gb();
         let providers = provider_presets();
         let mut cfg = scene_preset_config(PresetId::LocalOffline);
-        // Switch Chat to mlx_lm (4,800 MB) alongside mineru_local (3,900 MB) + llama_cpp (1,900 MB)
+        // Switch Chat to mlx_lm (1,900 MB) alongside mineru_local (3,900 MB) + llama_cpp (1,900 MB)
         for route in &mut cfg.routes {
             if route.capability == CapabilityId::Chat {
                 route.provider_id = Some("mlx_lm".to_string());
             }
         }
         let report = guard.calculate_budget_report(&cfg, &providers);
-        // naive sum = mineru_local(3900) + mlx_lm(4800) + llama_cpp(1900) + omlx(256) + mdx_local(24) = 10,880 MB
-        assert_eq!(report.naive_sum_mb, 10_880);
-        assert!(!report.mutual_exclusion_groups.is_empty());
-        // After mutual exclusion of mineru_local and mlx_lm: max(3900, 4800) + 1900 + 256 + 24 = 6,980 MB
-        assert!(report.peak_active_mb < report.naive_sum_mb);
-        assert_eq!(report.peak_active_mb, 6_980);
+        // naive sum = mineru_local(3900) + mlx_lm(1900) + llama_cpp(1900) + omlx(256) + mdx_local(24) = 7,980 MB
+        assert_eq!(report.naive_sum_mb, 7_980);
+        // 1.8B MLX is under the 2,800 MB heavy-LLM threshold, so MinerU and mlx_lm can stay resident.
+        assert!(report.mutual_exclusion_groups.is_empty());
+        assert_eq!(report.peak_active_mb, 7_980);
         assert!(!report.over_safe_limit);
     }
 

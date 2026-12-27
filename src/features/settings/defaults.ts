@@ -165,7 +165,7 @@ export const FALLBACK_PROVIDERS: ProviderProfile[] = [
   localPreset('mineru_local', 'MinerU 4.5.6（本地 ONNX）', 'mineru_local_v1', 'http://127.0.0.1:8000/v1', ['ocr'], ['MinerU-4.5-high', 'MinerU-4.5-medium', 'MinerU-4.5-flash', 'MinerU-4.5-xhigh'], 3900, 'ONNX 小模型（433 MB）+ Q8_0 视觉模型，窗口 16 页，空闲 90 秒卸载。', 'mineru_local_api_key'),
   localPreset('omlx', 'oMLX（本地连续批处理）', 'openai_compat', 'http://127.0.0.1:8088/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], ['embeddinggemma-2'], 256, '支持 OpenAI / Anthropic 协议与 SSD KV 前缀缓存。'),
   localPreset('llama_cpp', 'llama.cpp（Metal）', 'openai_compat', 'http://127.0.0.1:30000/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'reranker'], ['Hy-MT3-1.8B-Q8_0', 'Qwen3-Embedding-0.6B-Q8_0', 'Qwen3-Reranker-0.6B-Q8_0'], 1900, 'Metal Q8_0，默认 --parallel 2，兼容标准 GGUF 权重。'),
-  localPreset('mlx_lm', 'mlx-lm', 'openai_compat', 'http://127.0.0.1:8081/v1', ['chat', 'translation', 'postprocess'], ['Hy-MT3-7B-8bit'], 4800, 'Apple Silicon MLX 8-bit 文本推理服务。'),
+  localPreset('mlx_lm', 'mlx-lm', 'openai_compat', 'http://127.0.0.1:8081/v1', ['chat', 'translation', 'postprocess'], ['Hy-MT3-1.8B-8bit'], 1900, 'Apple Silicon MLX 8-bit 文本推理服务。'),
   localPreset('mlx_vlm', 'mlx-vlm', 'openai_compat', 'http://127.0.0.1:8080/v1', ['ocr', 'vision_qa'], ['MinerU2.5-Pro-2605-1.2B-8bit'], 1800, '进阶 8-bit 视觉模型后端，约占 1.76 GB 内存。'),
   localPreset('ollama', 'Ollama', 'ollama', 'http://127.0.0.1:11434/v1', ['chat', 'vision_qa', 'translation', 'embedding'], [], 0, '复用本机 Ollama 服务；无原生 /rerank 接口。'),
   localPreset('custom_local', '自定义本地网关', 'openai_compat', 'http://127.0.0.1:1234/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], [], 0, '填写本机或局域网 OpenAI 兼容网关的 URL、模型名和可选 API Key。', 'custom_local_api_key'),
@@ -267,7 +267,7 @@ export const FALLBACK_MODELS: ModelCatalogStatus[] = [
   modelStatus('google/embeddinggemma-2', 'EmbeddingGemma 2（768d）', 'embedding', 'google/embeddinggemma-2', null, null, null, [], '740M 参数，768 维原生（纯文本约占 191 MB）。'),
   modelStatus('Qwen/Qwen3-Embedding-0.6B', 'Qwen3-Embedding-0.6B（1024d）', 'embedding', 'Qwen/Qwen3-Embedding-0.6B', 'Qwen/Qwen3-Embedding-0.6B', null, null, [], '32K 上下文，1024 维原生，支持多语言 MRL。'),
   modelStatus('Qwen/Qwen3-Reranker-0.6B', 'Qwen3-Reranker-0.6B', 'reranker', 'Qwen/Qwen3-Reranker-0.6B', 'Qwen/Qwen3-Reranker-0.6B', null, null, [], '0.6B 可选重排模型，默认关闭（优先 RRF 融合）。'),
-  modelStatus('tencent/Hy-MT3-1.8B-GGUF', 'Hy-MT3 1.8B 翻译（GGUF）', 'translation', 'tencent/Hy-MT3-1.8B-GGUF', 'Tencent-Hunyuan/Hy-MT3-1.8B-GGUF', 1, 1_908_528_448, [{ filename: 'Hy-MT3-1.8B-Q8_0.gguf', size_bytes: 1_908_528_448, sha256: '03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8' }], 'Hy-MT3 是当前翻译系列。默认下载 Q8_0；同一仓库也提供 Q4_K_M。'),
+  modelStatus('tencent/Hy-MT3-1.8B-GGUF', 'Hy-MT3 1.8B 翻译（GGUF）', 'translation', 'tencent/Hy-MT3-1.8B-GGUF', 'Tencent-Hunyuan/Hy-MT3-1.8B-GGUF', 1, 1_908_528_448, [{ filename: 'Hy-MT3-1.8B-Q8_0.gguf', size_bytes: 1_908_528_448, sha256: '03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8' }], 'Hy-MT3 最小规格，默认 Q8_0。其他参数量或量化可以从 Hugging Face 或 HF-Mirror 下载。'),
   modelStatus('ggml-org/GLM-OCR-GGUF', 'GLM-OCR（GGUF Q8_0）', 'ocr_vlm_alt', 'ggml-org/GLM-OCR-GGUF', 'ggml-org/GLM-OCR-GGUF', 2, null, [{ filename: 'GLM-OCR-Q8_0.gguf' }, { filename: 'mmproj-GLM-OCR-Q8_0.gguf' }], '可选本地 GGUF 视觉 OCR 后端。'),
 ]
 
