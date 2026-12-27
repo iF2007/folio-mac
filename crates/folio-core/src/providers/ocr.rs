@@ -2593,6 +2593,10 @@ fn is_cjk(ch: char) -> bool {
     )
 }
 
+fn is_han(ch: char) -> bool {
+    matches!(ch, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
+}
+
 fn widen_cjk_punct(ch: char) -> Option<char> {
     match ch {
         ',' => Some('，'),
@@ -2691,10 +2695,10 @@ fn last_unmatched_opener(text: &str) -> Option<char> {
 }
 
 fn needs_ocr_space(prev: char, ch: char, chars: &[char], idx: usize) -> bool {
-    if is_cjk(prev) && ch.is_ascii_alphanumeric() {
+    if is_han(prev) && ch.is_ascii_alphanumeric() {
         return true;
     }
-    if prev.is_ascii_alphanumeric() && is_cjk(ch) {
+    if prev.is_ascii_alphanumeric() && is_han(ch) {
         return true;
     }
     if prev.is_ascii_alphabetic()
@@ -2709,7 +2713,7 @@ fn needs_ocr_space(prev: char, ch: char, chars: &[char], idx: usize) -> bool {
         while start > 0 && (chars[start - 1].is_ascii_digit() || chars[start - 1] == '.') {
             start -= 1;
         }
-        let boundary = start == 0 || chars[start - 1].is_whitespace() || is_cjk(chars[start - 1]);
+        let boundary = start == 0 || chars[start - 1].is_whitespace() || is_han(chars[start - 1]);
         return boundary;
     }
     false
@@ -3870,7 +3874,8 @@ mod tests {
         let fixed = repair_ocr_recognition_text(raw);
         assert!(fixed.contains("「；」"), "{fixed}");
         assert!(fixed.contains("ONNX Runtime 1.32.0"), "{fixed}");
-        assert!(fixed.contains("如 Q8_0"), "{fixed}");
+        assert!(fixed.contains("如 Q8_0、v2.0"), "{fixed}");
+        assert!(!fixed.contains("Q8_0 、"), "{fixed}");
         assert!(fixed.contains("在 16 GB"), "{fixed}");
         assert!(fixed.contains("保留 normalized bbox"), "{fixed}");
         assert!(fixed.contains("「。」"), "{fixed}");
