@@ -5,16 +5,17 @@ use std::sync::Arc;
 use folio_core::{
     build_llm_gateway, compare_backends, enqueue_flash_then_refine, export_library_backup,
     extract_epub_chapters, handle_mcp_jsonrpc, hybrid_retrieve, parse_mineru_profile_stages,
-    persist_parsed_document, provider_presets, restore_library_backup_staged,
-    start_mcp_http_server, tokenize_for_fts, translate_blocks_cached, unix_now_ms,
-    validate_citations, validate_doc_id, AppSettings, BackendBenchmarkReport, BackupManifest,
-    BenchmarkComparison, BookRecord, CapabilityId, ChatMessage, ChatRequest, ChatRole,
-    CitationCandidate, ConversationRecord, DbHandle, DictionaryRecord, DocumentParser,
-    EmbeddingSpace, ExcerptRecord, McpServerConfig, MdxDictionary, MessageRecord, MinerUV1Driver,
-    OcrRequest, OverrideLlmGateway, ParseMode, ParseSnapshotRecord, ParseTier, ParsedBlockRow,
-    PdfPageInfo, PdfTocEntry, ProviderProfile, RouteTargetKind, SnapshotMeta, StageTiming,
-    StreamEvent, StructuredDocApiDriver, StructuredOcrKind, ThinkingMode, TileRequest,
-    TranslateBlockInput, TranslateBlockResult, VisionLlmOcrDriver,
+    persist_parsed_document, provider_presets, repair_parsed_document_from_native,
+    restore_library_backup_staged, start_mcp_http_server, tokenize_for_fts,
+    translate_blocks_cached, unix_now_ms, validate_citations, validate_doc_id, AppSettings,
+    BackendBenchmarkReport, BackupManifest, BenchmarkComparison, BookRecord, CapabilityId,
+    ChatMessage, ChatRequest, ChatRole, CitationCandidate, ConversationRecord, DbHandle,
+    DictionaryRecord, DocumentParser, EmbeddingSpace, ExcerptRecord, McpServerConfig,
+    MdxDictionary, MessageRecord, MinerUV1Driver, OcrRequest, OverrideLlmGateway, ParseMode,
+    ParseSnapshotRecord, ParseTier, ParsedBlockRow, PdfPageInfo, PdfTocEntry, ProviderProfile,
+    RouteTargetKind, SnapshotMeta, StageTiming, StreamEvent, StructuredDocApiDriver,
+    StructuredOcrKind, ThinkingMode, TileRequest, TranslateBlockInput, TranslateBlockResult,
+    VisionLlmOcrDriver,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
@@ -721,6 +722,30 @@ pub async fn reparse_page_inner(
     }
     // Keep the tier that actually produced this page. A requested high/xhigh
     // run may have fallen back to medium or flash on this host.
+    if book.file_format == "pdf"
+        && state.pdf_backend.is_available()
+        && ensure_pdf_open(state, &book_id).await.is_ok()
+    {
+        let mut native_by_page = HashMap::new();
+        for page in &parsed.pages {
+            if let Ok(lines) = state
+                .pdf_backend
+                .extract_line_rects(&book_id, page.page_idx)
+            {
+                let native = lines
+                    .into_iter()
+                    .map(|line| line.text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !native.trim().is_empty() {
+                    native_by_page.insert(page.page_idx, native);
+                }
+            }
+        }
+        if !native_by_page.is_empty() {
+            repair_parsed_document_from_native(&mut parsed, &native_by_page);
+        }
+    }
 
     persist_parsed_document(&db, &parsed, &raw_snapshot_bytes)
         .await

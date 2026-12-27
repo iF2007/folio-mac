@@ -345,6 +345,27 @@ export function App() {
 
   useEffect(() => {
     if (!desktopConnected) return
+    let cancelled = false
+    const refreshMineru = () => {
+      void ipc
+        .checkMineruHealth()
+        .then((health) => {
+          if (!cancelled) setMineruReachable(health.reachable)
+        })
+        .catch(() => {
+          if (!cancelled) setMineruReachable(false)
+        })
+    }
+    refreshMineru()
+    const timer = window.setInterval(refreshMineru, 4000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [desktopConnected, activeNav])
+
+  useEffect(() => {
+    if (!desktopConnected) return
     let unlisten: (() => void) | null = null
     let cancelled = false
     listenParseJobUpdated((evt) => {
@@ -932,7 +953,9 @@ export function App() {
     }
     setReparsing(true)
     try {
-      const mode = appSettingsRef.current?.service_hub.default_parse_mode ?? 'auto'
+      const settings = await ipc.getSettings()
+      syncSettingsSummary(settings)
+      const mode = settings.service_hub.default_parse_mode
       const res = await ipc.reparsePage(book.id, targetPage, tier, mode)
       setBlocks((prev) => [
         ...prev.filter((b) => b.page_idx !== targetPage),

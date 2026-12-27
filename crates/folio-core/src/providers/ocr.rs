@@ -2550,6 +2550,156 @@ impl BboxAligner {
     }
 }
 
+/// Restore short native PDF spans that MinerU rewrote as inline math.
+/// Scanned pages have little or no native text, so they stay unchanged.
+pub fn repair_inline_math_from_native(text: &str, native: &str) -> String {
+    if native.chars().filter(|ch| ch.is_alphanumeric()).count() < 12 {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' && chars.get(i + 1) != Some(&'$') {
+            if let Some(end) = chars[i + 1..]
+                .iter()
+                .position(|ch| *ch == '$')
+                .map(|off| i + 1 + off)
+            {
+                if chars.get(end + 1) != Some(&'$') {
+                    let latex: String = chars[i + 1..end].iter().collect();
+                    let before: String = chars[..i].iter().collect();
+                    let after: String = chars[end + 1..].iter().collect();
+                    if let Some(replacement) =
+                        native_replacement_for_inline_math(&before, &after, &latex, native)
+                    {
+                        out.push_str(&replacement);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+pub fn repair_parsed_document_from_native(
+    doc: &mut crate::core::types::ParsedDocument,
+    native_by_page: &std::collections::HashMap<u32, String>,
+) {
+    for page in &mut doc.pages {
+        let Some(native) = native_by_page.get(&page.page_idx) else {
+            continue;
+        };
+        for block in &mut page.blocks {
+            let repaired = repair_inline_math_from_native(&block.text, native);
+            if repaired != block.text {
+                block.text = repaired;
+                for span in &mut block.spans {
+                    if let crate::core::types::InlineSpan::EquationInline { content } = span {
+                        let wrapped = format!("${content}$");
+                        let fixed = repair_inline_math_from_native(&wrapped, native);
+                        if fixed != wrapped {
+                            *span = crate::core::types::InlineSpan::Text {
+                                content: fixed,
+                                styles: Vec::new(),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn native_replacement_for_inline_math(
+    before: &str,
+    after: &str,
+    latex: &str,
+    native: &str,
+) -> Option<String> {
+    let left = anchor_tail(before, 4)?;
+    let right = anchor_head(after, 4)?;
+    let native_chars: Vec<char> = native.chars().collect();
+    let (compact, map) = compact_chars(&native_chars);
+    let left_c = compact_string(&left);
+    let right_c = compact_string(&right);
+    if left_c.is_empty() || right_c.is_empty() {
+        return None;
+    }
+    let left_at = find_compact(&compact, &left_c, 0)?;
+    let right_at = find_compact(&compact, &right_c, left_at + left_c.chars().count())?;
+    let gap_start = map[left_at + left_c.chars().count() - 1] + 1;
+    let gap_end = map[right_at];
+    if gap_start > gap_end || gap_end > native_chars.len() {
+        return None;
+    }
+    let gap: String = native_chars[gap_start..gap_end].iter().collect();
+    let trimmed = gap.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 16 {
+        return None;
+    }
+    let gap_alnum: String = trimmed.chars().filter(|ch| ch.is_alphanumeric()).collect();
+    let latex_alnum: String = latex.chars().filter(|ch| ch.is_alphanumeric()).collect();
+    if gap_alnum.is_empty() && !latex_alnum.is_empty() {
+        let restored: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
+        return Some(restored);
+    }
+    None
+}
+
+fn anchor_tail(text: &str, n: usize) -> Option<String> {
+    let chars: Vec<char> = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let start = chars.len().saturating_sub(n);
+    Some(chars[start..].iter().collect())
+}
+
+fn anchor_head(text: &str, n: usize) -> Option<String> {
+    let chars: Vec<char> = text
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .take(n)
+        .collect();
+    if chars.is_empty() {
+        None
+    } else {
+        Some(chars.into_iter().collect())
+    }
+}
+
+fn compact_string(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
+fn compact_chars(chars: &[char]) -> (Vec<char>, Vec<usize>) {
+    let mut compact = Vec::new();
+    let mut map = Vec::new();
+    for (idx, ch) in chars.iter().enumerate() {
+        if !ch.is_whitespace() {
+            compact.push(*ch);
+            map.push(idx);
+        }
+    }
+    (compact, map)
+}
+
+fn find_compact(hay: &[char], needle: &str, from: usize) -> Option<usize> {
+    let needle: Vec<char> = needle.chars().collect();
+    if needle.is_empty() || from >= hay.len() || needle.len() > hay.len() - from {
+        return None;
+    }
+    hay[from..]
+        .windows(needle.len())
+        .position(|window| window == needle.as_slice())
+        .map(|off| from + off)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3530,5 +3680,21 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(c_err, OcrError::Canceled));
+    }
+
+    #[test]
+    fn native_pdf_text_restores_punctuation_misread_as_formula() {
+        let native = "文档解析器需要同时处理中文标点（如逗号「，」、句号「。 」、分号「；」）以及英文专业术语。版面模型 PP-DocLayoutV4 会输出归一化坐标 bbox ∈ [0, 1]。";
+        let parsed = "文档解析器需要同时处理中文标点（如逗号「，」、句号 $\\Gamma _ { \\circ \\perp \\circ }$ 分号「；」）以及英文专业术语。版面模型 PP-DocLayoutV4 会输出归一化坐标 $\\mathtt { b b o x } \\in [ 0 , 1 ]$ 。";
+        let repaired = repair_inline_math_from_native(parsed, native);
+        assert!(repaired.contains("「。」"), "{repaired}");
+        assert!(repaired.contains("$\\mathtt { b b o x }"), "{repaired}");
+        assert!(!repaired.contains("Gamma"), "{repaired}");
+    }
+
+    #[test]
+    fn scanned_page_without_native_text_keeps_inline_math() {
+        let parsed = "面积 $x^2$ 保持不变";
+        assert_eq!(repair_inline_math_from_native(parsed, ""), parsed);
     }
 }

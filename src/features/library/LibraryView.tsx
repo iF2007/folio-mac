@@ -165,7 +165,7 @@ export function LibraryView({
   return (
     <section
       className={cn(
-        'mx-auto flex w-full max-w-5xl flex-1 flex-col gap-5 rounded-xl transition-colors',
+        'mx-auto flex w-full max-w-5xl flex-1 flex-col gap-5 rounded-xl pb-4 transition-colors',
         draggingOver && 'ring-2 ring-accent-blue ring-offset-4 ring-offset-canvas',
       )}
       onDragOver={(e) => {

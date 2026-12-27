@@ -100,7 +100,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 parse_worker::bootstrap_runtime(handle).await;
             });
-            fit_main_window_to_work_area(app);
+            fit_main_window_to_work_area(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -164,6 +164,9 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("Folio 启动失败")
         .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Ready) {
+                fit_main_window_to_work_area(app);
+            }
             if matches!(event, tauri::RunEvent::Exit) {
                 let state = app.state::<AppState>();
                 tauri::async_runtime::block_on(async {
@@ -173,7 +176,7 @@ pub fn run() {
         });
 }
 
-fn fit_main_window_to_work_area(app: &tauri::App) {
+fn fit_main_window_to_work_area(app: &tauri::AppHandle) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };

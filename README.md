@@ -52,6 +52,7 @@ User-facing settings, IPC, SQLite, and CLI arguments use MinerU 4.5 effort names
 - **Geometry accuracy:** when MinerU 4.5 emits `extensions.mineru_source_transforms` for skewed or perspective-rectified scans, `folio-core` applies the 3×3 inverse homography to project bounding boxes back onto the original page coordinates.
 - **Apple Silicon stability:** MinerU `4.5.5` resolves the MPS + `safetensors 0.8.x` first-load layout model deadlock (`#5941`).
 - **Tier fallback:** import flash-indexes every page. If the local MinerU runtime does not expose the requested refine tier, Folio retries that page at the best available lower tier (`medium`, then `flash`) so scanned PDFs and images keep the strongest local result this machine can produce.
+- **Native text repair:** after a PDF page is parsed, Folio compares inline formulas with the PDF text layer and restores short punctuation spans that the small model rewrote as math.
 - **Custom local gateway:** chat/vision/translation can point at any OpenAI-compatible URL with an optional API Key. Folio does not bundle or launch an LLM engine.
 
 ---
