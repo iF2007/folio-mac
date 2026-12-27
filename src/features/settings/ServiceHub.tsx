@@ -500,7 +500,7 @@ export function ServiceHub({
         setMineruHealth(health)
         const latencyMs = Math.round(performance.now() - start)
         const result: ConnectionTestResult = health.reachable
-          ? { ok: true, text: `MinerU 本地服务正常（${health.version ?? '4.5.5'}）。`, latencyMs }
+          ? { ok: true, text: `MinerU 本地服务正常（${health.version ?? '4.5.6'}）。`, latencyMs }
           : { ok: false, text: `MinerU 未启动或不可达：${health.status}。`, latencyMs }
         setTestResults((prev) => ({ ...prev, [providerId]: result }))
         notify(result.text, result.ok ? 'ok' : 'error')
@@ -826,7 +826,7 @@ export function ServiceHub({
           <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-hairline bg-surface p-4">
             <div className="space-y-1">
               <div className="flex items-center gap-2 text-xs font-semibold text-ink">
-                <span>MinerU 4.5.5 本地服务</span>
+                <span>MinerU 4.5.6 本地服务</span>
                 <Badge tone={mineruHealth?.reachable ? 'ok' : 'neutral'} data-testid="mineru-status-badge">
                   {mineruHealth?.reachable
                     ? `运行中${mineruHealth.version ? ` · ${mineruHealth.version}` : ''}`
@@ -1133,6 +1133,49 @@ export function ServiceHub({
                 onSaveConfig={handleSaveProviderConfig}
                 onDownloadModel={handleDownloadModel}
                 onCancelDownload={handleCancelDownload}
+                onPreviewHfVariant={async (catalogModelId, repo) => {
+                  if (!desktopConnected) {
+                    throw new Error(SERVICE_HUB_COPY.previewModeHint)
+                  }
+                  if (offlineLock) {
+                    throw new Error(STATUS_COPY.offlineBlocked(modelSourceHost(config.model_source)))
+                  }
+                  return ipc.previewHfModelVariant(catalogModelId, repo)
+                }}
+                onDownloadHfFile={async (catalogModelId, repo, filename, confirmed) => {
+                  if (config.model_source === 'local') {
+                    notify(SERVICE_HUB_COPY.localModeNoRemote, 'info')
+                    return
+                  }
+                  if (offlineLock) {
+                    notify(STATUS_COPY.offlineBlocked(modelSourceHost(config.model_source)), 'error')
+                    return
+                  }
+                  if (!desktopConnected) {
+                    notify(SERVICE_HUB_COPY.previewModeHint, 'info')
+                    return
+                  }
+                  const dlKey = `${repo}::${filename}`
+                  setActiveDownloads((prev) => ({ ...prev, [dlKey]: true }))
+                  try {
+                    const out = await ipc.downloadHfModelFile(
+                      catalogModelId,
+                      repo,
+                      filename,
+                      confirmed,
+                    )
+                    notify(`下载完成：${filename}（${(out.bytes_written / 1_000_000).toFixed(1)} MB）。`, 'ok')
+                    setModels(await ipc.listModelCatalog())
+                  } catch (err: unknown) {
+                    notify(ipcErrorMessage(err, '下载模型失败。'), 'error')
+                  } finally {
+                    setActiveDownloads((prev) => {
+                      const next = { ...prev }
+                      delete next[dlKey]
+                      return next
+                    })
+                  }
+                }}
                 onTestConnection={handleTestConnection}
               />
             </div>

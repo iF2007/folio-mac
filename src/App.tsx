@@ -21,6 +21,7 @@ import { ExcerptsView } from '@/features/excerpts/ExcerptsView'
 import { LibraryView } from '@/features/library/LibraryView'
 import type { DictLookupResult } from '@/features/reader/DictPopover'
 import { ReaderView } from '@/features/reader/ReaderView'
+import { SetupDialog } from '@/features/setup/SetupDialog'
 import { CommandPalette } from '@/features/settings/CommandPalette'
 import { computeActiveCloudCount, FALLBACK_PRESETS } from '@/features/settings/defaults'
 import { ServiceHub } from '@/features/settings/ServiceHub'
@@ -53,6 +54,7 @@ import {
   type PdfTocEntry,
   type PresetId,
   type ReaderTypography,
+  type SetupStatus,
   type SnapshotMeta,
   type TranslateBlockResult,
 } from '@/lib/ipc'
@@ -101,6 +103,8 @@ export function App() {
   const [activeCloudCount, setActiveCloudCount] = useState(0)
   const [activePreset, setActivePreset] = useState<PresetId>('hybrid_fast')
   const [mineruReachable, setMineruReachable] = useState<boolean | null>(null)
+  const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null)
+  const [setupOpen, setSetupOpen] = useState(false)
   const [chatModelConfigured, setChatModelConfigured] = useState(true)
   const [chatModelLabel, setChatModelLabel] = useState<string | null>(null)
   const [hasConfiguredCloudKey, setHasConfiguredCloudKey] = useState<boolean | null>(null)
@@ -332,8 +336,39 @@ export function App() {
       }
 
       try {
-        const health = await ipc.checkMineruHealth()
-        if (!cancelled) setMineruReachable(health.reachable)
+        const status = await ipc.getSetupStatus()
+        if (!cancelled) {
+          setSetupStatus(status)
+          setMineruReachable(status.mineru_reachable)
+          if (status.show_setup) setSetupOpen(true)
+          if (status.runtime.runtime_ready && status.setup.auto_start_mineru && !status.mineru_reachable) {
+            try {
+              const health = await ipc.startMineru()
+              if (!cancelled) setMineruReachable(health.reachable)
+            } catch {
+              if (!cancelled) setMineruReachable(false)
+            }
+          } else if (
+            status.runtime.runtime_ready &&
+            settings &&
+            !settings.setup?.completed
+          ) {
+            const saved = await ipc.saveSettings({
+              ...settings,
+              setup: {
+                completed: true,
+                deferred: false,
+                auto_start_mineru: true,
+                mineru_choice: 'local',
+                pack_choice: settings.setup?.pack_choice ?? 'recommended',
+              },
+            })
+            if (!cancelled) {
+              setAppSettings(saved)
+              appSettingsRef.current = saved
+            }
+          }
+        }
       } catch {
         if (!cancelled) setMineruReachable(false)
       }
@@ -381,8 +416,20 @@ export function App() {
       }).catch(() => {})
       const current = activeBookRef.current
       if (!current || current.id !== evt.book_id) return
-      void ipc.getBookBlocks(current.id, null).then((rows) => {
-        if (!cancelled) setBlocks(rows)
+      if (evt.page_idx == null) {
+        void ipc.getBookBlocks(current.id, null).then((rows) => {
+          if (!cancelled) setBlocks(rows)
+        }).catch(() => {})
+        return
+      }
+      void ipc.getBookBlocks(current.id, evt.page_idx).then((rows) => {
+        if (cancelled) return
+        setBlocks((prev) => {
+          const kept = prev.filter((block) => block.page_idx !== evt.page_idx)
+          return [...kept, ...rows].sort((a, b) =>
+            a.page_idx === b.page_idx ? a.block_index - b.block_index : a.page_idx - b.page_idx,
+          )
+        })
       }).catch(() => {})
       if (evt.status === 'failed' && evt.error) {
         toast.error(evt.error, { id: `parse-${evt.book_id}` })
@@ -1141,6 +1188,11 @@ export function App() {
                 desktopConnected={desktopConnected}
                 activePreset={activePreset}
                 mineruReachable={mineruReachable}
+                setupNeeded={Boolean(
+                  setupStatus &&
+                    setupStatus.local_ocr &&
+                    !setupStatus.runtime.runtime_ready,
+                )}
                 hasConfiguredCloudKey={hasConfiguredCloudKey}
                 onImport={() => void handleImportBook()}
                 onImportPath={(p) => void handleImportPath(p)}
@@ -1153,6 +1205,7 @@ export function App() {
                   setSettingsTab(tab ?? 'overview')
                   setActiveNav('settings')
                 }}
+                onOpenSetup={() => setSetupOpen(true)}
                 onDragDropNotice={(msg) => toast.info(msg)}
               />
             ) : activeNav === 'reader' ? (
@@ -1305,6 +1358,24 @@ export function App() {
             }
           }}
         />
+
+        {setupStatus && appSettings && (
+          <SetupDialog
+            open={setupOpen}
+            status={setupStatus}
+            settings={appSettings}
+            offlineLock={offlineLock}
+            onOpenChange={setSetupOpen}
+            onStatusChange={(next) => {
+              setSetupStatus(next)
+              setMineruReachable(next.mineru_reachable)
+            }}
+            onSettingsChange={(next) => {
+              setAppSettings(next)
+              appSettingsRef.current = next
+            }}
+          />
+        )}
 
         <Toaster position="bottom-right" theme={effectiveTheme} richColors closeButton />
       </div>

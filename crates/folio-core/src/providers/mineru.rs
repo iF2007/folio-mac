@@ -522,7 +522,7 @@ impl MinerUManager {
             .unwrap_or_default()
     }
 
-    /// Check MinerU 4.5.5 health endpoint (`/v1/health`).
+    /// Check MinerU 4.5 health endpoint (`/v1/health`).
     pub async fn check_health(&self, http: &HttpClient) -> MinerUHealthStatus {
         let url = format!("{}/health", self.config.base_url().trim_end_matches('/'));
         let req = match http.request(reqwest::Method::GET, &url) {

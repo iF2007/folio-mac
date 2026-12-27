@@ -20,8 +20,44 @@ pub async fn bootstrap_runtime(app: AppHandle) {
         crate::commands::apply_runtime_settings(&state, &settings).await;
     }
     restore_mcp_config(&app).await;
+    auto_start_mineru_if_ready(&app).await;
     refresh_library_runtime(&app).await;
     run_parse_worker(app).await;
+}
+
+async fn auto_start_mineru_if_ready(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let Ok(settings) = load_app_settings(&state).await else {
+        return;
+    };
+    if !settings.setup.auto_start_mineru {
+        return;
+    }
+    if settings.setup.mineru_choice == folio_core::MinerUSetupChoice::Later {
+        return;
+    }
+    let ocr_local = settings.service_hub.routes.iter().any(|route| {
+        route.capability == folio_core::CapabilityId::Ocr
+            && route.enabled
+            && route.provider_id.as_deref() == Some("mineru_local")
+    });
+    if !ocr_local {
+        return;
+    }
+    let model_dir = folio_core::expand_user_path(&settings.service_hub.model_dir);
+    let engine = folio_core::load_or_create_engine_config(&state.data_dir).unwrap_or_default();
+    let status = folio_core::inspect_local_runtime(
+        &model_dir,
+        &engine,
+        settings.service_hub.default_parse_tier,
+        settings.setup.pack_choice,
+    );
+    if !status.runtime_ready {
+        return;
+    }
+    if let Err(err) = ensure_mineru_ready(&state).await {
+        tracing::warn!(error = %err, "启动时未能自动拉起 MinerU");
+    }
 }
 
 pub async fn refresh_library_runtime(app: &AppHandle) {
@@ -78,19 +114,14 @@ pub async fn refresh_library_runtime(app: &AppHandle) {
         ) {
             continue;
         }
-        let blocks = db
-            .list_book_blocks(book.id.clone(), None)
+        let indexed = db
+            .list_indexed_pages(book.id.clone())
             .await
             .unwrap_or_default();
         let page_count = book.page_count.max(1);
         let mut missing_page = false;
         for page in 0..page_count {
-            let has_blocks = blocks.iter().any(|b| b.page_idx == page);
-            let snaps = db
-                .list_page_snapshots_for_page(book.id.clone(), page)
-                .await
-                .unwrap_or_default();
-            if !has_blocks && snaps.is_empty() {
+            if !indexed.contains(&page) {
                 missing_page = true;
                 break;
             }
@@ -232,7 +263,7 @@ async fn ensure_mineru_ready(state: &AppState) -> Result<(), String> {
     mgr.start().map_err(|e| {
         let msg = e.to_string();
         if msg.contains("No such file") || msg.contains("not found") || msg.contains("os error 2") {
-            "未找到 mineru-api。请先安装 MinerU 4.5.5，并确认 mineru-api 在 PATH 中。".to_string()
+            "未找到 mineru-api。请先安装 MinerU 4.5.6，并确认 mineru-api 在 PATH 中。".to_string()
         } else {
             format!("MinerU 启动失败：{msg}")
         }

@@ -548,17 +548,117 @@ pub struct ReaderTypography {
     pub view_mode: ViewMode,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MinerUSetupChoice {
+    #[default]
+    Local,
+    Later,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MinerUPackChoice {
+    /// ONNX small models plus the GGUF VLM pack used by the default `high` tier.
+    #[default]
+    Recommended,
+    /// ONNX small models only. Enough for `flash` and `medium`.
+    SmallOnly,
+    Later,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupPreferences {
+    /// User finished or skipped the first-run sheet.
+    #[serde(default)]
+    pub completed: bool,
+    /// User chose Later. Folio keeps a quiet library prompt and does not reopen the sheet.
+    #[serde(default)]
+    pub deferred: bool,
+    /// Start `mineru-api` after Folio launches when the local runtime is ready.
+    #[serde(default = "default_true")]
+    pub auto_start_mineru: bool,
+    #[serde(default)]
+    pub mineru_choice: MinerUSetupChoice,
+    #[serde(default)]
+    pub pack_choice: MinerUPackChoice,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for SetupPreferences {
+    fn default() -> Self {
+        Self {
+            completed: false,
+            deferred: false,
+            auto_start_mineru: true,
+            mineru_choice: MinerUSetupChoice::Local,
+            pack_choice: MinerUPackChoice::Recommended,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme: ThemeMode,
     pub locale: String,
     pub typography: ReaderTypography,
     pub service_hub: ServiceHubConfig,
+    #[serde(default)]
+    pub setup: SetupPreferences,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_settings_without_setup_loads_defaults() {
+        let raw = r#"{
+            "theme":"dark",
+            "locale":"zh-CN",
+            "typography":{
+                "font_family":"sans",
+                "font_size_px":16,
+                "line_height":1.75,
+                "measure_ch":68,
+                "preload_pages":2,
+                "original_dark_invert":false,
+                "view_mode":"split"
+            },
+            "service_hub":{
+                "preset":"hybrid_fast",
+                "offline_lock":false,
+                "model_dir":"~/Library/Application Support/Folio/models",
+                "model_source":"huggingface",
+                "default_parse_tier":"high",
+                "default_parse_mode":"auto",
+                "image_analysis_enabled":true,
+                "citation_validation_enabled":true,
+                "latex_shield_enabled":true,
+                "fallback_policy":"never_escalate_to_cloud",
+                "memory_budget":{
+                    "device_profile":"M1 Pro 16GB",
+                    "total_unified_memory_mb":16384,
+                    "app_safe_limit_mb":8704,
+                    "estimated_active_mb":4180,
+                    "vlm_idle_unload_secs":90,
+                    "processing_window_size":16,
+                    "max_concurrent_windows":1,
+                    "llama_parallel":2,
+                    "pdf_render_dpi":168,
+                    "auto_upscale":true
+                },
+                "routes":[]
+            }
+        }"#;
+        let settings: AppSettings = serde_json::from_str(raw).unwrap();
+        assert!(!settings.setup.completed);
+        assert!(settings.setup.auto_start_mineru);
+        assert_eq!(settings.setup.pack_choice, MinerUPackChoice::Recommended);
+    }
 
     #[test]
     fn normalized_rect_accepts_valid_bounds() {

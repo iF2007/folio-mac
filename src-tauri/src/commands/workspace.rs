@@ -26,6 +26,39 @@ use super::{load_app_settings, AppState, MCP_CONFIG_DB_KEY, SETTINGS_DB_KEY};
 
 const MAX_REPARSE_FILE_BYTES: u64 = 200 * 1024 * 1024; // 200 MiB cap for HTTP upload
 
+async fn read_source_bytes(state: &AppState, path: &str) -> Result<Arc<Vec<u8>>, String> {
+    let path_buf = PathBuf::from(path);
+    let meta = tokio::fs::metadata(&path_buf)
+        .await
+        .map_err(|e| format!("读取原文文件失败：{e}"))?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    {
+        let cache = state.source_bytes.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cache.as_ref() {
+            if cached.path == path_buf && cached.mtime_secs == mtime && cached.len == meta.len() {
+                return Ok(Arc::clone(&cached.bytes));
+            }
+        }
+    }
+    let bytes = Arc::new(
+        tokio::fs::read(&path_buf)
+            .await
+            .map_err(|e| format!("读取原文文件失败：{e}"))?,
+    );
+    *state.source_bytes.lock().unwrap_or_else(|e| e.into_inner()) = Some(super::SourceBytesCache {
+        path: path_buf,
+        mtime_secs: mtime,
+        len: meta.len(),
+        bytes: Arc::clone(&bytes),
+    });
+    Ok(bytes)
+}
+
 pub fn is_supported_import_ext(ext: &str) -> bool {
     matches!(ext, "pdf" | "epub" | "png" | "jpg" | "jpeg" | "webp")
 }
@@ -549,7 +582,7 @@ pub async fn reparse_page_inner(
                     || msg.contains("not found")
                     || msg.contains("os error 2")
                 {
-                    "未找到 mineru-api。请先安装 MinerU 4.5.5，并确认 mineru-api 在 PATH 中。"
+                    "未找到 mineru-api。请先安装 MinerU 4.5.6，并确认 mineru-api 在 PATH 中。"
                         .to_string()
                 } else {
                     format!("MinerU 启动失败：{msg}")
@@ -563,9 +596,7 @@ pub async fn reparse_page_inner(
 
     let (mut parsed, raw_snapshot_bytes) = match chosen_provider.as_str() {
         "mineru_local" | "mineru_cloud" => {
-            let file_bytes = tokio::fs::read(&book.file_path)
-                .await
-                .map_err(|e| format!("读取原文文件失败：{e}"))?;
+            let file_bytes = read_source_bytes(state, &book.file_path).await?;
             let req = OcrRequest {
                 doc_id: book_id.clone(),
                 file_name: format!("source.{}", book.file_format),
@@ -602,9 +633,7 @@ pub async fn reparse_page_inner(
         }
         "paddleocr_vl" | "textin" | "llamaparse" | "mistral_ocr" | "reducto"
         | "azure_doc_intel" => {
-            let file_bytes = tokio::fs::read(&book.file_path)
-                .await
-                .map_err(|e| format!("读取原文文件失败：{e}"))?;
+            let file_bytes = read_source_bytes(state, &book.file_path).await?;
             let req = OcrRequest {
                 doc_id: book_id.clone(),
                 file_name: format!("source.{}", book.file_format),
@@ -665,14 +694,12 @@ pub async fn reparse_page_inner(
                     ))
                     .map_err(|e| format!("渲染 PDF 页面失败：{e}"))?;
                 (
-                    tile.png_bytes,
+                    Arc::new(tile.png_bytes),
                     format!("page_{page_idx}.png"),
                     "image/png".to_string(),
                 )
             } else {
-                let bytes = tokio::fs::read(&book.file_path)
-                    .await
-                    .map_err(|e| format!("读取原文文件失败：{e}"))?;
+                let bytes = read_source_bytes(state, &book.file_path).await?;
                 (
                     bytes,
                     format!("source.{}", book.file_format),

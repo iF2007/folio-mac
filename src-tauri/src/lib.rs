@@ -95,6 +95,7 @@ pub fn run() {
                 mcp_server: Arc::new(tokio::sync::Mutex::new(None)),
                 download_tokens: Arc::new(Mutex::new(HashMap::new())),
                 book_paths: Arc::new(Mutex::new(HashMap::new())),
+                source_bytes: Mutex::new(None),
             });
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -117,10 +118,13 @@ pub fn run() {
             commands::list_model_catalog,
             commands::set_model_source,
             commands::download_model,
+            commands::preview_hf_model_variant,
+            commands::download_hf_model_file,
             commands::cancel_model_download,
             commands::list_parse_jobs,
             commands::cancel_parse_job,
             commands::update_viewport_priority,
+            commands::get_setup_status,
             commands::check_mineru_health,
             commands::start_mineru,
             commands::stop_mineru,

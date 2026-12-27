@@ -19,7 +19,7 @@ pub use core::http::{
 };
 pub use core::presets::{
     active_cloud_count, default_app_settings, default_service_hub_config, local_runtime_presets,
-    provider_presets, scene_preset_config,
+    migrate_legacy_model_id, provider_presets, scene_preset_config,
 };
 pub use core::protocol_util::{
     guess_mime_type, parse_range_header, plan_protocol_response, resolve_safe_path, ByteRange,
@@ -30,12 +30,15 @@ pub use core::secrets::KeychainDekStore;
 pub use core::secrets::{
     DekStore, FileDekStore, InMemoryDekStore, KeyStatus, SecretError, SecretVault,
 };
+pub use core::setup::{
+    inspect_local_runtime, required_mineru_model_ids, LocalRuntimeStatus, SetupDownloadItem,
+};
 pub use core::types::{
     AppSettings, BlockType, CapabilityId, CapabilityRoute, DocumentBlock, FallbackPolicy,
-    InlineSpan, MemoryBudget, ModelSource, NormalizedRect, ParseMode, ParseTier, ParsedDocument,
-    ParsedPage, PresetId, ProviderKind, ProviderOverride, ProviderProfile, ProviderProtocol,
-    ProviderRegion, ReaderTypography, RectError, RouteTargetKind, ServiceHubConfig, ThemeMode,
-    ViewMode,
+    InlineSpan, MemoryBudget, MinerUPackChoice, MinerUSetupChoice, ModelSource, NormalizedRect,
+    ParseMode, ParseTier, ParsedDocument, ParsedPage, PresetId, ProviderKind, ProviderOverride,
+    ProviderProfile, ProviderProtocol, ProviderRegion, ReaderTypography, RectError,
+    RouteTargetKind, ServiceHubConfig, SetupPreferences, ThemeMode, ViewMode,
 };
 pub use engine::backup::{
     export_library_backup, restore_library_backup, restore_library_backup_staged, BackupError,
@@ -91,11 +94,12 @@ pub use providers::mineru::{
 };
 pub use providers::model_hub::{
     default_folio_model_dir, download_verified_file, existing_download_outcome, expand_user_path,
-    find_model_entry, is_mineru_pack, is_model_installed, is_safe_gguf_quant,
-    list_model_catalog_status, list_model_catalog_status_with_mineru, mineru_home_dir,
-    mineru_models_dir, mirror_env_vars, model_registry, resolve_download_url,
-    resolve_model_target_path, safe_model_dir_name, sync_mineru_packs, validate_model_filename,
-    DownloadOutcome, ModelCatalogStatus, ModelEntry, ModelFileSpec, ModelHubError,
+    find_model_entry, is_mineru_pack, is_model_installed, is_safe_gguf_quant, list_hf_repo_files,
+    list_model_catalog_status, list_model_catalog_status_with_mineru, loose_series_match,
+    mineru_home_dir, mineru_models_dir, mirror_env_vars, model_registry, normalize_hf_repo,
+    resolve_download_url, resolve_hf_repo_file_url, resolve_model_target_path, safe_model_dir_name,
+    sync_mineru_packs, validate_model_filename, DownloadOutcome, HfModelPreview, HfRepoFile,
+    ModelCatalogStatus, ModelEntry, ModelFileSpec, ModelHubError,
 };
 pub use providers::ocr::{
     apply_source_transform_bbox, extract_mineru_zip, normalize_azure_v4, normalize_llamaparse_bbox,

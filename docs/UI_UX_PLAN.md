@@ -1,4 +1,6 @@
-# 🎨 Folio UI/UX 设计与重构方案（Quiet Atelier · 静谧研读）
+# Folio UI/UX 设计与重构方案（Quiet Atelier · 静谧研读）
+
+本文记录当时的界面审查与修复。当前版本与启动流程以 [`README.md`](../README.md) 为准。
 
 ![Design System](https://img.shields.io/badge/Design-Quiet%20Atelier-2860c8?style=flat-square)
 ![Contrast](https://img.shields.io/badge/WCAG%20AA-%E2%89%A5%204.5%3A1-1b6f44?style=flat-square)

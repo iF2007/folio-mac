@@ -7,14 +7,16 @@ use std::sync::{Arc, Mutex};
 
 use folio_core::{
     active_cloud_count, default_app_settings, download_verified_file, existing_download_outcome,
-    expand_user_path, find_model_entry, is_mineru_pack, is_model_installed,
-    list_model_catalog_status_with_mineru, load_or_create_engine_config, mineru_models_dir,
-    provider_presets, resolve_download_url, resolve_model_target_path, sample_system_pressure,
-    save_engine_config, scene_preset_config, sync_mineru_packs, validate_model_filename,
-    AppSettings, DbHandle, DownloadOutcome, HttpClient, JobSnapshot, KeyStatus, McpServerConfig,
-    McpServerHandle, MdxDictionary, MemoryBudgetReport, MemoryGuard, MinerUHealthStatus,
-    MinerUManager, ModelCatalogStatus, ModelSource, NativePdfBackend, PresetId, PriorityScheduler,
-    ProviderProfile, SecretVault, ServiceHubConfig, TileCache,
+    expand_user_path, find_model_entry, inspect_local_runtime, is_mineru_pack, is_model_installed,
+    list_hf_repo_files, list_model_catalog_status_with_mineru, load_or_create_engine_config,
+    loose_series_match, migrate_legacy_model_id, mineru_models_dir, normalize_hf_repo,
+    provider_presets, resolve_download_url, resolve_hf_repo_file_url, resolve_model_target_path,
+    sample_system_pressure, save_engine_config, scene_preset_config, sync_mineru_packs,
+    validate_model_filename, AppSettings, DbHandle, DownloadOutcome, HfModelPreview, HttpClient,
+    JobSnapshot, KeyStatus, LocalRuntimeStatus, McpServerConfig, McpServerHandle, MdxDictionary,
+    MemoryBudgetReport, MemoryGuard, MinerUHealthStatus, MinerUManager, ModelCatalogStatus,
+    ModelSource, NativePdfBackend, PresetId, PriorityScheduler, ProviderProfile, SecretVault,
+    ServiceHubConfig, TileCache,
 };
 use serde::Serialize;
 use tauri::State;
@@ -39,6 +41,16 @@ pub struct AppState {
     pub download_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
     /// book_id -> absolute source path, used by `folio://tile` to reopen PDFs after restart.
     pub book_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
+    /// Last source file read for page parse. Keyed by path, mtime, and length.
+    pub source_bytes: Mutex<Option<SourceBytesCache>>,
+}
+
+#[derive(Clone)]
+pub struct SourceBytesCache {
+    pub path: PathBuf,
+    pub mtime_secs: u64,
+    pub len: u64,
+    pub bytes: std::sync::Arc<Vec<u8>>,
 }
 
 pub const MCP_CONFIG_DB_KEY: &str = "mcp_config_v1";
@@ -63,12 +75,7 @@ fn migrate_legacy_route_models(settings: &mut AppSettings) -> bool {
         let Some(model_id) = route.model_id.as_deref() else {
             continue;
         };
-        let mapped = match model_id {
-            "MinerU-4.5-basic" => Some("MinerU-4.5-medium"),
-            "MinerU-4.5-standard" => Some("MinerU-4.5-high"),
-            "MinerU-4.5-advanced" => Some("MinerU-4.5-xhigh"),
-            _ => None,
-        };
+        let mapped = migrate_legacy_model_id(model_id);
         if let Some(next) = mapped {
             route.model_id = Some(next.to_string());
             changed = true;
@@ -491,6 +498,76 @@ pub async fn download_model(
 }
 
 #[tauri::command]
+pub async fn preview_hf_model_variant(
+    state: State<'_, AppState>,
+    catalog_model_id: String,
+    repo: String,
+) -> Result<HfModelPreview, String> {
+    let settings = get_settings(state.clone()).await?;
+    let repo = normalize_hf_repo(&repo).map_err(|e| e.to_string())?;
+    let files = list_hf_repo_files(&state.http, settings.service_hub.model_source, &repo)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(HfModelPreview {
+        series_match: loose_series_match(&catalog_model_id, &repo),
+        repo,
+        files,
+    })
+}
+
+#[tauri::command]
+pub async fn download_hf_model_file(
+    state: State<'_, AppState>,
+    catalog_model_id: String,
+    repo: String,
+    filename: String,
+    confirmed: bool,
+) -> Result<DownloadOutcome, String> {
+    let _validated = validate_model_filename(&filename).map_err(|e| e.to_string())?;
+    let settings = get_settings(state.clone()).await?;
+    let repo = normalize_hf_repo(&repo).map_err(|e| e.to_string())?;
+    if !confirmed && !loose_series_match(&catalog_model_id, &repo) {
+        return Err(folio_core::ModelHubError::SeriesNeedsConfirm.to_string());
+    }
+    let url = resolve_hf_repo_file_url(settings.service_hub.model_source, &repo, &filename)
+        .map_err(|e| e.to_string())?;
+    let model_dir = expand_model_dir(&settings.service_hub.model_dir);
+    let target =
+        resolve_model_target_path(&model_dir, &repo, &filename).map_err(|e| e.to_string())?;
+    if let Some(existing) = existing_download_outcome(&target, None) {
+        return Ok(existing);
+    }
+
+    let key = download_key(&repo, &filename);
+    let cancel = CancellationToken::new();
+    {
+        let mut map = state
+            .download_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = map.insert(key.clone(), cancel.clone()) {
+            prev.cancel();
+        }
+    }
+    let _guard = DownloadTokenGuard {
+        tokens: Arc::clone(&state.download_tokens),
+        key,
+    };
+
+    download_verified_file(
+        &state.http,
+        settings.service_hub.model_source,
+        &url,
+        &target,
+        None,
+        None,
+        cancel,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn cancel_model_download(
     state: State<'_, AppState>,
     model_id: String,
@@ -528,6 +605,48 @@ pub fn update_viewport_priority(
     state.scheduler.update_viewport(&book_id, &visible_pages);
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SetupStatus {
+    pub runtime: LocalRuntimeStatus,
+    pub setup: folio_core::SetupPreferences,
+    pub mineru_reachable: bool,
+    pub local_ocr: bool,
+    pub show_setup: bool,
+}
+
+#[tauri::command]
+pub async fn get_setup_status(state: State<'_, AppState>) -> Result<SetupStatus, String> {
+    let settings = get_settings(state.clone()).await?;
+    let engine = load_or_create_engine_config(&state.data_dir).unwrap_or_default();
+    let model_dir = expand_model_dir(&settings.service_hub.model_dir);
+    let runtime = inspect_local_runtime(
+        &model_dir,
+        &engine,
+        settings.service_hub.default_parse_tier,
+        settings.setup.pack_choice,
+    );
+    let mineru_reachable = {
+        let mgr = state.mineru.lock().await;
+        mgr.check_health(&state.http).await.reachable
+    };
+    let local_ocr = settings.service_hub.routes.iter().any(|route| {
+        route.capability == folio_core::CapabilityId::Ocr
+            && route.enabled
+            && route.provider_id.as_deref() == Some("mineru_local")
+    });
+    let show_setup = local_ocr
+        && !runtime.runtime_ready
+        && !settings.setup.completed
+        && !settings.setup.deferred;
+    Ok(SetupStatus {
+        runtime,
+        setup: settings.setup,
+        mineru_reachable,
+        local_ocr,
+        show_setup,
+    })
+}
+
 #[tauri::command]
 pub async fn check_mineru_health(state: State<'_, AppState>) -> Result<MinerUHealthStatus, String> {
     let mgr = state.mineru.lock().await;
@@ -544,7 +663,7 @@ pub async fn start_mineru(state: State<'_, AppState>) -> Result<MinerUHealthStat
     mgr.start().map_err(|e| {
         let msg = e.to_string();
         if msg.contains("No such file") || msg.contains("not found") || msg.contains("os error 2") {
-            "未找到 mineru-api。请先安装 MinerU 4.5.5，并确认 mineru-api 在 PATH 中。".to_string()
+            "未找到 mineru-api。请先安装 MinerU 4.5.6，并确认 mineru-api 在 PATH 中。".to_string()
         } else {
             format!("MinerU 启动失败：{msg}")
         }

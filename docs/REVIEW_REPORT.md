@@ -1,5 +1,7 @@
 # Full Repository Review & Verification Report
 
+This file records the `v0.1.0-alpha.1` review. Current version, defaults, and test counts live in [`README.md`](../README.md) and [`PROJECT.md`](../PROJECT.md).
+
 ![Version](https://img.shields.io/badge/version-v0.1.0--alpha.1-orange)
 ![Rust Core](https://img.shields.io/badge/folio--core-124%2F124%20pass-brightgreen)
 ![Vitest](https://img.shields.io/badge/vitest-28%2F28%20pass-brightgreen)

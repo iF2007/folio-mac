@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::path::Component;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -121,7 +122,7 @@ pub enum OcrError {
 pub struct OcrRequest {
     pub doc_id: String,
     pub file_name: String,
-    pub file_bytes: Vec<u8>,
+    pub file_bytes: Arc<Vec<u8>>,
     pub mime_type: String,
     pub tier: ParseTier,
     pub parse_mode: ParseMode,
@@ -140,7 +141,7 @@ impl OcrRequest {
         Self {
             doc_id: doc_id.into(),
             file_name: file_name.into(),
-            file_bytes,
+            file_bytes: Arc::new(file_bytes),
             mime_type: "application/pdf".to_string(),
             tier: ParseTier::High,
             parse_mode: ParseMode::Auto,
@@ -642,10 +643,10 @@ pub fn parse_docvortex_middle_json(
                     .get("index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(pos as u64) as u32;
-                let raw_bbox = rect_from_norm_array(
-                    rb.get("bbox")
-                        .ok_or_else(|| OcrError::Bbox("block 缺少 bbox 字段".into()))?,
-                )?;
+                let bbox_value = visual_body_bbox(rb, schema_ver)
+                    .or_else(|| rb.get("bbox"))
+                    .ok_or_else(|| OcrError::Bbox("block 缺少 bbox 字段".into()))?;
+                let raw_bbox = rect_from_norm_array(bbox_value)?;
                 let bbox = page_transform
                     .and_then(|mat| apply_source_transform_bbox(raw_bbox, mat))
                     .unwrap_or(raw_bbox);
@@ -769,6 +770,27 @@ pub fn parse_docvortex_middle_json(
         engine_id: engine_id.to_string(),
         pages,
     })
+}
+
+/// Middle JSON 2.1 stores the body-plus-caption union on the parent block.
+/// Folio overlays and crops keep the body box when the body carries its own bbox.
+fn visual_body_bbox<'a>(block: &'a Value, schema_ver: &str) -> Option<&'a Value> {
+    if schema_ver != "2.1" {
+        return None;
+    }
+    let content = block.get("content")?.as_array()?;
+    for sub in content {
+        let sub_ty = sub.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if matches!(
+            sub_ty,
+            "table_body" | "image_body" | "chart_body" | "code_body" | "algorithm_body"
+        ) {
+            if let Some(bbox) = sub.get("bbox") {
+                return Some(bbox);
+            }
+        }
+    }
+    None
 }
 
 fn strip_html_tags(html: &str) -> String {
@@ -1008,7 +1030,7 @@ impl MinerUV1Driver {
             &upload_url,
             http.request(Method::PUT, &upload_url)?
                 .try_header("Content-Type", "application/octet-stream")?
-                .body(req.file_bytes),
+                .body(req.file_bytes.as_ref().clone()),
         );
         let put_resp = send_cancellable(put_req, &cancel).await?;
         read_ok_bytes(put_resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
@@ -1160,7 +1182,7 @@ impl MinerUV1Driver {
         // Presigned PUT MUST omit Authorization header
         let put_resp = send_cancellable(
             http.request(Method::PUT, &presigned_url)?
-                .body(req.file_bytes),
+                .body(req.file_bytes.as_ref().clone()),
             &cancel,
         )
         .await?;
@@ -2068,7 +2090,8 @@ impl DocumentParser for StructuredDocApiDriver {
         match self.kind {
             StructuredOcrKind::PaddleOcrVl => {
                 let url = format!("{}/layout-parsing", self.base_url);
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&req.file_bytes);
+                let b64 =
+                    base64::engine::general_purpose::STANDARD.encode(req.file_bytes.as_slice());
                 let body = json!({
                     "file": b64,
                     "fileType": if req.mime_type.contains("pdf") { 0 } else { 1 },
@@ -2099,7 +2122,7 @@ impl DocumentParser for StructuredDocApiDriver {
                 let mut builder = http
                     .request(Method::POST, &url)?
                     .try_header("Content-Type", "application/octet-stream")?
-                    .body(req.file_bytes);
+                    .body(req.file_bytes.as_ref().clone());
                 if let Some(app_id) = &self.app_id {
                     builder = builder.try_header("x-ti-app-id", app_id)?;
                 }
@@ -2118,7 +2141,8 @@ impl DocumentParser for StructuredDocApiDriver {
                     .api_key
                     .as_deref()
                     .ok_or_else(|| OcrError::InvalidInput("缺少 LlamaParse API Key".into()))?;
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&req.file_bytes);
+                let b64 =
+                    base64::engine::general_purpose::STANDARD.encode(req.file_bytes.as_slice());
                 let submit_url = format!("{}/api/v2/parse", self.base_url);
                 let resp = send_cancellable(
                     http.request(Method::POST, &submit_url)?
@@ -2194,7 +2218,8 @@ impl DocumentParser for StructuredDocApiDriver {
                     .api_key
                     .as_deref()
                     .ok_or_else(|| OcrError::InvalidInput("缺少 Mistral API Key".into()))?;
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&req.file_bytes);
+                let b64 =
+                    base64::engine::general_purpose::STANDARD.encode(req.file_bytes.as_slice());
                 let url = format!("{}/ocr", self.base_url.trim_end_matches('/'));
                 let body = json!({
                     "model": model,
@@ -2221,7 +2246,8 @@ impl DocumentParser for StructuredDocApiDriver {
                     .api_key
                     .as_deref()
                     .ok_or_else(|| OcrError::InvalidInput("缺少 Reducto API Key".into()))?;
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&req.file_bytes);
+                let b64 =
+                    base64::engine::general_purpose::STANDARD.encode(req.file_bytes.as_slice());
                 let url = format!("{}/parse", self.base_url);
                 let body = json!({
                     "input": format!("data:{};base64,{b64}", req.mime_type),
@@ -2265,7 +2291,8 @@ impl DocumentParser for StructuredDocApiDriver {
                     .api_key
                     .as_deref()
                     .ok_or_else(|| OcrError::InvalidInput("缺少 Azure API Key".into()))?;
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&req.file_bytes);
+                let b64 =
+                    base64::engine::general_purpose::STANDARD.encode(req.file_bytes.as_slice());
                 let url = format!(
                     "{}/documentintelligence/documentModels/prebuilt-layout:analyze?api-version=2024-11-30",
                     self.base_url
@@ -3037,6 +3064,31 @@ mod tests {
             doc.pages[0].blocks[0].image_path.as_deref(),
             Some("images/p0_3.webp")
         );
+    }
+
+    #[test]
+    fn mineru_middle_2_1_keeps_visual_body_bbox() {
+        let raw = br#"{
+          "schema": "docvortex.middle",
+          "schema_version": "2.1",
+          "pages": [{
+            "page_idx": 0,
+            "blocks": [{
+              "type": "image",
+              "index": 1,
+              "bbox": [0.10, 0.20, 0.90, 0.80],
+              "content": [
+                { "type": "image_caption", "content": [{ "type": "text", "content": "Figure 1" }] },
+                { "type": "image_body", "index": 1, "bbox": [0.10, 0.20, 0.90, 0.70], "image_path": "images/p0_1.webp" }
+              ]
+            }]
+          }]
+        }"#;
+        let doc = parse_docvortex_middle_json("r21", "mineru_local", raw).unwrap();
+        assert_eq!(doc.schema_version, "docvortex.middle 2.1");
+        let bbox = doc.pages[0].blocks[0].bbox;
+        assert!((bbox.y1 - 0.70).abs() < 1e-6);
+        assert!((bbox.y0 - 0.20).abs() < 1e-6);
     }
 
     #[test]

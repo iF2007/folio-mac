@@ -6,6 +6,7 @@ import { Switch } from '@/components/ui/switch'
 import { MODEL_SOURCE_META, SERVICE_HUB_COPY } from '@/lib/copy'
 import { formatModelBytes } from '@/lib/format'
 import type {
+  HfModelPreview,
   ModelCatalogStatus,
   ModelSource,
   ProviderOverride,
@@ -42,7 +43,119 @@ export interface ProviderEditorProps {
   ) => void | Promise<void>
   onDownloadModel: (modelId: string, filename: string) => void | Promise<void>
   onCancelDownload?: (modelId: string, filename: string) => void | Promise<void>
+  onPreviewHfVariant?: (catalogModelId: string, repo: string) => Promise<HfModelPreview>
+  onDownloadHfFile?: (
+    catalogModelId: string,
+    repo: string,
+    filename: string,
+    confirmed: boolean,
+  ) => void | Promise<void>
   onTestConnection: (providerId: string, draftBaseUrl?: string) => void | Promise<void>
+}
+
+function AlternateVersionDownload({
+  catalogModelId,
+  modelSource,
+  offlineLock,
+  onPreviewHfVariant,
+  onDownloadHfFile,
+}: {
+  catalogModelId: string
+  modelSource: ModelSource
+  offlineLock: boolean
+  onPreviewHfVariant?: (catalogModelId: string, repo: string) => Promise<HfModelPreview>
+  onDownloadHfFile?: (
+    catalogModelId: string,
+    repo: string,
+    filename: string,
+    confirmed: boolean,
+  ) => void | Promise<void>
+}) {
+  const [repo, setRepo] = useState('')
+  const [preview, setPreview] = useState<HfModelPreview | null>(null)
+  const [confirmed, setConfirmed] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const hfReady = modelSource === 'huggingface' || modelSource === 'hf_mirror'
+
+  async function lookup() {
+    if (!onPreviewHfVariant || !repo.trim()) return
+    setBusy(true)
+    setError(null)
+    try {
+      const next = await onPreviewHfVariant(catalogModelId, repo.trim())
+      setPreview(next)
+      setConfirmed(next.series_match)
+    } catch (err: unknown) {
+      setPreview(null)
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="space-y-2 border-t border-hairline/70 pt-2">
+      <p className="text-[11px] text-ink-secondary">{SERVICE_HUB_COPY.otherVersion}</p>
+      {!hfReady ? (
+        <p className="text-[11px] text-ink-muted">{SERVICE_HUB_COPY.otherVersionNeedHf}</p>
+      ) : (
+        <>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <input
+              type="text"
+              value={repo}
+              onChange={(e) => setRepo(e.target.value)}
+              placeholder="tencent/Hy-MT3-1.8B-GGUF"
+              aria-label={`${SERVICE_HUB_COPY.otherVersionRepo} ${catalogModelId}`}
+              data-testid={`hf-repo-${catalogModelId}`}
+              className="min-w-0 flex-1 rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink focus:border-accent-blue focus:outline-none"
+            />
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={offlineLock || busy || !repo.trim() || !onPreviewHfVariant}
+              data-testid={`hf-lookup-${catalogModelId}`}
+              onClick={() => void lookup()}
+            >
+              {SERVICE_HUB_COPY.otherVersionLookup}
+            </Button>
+          </div>
+          {error && <p className="text-[11px] text-accent-red">{error}</p>}
+          {preview && !preview.series_match && (
+            <label className="flex items-center gap-2 text-[11px] text-ink-secondary">
+              <input
+                type="checkbox"
+                checked={confirmed}
+                onChange={(e) => setConfirmed(e.target.checked)}
+              />
+              <span>{SERVICE_HUB_COPY.otherVersionConfirm}</span>
+            </label>
+          )}
+          {preview && (
+            <ul className="space-y-1">
+              {preview.files.map((file) => (
+                <li key={file.filename} className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="truncate font-mono text-ink-secondary">{file.filename}</span>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={offlineLock || (!preview.series_match && !confirmed)}
+                    data-testid={`hf-download-${catalogModelId}-${file.filename}`}
+                    onClick={() =>
+                      void onDownloadHfFile?.(catalogModelId, preview.repo, file.filename, confirmed)
+                    }
+                  >
+                    {SERVICE_HUB_COPY.downloadModel}
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+    </div>
+  )
 }
 
 export function ProviderEditor({
@@ -65,6 +178,8 @@ export function ProviderEditor({
   onSaveConfig,
   onDownloadModel,
   onCancelDownload,
+  onPreviewHfVariant,
+  onDownloadHfFile,
   onTestConnection,
 }: ProviderEditorProps) {
   const defaultBaseUrl = override?.base_url ?? provider.base_url
@@ -395,6 +510,13 @@ export function ProviderEditor({
                         })}
                       </ul>
                     )}
+                    <AlternateVersionDownload
+                      catalogModelId={item.entry.id}
+                      modelSource={modelSource}
+                      offlineLock={offlineLock}
+                      onPreviewHfVariant={onPreviewHfVariant}
+                      onDownloadHfFile={onDownloadHfFile}
+                    />
                   </div>
                 )
               })}

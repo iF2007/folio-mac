@@ -91,11 +91,57 @@ export interface ReaderTypography {
   view_mode: ViewMode
 }
 
+export type MinerUSetupChoice = 'local' | 'later'
+export type MinerUPackChoice = 'recommended' | 'small_only' | 'later'
+
+export interface SetupPreferences {
+  completed: boolean
+  deferred: boolean
+  auto_start_mineru: boolean
+  mineru_choice: MinerUSetupChoice
+  pack_choice: MinerUPackChoice
+}
+
 export interface AppSettings {
   theme: ThemeMode
   locale: string
   typography: ReaderTypography
   service_hub: ServiceHubConfig
+  setup?: SetupPreferences
+}
+
+export interface SetupDownloadItem {
+  model_id: string
+  filename: string
+  size_bytes?: number | null
+  installed: boolean
+}
+
+export interface LocalRuntimeStatus {
+  mineru_api_found: boolean
+  mineru_api_path?: string | null
+  python_found: boolean
+  uv_found: boolean
+  onnx_ready: boolean
+  torch_ready: boolean
+  gguf_ready: boolean
+  mlx_ready: boolean
+  small_backend: string
+  vlm_engine: string
+  default_tier: string
+  required_models: string[]
+  missing_models: string[]
+  downloads: SetupDownloadItem[]
+  runtime_ready: boolean
+  install_hint: string
+}
+
+export interface SetupStatus {
+  runtime: LocalRuntimeStatus
+  setup: SetupPreferences
+  mineru_reachable: boolean
+  local_ocr: boolean
+  show_setup: boolean
 }
 
 export interface AppInfo {
@@ -170,6 +216,17 @@ export interface DownloadOutcome {
   sha256: string
 }
 
+export interface HfRepoFile {
+  filename: string
+  size_bytes?: number | null
+}
+
+export interface HfModelPreview {
+  repo: string
+  series_match: boolean
+  files: HfRepoFile[]
+}
+
 export interface JobSnapshot {
   id: string
   book_id: string
@@ -237,12 +294,22 @@ export const ipc = {
   setModelSource: (source: ModelSource) => invokeTauri<ServiceHubConfig>('set_model_source', { source }),
   downloadModel: (modelId: string, filename: string) =>
     invokeTauri<DownloadOutcome>('download_model', { modelId, filename }),
+  previewHfModelVariant: (catalogModelId: string, repo: string) =>
+    invokeTauri<HfModelPreview>('preview_hf_model_variant', { catalogModelId, repo }),
+  downloadHfModelFile: (catalogModelId: string, repo: string, filename: string, confirmed: boolean) =>
+    invokeTauri<DownloadOutcome>('download_hf_model_file', {
+      catalogModelId,
+      repo,
+      filename,
+      confirmed,
+    }),
   cancelModelDownload: (modelId: string, filename: string) =>
     invokeTauri<boolean>('cancel_model_download', { modelId, filename }),
   listParseJobs: () => invokeTauri<JobSnapshot[]>('list_parse_jobs'),
   cancelParseJob: (jobId: string) => invokeTauri<boolean>('cancel_parse_job', { jobId }),
   updateViewportPriority: (bookId: string, visiblePages: number[]) =>
     invokeTauri<void>('update_viewport_priority', { bookId, visiblePages }),
+  getSetupStatus: () => invokeTauri<SetupStatus>('get_setup_status'),
   checkMineruHealth: () => invokeTauri<MinerUHealthStatus>('check_mineru_health'),
   startMineru: () => invokeTauri<MinerUHealthStatus>('start_mineru'),
   stopMineru: () => invokeTauri<void>('stop_mineru'),
