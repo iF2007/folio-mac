@@ -31,7 +31,8 @@ pub use core::secrets::{
     DekStore, FileDekStore, InMemoryDekStore, KeyStatus, SecretError, SecretVault,
 };
 pub use core::setup::{
-    inspect_local_runtime, required_mineru_model_ids, LocalRuntimeStatus, SetupDownloadItem,
+    inspect_local_runtime, inspect_local_runtime_with_sync, required_mineru_model_ids,
+    LocalRuntimeStatus, SetupDownloadItem,
 };
 pub use core::types::{
     AppSettings, BlockType, CapabilityId, CapabilityRoute, DocumentBlock, FallbackPolicy,

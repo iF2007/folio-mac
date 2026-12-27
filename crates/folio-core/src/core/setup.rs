@@ -107,8 +107,20 @@ pub fn inspect_local_runtime(
     default_tier: ParseTier,
     pack_choice: MinerUPackChoice,
 ) -> LocalRuntimeStatus {
+    inspect_local_runtime_with_sync(model_dir, engine, default_tier, pack_choice, true)
+}
+
+pub fn inspect_local_runtime_with_sync(
+    model_dir: &Path,
+    engine: &FolioEngineConfig,
+    default_tier: ParseTier,
+    pack_choice: MinerUPackChoice,
+    sync_packs: bool,
+) -> LocalRuntimeStatus {
     let mineru_models = mineru_models_dir();
-    let _ = sync_mineru_packs(&mineru_models, model_dir);
+    if sync_packs {
+        let _ = sync_mineru_packs(&mineru_models, model_dir);
+    }
 
     let binary = resolve_mineru_api_binary();
     let mineru_api_found = binary.is_file();

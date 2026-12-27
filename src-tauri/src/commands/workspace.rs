@@ -9,13 +9,13 @@ use folio_core::{
     repair_parsed_document_ocr_text, restore_library_backup_staged, start_mcp_http_server,
     tokenize_for_fts, translate_blocks_cached, unix_now_ms, validate_citations, validate_doc_id,
     AppSettings, BackendBenchmarkReport, BackupManifest, BenchmarkComparison, BookRecord,
-    CapabilityId, ChatMessage, ChatRequest, ChatRole, CitationCandidate, ConversationRecord,
-    DbHandle, DictionaryRecord, DocumentParser, EmbeddingSpace, ExcerptRecord, McpServerConfig,
-    MdxDictionary, MessageRecord, MinerUV1Driver, OcrRequest, OverrideLlmGateway, ParseMode,
-    ParseSnapshotRecord, ParseTier, ParsedBlockRow, PdfPageInfo, PdfTocEntry, ProviderProfile,
-    RouteTargetKind, SnapshotMeta, StageTiming, StreamEvent, StructuredDocApiDriver,
-    StructuredOcrKind, ThinkingMode, TileRequest, TranslateBlockInput, TranslateBlockResult,
-    VisionLlmOcrDriver,
+    CapabilityId, CapabilityRoute, ChatMessage, ChatRequest, ChatRole, CitationCandidate,
+    ConversationRecord, DbHandle, DictionaryRecord, DocumentParser, EmbeddingSpace, ExcerptRecord,
+    McpServerConfig, MdxDictionary, MessageRecord, MinerUV1Driver, OcrRequest, OverrideLlmGateway,
+    ParseMode, ParseSnapshotRecord, ParseTier, ParsedBlockRow, PdfPageInfo, PdfTocEntry,
+    ProviderKind, ProviderProfile, RouteTargetKind, SnapshotMeta, StageTiming, StreamEvent,
+    StructuredDocApiDriver, StructuredOcrKind, ThinkingMode, TileRequest, TranslateBlockInput,
+    TranslateBlockResult, VisionLlmOcrDriver,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
@@ -30,18 +30,331 @@ fn is_embedding_model_id(model_id: &str) -> bool {
     model_id.to_ascii_lowercase().contains("embed")
 }
 
+fn is_auto_generation_candidate(model_id: &str) -> bool {
+    let lower = model_id.to_ascii_lowercase();
+    !lower.trim().is_empty()
+        && !lower.contains("embed")
+        && !lower.contains("rerank")
+        && !lower.contains("-ocr")
+        && !lower.contains("ocr-")
+}
+
 fn resolve_generation_model_id(
     route_model: Option<String>,
     profile: &ProviderProfile,
 ) -> Option<String> {
     if let Some(model_id) = route_model.filter(|id| !id.trim().is_empty()) {
-        return Some(model_id);
+        return (!is_embedding_model_id(&model_id)).then_some(model_id);
     }
     profile
         .default_models
         .iter()
-        .find(|id| !is_embedding_model_id(id))
+        .find(|id| is_auto_generation_candidate(id))
         .cloned()
+}
+
+fn pick_first_generation_model(models: &[String]) -> Option<String> {
+    models
+        .iter()
+        .map(|id| id.trim())
+        .find(|id| is_auto_generation_candidate(id))
+        .map(str::to_string)
+}
+
+fn pick_fallback_cloud_provider(
+    capability: CapabilityId,
+    providers: &[ProviderProfile],
+    configured_key_ids: &HashSet<String>,
+    offline_lock: bool,
+) -> Option<(ProviderProfile, String)> {
+    if offline_lock {
+        return None;
+    }
+    for profile in providers {
+        if profile.kind != ProviderKind::Cloud || !profile.capabilities.contains(&capability) {
+            continue;
+        }
+        if profile.requires_api_key {
+            let key_id = profile.secret_key_id.as_deref().unwrap_or(&profile.id);
+            if !configured_key_ids.contains(key_id) {
+                continue;
+            }
+        }
+        if let Some(model_id) = pick_first_generation_model(&profile.default_models) {
+            return Some((profile.clone(), model_id));
+        }
+    }
+    None
+}
+
+struct ResolvedGenerationTarget {
+    provider_id: String,
+    profile: ProviderProfile,
+    api_key: Option<String>,
+    base_override: Option<String>,
+    model_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChatReadinessStatus {
+    pub configured: bool,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    pub has_cloud_key: bool,
+}
+
+async fn configured_cloud_key_ids(
+    state: &AppState,
+    providers: &[ProviderProfile],
+) -> HashSet<String> {
+    let key_ids: Vec<String> = providers
+        .iter()
+        .filter(|p| p.kind == ProviderKind::Cloud)
+        .filter_map(|p| p.secret_key_id.clone())
+        .collect();
+    if key_ids.is_empty() {
+        return HashSet::new();
+    }
+    match state.secrets.key_status(&key_ids).await {
+        Ok(statuses) => statuses
+            .into_iter()
+            .filter(|s| s.configured)
+            .map(|s| s.key_id)
+            .collect(),
+        Err(_) => HashSet::new(),
+    }
+}
+
+async fn probe_local_generation_model(
+    state: &AppState,
+    settings: &AppSettings,
+    profile: &ProviderProfile,
+) -> Option<ResolvedGenerationTarget> {
+    let api_key = if let Some(ref kid) = profile.secret_key_id {
+        state.secrets.get_key(kid).await.ok().flatten()
+    } else {
+        None
+    };
+    let base_override = settings
+        .service_hub
+        .provider_overrides
+        .get(&profile.id)
+        .and_then(|o| o.base_url.clone());
+    let gw = build_llm_gateway(profile.clone(), api_key.clone(), base_override.clone());
+    let models = gw.list_models(&state.http).await.ok()?;
+    let model_id = pick_first_generation_model(&models)?;
+    Some(ResolvedGenerationTarget {
+        provider_id: profile.id.clone(),
+        profile: profile.clone(),
+        api_key,
+        base_override,
+        model_id,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_generation_target(
+    state: &AppState,
+    settings: &AppSettings,
+    capability: CapabilityId,
+    effective_route: Option<&CapabilityRoute>,
+    explicit_provider: Option<String>,
+    explicit_model: Option<String>,
+    probe_configured_local: bool,
+) -> Result<Option<ResolvedGenerationTarget>, String> {
+    let providers = provider_presets();
+    let offline_locked = settings.service_hub.offline_lock || state.http.is_offline_locked();
+
+    // Honor explicit caller overrides (still refusing embedding models).
+    if explicit_provider.is_some() || explicit_model.is_some() {
+        let provider_id = explicit_provider
+            .or_else(|| effective_route.and_then(|r| r.provider_id.clone()))
+            .unwrap_or_else(|| "omlx".to_string());
+        let (profile, api_key, base_override) =
+            resolve_provider_and_key(state, &provider_id).await?;
+        let Some(model_id) = resolve_generation_model_id(
+            explicit_model.or_else(|| effective_route.and_then(|r| r.model_id.clone())),
+            &profile,
+        ) else {
+            return Ok(None);
+        };
+        return Ok(Some(ResolvedGenerationTarget {
+            provider_id,
+            profile,
+            api_key,
+            base_override,
+            model_id,
+        }));
+    }
+
+    // Respect explicitly disabled route.
+    if let Some(route) = effective_route {
+        if !route.enabled || route.target == RouteTargetKind::Disabled {
+            return Ok(None);
+        }
+    }
+
+    let configured_provider_id = effective_route
+        .and_then(|r| r.provider_id.clone())
+        .unwrap_or_else(|| "omlx".to_string());
+    let configured_model = effective_route
+        .and_then(|r| r.model_id.clone())
+        .filter(|id| !id.trim().is_empty());
+
+    // Refuse an explicitly configured embedding model.
+    if configured_model
+        .as_deref()
+        .is_some_and(is_embedding_model_id)
+    {
+        return Ok(None);
+    }
+
+    if let Ok((profile, api_key, base_override)) =
+        resolve_provider_and_key(state, &configured_provider_id).await
+    {
+        if let Some(model_id) = configured_model {
+            if profile.kind == ProviderKind::Cloud {
+                if offline_locked || (profile.requires_api_key && api_key.is_none()) {
+                    return Ok(None);
+                }
+            } else if probe_configured_local {
+                let gw = build_llm_gateway(profile.clone(), api_key.clone(), base_override.clone());
+                if gw.list_models(&state.http).await.is_err() {
+                    return Ok(None);
+                }
+            }
+            return Ok(Some(ResolvedGenerationTarget {
+                provider_id: configured_provider_id,
+                profile,
+                api_key,
+                base_override,
+                model_id,
+            }));
+        }
+
+        // Route has no explicit model_id: prefer a non-embedding default on the configured
+        // provider when usable (e.g. cloud provider with key, or llama_cpp/mlx_lm).
+        if let Some(model_id) = resolve_generation_model_id(None, &profile) {
+            let cloud_ready = profile.kind == ProviderKind::Cloud
+                && !offline_locked
+                && (!profile.requires_api_key || api_key.is_some());
+            if profile.kind == ProviderKind::Local || cloud_ready {
+                if profile.kind == ProviderKind::Cloud || !probe_configured_local {
+                    return Ok(Some(ResolvedGenerationTarget {
+                        provider_id: configured_provider_id,
+                        profile,
+                        api_key,
+                        base_override,
+                        model_id,
+                    }));
+                }
+                let gw = build_llm_gateway(profile.clone(), api_key.clone(), base_override.clone());
+                if gw.list_models(&state.http).await.is_ok() {
+                    return Ok(Some(ResolvedGenerationTarget {
+                        provider_id: configured_provider_id,
+                        profile,
+                        api_key,
+                        base_override,
+                        model_id,
+                    }));
+                }
+            }
+        }
+
+        // 1. If the configured local provider is listening and serves a generation model, use it.
+        if profile.kind == ProviderKind::Local && profile.capabilities.contains(&capability) {
+            if let Some(live) = probe_local_generation_model(state, settings, &profile).await {
+                return Ok(Some(live));
+            }
+        }
+    }
+
+    // 2. If not offline-locked and the user saved a cloud key, route to that cloud provider.
+    if !offline_locked {
+        let configured_keys = configured_cloud_key_ids(state, &providers).await;
+        if let Some((profile, model_id)) =
+            pick_fallback_cloud_provider(capability, &providers, &configured_keys, false)
+        {
+            let api_key = if let Some(ref kid) = profile.secret_key_id {
+                state.secrets.get_key(kid).await.ok().flatten()
+            } else {
+                None
+            };
+            let base_override = settings
+                .service_hub
+                .provider_overrides
+                .get(&profile.id)
+                .and_then(|o| o.base_url.clone());
+            return Ok(Some(ResolvedGenerationTarget {
+                provider_id: profile.id.clone(),
+                profile,
+                api_key,
+                base_override,
+                model_id,
+            }));
+        }
+    }
+
+    // 3. Otherwise probe other local generation runtimes that are actually listening.
+    for candidate_id in ["omlx", "ollama", "llama_cpp", "mlx_lm", "custom_local"] {
+        if candidate_id == configured_provider_id {
+            continue;
+        }
+        let Some(profile) = providers
+            .iter()
+            .find(|p| p.id == candidate_id && p.kind == ProviderKind::Local)
+        else {
+            continue;
+        };
+        if !profile.capabilities.contains(&capability) {
+            continue;
+        }
+        if let Some(live) = probe_local_generation_model(state, settings, profile).await {
+            return Ok(Some(live));
+        }
+    }
+
+    Ok(None)
+}
+
+#[tauri::command]
+pub async fn check_chat_readiness(
+    state: State<'_, AppState>,
+) -> Result<ChatReadinessStatus, String> {
+    let settings = load_app_settings(&state).await?;
+    let providers = provider_presets();
+    let has_cloud_key = !configured_cloud_key_ids(&state, &providers)
+        .await
+        .is_empty();
+    let chat_route = settings
+        .service_hub
+        .routes
+        .iter()
+        .find(|r| r.capability == CapabilityId::Chat);
+    let target = resolve_generation_target(
+        &state,
+        &settings,
+        CapabilityId::Chat,
+        chat_route,
+        None,
+        None,
+        true,
+    )
+    .await?;
+    Ok(match target {
+        Some(resolved) => ChatReadinessStatus {
+            configured: true,
+            provider_id: Some(resolved.provider_id),
+            model_id: Some(resolved.model_id),
+            has_cloud_key,
+        },
+        None => ChatReadinessStatus {
+            configured: false,
+            provider_id: None,
+            model_id: None,
+            has_cloud_key,
+        },
+    })
 }
 
 fn localize_model_runtime_error(provider_id: &str, err: impl std::fmt::Display) -> String {
@@ -1236,17 +1549,29 @@ pub async fn ask_companion(
         chat_route
     };
 
-    let provider_id = args
-        .provider_id
-        .or_else(|| effective_route.and_then(|r| r.provider_id.clone()))
-        .unwrap_or_else(|| "omlx".to_string());
-    let (profile, api_key, base_override) = resolve_provider_and_key(&state, &provider_id).await?;
-    let model_id = args
-        .model_id
-        .or_else(|| {
-            resolve_generation_model_id(effective_route.and_then(|r| r.model_id.clone()), &profile)
-        })
-        .ok_or_else(|| "未选择可用模型，请前往「设置 → 服务与模型」配置。".to_string())?;
+    let required_cap = if has_image {
+        CapabilityId::VisionQa
+    } else {
+        CapabilityId::Chat
+    };
+    let resolved = resolve_generation_target(
+        &state,
+        &settings,
+        required_cap,
+        effective_route,
+        args.provider_id,
+        args.model_id,
+        false,
+    )
+    .await?
+    .ok_or_else(|| "尚未配置对话模型或密钥，请前往「设置 → 服务与模型」配置。".to_string())?;
+    let ResolvedGenerationTarget {
+        provider_id,
+        profile,
+        api_key,
+        base_override,
+        model_id,
+    } = resolved;
 
     let retrieval_query = match args
         .selected_text
@@ -1472,13 +1797,24 @@ pub async fn translate_blocks(
         Some(RouteTargetKind::FollowChat) | None => chat_route,
         _ => tr_route,
     };
-    let provider_id = effective
-        .and_then(|r| r.provider_id.clone())
-        .unwrap_or_else(|| "omlx".to_string());
-    let (profile, api_key, base_override) = resolve_provider_and_key(&state, &provider_id).await?;
-    let model_id =
-        resolve_generation_model_id(effective.and_then(|r| r.model_id.clone()), &profile)
-            .ok_or_else(|| "未配置翻译模型，请前往「设置 → 服务与模型」设置。".to_string())?;
+    let resolved = resolve_generation_target(
+        &state,
+        &settings,
+        CapabilityId::Translation,
+        effective,
+        None,
+        None,
+        false,
+    )
+    .await?
+    .ok_or_else(|| "未配置翻译模型，请前往「设置 → 服务与模型」设置。".to_string())?;
+    let ResolvedGenerationTarget {
+        provider_id,
+        profile,
+        api_key,
+        base_override,
+        model_id,
+    } = resolved;
     let inner_gw = build_llm_gateway(profile, api_key, base_override);
     let ov = settings.service_hub.provider_overrides.get(&provider_id);
     let gw = OverrideLlmGateway {
@@ -1929,6 +2265,10 @@ mod tests {
             .expect("omlx preset");
         assert_eq!(resolve_generation_model_id(None, &profile), None);
         assert_eq!(
+            resolve_generation_model_id(Some("embeddinggemma-2".into()), &profile),
+            None
+        );
+        assert_eq!(
             resolve_generation_model_id(Some("qwen3-chat".into()), &profile).as_deref(),
             Some("qwen3-chat")
         );
@@ -1938,6 +2278,50 @@ mod tests {
         );
         assert!(refused.contains("未启动或不可达"), "{refused}");
         assert!(!refused.contains("127.0.0.1:8088"), "{refused}");
+    }
+
+    #[test]
+    fn generation_fallback_respects_offline_lock_and_filters_non_chat_models() {
+        let providers = provider_presets();
+        let mut keys = HashSet::new();
+        keys.insert("deepseek".to_string());
+        keys.insert("dashscope".to_string());
+        keys.insert("siliconflow".to_string());
+
+        // Offline lock blocks all cloud fallback.
+        assert!(
+            pick_fallback_cloud_provider(CapabilityId::Chat, &providers, &keys, true).is_none()
+        );
+
+        // Saved DeepSeek key serves Chat and Translation, skipping non-generation defaults.
+        let (chat_provider, chat_model) =
+            pick_fallback_cloud_provider(CapabilityId::Chat, &providers, &keys, false)
+                .expect("deepseek chat fallback");
+        assert_eq!(chat_provider.id, "deepseek");
+        assert_eq!(chat_model, "deepseek-v4-pro");
+
+        // Vision Q&A skips text-only DeepSeek and OCR/embed/rerank models.
+        assert!(
+            pick_fallback_cloud_provider(CapabilityId::VisionQa, &providers, &keys, false)
+                .is_none()
+        );
+        keys.insert("openai".to_string());
+        let (vision_provider, vision_model) =
+            pick_fallback_cloud_provider(CapabilityId::VisionQa, &providers, &keys, false)
+                .expect("openai vision fallback");
+        assert_eq!(vision_provider.id, "openai");
+        assert_eq!(vision_model, "gpt-6.3-astra");
+
+        // Live local model list skips embedding/rerank/ocr ids.
+        let live_models = vec![
+            "embeddinggemma-2".to_string(),
+            "Qwen3-Reranker-0.6B".to_string(),
+            "qwen3-chat".to_string(),
+        ];
+        assert_eq!(
+            pick_first_generation_model(&live_models).as_deref(),
+            Some("qwen3-chat")
+        );
     }
 
     #[test]

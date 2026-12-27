@@ -343,6 +343,7 @@ export const ipc = {
     invokeTauri<number>('index_page_blocks', { bookId, pageIdx, blocks }),
   testProviderConnection: (providerId: string, baseUrl?: string | null) =>
     invokeTauri<string[]>('test_provider_connection', { providerId, baseUrl: baseUrl ?? null }),
+  checkChatReadiness: () => invokeTauri<ChatReadinessStatus>('check_chat_readiness'),
   listConversations: (bookId?: string | null) =>
     invokeTauri<ConversationRecord[]>('list_conversations', { bookId: bookId ?? null }),
   listMessages: (conversationId: string) =>
@@ -600,6 +601,13 @@ export interface EmbeddingSpaceSummary {
   dim: number
   space_version: number
   count: number
+}
+
+export interface ChatReadinessStatus {
+  configured: boolean
+  provider_id?: string | null
+  model_id?: string | null
+  has_cloud_key: boolean
 }
 
 export interface ReparsePageResult {

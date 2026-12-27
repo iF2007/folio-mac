@@ -42,7 +42,7 @@ export interface ProviderEditorProps {
     baseUrl: string,
     flags: { clearThinking: boolean; providerPin: string },
   ) => void | Promise<void>
-  onDownloadModel: (modelId: string, filename: string) => void | Promise<void>
+  onDownloadModel: (modelId: string, filename: string) => void | boolean | Promise<void | boolean>
   onCancelDownload?: (modelId: string, filename: string) => void | Promise<void>
   onPreviewHfVariant?: (catalogModelId: string, repo: string) => Promise<HfModelPreview>
   onDownloadHfFile?: (
@@ -448,9 +448,16 @@ export function ProviderEditor({
                           data-testid={`download-all-${item.entry.id}`}
                           onClick={() => {
                             void (async () => {
-                              await mapPool(files, SETUP_DOWNLOAD_CONCURRENCY, async (file) => {
-                                await onDownloadModel(item.entry.id, file.filename)
-                              })
+                              try {
+                                await mapPool(files, SETUP_DOWNLOAD_CONCURRENCY, async (file) => {
+                                  const ok = await onDownloadModel(item.entry.id, file.filename)
+                                  if (ok === false) {
+                                    throw new Error(`下载失败：${file.filename}`)
+                                  }
+                                })
+                              } catch {
+                                // Individual download errors are already toasted by onDownloadModel.
+                              }
                             })()
                           }}
                         >
