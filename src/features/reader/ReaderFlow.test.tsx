@@ -180,6 +180,8 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     const iframe = screen.getByTestId('epub-sandbox-iframe')
     expect(iframe.getAttribute('srcdoc') ?? '').toContain('本地阅读')
     expect(screen.queryByText('第一章 第一章 本地阅读')).not.toBeInTheDocument()
+    expect(screen.getByText('已索引')).toBeInTheDocument()
+    expect(screen.queryByText('flash')).not.toBeInTheDocument()
   })
 
   it('EpubSandbox isolates untrusted content without allow-same-origin and adapts to light theme', () => {

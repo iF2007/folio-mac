@@ -426,8 +426,8 @@ export function ReaderView({
           <span className="max-w-[140px] truncate text-xs font-medium text-ink lg:max-w-[220px]" title={book.title}>
             {book.title}
           </span>
-          <Badge tone={book.parse_tier === 'flash' ? 'amber' : 'neutral'} className="hidden sm:inline-flex">
-            {tierInfo?.short ?? book.parse_tier}
+          <Badge tone={!isEpub && book.parse_tier === 'flash' ? 'amber' : 'neutral'} className="hidden sm:inline-flex">
+            {isEpub ? '已索引' : (tierInfo?.short ?? book.parse_tier)}
           </Badge>
         </div>
 
@@ -529,6 +529,7 @@ export function ReaderView({
             />
             <PopoverContent className="w-72 space-y-3 p-3.5">
               {/* Parse Tier & Reparse */}
+              {!isEpub && (
               <div className="space-y-2 border-b border-hairline pb-3">
                 <p className="text-[11px] font-semibold text-ink">解析与重排</p>
                 <div className="flex items-center gap-1.5">
@@ -558,6 +559,7 @@ export function ReaderView({
                   </Button>
                 </div>
               </div>
+              )}
 
               {/* Original PDF Tools */}
               {!isEpub && (
