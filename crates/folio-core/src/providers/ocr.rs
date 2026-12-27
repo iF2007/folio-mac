@@ -2621,18 +2621,33 @@ fn native_replacement_for_inline_math(
     latex: &str,
     native: &str,
 ) -> Option<String> {
-    let left = anchor_tail(before, 4)?;
-    let right = anchor_head(after, 4)?;
     let native_chars: Vec<char> = native.chars().collect();
     let (compact, map) = compact_chars(&native_chars);
-    let left_c = compact_string(&left);
-    let right_c = compact_string(&right);
-    if left_c.is_empty() || right_c.is_empty() {
-        return None;
+    let mut matched = None;
+    for width in (2..=4).rev() {
+        let Some(left) = anchor_tail(before, width) else {
+            continue;
+        };
+        let Some(right) = anchor_head(after, width) else {
+            continue;
+        };
+        let left_c = compact_string(&left);
+        let right_c = compact_string(&right);
+        if left_c.is_empty() || right_c.is_empty() {
+            continue;
+        }
+        let Some(left_at) = find_compact(&compact, &left_c, 0) else {
+            continue;
+        };
+        let Some(right_at) = find_compact(&compact, &right_c, left_at + left_c.chars().count())
+        else {
+            continue;
+        };
+        matched = Some((left_c.chars().count(), left_at, right_at));
+        break;
     }
-    let left_at = find_compact(&compact, &left_c, 0)?;
-    let right_at = find_compact(&compact, &right_c, left_at + left_c.chars().count())?;
-    let gap_start = map[left_at + left_c.chars().count() - 1] + 1;
+    let (left_len, left_at, right_at) = matched?;
+    let gap_start = map[left_at + left_len - 1] + 1;
     let gap_end = map[right_at];
     if gap_start > gap_end || gap_end > native_chars.len() {
         return None;
@@ -3690,6 +3705,11 @@ mod tests {
         assert!(repaired.contains("「。」"), "{repaired}");
         assert!(repaired.contains("$\\mathtt { b b o x }"), "{repaired}");
         assert!(!repaired.contains("Gamma"), "{repaired}");
+
+        let ocr_mode = "句号 $\\Gamma _ { \\circ \\perp \\circ }$ 分号「;」）以及英文专业术语。";
+        let ocr_fixed = repair_inline_math_from_native(ocr_mode, native);
+        assert!(ocr_fixed.contains("「。」"), "{ocr_fixed}");
+        assert!(!ocr_fixed.contains("Gamma"), "{ocr_fixed}");
     }
 
     #[test]

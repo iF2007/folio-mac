@@ -759,7 +759,7 @@ export function ServiceHub({
                     <span className={cn('text-xs font-semibold', active ? 'text-accent-blue' : 'text-ink')}>
                       {preset.label}
                     </span>
-                    <span className="mt-1 w-full break-words text-[11px] leading-relaxed text-ink-secondary">
+                    <span className="mt-1 block w-full break-words text-[11px] leading-relaxed text-ink-secondary">
                       {preset.description}
                     </span>
                   </button>
