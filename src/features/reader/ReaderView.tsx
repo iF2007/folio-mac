@@ -334,26 +334,38 @@ export function ReaderView({
     }
   }
 
-  const renderReflow = () => (
-    <ReflowPane
-      bookId={book.id}
-      blocks={pageBlocks}
-      activeBlockId={activeBlockId}
-      bilingualEnabled={bilingualEnabled}
-      translations={translations}
-      fontFamily={fontFamily}
-      fontSizePx={typography.font_size_px}
-      lineHeight={typography.line_height}
-      measureCh={typography.measure_ch}
-      onSelectBlock={onSelectBlock}
-      onUpgradeAdvanced={(p) => {
-        onChangePage(p)
-        onReparsePage('xhigh')
-      }}
-      onTextSelection={(text, block) => setSelectionBar({ text, block })}
-      onRequestTranslateVisible={onRequestTranslateVisible}
-    />
-  )
+  const renderReflow = () =>
+    isEpub ? (
+      <EpubSandbox
+        title={book.title}
+        chapterHtml={epubHtml ?? '<p>正在载入 EPUB 章节…</p>'}
+        theme={effectiveTheme}
+        fontFamily={fontFamily}
+        fontSizePx={typography.font_size_px}
+        lineHeight={typography.line_height}
+        measureCh={typography.measure_ch}
+        onSelectText={(text) => onAskSelection(text)}
+      />
+    ) : (
+      <ReflowPane
+        bookId={book.id}
+        blocks={pageBlocks}
+        activeBlockId={activeBlockId}
+        bilingualEnabled={bilingualEnabled}
+        translations={translations}
+        fontFamily={fontFamily}
+        fontSizePx={typography.font_size_px}
+        lineHeight={typography.line_height}
+        measureCh={typography.measure_ch}
+        onSelectBlock={onSelectBlock}
+        onUpgradeAdvanced={(p) => {
+          onChangePage(p)
+          onReparsePage('xhigh')
+        }}
+        onTextSelection={(text, block) => setSelectionBar({ text, block })}
+        onRequestTranslateVisible={onRequestTranslateVisible}
+      />
+    )
 
   const renderOriginal = () =>
     isEpub ? (
@@ -414,8 +426,8 @@ export function ReaderView({
           <span className="max-w-[140px] truncate text-xs font-medium text-ink lg:max-w-[220px]" title={book.title}>
             {book.title}
           </span>
-          <Badge tone={book.parse_tier === 'flash' ? 'amber' : 'neutral'} className="hidden sm:inline-flex">
-            {tierInfo?.short ?? book.parse_tier}
+          <Badge tone={!isEpub && book.parse_tier === 'flash' ? 'amber' : 'neutral'} className="hidden sm:inline-flex">
+            {isEpub ? '已索引' : (tierInfo?.short ?? book.parse_tier)}
           </Badge>
         </div>
 
@@ -517,6 +529,7 @@ export function ReaderView({
             />
             <PopoverContent className="w-72 space-y-3 p-3.5">
               {/* Parse Tier & Reparse */}
+              {!isEpub && (
               <div className="space-y-2 border-b border-hairline pb-3">
                 <p className="text-[11px] font-semibold text-ink">解析与重排</p>
                 <div className="flex items-center gap-1.5">
@@ -546,6 +559,7 @@ export function ReaderView({
                   </Button>
                 </div>
               </div>
+              )}
 
               {/* Original PDF Tools */}
               {!isEpub && (
@@ -800,7 +814,7 @@ export function ReaderView({
 
         {/* Main Split / Single / PiP Area */}
         <div className="relative min-w-0 flex-1">
-          {viewMode === 'split' ? (
+          {viewMode === 'split' && !isEpub ? (
             <Group orientation="horizontal" className="h-full w-full">
               <Panel defaultSize={50} minSize={25}>
                 {renderOriginal()}
@@ -810,7 +824,7 @@ export function ReaderView({
                 {renderReflow()}
               </Panel>
             </Group>
-          ) : viewMode === 'original' ? (
+          ) : viewMode === 'original' || (viewMode === 'split' && isEpub) ? (
             renderOriginal()
           ) : (
             <div className="relative h-full w-full">

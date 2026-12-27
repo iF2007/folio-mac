@@ -273,6 +273,7 @@ export function ServiceHub({
         configRef.current = saved.service_hub
         setAppSettings(saved)
         setConfig(saved.service_hub)
+        onSettingsLoaded?.(saved)
         if (opts?.syncOfflineLock) {
           if (onOfflineLockSync) {
             onOfflineLockSync(saved.service_hub.offline_lock)
@@ -306,6 +307,7 @@ export function ServiceHub({
         const saved = await ipc.saveSettings({ ...latest, typography: next, service_hub: configRef.current })
         appSettingsRef.current = saved
         setAppSettings(saved)
+        onSettingsLoaded?.(saved)
       } catch (err: unknown) {
         notify(ipcErrorMessage(err, '保存排版设置失败。'), 'error')
       }
@@ -384,6 +386,7 @@ export function ServiceHub({
           const nextSettings = { ...appSettingsRef.current, service_hub: updated }
           appSettingsRef.current = nextSettings
           setAppSettings(nextSettings)
+          onSettingsLoaded?.(nextSettings)
         }
         setModels(await ipc.listModelCatalog())
         notify(`已切换下载源：${MODEL_SOURCE_META.find((m) => m.id === source)?.label ?? source}`, 'ok')
@@ -747,7 +750,7 @@ export function ServiceHub({
                     onClick={() => void handleSelectPreset(preset.id)}
                     data-testid={`preset-${preset.id}`}
                     className={cn(
-                      'flex flex-col items-start rounded-lg border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue cursor-pointer',
+                      'flex min-w-0 flex-col items-start rounded-lg border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue cursor-pointer',
                       active
                         ? 'border-accent-blue bg-accent-blue-soft'
                         : 'border-hairline bg-surface-elevated hover:border-ink-muted',
@@ -756,7 +759,7 @@ export function ServiceHub({
                     <span className={cn('text-xs font-semibold', active ? 'text-accent-blue' : 'text-ink')}>
                       {preset.label}
                     </span>
-                    <span className="mt-1 text-[11px] leading-relaxed text-ink-secondary">
+                    <span className="mt-1 block w-full break-words text-[11px] leading-relaxed text-ink-secondary">
                       {preset.description}
                     </span>
                   </button>

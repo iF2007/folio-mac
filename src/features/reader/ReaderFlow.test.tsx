@@ -41,9 +41,17 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     const onOpen = vi.fn()
     const onDelete = vi.fn()
     const unparsedBook: BookRecord = { ...sampleBook, id: 'bk_0', title: 'Draft Paper', page_count: 0, last_page_idx: 0 }
+    const epubBook: BookRecord = {
+      ...sampleBook,
+      id: 'bk_epub',
+      title: 'folio-fixture',
+      file_format: 'epub',
+      page_count: 2,
+      parse_tier: 'flash',
+    }
     render(
       <LibraryView
-        books={[sampleBook, unparsedBook]}
+        books={[sampleBook, unparsedBook, epubBook]}
         activeBookId={null}
         desktopConnected={false}
         onImport={vi.fn()}
@@ -53,6 +61,8 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
       />,
     )
     expect(screen.getByText('页数待识别')).toBeInTheDocument()
+    expect(screen.getByText('已索引')).toBeInTheDocument()
+    expect(screen.queryByText('预览·待精排')).not.toBeInTheDocument()
 
     fireEvent.change(screen.getByRole('searchbox', { name: '搜索书库' }), {
       target: { value: 'Attention' },
@@ -119,6 +129,59 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     )
     expect(screen.getByTestId('reflow-empty-page')).toBeInTheDocument()
     expect(screen.queryByText('Page 0 only text')).not.toBeInTheDocument()
+  })
+
+  it('EPUB reflow renders the sandboxed chapter instead of flattened title text', () => {
+    const epubBook: BookRecord = { ...sampleBook, id: 'bk_epub', title: 'folio-fixture', file_format: 'epub', page_count: 2 }
+    render(
+      <ReaderView
+        book={epubBook}
+        pageIdx={0}
+        blocks={[
+          {
+            id: 'b_epub',
+            book_id: 'bk_epub',
+            page_idx: 0,
+            block_index: 0,
+            block_type: 'paragraph',
+            bbox_json: '{"x0":0,"y0":0,"x1":1,"y1":1}',
+            text: '第一章 第一章 本地阅读',
+            tokenized_text: '第一章 第一章 本地阅读',
+          },
+        ]}
+        toc={[]}
+        excerpts={[]}
+        snapshots={[]}
+        nativePdfAvailable={false}
+        fileUrl={null}
+        epubHtml="<h1>第一章</h1><p>本地阅读</p>"
+        translations={{}}
+        bilingualEnabled={false}
+        typography={{ ...defaultTypography, view_mode: 'reflow' }}
+        companionOpen={false}
+        activeBlockId={null}
+        dictState={{ open: false, query: '', loading: false, result: null, error: null }}
+        onChangePage={vi.fn()}
+        onSelectBlock={vi.fn()}
+        onToggleBilingual={vi.fn()}
+        onTypographyChange={vi.fn()}
+        onToggleCompanion={vi.fn()}
+        onReparsePage={vi.fn()}
+        onRequestTranslateVisible={vi.fn()}
+        onAskSelection={vi.fn()}
+        onSaveExcerptSelection={vi.fn()}
+        onLookupWord={vi.fn()}
+        onCloseDict={vi.fn()}
+        onExplainWordWithCompanion={vi.fn()}
+        onJumpToExcerpt={vi.fn()}
+        onBackToLibrary={vi.fn()}
+      />,
+    )
+    const iframe = screen.getByTestId('epub-sandbox-iframe')
+    expect(iframe.getAttribute('srcdoc') ?? '').toContain('本地阅读')
+    expect(screen.queryByText('第一章 第一章 本地阅读')).not.toBeInTheDocument()
+    expect(screen.getByText('已索引')).toBeInTheDocument()
+    expect(screen.queryByText('flash')).not.toBeInTheDocument()
   })
 
   it('EpubSandbox isolates untrusted content without allow-same-origin and adapts to light theme', () => {

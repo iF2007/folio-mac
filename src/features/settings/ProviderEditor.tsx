@@ -4,6 +4,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { MODEL_SOURCE_META, SERVICE_HUB_COPY } from '@/lib/copy'
+import { formatModelBytes } from '@/lib/format'
 import type {
   ModelCatalogStatus,
   ModelSource,
@@ -180,6 +181,7 @@ export function ProviderEditor({
                 value={modelDir}
                 onChange={(e) => onModelDirChange(e.target.value)}
                 onBlur={(e) => void onModelDirBlur?.(e.target.value)}
+                title={modelDir}
                 className="min-w-0 flex-1 rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent-blue focus:outline-none"
               />
               {onOpenModelDir && (
@@ -284,7 +286,7 @@ export function ProviderEditor({
             <div className="space-y-2">
               {models.map((item) => {
                 const sizeMb = item.entry.total_size_bytes
-                  ? `${(item.entry.total_size_bytes / 1_000_000).toFixed(1)} MB`
+                  ? formatModelBytes(item.entry.total_size_bytes)
                   : null
                 const files = item.entry.default_files
                 return (
@@ -348,7 +350,7 @@ export function ProviderEditor({
                           const dlKey = `${item.entry.id}::${file.filename}`
                           const downloading = Boolean(activeDownloads[dlKey])
                           const fileSize = file.size_bytes
-                            ? `${(file.size_bytes / 1_000_000).toFixed(1)} MB`
+                            ? formatModelBytes(file.size_bytes)
                             : null
                           return (
                             <li

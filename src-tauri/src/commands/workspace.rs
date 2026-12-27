@@ -5,16 +5,17 @@ use std::sync::Arc;
 use folio_core::{
     build_llm_gateway, compare_backends, enqueue_flash_then_refine, export_library_backup,
     extract_epub_chapters, handle_mcp_jsonrpc, hybrid_retrieve, parse_mineru_profile_stages,
-    persist_parsed_document, provider_presets, restore_library_backup_staged,
-    start_mcp_http_server, tokenize_for_fts, translate_blocks_cached, unix_now_ms,
-    validate_citations, validate_doc_id, AppSettings, BackendBenchmarkReport, BackupManifest,
-    BenchmarkComparison, BookRecord, CapabilityId, ChatMessage, ChatRequest, ChatRole,
-    CitationCandidate, ConversationRecord, DbHandle, DictionaryRecord, DocumentParser,
-    EmbeddingSpace, ExcerptRecord, McpServerConfig, MdxDictionary, MessageRecord, MinerUV1Driver,
-    OcrRequest, OverrideLlmGateway, ParseMode, ParseSnapshotRecord, ParseTier, ParsedBlockRow,
-    PdfPageInfo, PdfTocEntry, ProviderProfile, RouteTargetKind, SnapshotMeta, StageTiming,
-    StreamEvent, StructuredDocApiDriver, StructuredOcrKind, ThinkingMode, TileRequest,
-    TranslateBlockInput, TranslateBlockResult, VisionLlmOcrDriver,
+    persist_parsed_document, provider_presets, repair_parsed_document_from_native,
+    repair_parsed_document_ocr_text, restore_library_backup_staged, start_mcp_http_server,
+    tokenize_for_fts, translate_blocks_cached, unix_now_ms, validate_citations, validate_doc_id,
+    AppSettings, BackendBenchmarkReport, BackupManifest, BenchmarkComparison, BookRecord,
+    CapabilityId, ChatMessage, ChatRequest, ChatRole, CitationCandidate, ConversationRecord,
+    DbHandle, DictionaryRecord, DocumentParser, EmbeddingSpace, ExcerptRecord, McpServerConfig,
+    MdxDictionary, MessageRecord, MinerUV1Driver, OcrRequest, OverrideLlmGateway, ParseMode,
+    ParseSnapshotRecord, ParseTier, ParsedBlockRow, PdfPageInfo, PdfTocEntry, ProviderProfile,
+    RouteTargetKind, SnapshotMeta, StageTiming, StreamEvent, StructuredDocApiDriver,
+    StructuredOcrKind, ThinkingMode, TileRequest, TranslateBlockInput, TranslateBlockResult,
+    VisionLlmOcrDriver,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
@@ -45,6 +46,108 @@ fn parsed_has_searchable_text(doc: &folio_core::ParsedDocument) -> bool {
                 >= 8
         })
     })
+}
+
+fn tier_fallback_chain(requested: ParseTier) -> Vec<ParseTier> {
+    match requested {
+        ParseTier::Xhigh => vec![
+            ParseTier::Xhigh,
+            ParseTier::High,
+            ParseTier::Medium,
+            ParseTier::Flash,
+        ],
+        ParseTier::High => vec![ParseTier::High, ParseTier::Medium, ParseTier::Flash],
+        ParseTier::Medium => vec![ParseTier::Medium, ParseTier::Flash],
+        ParseTier::Flash => vec![ParseTier::Flash],
+    }
+}
+
+fn tier_is_advertised(tier: ParseTier, advertised: &[String]) -> bool {
+    advertised.is_empty()
+        || advertised
+            .iter()
+            .any(|item| item == tier.mineru_tier() || item == tier.as_str())
+}
+
+fn mineru_error_unavailable(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("not available")
+}
+
+fn mineru_error_broken_pipe(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("broken pipe")
+}
+
+async fn restart_local_mineru(state: &AppState) -> Result<(), String> {
+    let mut mgr = state.mineru.lock().await;
+    mgr.stop().await;
+    mgr.start().map_err(|e| format!("MinerU 启动失败：{e}"))?;
+    mgr.wait_ready(&state.http, std::time::Duration::from_secs(90))
+        .await
+        .map_err(|e| format!("MinerU 健康检查未通过：{e}"))?;
+    Ok(())
+}
+
+async fn parse_mineru_best_available(
+    state: &AppState,
+    drv: &MinerUV1Driver,
+    req: OcrRequest,
+    local: bool,
+) -> Result<
+    (
+        folio_core::ParsedDocument,
+        folio_core::ExtractedMinerUZip,
+        ParseTier,
+    ),
+    String,
+> {
+    let advertised = if local {
+        let mgr = state.mineru.lock().await;
+        mgr.list_tiers(&state.http).await
+    } else {
+        Vec::new()
+    };
+    let mut chain: Vec<ParseTier> = tier_fallback_chain(req.tier)
+        .into_iter()
+        .filter(|tier| tier_is_advertised(*tier, &advertised))
+        .collect();
+    if chain.is_empty() {
+        chain.push(ParseTier::Flash);
+    }
+
+    let mut last_error = None;
+    for tier in chain {
+        let mut attempt = req.clone();
+        attempt.tier = tier;
+        let mut result = drv
+            .parse_with_assets(attempt.clone(), &state.http, CancellationToken::new())
+            .await;
+        if local
+            && result
+                .as_ref()
+                .err()
+                .is_some_and(|err| mineru_error_broken_pipe(&err.to_string()))
+        {
+            restart_local_mineru(state).await?;
+            result = drv
+                .parse_with_assets(attempt, &state.http, CancellationToken::new())
+                .await;
+        }
+        match result {
+            Ok((doc, extracted))
+                if tier == ParseTier::Flash || parsed_has_searchable_text(&doc) =>
+            {
+                return Ok((doc, extracted, tier));
+            }
+            Ok(_) => {
+                last_error = Some(format!("MinerU {} 档没有返回可检索文本。", tier.as_str()));
+            }
+            Err(err) if mineru_error_unavailable(&err.to_string()) => {
+                last_error = Some(err.to_string());
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "MinerU 解析失败。".to_string()))
 }
 
 pub fn mime_for_book_format(fmt: &str) -> String {
@@ -442,7 +545,9 @@ pub async fn reparse_page_inner(
         if !mgr.is_running() {
             mgr.start().map_err(|e| {
                 let msg = e.to_string();
-                if msg.contains("No such file") || msg.contains("not found") || msg.contains("os error 2")
+                if msg.contains("No such file")
+                    || msg.contains("not found")
+                    || msg.contains("os error 2")
                 {
                     "未找到 mineru-api。请先安装 MinerU 4.5.5，并确认 mineru-api 在 PATH 中。"
                         .to_string()
@@ -487,52 +592,12 @@ pub async fn reparse_page_inner(
             } else {
                 MinerUV1Driver::local(base_url, api_key)
             };
-            let (doc, extracted) = match drv
-                .parse_with_assets(req.clone(), &state.http, CancellationToken::new())
-                .await
-            {
-                Ok(parsed)
-                    if req.tier != ParseTier::Flash && !parsed_has_searchable_text(&parsed.0) =>
-                {
-                    let mut fallback = req;
-                    fallback.tier = ParseTier::Flash;
-                    drv.parse_with_assets(fallback, &state.http, CancellationToken::new())
-                        .await
-                        .map_err(|e| e.to_string())?
-                }
-                Ok(parsed) => parsed,
-                Err(err)
-                    if req.tier != ParseTier::Flash
-                        && err
-                            .to_string()
-                            .to_ascii_lowercase()
-                            .contains("not available") =>
-                {
-                    let mut fallback = req;
-                    fallback.tier = ParseTier::Flash;
-                    drv.parse_with_assets(fallback, &state.http, CancellationToken::new())
-                        .await
-                        .map_err(|e| e.to_string())?
-                }
-                Err(err)
-                    if chosen_provider == "mineru_local"
-                        && err.to_string().to_ascii_lowercase().contains("broken pipe") =>
-                {
-                    {
-                        let mut mgr = state.mineru.lock().await;
-                        mgr.stop().await;
-                        mgr.start().map_err(|e| format!("MinerU 启动失败：{e}"))?;
-                        mgr.wait_ready(&state.http, std::time::Duration::from_secs(90))
-                            .await
-                            .map_err(|e| format!("MinerU 健康检查未通过：{e}"))?;
-                    }
-                    drv.parse_with_assets(req, &state.http, CancellationToken::new())
-                        .await
-                        .map_err(|e| e.to_string())?
-                }
-                Err(err) => return Err(err.to_string()),
-            };
+            let (doc, extracted, used_tier) =
+                parse_mineru_best_available(state, &drv, req, chosen_provider == "mineru_local")
+                    .await?;
             persist_extracted_images(&state.asset_root, &book_id, &extracted.images).await?;
+            let mut doc = doc;
+            doc.tier = used_tier;
             (doc, extracted.middle_json)
         }
         "paddleocr_vl" | "textin" | "llamaparse" | "mistral_ocr" | "reducto"
@@ -655,9 +720,33 @@ pub async fn reparse_page_inner(
             blk.page_idx = page_idx;
         }
     }
-    if parsed.tier != ParseTier::Flash {
-        parsed.tier = tier;
+    // Keep the tier that actually produced this page. A requested high/xhigh
+    // run may have fallen back to medium or flash on this host.
+    if book.file_format == "pdf"
+        && state.pdf_backend.is_available()
+        && ensure_pdf_open(state, &book_id).await.is_ok()
+    {
+        let mut native_by_page = HashMap::new();
+        for page in &parsed.pages {
+            if let Ok(lines) = state
+                .pdf_backend
+                .extract_line_rects(&book_id, page.page_idx)
+            {
+                let native = lines
+                    .into_iter()
+                    .map(|line| line.text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !native.trim().is_empty() {
+                    native_by_page.insert(page.page_idx, native);
+                }
+            }
+        }
+        if !native_by_page.is_empty() {
+            repair_parsed_document_from_native(&mut parsed, &native_by_page);
+        }
     }
+    repair_parsed_document_ocr_text(&mut parsed);
 
     persist_parsed_document(&db, &parsed, &raw_snapshot_bytes)
         .await
@@ -1805,5 +1894,28 @@ mod tests {
             }],
         };
         assert!(!parsed_has_searchable_text(&empty));
+    }
+
+    #[test]
+    fn unavailable_high_tier_falls_back_through_medium_before_flash() {
+        assert_eq!(
+            tier_fallback_chain(ParseTier::High),
+            vec![ParseTier::High, ParseTier::Medium, ParseTier::Flash]
+        );
+        assert_eq!(
+            tier_fallback_chain(ParseTier::Xhigh),
+            vec![
+                ParseTier::Xhigh,
+                ParseTier::High,
+                ParseTier::Medium,
+                ParseTier::Flash
+            ]
+        );
+        let advertised = vec!["flash".to_string(), "basic".to_string()];
+        let chosen: Vec<_> = tier_fallback_chain(ParseTier::High)
+            .into_iter()
+            .filter(|tier| tier_is_advertised(*tier, &advertised))
+            .collect();
+        assert_eq!(chosen, vec![ParseTier::Medium, ParseTier::Flash]);
     }
 }

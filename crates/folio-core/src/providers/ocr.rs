@@ -328,6 +328,29 @@ fn parse_block_type(raw: &str) -> BlockType {
     }
 }
 
+fn append_extracted_text(text: &mut String, piece: &str, separate_block: bool) {
+    if piece.is_empty() {
+        return;
+    }
+    if separate_block && !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(piece);
+}
+
+fn parse_content_value(val: &Value) -> (Vec<InlineSpan>, String) {
+    if let Some(content) = val.as_str() {
+        return (
+            vec![InlineSpan::Text {
+                content: content.to_string(),
+                styles: Vec::new(),
+            }],
+            content.to_string(),
+        );
+    }
+    parse_spans(val)
+}
+
 fn parse_spans(val: &Value) -> (Vec<InlineSpan>, String) {
     let Some(arr) = val.as_array() else {
         return (Vec::new(), String::new());
@@ -338,22 +361,25 @@ fn parse_spans(val: &Value) -> (Vec<InlineSpan>, String) {
         let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("text");
         match ty {
             "text" => {
-                let content = item
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let styles = item
-                    .get("styles")
-                    .and_then(|v| v.as_array())
-                    .map(|s| {
-                        s.iter()
-                            .filter_map(|x| x.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                text.push_str(&content);
-                spans.push(InlineSpan::Text { content, styles });
+                if let Some(content) = item.get("content").and_then(|v| v.as_str()) {
+                    let content = content.to_string();
+                    let styles = item
+                        .get("styles")
+                        .and_then(|v| v.as_array())
+                        .map(|s| {
+                            s.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    text.push_str(&content);
+                    spans.push(InlineSpan::Text { content, styles });
+                } else if let Some(nested) = item.get("content") {
+                    // MinerU list items are blocks whose `content` is another span array.
+                    let (child_spans, child_txt) = parse_content_value(nested);
+                    append_extracted_text(&mut text, &child_txt, true);
+                    spans.extend(child_spans);
+                }
             }
             "equation_inline" => {
                 let content = item
@@ -381,15 +407,23 @@ fn parse_spans(val: &Value) -> (Vec<InlineSpan>, String) {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let (children, child_txt) =
-                    item.get("content").map(parse_spans).unwrap_or_default();
+                let (children, child_txt) = item
+                    .get("content")
+                    .map(parse_content_value)
+                    .unwrap_or_default();
                 text.push_str(&child_txt);
                 spans.push(InlineSpan::Hyperlink {
                     url,
                     content: children,
                 });
             }
-            _ => {}
+            _ => {
+                if let Some(nested) = item.get("content") {
+                    let (child_spans, child_txt) = parse_content_value(nested);
+                    append_extracted_text(&mut text, &child_txt, true);
+                    spans.extend(child_spans);
+                }
+            }
         }
     }
     (spans, text)
@@ -2516,6 +2550,321 @@ impl BboxAligner {
     }
 }
 
+/// Restore short native PDF spans that MinerU rewrote as inline math.
+/// Scanned pages have little or no native text, so they stay unchanged.
+pub fn repair_inline_math_from_native(text: &str, native: &str) -> String {
+    if native.chars().filter(|ch| ch.is_alphanumeric()).count() < 12 {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' && chars.get(i + 1) != Some(&'$') {
+            if let Some(end) = chars[i + 1..]
+                .iter()
+                .position(|ch| *ch == '$')
+                .map(|off| i + 1 + off)
+            {
+                if chars.get(end + 1) != Some(&'$') {
+                    let latex: String = chars[i + 1..end].iter().collect();
+                    let before: String = chars[..i].iter().collect();
+                    let after: String = chars[end + 1..].iter().collect();
+                    if let Some(replacement) =
+                        native_replacement_for_inline_math(&before, &after, &latex, native)
+                    {
+                        out.push_str(&replacement);
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{3000}'..='\u{303f}'
+    )
+}
+
+fn is_han(ch: char) -> bool {
+    matches!(ch, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}')
+}
+
+fn widen_cjk_punct(ch: char) -> Option<char> {
+    match ch {
+        ',' => Some('，'),
+        ';' => Some('；'),
+        ':' => Some('：'),
+        '(' => Some('（'),
+        ')' => Some('）'),
+        _ => None,
+    }
+}
+
+fn latin_run_len_before(chars: &[char], idx: usize) -> usize {
+    let mut n = 0;
+    let mut i = idx;
+    while i > 0 && chars[i - 1].is_ascii_alphabetic() {
+        n += 1;
+        i -= 1;
+    }
+    n
+}
+
+fn starts_dotted_version(chars: &[char], idx: usize) -> bool {
+    let mut i = idx;
+    let mut digits = 0;
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        digits += 1;
+        i += 1;
+    }
+    digits > 0
+        && chars.get(i) == Some(&'.')
+        && chars.get(i + 1).is_some_and(|ch| ch.is_ascii_digit())
+}
+
+fn latin_run_len_after(chars: &[char], idx: usize) -> usize {
+    let mut n = 0;
+    let mut i = idx;
+    while i < chars.len() && chars[i].is_ascii_alphabetic() {
+        n += 1;
+        i += 1;
+    }
+    n
+}
+
+/// Repair recognition slips that the local small OCR model makes on Chinese pages
+/// and page images: ASCII punctuation beside Chinese, corner-quoted semicolons,
+/// and dropped spaces between Chinese and Latin tokens.
+pub fn repair_ocr_recognition_text(text: &str) -> String {
+    if !text.chars().any(is_cjk) {
+        return text.to_string();
+    }
+    let normalized = text
+        .replace("「;」", "「；」")
+        .replace("「:」", "「：」")
+        .replace("「,」", "「，」");
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut out = String::with_capacity(normalized.len());
+    for (idx, ch) in chars.iter().copied().enumerate() {
+        let prev = idx.checked_sub(1).map(|i| chars[i]);
+        let next = chars.get(idx + 1).copied();
+        if let Some(wide) = widen_cjk_punct(ch) {
+            let near_cjk = prev.is_some_and(is_cjk) || next.is_some_and(is_cjk);
+            let closes_widened_paren = ch == ')' && last_unmatched_opener(&out) == Some('（');
+            if near_cjk || closes_widened_paren {
+                if let Some(p) = prev {
+                    if needs_ocr_space(p, wide, &chars, idx) {
+                        out.push(' ');
+                    }
+                }
+                out.push(wide);
+                continue;
+            }
+        }
+        if let Some(p) = prev {
+            if needs_ocr_space(p, ch, &chars, idx) {
+                out.push(' ');
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn last_unmatched_opener(text: &str) -> Option<char> {
+    let mut depth = 0;
+    for ch in text.chars().rev() {
+        if ch == ')' || ch == '）' {
+            depth += 1;
+        } else if ch == '(' || ch == '（' {
+            if depth == 0 {
+                return Some(ch);
+            }
+            depth -= 1;
+        }
+    }
+    None
+}
+
+fn needs_ocr_space(prev: char, ch: char, chars: &[char], idx: usize) -> bool {
+    if is_han(prev) && ch.is_ascii_alphanumeric() {
+        return true;
+    }
+    if prev.is_ascii_alphanumeric() && is_han(ch) {
+        return true;
+    }
+    if prev.is_ascii_alphabetic()
+        && ch.is_ascii_digit()
+        && latin_run_len_before(chars, idx) >= 2
+        && starts_dotted_version(chars, idx)
+    {
+        return true;
+    }
+    if prev.is_ascii_digit() && ch.is_ascii_alphabetic() && latin_run_len_after(chars, idx) >= 2 {
+        let mut start = idx;
+        while start > 0 && (chars[start - 1].is_ascii_digit() || chars[start - 1] == '.') {
+            start -= 1;
+        }
+        let boundary = start == 0 || chars[start - 1].is_whitespace() || is_han(chars[start - 1]);
+        return boundary;
+    }
+    false
+}
+
+pub fn repair_parsed_document_ocr_text(doc: &mut crate::core::types::ParsedDocument) {
+    for page in &mut doc.pages {
+        for block in &mut page.blocks {
+            let repaired = repair_ocr_recognition_text(&block.text);
+            if repaired != block.text {
+                block.text = repaired;
+            }
+            if let Some(html) = block.content_html.as_mut() {
+                let repaired_html = repair_ocr_recognition_text(html);
+                if repaired_html != *html {
+                    *html = repaired_html;
+                }
+            }
+        }
+    }
+}
+
+pub fn repair_parsed_document_from_native(
+    doc: &mut crate::core::types::ParsedDocument,
+    native_by_page: &std::collections::HashMap<u32, String>,
+) {
+    for page in &mut doc.pages {
+        let Some(native) = native_by_page.get(&page.page_idx) else {
+            continue;
+        };
+        for block in &mut page.blocks {
+            let repaired = repair_inline_math_from_native(&block.text, native);
+            if repaired != block.text {
+                block.text = repaired;
+                for span in &mut block.spans {
+                    if let crate::core::types::InlineSpan::EquationInline { content } = span {
+                        let wrapped = format!("${content}$");
+                        let fixed = repair_inline_math_from_native(&wrapped, native);
+                        if fixed != wrapped {
+                            *span = crate::core::types::InlineSpan::Text {
+                                content: fixed,
+                                styles: Vec::new(),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn native_replacement_for_inline_math(
+    before: &str,
+    after: &str,
+    latex: &str,
+    native: &str,
+) -> Option<String> {
+    let native_chars: Vec<char> = native.chars().collect();
+    let (compact, map) = compact_chars(&native_chars);
+    let mut matched = None;
+    for width in (2..=4).rev() {
+        let Some(left) = anchor_tail(before, width) else {
+            continue;
+        };
+        let Some(right) = anchor_head(after, width) else {
+            continue;
+        };
+        let left_c = compact_string(&left);
+        let right_c = compact_string(&right);
+        if left_c.is_empty() || right_c.is_empty() {
+            continue;
+        }
+        let Some(left_at) = find_compact(&compact, &left_c, 0) else {
+            continue;
+        };
+        let Some(right_at) = find_compact(&compact, &right_c, left_at + left_c.chars().count())
+        else {
+            continue;
+        };
+        matched = Some((left_c.chars().count(), left_at, right_at));
+        break;
+    }
+    let (left_len, left_at, right_at) = matched?;
+    let gap_start = map[left_at + left_len - 1] + 1;
+    let gap_end = map[right_at];
+    if gap_start > gap_end || gap_end > native_chars.len() {
+        return None;
+    }
+    let gap: String = native_chars[gap_start..gap_end].iter().collect();
+    let trimmed = gap.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 16 {
+        return None;
+    }
+    let gap_alnum: String = trimmed.chars().filter(|ch| ch.is_alphanumeric()).collect();
+    let latex_alnum: String = latex.chars().filter(|ch| ch.is_alphanumeric()).collect();
+    if gap_alnum.is_empty() && !latex_alnum.is_empty() {
+        let restored: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
+        return Some(restored);
+    }
+    None
+}
+
+fn anchor_tail(text: &str, n: usize) -> Option<String> {
+    let chars: Vec<char> = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let start = chars.len().saturating_sub(n);
+    Some(chars[start..].iter().collect())
+}
+
+fn anchor_head(text: &str, n: usize) -> Option<String> {
+    let chars: Vec<char> = text
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .take(n)
+        .collect();
+    if chars.is_empty() {
+        None
+    } else {
+        Some(chars.into_iter().collect())
+    }
+}
+
+fn compact_string(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
+fn compact_chars(chars: &[char]) -> (Vec<char>, Vec<usize>) {
+    let mut compact = Vec::new();
+    let mut map = Vec::new();
+    for (idx, ch) in chars.iter().enumerate() {
+        if !ch.is_whitespace() {
+            compact.push(*ch);
+            map.push(idx);
+        }
+    }
+    (compact, map)
+}
+
+fn find_compact(hay: &[char], needle: &str, from: usize) -> Option<usize> {
+    let needle: Vec<char> = needle.chars().collect();
+    if needle.is_empty() || from >= hay.len() || needle.len() > hay.len() - from {
+        return None;
+    }
+    hay[from..]
+        .windows(needle.len())
+        .position(|window| window == needle.as_slice())
+        .map(|off| from + off)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2548,6 +2897,43 @@ mod tests {
             zw.finish().unwrap();
         }
         buf
+    }
+
+    #[test]
+    fn nested_list_items_keep_searchable_text() {
+        let middle = r#"{
+          "schema": "docvortex.middle",
+          "schema_version": "2.0",
+          "extensions": { "mineru": { "tier": "flash", "parse_mode": "txt" } },
+          "pages": [{
+            "page_idx": 0,
+            "blocks": [{
+              "type": "list",
+              "index": 0,
+              "bbox": [0.1, 0.2, 0.8, 0.4],
+              "content": [
+                {
+                  "type": "text",
+                  "index": 0,
+                  "bbox": [0.1, 0.2, 0.7, 0.28],
+                  "content": [{ "type": "text", "content": "预览档（flash）：调用 DocVortex 快速提取原生文本层与表格框架。" }]
+                },
+                {
+                  "type": "text",
+                  "index": 1,
+                  "bbox": [0.1, 0.3, 0.7, 0.38],
+                  "content": [{ "type": "text", "content": "基础档（basic）：通过 ONNX Runtime 依次执行版面检测、OCR 与公式识别。" }]
+                }
+              ]
+            }]
+          }]
+        }"#;
+        let doc = parse_docvortex_middle_json("d-list", "mineru_local", middle.as_bytes()).unwrap();
+        let list = &doc.pages[0].blocks[0];
+        assert_eq!(list.block_type, BlockType::List);
+        assert!(list.text.contains("DocVortex"));
+        assert!(list.text.contains("ONNX Runtime"));
+        assert!(list.text.contains('\n'));
     }
 
     #[test]
@@ -3459,5 +3845,55 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(c_err, OcrError::Canceled));
+    }
+
+    #[test]
+    fn native_pdf_text_restores_punctuation_misread_as_formula() {
+        let native = "文档解析器需要同时处理中文标点（如逗号「，」、句号「。 」、分号「；」）以及英文专业术语。版面模型 PP-DocLayoutV4 会输出归一化坐标 bbox ∈ [0, 1]。";
+        let parsed = "文档解析器需要同时处理中文标点（如逗号「，」、句号 $\\Gamma _ { \\circ \\perp \\circ }$ 分号「；」）以及英文专业术语。版面模型 PP-DocLayoutV4 会输出归一化坐标 $\\mathtt { b b o x } \\in [ 0 , 1 ]$ 。";
+        let repaired = repair_inline_math_from_native(parsed, native);
+        assert!(repaired.contains("「。」"), "{repaired}");
+        assert!(repaired.contains("$\\mathtt { b b o x }"), "{repaired}");
+        assert!(!repaired.contains("Gamma"), "{repaired}");
+
+        let ocr_mode = "句号 $\\Gamma _ { \\circ \\perp \\circ }$ 分号「;」）以及英文专业术语。";
+        let ocr_fixed = repair_inline_math_from_native(ocr_mode, native);
+        assert!(ocr_fixed.contains("「。」"), "{ocr_fixed}");
+        assert!(!ocr_fixed.contains("Gamma"), "{ocr_fixed}");
+    }
+
+    #[test]
+    fn scanned_page_without_native_text_keeps_inline_math() {
+        let parsed = "面积 $x^2$ 保持不变";
+        assert_eq!(repair_inline_math_from_native(parsed, ""), parsed);
+    }
+
+    #[test]
+    fn ocr_repair_restores_chinese_punctuation_and_search_spaces() {
+        let raw = "本测试图片基于 MinerU 4.5.3 与 ONNX Runtime1.32.0 评估中文识别质量。常见全角标点包括逗号「，」、句号「。」和分号「;」，并混合出现英文版本号（如Q8_0、v2.0）与括号注记。 在16GB内存设备上，「本地优先」策略先执行快速预览，再按需触发高精度重排；所有推理产物均保留normalized bbox坐标，确保原文与重排视图严格同步。";
+        let fixed = repair_ocr_recognition_text(raw);
+        assert!(fixed.contains("「；」"), "{fixed}");
+        assert!(fixed.contains("ONNX Runtime 1.32.0"), "{fixed}");
+        assert!(fixed.contains("如 Q8_0、v2.0"), "{fixed}");
+        assert!(!fixed.contains("Q8_0 、"), "{fixed}");
+        assert!(fixed.contains("在 16 GB"), "{fixed}");
+        assert!(fixed.contains("保留 normalized bbox"), "{fixed}");
+        assert!(fixed.contains("「。」"), "{fixed}");
+
+        let scanned = "预期读取编号:SCAN-2026-03;精度评估采用归一化字符错误率(CER)与关键词召回率。";
+        let scanned_fixed = repair_ocr_recognition_text(scanned);
+        assert!(
+            scanned_fixed.contains("编号：SCAN-2026-03；精度"),
+            "{scanned_fixed}"
+        );
+        assert!(scanned_fixed.contains("（CER）"), "{scanned_fixed}");
+        let closed = repair_ocr_recognition_text("错误率(CER).");
+        assert!(closed.contains("（CER）"), "{closed}");
+
+        let intentional = "若 OCR 将「。」误识别为「.」，或丢失「；」后的英文缩写 API";
+        assert_eq!(repair_ocr_recognition_text(intentional), intentional);
+
+        let math = "条件概率 p(y | x) 与 O(n log n)";
+        assert_eq!(repair_ocr_recognition_text(math), math);
     }
 }
