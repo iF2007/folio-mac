@@ -95,6 +95,8 @@ export interface ServiceHubProps {
   onTypographyChange?: (next: ReaderTypography) => void
   onSettingsLoaded?: (settings: AppSettings) => void
   onLibraryRestored?: () => void
+  setupNeeded?: boolean
+  onOpenSetup?: () => void
 }
 
 export function modelSourceHost(source: ModelSource): string {
@@ -125,6 +127,8 @@ export function ServiceHub({
   onTypographyChange,
   onSettingsLoaded,
   onLibraryRestored,
+  setupNeeded = false,
+  onOpenSetup,
 }: ServiceHubProps) {
   const desktopConnected = isTauriRuntime()
   const [activeTab, setActiveTab] = useState<ServiceHubTab>(initialTab)
@@ -819,6 +823,40 @@ export function ServiceHub({
                   当前峰值超过 {(safeMb / 1024).toFixed(1)} GB 安全线，将触发互斥卸载。
                 </span>
               )}
+            </div>
+          </section>
+
+          <section className="rounded-lg border border-hairline bg-surface p-4 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1">
+                <h2 className="text-xs font-semibold text-ink">本地解析准备</h2>
+                <p className="text-[11px] text-ink-muted">
+                  首次使用先安装 MinerU 4.5.6，再下载模型。下载源对 Hugging Face、HF-Mirror 和 ModelScope 生效。
+                </p>
+              </div>
+              {setupNeeded && onOpenSetup && (
+                <Button size="sm" variant="default" onClick={onOpenSetup} data-testid="open-setup">
+                  完成本地解析设置
+                </Button>
+              )}
+            </div>
+            <div
+              className="flex flex-wrap items-center gap-1.5"
+              role="group"
+              aria-label={SERVICE_HUB_COPY.modelSourceTitle}
+            >
+              <span className="text-[11px] text-ink-muted">{SERVICE_HUB_COPY.modelSourceTitle}</span>
+              {MODEL_SOURCE_META.map((src) => (
+                <Button
+                  key={src.id}
+                  size="sm"
+                  variant={config.model_source === src.id ? 'default' : 'secondary'}
+                  onClick={() => void handleModelSourceChange(src.id)}
+                  data-testid={`overview-model-source-${src.id}`}
+                >
+                  {src.label}
+                </Button>
+              ))}
             </div>
           </section>
 

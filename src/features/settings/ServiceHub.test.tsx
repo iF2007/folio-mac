@@ -41,6 +41,8 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
   it('renders all 4 scene presets with descriptions and switches routes, offline lock, and memory bar dynamically', async () => {
     render(<Harness />)
 
+    expect(screen.getByText('本地解析准备')).toBeInTheDocument()
+    expect(screen.getByTestId('overview-model-source-hf_mirror')).toBeInTheDocument()
     expect(screen.getByTestId('preset-local_offline')).toBeInTheDocument()
     expect(screen.getByTestId('preset-hybrid_fast')).toBeInTheDocument()
     expect(screen.getByTestId('preset-cloud_lite')).toBeInTheDocument()

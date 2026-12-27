@@ -2,11 +2,6 @@
 
 This file records the `v0.1.0-alpha.1` review. Current version, defaults, and test counts live in [`README.md`](../README.md) and [`PROJECT.md`](../PROJECT.md).
 
-![Version](https://img.shields.io/badge/version-v0.1.0--alpha.1-orange)
-![Rust Core](https://img.shields.io/badge/folio--core-124%2F124%20pass-brightgreen)
-![Vitest](https://img.shields.io/badge/vitest-28%2F28%20pass-brightgreen)
-![WCAG AA](https://img.shields.io/badge/WCAG%20AA-0%20failures-brightgreen)
-![Repo](https://img.shields.io/badge/visibility-private-red)
 
 - **Date:** `2026-12-26`
 - **Target Version:** `0.1.0-alpha.1` (aligned across `package.json`, `package-lock.json`, `Cargo.toml`, `crates/folio-core/Cargo.toml`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and `Cargo.lock`)

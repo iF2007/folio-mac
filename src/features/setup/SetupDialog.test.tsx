@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import type { AppSettings, SetupStatus } from '@/lib/ipc'
 import { FALLBACK_PRESETS } from '@/features/settings/defaults'
@@ -30,7 +30,10 @@ const missingStatus: SetupStatus = {
   runtime: {
     mineru_api_found: false,
     mineru_api_path: null,
+    mineru_version: null,
     python_found: true,
+    python_version: '3.12',
+    python_ok: true,
     uv_found: true,
     onnx_ready: false,
     torch_ready: false,
@@ -50,7 +53,8 @@ const missingStatus: SetupStatus = {
       },
     ],
     runtime_ready: false,
-    install_hint: 'uv pip install -U mineru==4.5.6',
+    install_hint:
+      'uv venv --python 3.12 ~/mineru-venv && uv pip install --python ~/mineru-venv/bin/python -U mineru==4.5.6',
   },
   setup: settings.setup!,
   mineru_reachable: false,
@@ -74,8 +78,31 @@ describe('SetupDialog', () => {
     expect(screen.getByTestId('setup-dialog')).toBeInTheDocument()
     expect(screen.getByText('准备本地解析')).toBeInTheDocument()
     expect(screen.getByText('未找到 mineru-api')).toBeInTheDocument()
-    expect(screen.getByText('uv pip install -U mineru==4.5.6')).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        'uv venv --python 3.12 ~/mineru-venv && uv pip install --python ~/mineru-venv/bin/python -U mineru==4.5.6',
+      ),
+    ).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '复制命令' })).toBeInTheDocument()
     expect(screen.getByText('推荐：ONNX 小模型 + GGUF 视觉模型')).toBeInTheDocument()
+    expect(screen.getByText('先安装 MinerU，再下载模型。')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '下载所选模型' })).toBeDisabled()
+  })
+
+  it('lets the user switch download source and pack size before MinerU is installed', () => {
+    render(
+      <SetupDialog
+        open
+        status={missingStatus}
+        settings={settings}
+        offlineLock={false}
+        onOpenChange={vi.fn()}
+        onStatusChange={vi.fn()}
+        onSettingsChange={vi.fn()}
+      />,
+    )
+    expect(screen.getByRole('button', { name: 'Hugging Face' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('radio', { name: /仅小模型/ }))
+    expect(screen.getByText('约 433 MB。适合 flash 和 medium。之后仍可再下载视觉模型。')).toBeInTheDocument()
   })
 })

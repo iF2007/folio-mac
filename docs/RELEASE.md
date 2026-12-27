@@ -1,10 +1,8 @@
-# Release Policy & Runbook
+# Release policy and runbook
 
-![Convention](https://img.shields.io/badge/tag-v0.1.0--alpha.N-orange)
-![Channel](https://img.shields.io/badge/channel-pre--release-yellow)
-![Visibility](https://img.shields.io/badge/repo-private-red)
+Alpha tags use `v0.1.0-alpha.N`. GitHub Releases for those tags are pre-releases. The repository stays private.
 
-## 📌 Explicit Release Rules
+## Release rules
 
 1. **Alpha pre-releases only when asked.** Whenever the user explicitly requests a release, cut an alpha semver tag formatted **`v0.1.0-alpha.N`** (incrementing `N`; first release is `v0.1.0-alpha.1`) and mark the GitHub Release as **pre-release**.
 2. **Keep repository private.** Do **not** change `iF2007/folio-mac` visibility from **private** to public unless the user explicitly confirms going public.
@@ -13,7 +11,7 @@
 
 ---
 
-## 🔢 Version Alignment Checklist
+## Version alignment checklist
 
 Update all 6 files to the same version (without the leading `v`, e.g., `0.1.0-alpha.1`) before tagging:
 
@@ -30,7 +28,7 @@ Regenerate `Cargo.lock` (`cargo check -p folio-core`) after editing `Cargo.toml`
 
 ---
 
-## ⚙️ Automated Release Workflow (`.github/workflows/release.yml`)
+## Automated release workflow
 
 | Trigger | Behavior |
 | :--- | :--- |
@@ -58,7 +56,7 @@ xattr -cr /Applications/Folio.app
 
 ---
 
-## ✅ Pre-Release Gate Checklist
+## Pre-release gate checklist
 
 - [ ] Working tree is clean (`git status -s` empty; no stray logs, `.part`, `__pycache__`, or scratch files).
 - [ ] All 6 version fields match the release tag (e.g., `0.1.0-alpha.1` for `v0.1.0-alpha.1`).
@@ -66,7 +64,7 @@ xattr -cr /Applications/Folio.app
 - [ ] Release tag pushed (`git tag v0.1.0-alpha.1 && git push origin v0.1.0-alpha.1`) and `.github/workflows/release.yml` completed green.
 - [ ] Verify release page shows **Pre-release** badge, all 5 downloadable assets, and quarantine commands.
 
-## 🌐 Go-Public Readiness Checklist (Before Switching Visibility)
+## Go-public readiness checklist
 
 - [ ] **Root `LICENSE` file:** `Cargo.toml` sets `license = "MIT"`, but no root `LICENSE` file exists yet. Confirm license choice and commit `LICENSE`.
 - [ ] **Developer ID signing & notarization:** Configure `APPLE_SIGNING_IDENTITY` and `xcrun notarytool` secrets so macOS users skip Gatekeeper warnings (see [`docs/PACKAGING_MACOS.md`](PACKAGING_MACOS.md)).

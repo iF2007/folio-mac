@@ -1,9 +1,5 @@
 # OCR Test Dataset (`tests/ocr_cases`)
 
-[![License: CC0-1.0](https://img.shields.io/badge/license-CC0--1.0-lightgrey.svg)](https://creativecommons.org/publicdomain/zero/1.0/)
-[![Cases: 10](https://img.shields.io/badge/cases-10%20synthetic-blue.svg)](#dataset-inventory)
-[![Inputs: 787 KiB](https://img.shields.io/badge/inputs-786.9%20KiB-success.svg)](#directory-layout)
-
 100% self-authored, deterministic, license-safe (`CC0-1.0`) synthetic PDF and image fixtures for validating MinerU 4.5.3 OCR accuracy, schema integrity (`docvortex.middle 2.0`), reading order, bounding-box normalization, and CPU/VLM performance. No copyrighted third-party documents or network downloads are used.
 
 ## Dataset Inventory
@@ -24,13 +20,13 @@
 
 ## Directory Layout
 
-Committed footprint: **54 files, 1,119,256 B (~1.07 MiB / `1.2M` on disk)** — zero binary WebP crops committed.
+Committed footprint: **54 files, 1,119,256 B (~1.07 MiB / `1.2M` on disk)**. No binary WebP crops are committed.
 
-- `inputs/` — 10 generated PDF/PNG/JPG test inputs (`805,804` B / `786.9 KiB`).
-- `gt/` — 10 matching ground-truth JSON specs (`19,281` B / `18.8 KiB`: `expected_text`, `expected_headings`, `expected_key_terms`, `expected_reading_order`, `expected_table_cells`, `expected_latex`, `bbox_invariants`).
-- `manifest.json` — Exact byte counts, embedded text-layer char counts, and SHA-256 digests (`3,013` B).
-- `golden/` — 30 compact golden `middle_json.json` outputs under `mineru_4_5_3_{flash,basic_auto,basic_ocr}/` + `sample_profile_stages.log` (`31` files, `168,363` B / `164.4 KiB`).
-- `results/mineru_4_5_3_cpu_onnx.json` — Structured metrics and timings from the reference CPU ONNX run (`118,327` B / `115.6 KiB`).
+- `inputs/`: 10 generated PDF/PNG/JPG test inputs (`805,804` B / `786.9 KiB`).
+- `gt/`: 10 matching ground-truth JSON specs (`19,281` B / `18.8 KiB`: `expected_text`, `expected_headings`, `expected_key_terms`, `expected_reading_order`, `expected_table_cells`, `expected_latex`, `bbox_invariants`).
+- `manifest.json`: Exact byte counts, embedded text-layer char counts, and SHA-256 digests (`3,013` B).
+- `golden/`: 30 compact golden `middle_json.json` outputs under `mineru_4_5_3_{flash,basic_auto,basic_ocr}/` + `sample_profile_stages.log` (`31` files, `168,363` B / `164.4 KiB`).
+- `results/mineru_4_5_3_cpu_onnx.json`: Structured metrics and timings from the reference CPU ONNX run (`118,327` B / `115.6 KiB`).
 
 > Note: root `.gitignore` ignores `*.log`, so commit `golden/sample_profile_stages.log` with `git add -f tests/ocr_cases/golden/sample_profile_stages.log`.
 

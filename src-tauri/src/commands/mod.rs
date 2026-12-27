@@ -14,9 +14,9 @@ use folio_core::{
     sample_system_pressure, save_engine_config, scene_preset_config, sync_mineru_packs,
     validate_model_filename, AppSettings, DbHandle, DownloadOutcome, HfModelPreview, HttpClient,
     JobSnapshot, KeyStatus, LocalRuntimeStatus, McpServerConfig, McpServerHandle, MdxDictionary,
-    MemoryBudgetReport, MemoryGuard, MinerUHealthStatus, MinerUManager, ModelCatalogStatus,
-    ModelSource, NativePdfBackend, PresetId, PriorityScheduler, ProviderProfile, SecretVault,
-    ServiceHubConfig, TileCache,
+    MemoryBudgetReport, MemoryGuard, MinerUHealthStatus, MinerUManager, MinerUPackChoice,
+    ModelCatalogStatus, ModelSource, NativePdfBackend, PresetId, PriorityScheduler,
+    ProviderProfile, SecretVault, ServiceHubConfig, TileCache,
 };
 use serde::Serialize;
 use tauri::State;
@@ -615,7 +615,10 @@ pub struct SetupStatus {
 }
 
 #[tauri::command]
-pub async fn get_setup_status(state: State<'_, AppState>) -> Result<SetupStatus, String> {
+pub async fn get_setup_status(
+    state: State<'_, AppState>,
+    pack_choice: Option<MinerUPackChoice>,
+) -> Result<SetupStatus, String> {
     let settings = get_settings(state.clone()).await?;
     let engine = load_or_create_engine_config(&state.data_dir).unwrap_or_default();
     let model_dir = expand_model_dir(&settings.service_hub.model_dir);
@@ -623,7 +626,7 @@ pub async fn get_setup_status(state: State<'_, AppState>) -> Result<SetupStatus,
         &model_dir,
         &engine,
         settings.service_hub.default_parse_tier,
-        settings.setup.pack_choice,
+        pack_choice.unwrap_or(settings.setup.pack_choice),
     );
     let mineru_reachable = {
         let mgr = state.mineru.lock().await;

@@ -1180,6 +1180,12 @@ export function App() {
                 onTypographyChange={handleTypographyChange}
                 onSettingsLoaded={syncSettingsSummary}
                 onLibraryRestored={() => void refreshWorkspaceAfterRestore()}
+                setupNeeded={Boolean(
+                  setupStatus &&
+                    setupStatus.local_ocr &&
+                    !setupStatus.runtime.runtime_ready,
+                )}
+                onOpenSetup={() => setSetupOpen(true)}
               />
             ) : activeNav === 'library' ? (
               <LibraryView

@@ -1,14 +1,8 @@
-# 📦 macOS & Linux Packaging Guide
+# macOS and Linux packaging
 
-![macOS](https://img.shields.io/badge/macOS-14.0%2B%20aarch64%20(primary)-informational)
-![Codesign](https://img.shields.io/badge/codesign---pagesize%3D4096-yellow)
-![Linux](https://img.shields.io/badge/Linux-x86__64%20deb%20%7C%20AppImage%20(fallback)-lightgrey)
+`folio-mac` targets Apple Silicon macOS (`aarch64-apple-darwin`, macOS 14.0+) as its primary platform. Linux `x86_64` `.deb` and `.AppImage` packages use the `pdfjs-dist` fallback.
 
-`folio-mac` targets Apple Silicon macOS (`aarch64-apple-darwin`, macOS 14.0+) as its primary platform, with Linux `x86_64` `.deb` and `.AppImage` packages running on the `pdfjs-dist` fallback.
-
----
-
-## 🔧 Prerequisites
+## Prerequisites
 
 | Platform | Required Tools |
 | :--- | :--- |
@@ -18,7 +12,7 @@
 
 ---
 
-## 🍎 End-User Launch (Un-notarized macOS Build)
+## End-user launch for an un-notarized macOS build
 
 GitHub Release alpha builds are ad-hoc signed with `--pagesize=4096` and are **not notarized** with Apple yet. After dragging `Folio.app` into `/Applications`, clear the Gatekeeper quarantine attribute before launching:
 
@@ -36,7 +30,7 @@ shasum -a 256 -c SHA256SUMS.txt
 
 ---
 
-## 🛠️ Unsigned Local macOS Build & Ad-Hoc Signing
+## Unsigned local macOS build and ad-hoc signing
 
 ```bash
 npm ci
@@ -44,7 +38,7 @@ npm run build
 npx tauri build --bundles app --target aarch64-apple-darwin
 ```
 
-> ⚠️ **Why `--pagesize=4096` matters:** macOS 26.5+ (Tahoe) enforces AMFI page-size checks that can send `SIGKILL` to binaries signed with the default 16 KB page size (`tauri#15801`). Always pass `--pagesize=4096` when signing and sign **before** creating `.dmg` or `.tar.gz` archives.
+macOS 26.5 and later enforce AMFI page-size checks that can send `SIGKILL` to binaries signed with the default 16 KB page size (`tauri#15801`). Pass `--pagesize=4096` when signing, and sign before creating `.dmg` or `.tar.gz` archives.
 
 ```bash
 APP_PATH="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Folio.app"
@@ -59,7 +53,7 @@ codesign -dv --verbose=2 "$APP_PATH"
 
 ---
 
-## 🔐 Signed `.dmg` Build & Notarization
+## Signed `.dmg` build and notarization
 
 ```bash
 export APPLE_SIGNING_IDENTITY="Developer ID Application: Your Name (TEAMID)"
@@ -80,7 +74,7 @@ spctl --assess --type open --context context:primary-signature --verbose "$DMG_P
 
 ---
 
-## 🔑 Keychain (`-34018`) & `FOLIO_ALLOW_FILE_DEK=1` Troubleshooting
+## Keychain `-34018` and `FOLIO_ALLOW_FILE_DEK=1`
 
 | Symptom / Build | Behavior & Action |
 | :--- | :--- |
@@ -91,7 +85,7 @@ spctl --assess --type open --context context:primary-signature --verbose "$DMG_P
 
 ---
 
-## 🐧 Linux `x86_64` Packaging (`.deb` & `.AppImage`)
+## Linux `x86_64` packaging
 
 Linux builds use `pdfjs-dist` instead of native `CoreGraphics`/`PDFKit` and do not include MPS or Metal acceleration. On Ubuntu 24.04, set `APPIMAGE_EXTRACT_AND_RUN=1` (no FUSE mount required on CI) and `NO_STRIP=true` (avoids `linuxdeploy` `strip` failures on `.relr.dyn` ELF sections):
 
