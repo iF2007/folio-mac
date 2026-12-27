@@ -2,7 +2,7 @@
 
 Target: Apple Silicon macOS, 16 GB M1 Pro baseline. Linux x86_64 is the fallback with `pdfjs-dist`. Default UI language is Simplified Chinese.
 
-Current version: `0.1.0-alpha.3` until the next release bump.
+Current version: `0.1.0-alpha.4`.
 
 ## Layout
 
@@ -27,7 +27,7 @@ A leftover `mineru-api` on the local port is replaced before OCR.
 
 ## Pins
 
-- Rust workspace version `0.1.0-alpha.3`, `rust-version = "1.94"`, CI toolchain `1.100.0`
+- Rust workspace version `0.1.0-alpha.4`, `rust-version = "1.94"`, CI toolchain `1.100.0`
 - `tauri 2.13.1`, `reqwest 0.13.5`, `rusqlite 0.44.0`, `zip 9.10.1`
 - Frontend: `react 19.3.1`, `vite 8.4.6`, `pdfjs-dist 6.5.438`, `katex 0.16.47`
 
