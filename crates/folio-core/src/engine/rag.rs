@@ -391,12 +391,10 @@ fn cosine_f32_f16_with_norm_q(
     let mut nd2 = 0.0_f32;
     let mut nd3 = 0.0_f32;
 
-    let q_chunks = query.chunks_exact(4);
-    let b_chunks = f16_blob.chunks_exact(8);
-    let q_rem = q_chunks.remainder();
-    let b_rem = b_chunks.remainder();
+    let (q_chunks, q_rem) = query.as_chunks::<4>();
+    let (b_chunks, b_rem) = f16_blob.as_chunks::<8>();
 
-    for (qc, bc) in q_chunks.zip(b_chunks) {
+    for (qc, bc) in q_chunks.iter().zip(b_chunks.iter()) {
         let d0 = lut[u16::from_le_bytes([bc[0], bc[1]]) as usize];
         let d1 = lut[u16::from_le_bytes([bc[2], bc[3]]) as usize];
         let d2 = lut[u16::from_le_bytes([bc[4], bc[5]]) as usize];
@@ -413,8 +411,8 @@ fn cosine_f32_f16_with_norm_q(
 
     let mut dot = (dot0 + dot1) + (dot2 + dot3);
     let mut norm_d = (nd0 + nd1) + (nd2 + nd3);
-    for (&q, pair) in q_rem.iter().zip(b_rem.chunks_exact(2)) {
-        let d = lut[u16::from_le_bytes([pair[0], pair[1]]) as usize];
+    for (&q, pair) in q_rem.iter().zip(b_rem.as_chunks::<2>().0) {
+        let d = lut[u16::from_le_bytes(*pair) as usize];
         dot += q * d;
         norm_d += d * d;
     }

@@ -4488,8 +4488,8 @@ mod tests {
         assert!(doc.pages[0].blocks.is_empty());
         assert_eq!(doc.pages[1].blocks.len(), 5);
         assert_eq!(doc.pages[1].blocks[0].text, "Hello");
-        for i in 1..5 {
-            assert_eq!(doc.pages[1].blocks[i].text, "");
+        for blk in &doc.pages[1].blocks[1..5] {
+            assert_eq!(blk.text, "");
         }
     }
 }

@@ -667,15 +667,11 @@ fn is_mineru_payload_path(rel: &str) -> bool {
     let Some(&file_name) = parts.last() else {
         return false;
     };
-    if matches!(
+    !(matches!(
         file_name,
         ".mineru_complete" | ".mineru_files.json" | ".msc" | ".mdl" | ".mv"
     ) || file_name.starts_with(".mineru_complete.")
-        || file_name.ends_with(".part")
-    {
-        return false;
-    }
-    true
+        || file_name.ends_with(".part"))
 }
 
 fn is_weight_filename(name: &str) -> bool {

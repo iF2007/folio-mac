@@ -555,7 +555,7 @@ pub fn dark_filter_preserve_images(rgba: &mut [u8], width: usize, height: usize)
                     acc.sq_sum += 8 * 255 * 255;
                     continue;
                 }
-                for px in chunk.chunks_exact(4) {
+                for px in chunk.as_chunks::<4>().0 {
                     if px[3] < 16 {
                         continue;
                     }
@@ -622,7 +622,7 @@ pub fn dark_filter_preserve_images(rgba: &mut [u8], width: usize, height: usize)
                     chunk.copy_from_slice(&WHITE_DARK_STRIP);
                     continue;
                 }
-                for px in chunk.chunks_exact_mut(4) {
+                for px in chunk.as_chunks_mut::<4>().0 {
                     if px[3] < 16 {
                         continue;
                     }
