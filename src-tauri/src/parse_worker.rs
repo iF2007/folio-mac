@@ -1,0 +1,237 @@
+//! Background parse worker: claim scheduler jobs and run page-level OCR/reflow.
+
+use folio_core::{enqueue_flash_then_refine, ParseTier};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::commands::workspace::reparse_page_inner;
+use crate::commands::{load_app_settings, AppState};
+
+#[derive(Clone, serde::Serialize)]
+struct ParseJobEvent {
+    book_id: String,
+    page_idx: Option<u32>,
+    status: String,
+    error: Option<String>,
+}
+
+pub async fn bootstrap_runtime(app: AppHandle) {
+    let state = app.state::<AppState>();
+    if let Ok(settings) = load_app_settings(&state).await {
+        crate::commands::apply_runtime_settings(&state, &settings).await;
+    }
+    restore_mcp_config(&app).await;
+    refresh_library_runtime(&app).await;
+    run_parse_worker(app).await;
+}
+
+pub async fn refresh_library_runtime(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let Ok(db) = state.db_handle().await else {
+        return;
+    };
+    let Ok(books) = db.list_books().await else {
+        return;
+    };
+    {
+        let mut paths = state.book_paths.lock().unwrap_or_else(|e| e.into_inner());
+        paths.clear();
+        for book in &books {
+            paths.insert(book.id.clone(), std::path::PathBuf::from(&book.file_path));
+        }
+    }
+
+    let settings = load_app_settings(&state).await.ok();
+    let default_tier = settings
+        .as_ref()
+        .map(|s| s.service_hub.default_parse_tier)
+        .unwrap_or(ParseTier::High);
+    let ocr_provider = settings
+        .as_ref()
+        .and_then(|s| {
+            s.service_hub
+                .routes
+                .iter()
+                .find(|r| r.capability == folio_core::CapabilityId::Ocr)
+                .and_then(|r| r.provider_id.clone())
+        })
+        .unwrap_or_else(|| "mineru_local".to_string());
+
+    for mut book in books {
+        if book.file_format == "pdf" && state.pdf_backend.is_available() {
+            if let Ok(count) = state
+                .pdf_backend
+                .open_document(&book.id, std::path::Path::new(&book.file_path))
+            {
+                if count > 0 && book.page_count != count {
+                    book.page_count = count;
+                    let _ = db.upsert_book(book.clone()).await;
+                }
+            }
+        }
+        if book.file_format == "epub" {
+            let _ = crate::commands::workspace::ensure_epub_indexed(&state, &book).await;
+            continue;
+        }
+        if !matches!(
+            book.file_format.as_str(),
+            "pdf" | "png" | "jpg" | "jpeg" | "webp"
+        ) {
+            continue;
+        }
+        let blocks = db
+            .list_book_blocks(book.id.clone(), None)
+            .await
+            .unwrap_or_default();
+        let page_count = book.page_count.max(1);
+        let mut missing_page = false;
+        for page in 0..page_count {
+            let has_blocks = blocks.iter().any(|b| b.page_idx == page);
+            let snaps = db
+                .list_page_snapshots_for_page(book.id.clone(), page)
+                .await
+                .unwrap_or_default();
+            if !has_blocks && snaps.is_empty() {
+                missing_page = true;
+                break;
+            }
+        }
+        if !missing_page {
+            continue;
+        }
+        let visible = [book.last_page_idx.min(page_count.saturating_sub(1))];
+        enqueue_flash_then_refine(
+            &state.scheduler,
+            &book.id,
+            page_count,
+            &visible,
+            default_tier,
+            &ocr_provider,
+        );
+    }
+}
+
+async fn restore_mcp_config(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let Ok(db) = state.db_handle().await else {
+        return;
+    };
+    let Ok(Some(raw)) = db
+        .get_setting(crate::commands::MCP_CONFIG_DB_KEY.to_string())
+        .await
+    else {
+        return;
+    };
+    let Ok(cfg) = serde_json::from_str::<folio_core::McpServerConfig>(&raw) else {
+        return;
+    };
+    if !folio_core::is_loopback_bind_addr(&cfg.bind_addr) {
+        return;
+    }
+    let enforced = folio_core::McpServerConfig {
+        read_only: true,
+        ..cfg
+    };
+    if enforced.enabled {
+        if let Ok(handle) = folio_core::start_mcp_http_server(db, enforced.clone()).await {
+            *state.mcp_server.lock().await = Some(handle);
+        }
+    }
+    *state.mcp_config.lock().unwrap_or_else(|e| e.into_inner()) = enforced;
+}
+
+async fn run_parse_worker(app: AppHandle) {
+    loop {
+        let state = app.state::<AppState>();
+        let lease = state.scheduler.claim_next_leased().await;
+        if lease.cancel_token.is_cancelled() {
+            lease.release();
+            continue;
+        }
+        let book_id = lease.snapshot.book_id.clone();
+        let page_idx = lease.snapshot.page_idx.unwrap_or(0);
+        let tier = lease.snapshot.tier.unwrap_or(ParseTier::Flash);
+        let engine_id = lease.snapshot.engine_id.clone();
+
+        if engine_id == "mineru_local" {
+            if let Err(err) = ensure_mineru_ready(&state).await {
+                let _ = app.emit(
+                    "parse-job-updated",
+                    ParseJobEvent {
+                        book_id: book_id.clone(),
+                        page_idx: Some(page_idx),
+                        status: "failed".into(),
+                        error: Some(err.clone()),
+                    },
+                );
+                lease.mark_failed(err);
+                continue;
+            }
+        }
+
+        match reparse_page_inner(
+            &state,
+            book_id.clone(),
+            page_idx,
+            tier,
+            None,
+            Some(engine_id),
+        )
+        .await
+        {
+            Ok(_) => {
+                let _ = app.emit(
+                    "parse-job-updated",
+                    ParseJobEvent {
+                        book_id,
+                        page_idx: Some(page_idx),
+                        status: "completed".into(),
+                        error: None,
+                    },
+                );
+                lease.mark_completed();
+            }
+            Err(err) => {
+                let _ = app.emit(
+                    "parse-job-updated",
+                    ParseJobEvent {
+                        book_id,
+                        page_idx: Some(page_idx),
+                        status: "failed".into(),
+                        error: Some(err.clone()),
+                    },
+                );
+                lease.mark_failed(err);
+            }
+        }
+    }
+}
+
+async fn ensure_mineru_ready(state: &AppState) -> Result<(), String> {
+    {
+        let mgr = state.mineru.lock().await;
+        let health = mgr.check_health(&state.http).await;
+        if health.reachable {
+            return Ok(());
+        }
+    }
+    let mut mgr = state.mineru.lock().await;
+    mgr.start().map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("No such file") || msg.contains("not found") || msg.contains("os error 2") {
+            "未找到 mineru-api。请先安装 MinerU 4.5.5，并确认 mineru-api 在 PATH 中。".to_string()
+        } else {
+            format!("MinerU 启动失败：{msg}")
+        }
+    })?;
+    mgr.wait_ready(&state.http, std::time::Duration::from_secs(60))
+        .await
+        .map(|_| ())
+        .map_err(|e| {
+            let tail = mgr.last_stderr_tail();
+            if tail.is_empty() {
+                format!("MinerU 健康检查未通过：{e}")
+            } else {
+                format!("MinerU 健康检查未通过：{e}；{}", tail.join(" | "))
+            }
+        })
+}

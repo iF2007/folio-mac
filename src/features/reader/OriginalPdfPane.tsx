@@ -74,6 +74,9 @@ export function OriginalPdfPane({
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const [pdfError, setPdfError] = useState<string | null>(null)
   const [pdfLoading, setPdfLoading] = useState(false)
+  const [tileNonce, setTileNonce] = useState(0)
+  const [tileError, setTileError] = useState<string | null>(null)
+  const tileRetriesRef = useRef(0)
   const [altHeld, setAltHeld] = useState(false)
   const [dragStart, setDragStart] = useState<{ x: number; y: number } | null>(null)
   const [dragRect, setDragRect] = useState<NormalizedRect | null>(null)
@@ -81,6 +84,12 @@ export function OriginalPdfPane({
   dragRectRef.current = dragRect
 
   const pageBlocks = blocks.filter((b) => b.page_idx === pageIdx)
+
+  useEffect(() => {
+    tileRetriesRef.current = 0
+    setTileNonce(0)
+    setTileError(null)
+  }, [bookId, pageIdx, scale, darkInvert])
   const crosshairActive = regionSelectMode || altHeld
 
   // Track Alt/Option modifier for subtle cursor hint & Escape to cancel selection mode
@@ -270,12 +279,27 @@ export function OriginalPdfPane({
         )}
       >
         {nativePdfAvailable ? (
-          <img
-            src={`folio://tile/${encodeURIComponent(bookId)}/${pageIdx}?scale=${scale}&dark=${darkInvert ? '1' : '0'}`}
-            alt={`第 ${pageIdx + 1} 页原版`}
-            draggable={false}
-            className="block max-w-full"
-          />
+          tileError ? (
+            <div className="flex h-96 w-72 items-center justify-center p-4 text-center text-xs text-amber-text">
+              {tileError}
+            </div>
+          ) : (
+            <img
+              key={`${bookId}-${pageIdx}-${scale}-${tileNonce}`}
+              src={`folio://tile/${encodeURIComponent(bookId)}/${pageIdx}?scale=${scale}&dark=${darkInvert ? '1' : '0'}&r=${tileNonce}`}
+              alt={`第 ${pageIdx + 1} 页原版`}
+              draggable={false}
+              className="block max-w-full"
+              onError={() => {
+                if (tileRetriesRef.current < 8) {
+                  tileRetriesRef.current += 1
+                  window.setTimeout(() => setTileNonce((n) => n + 1), 120 * tileRetriesRef.current)
+                } else {
+                  setTileError('原版页面加载失败，请稍后重试。')
+                }
+              }}
+            />
+          )
         ) : fileUrl ? (
           pdfError ? (
             <div className="flex h-96 w-72 items-center justify-center p-4 text-center text-xs text-amber-text">

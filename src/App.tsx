@@ -40,6 +40,7 @@ import {
   ipcErrorMessage,
   isTauriRuntime,
   listenCompanionStream,
+  listenParseJobUpdated,
   type AppSettings,
   type BookRecord,
   type CitationCandidate,
@@ -120,6 +121,7 @@ export function App() {
   const [pageIdx, setPageIdx] = useState(0)
   const [blocks, setBlocks] = useState<ParsedBlockRow[]>([])
   const [toc, setToc] = useState<PdfTocEntry[]>([])
+  const [epubHtml, setEpubHtml] = useState<string | undefined>(undefined)
   const [snapshots, setSnapshots] = useState<SnapshotMeta[]>([])
   const [activeBlockId, setActiveBlockId] = useState<string | null>(null)
   const [reparsing, setReparsing] = useState(false)
@@ -156,6 +158,7 @@ export function App() {
   activeBookRef.current = activeBook
   const pageIdxRef = useRef(pageIdx)
   pageIdxRef.current = pageIdx
+  const loadSeqRef = useRef(0)
 
   useEffect(() => {
     setEffectiveTheme(applyTheme(theme))
@@ -205,6 +208,11 @@ export function App() {
         }
         return
       } else if (evt.kind === 'error' && evt.text) {
+        const msgId = activeStreamMsgIdRef.current
+        activeStreamMsgIdRef.current = null
+        if (msgId) {
+          setCompanionMessages((prev) => prev.filter((m) => m.id !== msgId))
+        }
         setCompanionError(evt.text)
         return
       }
@@ -239,45 +247,77 @@ export function App() {
         ? `${chatRoute.provider_id ?? '未指定'} · ${chatRoute.model_id ?? '默认'}`
         : '未启用',
     )
-    setChatModelConfigured(Boolean(chatRoute?.enabled && chatRoute.target !== 'disabled' && chatRoute.provider_id))
+    const customGatewayNeedsModel =
+      chatRoute?.provider_id === 'custom_local' && !chatRoute.model_id
+    setChatModelConfigured(
+      Boolean(
+        chatRoute?.enabled &&
+          chatRoute.target !== 'disabled' &&
+          chatRoute.provider_id &&
+          !customGatewayNeedsModel,
+      ),
+    )
   }, [])
 
   // Hydrate AppSettings (theme, typography, service_hub), workspace data, and readiness probes on mount.
   useEffect(() => {
     if (!desktopConnected) return
     let cancelled = false
-    Promise.all([
-      ipc.getAppInfo(),
-      ipc.getSettings(),
-      ipc.getNativePdfAvailable(),
-      ipc.listBooks(),
-      ipc.listExcerpts(),
-    ])
-      .then(async ([info, settings, hasNative, loadedBooks, loadedExcerpts]) => {
-        if (cancelled) return
-        setOfflineLock(info.offline_lock)
-        setActiveCloudCount(info.active_cloud_count)
-        setNativePdfAvailable(hasNative)
-        setBooks(loadedBooks)
-        setExcerpts(loadedExcerpts)
-        syncSettingsSummary(settings)
-        setTheme(settings.theme)
+    void (async () => {
+      try {
+        const loadedBooks = await ipc.listBooks()
+        if (!cancelled) setBooks(loadedBooks)
+      } catch (err: unknown) {
+        if (!cancelled) setIpcNotice(ipcErrorMessage(err, '读取书库失败。'))
+      }
+      try {
+        const loadedExcerpts = await ipc.listExcerpts()
+        if (!cancelled) setExcerpts(loadedExcerpts)
+      } catch {
+        // excerpts are non-fatal during startup
+      }
+      try {
+        const hasNative = await ipc.getNativePdfAvailable()
+        if (!cancelled) setNativePdfAvailable(hasNative)
+      } catch {
+        if (!cancelled) setNativePdfAvailable(false)
+      }
+      try {
+        const info = await ipc.getAppInfo()
+        if (!cancelled) {
+          setOfflineLock(info.offline_lock)
+          setActiveCloudCount(info.active_cloud_count)
+        }
+      } catch (err: unknown) {
+        if (!cancelled) setIpcNotice(ipcErrorMessage(err, '读取应用状态失败。'))
+      }
+      let settings: AppSettings | null = null
+      try {
+        settings = await ipc.getSettings()
+        if (!cancelled) {
+          syncSettingsSummary(settings)
+          setTheme(settings.theme)
+        }
+      } catch (err: unknown) {
+        if (!cancelled) setIpcNotice(ipcErrorMessage(err, '读取设置失败。'))
+      }
 
+      if (settings) {
         const chatRoute = settings.service_hub.routes.find((r) => r.capability === 'chat')
-        if (chatRoute?.target === 'cloud' && chatRoute.provider_id) {
-          try {
-            const statuses = await ipc.getSecretStatus([chatRoute.provider_id])
+        try {
+          const providers = await ipc.listProviders()
+          if (chatRoute?.target === 'cloud' && chatRoute.provider_id) {
+            const profile = providers.find((p) => p.id === chatRoute.provider_id)
+            const keyId = profile?.secret_key_id ?? chatRoute.provider_id
+            const statuses = await ipc.getSecretStatus([keyId])
             if (!cancelled) {
               const configured = Boolean(statuses[0]?.configured)
               setHasConfiguredCloudKey(configured)
-              setChatModelConfigured(configured)
+              if (profile?.requires_api_key !== false) {
+                setChatModelConfigured(configured && Boolean(chatRoute.model_id || profile?.default_models.length))
+              }
             }
-          } catch {
-            // non-fatal key check
-          }
-        } else {
-          try {
-            const providers = await ipc.listProviders()
+          } else {
             const keyIds = providers
               .filter((p) => p.kind === 'cloud' && p.secret_key_id)
               .map((p) => p.secret_key_id as string)
@@ -285,29 +325,73 @@ export function App() {
               const statuses = await ipc.getSecretStatus(keyIds)
               if (!cancelled) setHasConfiguredCloudKey(statuses.some((s) => s.configured))
             }
-          } catch {
-            // non-fatal
           }
-        }
-
-        try {
-          const health = await ipc.checkMineruHealth()
-          if (!cancelled) setMineruReachable(health.reachable)
         } catch {
-          if (!cancelled) setMineruReachable(false)
+          // non-fatal key check
         }
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return
-        setIpcNotice(ipcErrorMessage(err, '读取应用状态失败。'))
-      })
+      }
+
+      try {
+        const health = await ipc.checkMineruHealth()
+        if (!cancelled) setMineruReachable(health.reachable)
+      } catch {
+        if (!cancelled) setMineruReachable(false)
+      }
+    })()
     return () => {
       cancelled = true
     }
   }, [desktopConnected, syncSettingsSummary])
 
+  useEffect(() => {
+    if (!desktopConnected) return
+    let unlisten: (() => void) | null = null
+    let cancelled = false
+    listenParseJobUpdated((evt) => {
+      if (cancelled) return
+      void ipc.listBooks().then(setBooks).catch(() => {})
+      const current = activeBookRef.current
+      if (!current || current.id !== evt.book_id) return
+      void ipc.getBookBlocks(current.id, null).then((rows) => {
+        if (!cancelled) setBlocks(rows)
+      }).catch(() => {})
+      if (evt.status === 'failed' && evt.error) {
+        toast.error(evt.error, { id: `parse-${evt.book_id}` })
+      }
+    }).then((fn) => {
+      if (cancelled) fn()
+      else unlisten = fn
+    })
+    return () => {
+      cancelled = true
+      unlisten?.()
+    }
+  }, [desktopConnected])
+
+  const refreshWorkspaceAfterRestore = useCallback(async () => {
+    if (!desktopConnected) return
+    try {
+      const [loadedBooks, loadedExcerpts, settings] = await Promise.all([
+        ipc.listBooks(),
+        ipc.listExcerpts(),
+        ipc.getSettings(),
+      ])
+      setBooks(loadedBooks)
+      setExcerpts(loadedExcerpts)
+      syncSettingsSummary(settings)
+      setActiveBook(null)
+      setBlocks([])
+      setToc([])
+      setEpubHtml(undefined)
+      setActiveNav('library')
+    } catch (err: unknown) {
+      toast.error(ipcErrorMessage(err, '恢复后刷新书库失败。'))
+    }
+  }, [desktopConnected, syncSettingsSummary])
+
   const loadBookContext = useCallback(
     async (book: BookRecord, targetPage: number) => {
+      const seq = ++loadSeqRef.current
       setActiveBook(book)
       setPageIdx(targetPage)
       setActiveBlockId(null)
@@ -315,14 +399,18 @@ export function App() {
       setCompanionMessages([])
       setCompanionError(null)
       setTranslations({})
+      setEpubHtml(undefined)
       if (!desktopConnected) return
       try {
-        const [loadedBlocks, loadedToc, loadedSnaps, loadedConvs] = await Promise.all([
+        const isEpub = book.file_format === 'epub'
+        const [loadedBlocks, loadedToc, loadedSnaps, loadedConvs, chapter] = await Promise.all([
           ipc.getBookBlocks(book.id, null),
-          book.file_format === 'pdf' ? ipc.getBookToc(book.id) : Promise.resolve([]),
+          book.file_format === 'pdf' || isEpub ? ipc.getBookToc(book.id) : Promise.resolve([]),
           ipc.listPageSnapshots(book.id, targetPage),
           ipc.listConversations(book.id),
+          isEpub ? ipc.getEpubChapter(book.id, targetPage) : Promise.resolve(null),
         ])
+        if (seq !== loadSeqRef.current) return
         let nextBlocks = loadedBlocks
         if (nextBlocks.length === 0 && book.file_format === 'pdf') {
           try {
@@ -331,12 +419,22 @@ export function App() {
             nextBlocks = []
           }
         }
+        if (seq !== loadSeqRef.current) return
         setBlocks(nextBlocks)
         setToc(loadedToc)
         setSnapshots(loadedSnaps)
         setConversations(loadedConvs)
+        if (chapter) {
+          setEpubHtml(chapter.html)
+          if (chapter.page_count !== book.page_count) {
+            setActiveBook((prev) =>
+              prev && prev.id === book.id ? { ...prev, page_count: chapter.page_count } : prev,
+            )
+          }
+        }
         void ipc.updateViewportPriority(book.id, [targetPage])
       } catch (err: unknown) {
+        if (seq !== loadSeqRef.current) return
         toast.error(ipcErrorMessage(err, '读取文档内容失败。'))
       }
     },
@@ -399,13 +497,13 @@ export function App() {
 
   const handleImportBook = useCallback(async () => {
     if (!desktopConnected) {
-      toast.info('浏览器预览模式：导入本地 PDF/EPUB 需在桌面端执行。')
+      toast.info('浏览器预览模式：导入本地 PDF / EPUB / 图片需在桌面端执行。')
       return
     }
     try {
       const selected = await openDialog({
         multiple: false,
-        filters: [{ name: '文档', extensions: ['pdf', 'epub'] }],
+        filters: [{ name: '文档', extensions: ['pdf', 'epub', 'png', 'jpg', 'jpeg', 'webp'] }],
       })
       if (!selected || Array.isArray(selected)) return
       await handleImportPath(selected)
@@ -539,6 +637,14 @@ export function App() {
       setSnapshots(snaps)
     } catch {
       // non-fatal snapshot refresh
+    }
+    if (activeBook.file_format === 'epub') {
+      try {
+        const chapter = await ipc.getEpubChapter(activeBook.id, nextPage)
+        setEpubHtml(chapter.html)
+      } catch (err: unknown) {
+        toast.error(ipcErrorMessage(err, '读取 EPUB 章节失败。'))
+      }
     }
   }
 
@@ -790,7 +896,7 @@ export function App() {
       setActiveNav('reader')
       return
     }
-    setPageIdx(cite.page_idx)
+    void handleChangePage(cite.page_idx)
     setActiveBlockId(cite.block_id)
   }
 
@@ -799,7 +905,7 @@ export function App() {
     if (book && activeBook?.id !== book.id) {
       void loadBookContext(book, exc.page_idx).then(() => setActiveBlockId(exc.block_id ?? null))
     } else {
-      setPageIdx(exc.page_idx)
+      void handleChangePage(exc.page_idx)
       setActiveBlockId(exc.block_id ?? null)
     }
     setActiveNav('reader')
@@ -974,6 +1080,7 @@ export function App() {
                 onActiveCloudCountChange={setActiveCloudCount}
                 onTypographyChange={handleTypographyChange}
                 onSettingsLoaded={syncSettingsSummary}
+                onLibraryRestored={() => void refreshWorkspaceAfterRestore()}
               />
             ) : activeNav === 'library' ? (
               <LibraryView
@@ -1010,6 +1117,7 @@ export function App() {
                     ? `folio://localhost/${encodeURIComponent(activeBook.id)}/source.${activeBook.file_format}`
                     : null
                 }
+                epubHtml={epubHtml}
                 effectiveTheme={effectiveTheme}
                 translations={translations}
                 bilingualEnabled={bilingualEnabled}
@@ -1022,7 +1130,7 @@ export function App() {
                 onChangePage={(p) => void handleChangePage(p)}
                 onSelectBlock={(b) => {
                   setActiveBlockId(b.id)
-                  setPageIdx(b.page_idx)
+                  if (b.page_idx !== pageIdx) void handleChangePage(b.page_idx)
                 }}
                 onToggleBilingual={() => {
                   if (!bilingualEnabled && blocks.length === 0) {

@@ -14,7 +14,9 @@ import {
 import { ipc, type BookRecord, type JobSnapshot, type ParseTier, type PresetId } from '@/lib/ipc'
 import { cn } from '@/lib/utils'
 
-type FormatFilter = 'all' | 'pdf' | 'epub' | 'flash'
+type FormatFilter = 'all' | 'pdf' | 'epub' | 'image' | 'flash'
+
+const IMPORTABLE_EXT = /\.(pdf|epub|png|jpe?g|webp)$/i
 type SortOrder = 'updated' | 'title'
 
 interface LibraryViewProps {
@@ -102,8 +104,10 @@ export function LibraryView({
           } else if (event.payload.type === 'drop') {
             setDraggingOver(false)
             for (const p of event.payload.paths) {
-              if (/\.(pdf|epub)$/i.test(p)) {
+              if (IMPORTABLE_EXT.test(p)) {
                 onImportPath(p)
+              } else {
+                onDragDropNotice?.('仅支持导入 PDF、EPUB、PNG、JPG 或 WEBP。')
               }
             }
           }
@@ -127,6 +131,11 @@ export function LibraryView({
     const list = books.filter((b) => {
       if (formatFilter === 'pdf' && b.file_format.toLowerCase() !== 'pdf') return false
       if (formatFilter === 'epub' && b.file_format.toLowerCase() !== 'epub') return false
+      if (
+        formatFilter === 'image' &&
+        !['png', 'jpg', 'jpeg', 'webp'].includes(b.file_format.toLowerCase())
+      )
+        return false
       if (formatFilter === 'flash' && b.parse_tier !== 'flash') return false
       if (!q) return true
       return (
@@ -170,7 +179,7 @@ export function LibraryView({
         e.preventDefault()
         setDraggingOver(false)
         if (!desktopConnected) {
-          onDragDropNotice?.('浏览器预览模式不支持直接导入本地文件，请在桌面端拖入 PDF / EPUB。')
+          onDragDropNotice?.('浏览器预览模式不支持直接导入本地文件，请在桌面端拖入 PDF / EPUB / 图片。')
         }
       }}
     >
@@ -179,7 +188,7 @@ export function LibraryView({
         <div className="space-y-1">
           <h1 className="text-lg font-semibold tracking-tight text-ink">书库</h1>
           <p className="text-xs text-ink-secondary tabular-nums">
-            共 {books.length} 本 · 支持拖入 PDF / EPUB，导入后先用预览档建索引。
+            共 {books.length} 本 · 支持拖入 PDF / EPUB / 图片，导入后先用预览档建索引。
           </p>
         </div>
 
@@ -286,6 +295,7 @@ export function LibraryView({
                 { id: 'all', label: '全部' },
                 { id: 'pdf', label: 'PDF' },
                 { id: 'epub', label: 'EPUB' },
+                { id: 'image', label: '图片' },
                 { id: 'flash', label: '待精排' },
               ] as const
             ).map((chip) => (

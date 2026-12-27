@@ -35,7 +35,11 @@ pub struct AppState {
     pub mcp_config: Arc<Mutex<McpServerConfig>>,
     pub mcp_server: Arc<tokio::sync::Mutex<Option<McpServerHandle>>>,
     pub download_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    /// book_id -> absolute source path, used by `folio://tile` to reopen PDFs after restart.
+    pub book_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
 }
+
+pub const MCP_CONFIG_DB_KEY: &str = "mcp_config_v1";
 
 impl AppState {
     pub async fn db_handle(&self) -> Result<DbHandle, String> {
@@ -119,19 +123,79 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, Str
         .await
         .map_err(|e| e.to_string())?
     {
-        Some(raw) => {
-            let mut settings: AppSettings =
-                serde_json::from_str(&raw).map_err(|e| format!("读取设置失败：{e}"))?;
-            if migrate_legacy_route_models(&mut settings) {
-                let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
-                db.set_setting(SETTINGS_DB_KEY.to_string(), json)
-                    .await
-                    .map_err(|e| e.to_string())?;
+        Some(raw) => match serde_json::from_str::<AppSettings>(&raw) {
+            Ok(mut settings) => {
+                if migrate_legacy_route_models(&mut settings) {
+                    let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
+                    db.set_setting(SETTINGS_DB_KEY.to_string(), json)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                overlay_live_memory_budget(&mut settings);
+                Ok(settings)
             }
+            Err(err) => {
+                tracing::warn!(error = %err, "设置 JSON 损坏，回退到默认设置以免阻塞书库加载");
+                let mut settings = default_app_settings();
+                overlay_live_memory_budget(&mut settings);
+                Ok(settings)
+            }
+        },
+        None => {
+            let mut settings = default_app_settings();
+            overlay_live_memory_budget(&mut settings);
             Ok(settings)
         }
-        None => Ok(default_app_settings()),
     }
+}
+
+pub async fn load_app_settings(state: &AppState) -> Result<AppSettings, String> {
+    let db = state.db_handle().await?;
+    match db
+        .get_setting(SETTINGS_DB_KEY.to_string())
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        Some(raw) => match serde_json::from_str::<AppSettings>(&raw) {
+            Ok(mut settings) => {
+                if migrate_legacy_route_models(&mut settings) {
+                    let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
+                    db.set_setting(SETTINGS_DB_KEY.to_string(), json)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                overlay_live_memory_budget(&mut settings);
+                Ok(settings)
+            }
+            Err(_) => {
+                let mut settings = default_app_settings();
+                overlay_live_memory_budget(&mut settings);
+                Ok(settings)
+            }
+        },
+        None => {
+            let mut settings = default_app_settings();
+            overlay_live_memory_budget(&mut settings);
+            Ok(settings)
+        }
+    }
+}
+
+fn overlay_live_memory_budget(settings: &mut AppSettings) {
+    let Some(total) = host_memory_mb() else {
+        return;
+    };
+    let budget = &mut settings.service_hub.memory_budget;
+    let previous_total = budget.total_unified_memory_mb;
+    budget.total_unified_memory_mb = total;
+    if previous_total != total || budget.app_safe_limit_mb > total {
+        budget.app_safe_limit_mb = (((total as u64) * 85 / 100) as u32).max(2_048);
+    }
+    budget.device_profile = if (15_000..=17_500).contains(&total) {
+        "M1 Pro 16GB".to_string()
+    } else {
+        format!("{:.0} GB", (total as f64) / 1024.0)
+    };
 }
 
 #[tauri::command]
@@ -151,7 +215,34 @@ pub async fn save_settings(
     if !target_lock {
         state.http.set_offline_lock(false);
     }
+    apply_runtime_settings(&state, &settings).await;
     Ok(settings)
+}
+
+pub async fn apply_runtime_settings(state: &AppState, settings: &AppSettings) {
+    state
+        .scheduler
+        .set_preload_radius(u32::from(settings.typography.preload_pages));
+    let mineru_home = state.data_dir.join("mineru");
+    let cfg = mineru_launch_config(mineru_home, settings);
+    let mut mgr = state.mineru.lock().await;
+    mgr.set_config(cfg);
+}
+
+pub fn mineru_launch_config(
+    mineru_home: std::path::PathBuf,
+    settings: &AppSettings,
+) -> folio_core::MinerULaunchConfig {
+    let mut cfg = folio_core::MinerULaunchConfig::default_m1_pro_16gb(mineru_home, String::new());
+    cfg.binary_path = folio_core::resolve_mineru_api_binary();
+    cfg.tier = settings.service_hub.default_parse_tier;
+    cfg.model_source = settings.service_hub.model_source;
+    cfg.disable_image_analysis = !settings.service_hub.image_analysis_enabled;
+    cfg.pdf_render_dpi = settings.service_hub.memory_budget.pdf_render_dpi;
+    cfg.auto_upscale = settings.service_hub.memory_budget.auto_upscale;
+    cfg.processing_window_size = settings.service_hub.memory_budget.processing_window_size;
+    cfg.max_concurrent_windows = settings.service_hub.memory_budget.max_concurrent_windows;
+    cfg
 }
 
 #[tauri::command]
@@ -249,11 +340,29 @@ pub async fn get_app_info(state: State<'_, AppState>) -> Result<AppInfo, String>
 pub async fn get_memory_budget(state: State<'_, AppState>) -> Result<MemoryBudgetReport, String> {
     let settings = get_settings(state.clone()).await?;
     let providers = provider_presets();
-    let pressure =
-        sample_system_pressure(settings.service_hub.memory_budget.total_unified_memory_mb);
+    let host_mb =
+        host_memory_mb().unwrap_or(settings.service_hub.memory_budget.total_unified_memory_mb);
+    let pressure = sample_system_pressure(host_mb);
     let mut guard = state.memory_guard.lock().unwrap_or_else(|e| e.into_inner());
     guard.set_pressure_level(pressure);
     Ok(guard.calculate_budget_report(&settings.service_hub, &providers))
+}
+
+pub fn host_memory_mb() -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()?;
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let bytes: u64 = raw.trim().parse().ok()?;
+        Some((bytes / (1024 * 1024)) as u32)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 #[tauri::command]
@@ -389,14 +498,22 @@ pub async fn start_mineru(state: State<'_, AppState>) -> Result<MinerUHealthStat
         .await
     {
         Ok(health) => Ok(health),
-        Err(_) => {
+        Err(err) => {
             let health = mgr.check_health(&state.http).await;
             if health.reachable {
                 Ok(health)
             } else {
+                let tail = mgr.last_stderr_tail();
+                let stderr_note = if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!("；{}", tail.join(" | "))
+                };
                 Err(format!(
-                    "MinerU 已尝试启动，但健康检查未通过：{}",
-                    localize_mineru_status(&health.status)
+                    "MinerU 已尝试启动，但健康检查未通过：{}{}（{}）",
+                    localize_mineru_status(&health.status),
+                    stderr_note,
+                    err
                 ))
             }
         }

@@ -506,7 +506,8 @@ impl PriorityScheduler {
 }
 
 /// Orchestrate Flash-then-Refine import scheduling:
-/// 1. Enqueues a `P1` `FlashPreIndex` job for instant preview (`预览·待精排`).
+/// 1. Enqueues `FlashPreIndex` for every page so background pages stay searchable
+///    even when a higher MinerU tier is unavailable.
 /// 2. Enqueues `Standard`/`Advanced` refine jobs prioritized by viewport:
 ///    visible -> `P1VisiblePage`, adjacent (`±2`) -> `P2AdjacentPreload`, rest -> `P3BackgroundIndex`.
 pub fn enqueue_flash_then_refine(
@@ -521,19 +522,27 @@ pub fn enqueue_flash_then_refine(
     let vis_set: HashSet<u32> = visible_pages.iter().copied().collect();
     let radius = scheduler.lock_inner().preload_radius;
 
-    // Step 1: Fast Flash pre-index for immediate preview.
-    for page in 0..page_count {
+    let page_priority = |page: u32| {
         if vis_set.contains(&page) || (visible_pages.is_empty() && page == 0) {
-            handles.push(scheduler.submit(JobSpec {
-                book_id: book_id.to_string(),
-                page_idx: Some(page),
-                priority: JobPriority::P1VisiblePage,
-                kind: JobKind::FlashPreIndex,
-                tier: Some(ParseTier::Flash),
-                engine_id: engine_id.to_string(),
-                label: format!("第 {} 页预索引（预览·待精排）", page + 1),
-            }));
+            JobPriority::P1VisiblePage
+        } else if vis_set.iter().any(|&vp| vp.abs_diff(page) <= radius) {
+            JobPriority::P2AdjacentPreload
+        } else {
+            JobPriority::P3BackgroundIndex
         }
+    };
+
+    // Step 1: Fast Flash pre-index for every page.
+    for page in 0..page_count {
+        handles.push(scheduler.submit(JobSpec {
+            book_id: book_id.to_string(),
+            page_idx: Some(page),
+            priority: page_priority(page),
+            kind: JobKind::FlashPreIndex,
+            tier: Some(ParseTier::Flash),
+            engine_id: engine_id.to_string(),
+            label: format!("第 {} 页预索引（预览·待精排）", page + 1),
+        }));
     }
 
     // Step 2: Refine jobs preempted by visible viewport.
@@ -731,14 +740,15 @@ mod tests {
         sched.update_viewport("book-1", &[6]);
 
         let (second, _) = sched.try_claim_next().unwrap();
-        assert_eq!(second.kind, JobKind::StandardRefine);
+        assert_eq!(second.kind, JobKind::FlashPreIndex);
         assert_eq!(second.page_idx, Some(6));
         assert_eq!(second.priority, JobPriority::P1VisiblePage);
         sched.mark_completed(&second.id);
 
         let (third, _) = sched.try_claim_next().unwrap();
-        assert_eq!(third.priority, JobPriority::P2AdjacentPreload);
-        assert!(matches!(third.page_idx, Some(4 | 5 | 7)));
+        assert_eq!(third.kind, JobKind::StandardRefine);
+        assert_eq!(third.page_idx, Some(6));
+        assert_eq!(third.priority, JobPriority::P1VisiblePage);
     }
 
     #[test]

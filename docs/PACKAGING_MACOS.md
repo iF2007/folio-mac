@@ -85,7 +85,7 @@ spctl --assess --type open --context context:primary-signature --verbose "$DMG_P
 | Symptom / Build | Behavior & Action |
 | :--- | :--- |
 | **Release macOS build** | Stores one DEK in Keychain (`service: com.folio-mac.app`, `account: master-dek-v1`) using `apple-native-keyring-store`'s `keychain` feature (not `protected`) to avoid entitlement error `-34018` on ad-hoc/local builds. |
-| **Headless / ad-hoc Keychain failure** | If Keychain denies access and no secrets exist yet, or when testing unsigned builds, set `FOLIO_ALLOW_FILE_DEK=1` to permit the `0600` file-backed DEK fallback (do not enable for shared/production machines). |
+| **Headless / ad-hoc Keychain failure** | If Keychain denies access, Folio reuses an existing `master.dek`, falls back when the secrets table is empty, or honors `FOLIO_ALLOW_FILE_DEK=1` for unsigned builds (do not enable for shared/production machines). |
 | **Repeated prompts on upgrades** | Sign consistently with the same Developer ID Application certificate. |
 | **Linux / debug builds** | Automatically use the `0600` file-backed DEK store in the app data directory. |
 

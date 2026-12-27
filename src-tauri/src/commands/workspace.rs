@@ -4,26 +4,54 @@ use std::sync::Arc;
 
 use folio_core::{
     build_llm_gateway, compare_backends, enqueue_flash_then_refine, export_library_backup,
-    handle_mcp_jsonrpc, hybrid_retrieve, parse_mineru_profile_stages, persist_parsed_document,
-    provider_presets, restore_library_backup_staged, start_mcp_http_server, tokenize_for_fts,
-    translate_blocks_cached, unix_now_ms, validate_citations, validate_doc_id, AppSettings,
-    BackendBenchmarkReport, BackupManifest, BenchmarkComparison, BookRecord, CapabilityId,
-    ChatMessage, ChatRequest, ChatRole, CitationCandidate, ConversationRecord, DbHandle,
-    DictionaryRecord, DocumentParser, EmbeddingSpace, ExcerptRecord, McpServerConfig,
-    MdxDictionary, MessageRecord, MinerUV1Driver, OcrRequest, OverrideLlmGateway, ParseMode,
-    ParseSnapshotRecord, ParseTier, ParsedBlockRow, PdfPageInfo, PdfTocEntry, ProviderProfile,
-    RouteTargetKind, SnapshotMeta, StageTiming, StreamEvent, StructuredDocApiDriver,
-    StructuredOcrKind, ThinkingMode, TileRequest, TranslateBlockInput, TranslateBlockResult,
-    VisionLlmOcrDriver,
+    extract_epub_chapters, handle_mcp_jsonrpc, hybrid_retrieve, parse_mineru_profile_stages,
+    persist_parsed_document, provider_presets, restore_library_backup_staged,
+    start_mcp_http_server, tokenize_for_fts, translate_blocks_cached, unix_now_ms,
+    validate_citations, validate_doc_id, AppSettings, BackendBenchmarkReport, BackupManifest,
+    BenchmarkComparison, BookRecord, CapabilityId, ChatMessage, ChatRequest, ChatRole,
+    CitationCandidate, ConversationRecord, DbHandle, DictionaryRecord, DocumentParser,
+    EmbeddingSpace, ExcerptRecord, McpServerConfig, MdxDictionary, MessageRecord, MinerUV1Driver,
+    OcrRequest, OverrideLlmGateway, ParseMode, ParseSnapshotRecord, ParseTier, ParsedBlockRow,
+    PdfPageInfo, PdfTocEntry, ProviderProfile, RouteTargetKind, SnapshotMeta, StageTiming,
+    StreamEvent, StructuredDocApiDriver, StructuredOcrKind, ThinkingMode, TileRequest,
+    TranslateBlockInput, TranslateBlockResult, VisionLlmOcrDriver,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::{get_settings, AppState, SETTINGS_DB_KEY};
+use super::{load_app_settings, AppState, MCP_CONFIG_DB_KEY, SETTINGS_DB_KEY};
 
 const MAX_REPARSE_FILE_BYTES: u64 = 200 * 1024 * 1024; // 200 MiB cap for HTTP upload
+
+pub fn is_supported_import_ext(ext: &str) -> bool {
+    matches!(ext, "pdf" | "epub" | "png" | "jpg" | "jpeg" | "webp")
+}
+
+pub fn is_image_format(fmt: &str) -> bool {
+    matches!(fmt, "png" | "jpg" | "jpeg" | "webp")
+}
+
+pub fn mime_for_book_format(fmt: &str) -> String {
+    match fmt {
+        "pdf" => "application/pdf".to_string(),
+        "png" => "image/png".to_string(),
+        "jpg" | "jpeg" => "image/jpeg".to_string(),
+        "webp" => "image/webp".to_string(),
+        "epub" => "application/epub+zip".to_string(),
+        _ => "application/octet-stream".to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EpubChapterPayload {
+    pub index: u32,
+    pub title: String,
+    pub html: String,
+    pub text: String,
+    pub page_count: u32,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CompanionReply {
@@ -108,8 +136,10 @@ pub async fn import_book(
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    if ext != "pdf" && ext != "epub" {
-        return Err(format!("不支持的文档格式：.{ext}（仅支持 PDF 与 EPUB）。"));
+    if !is_supported_import_ext(&ext) {
+        return Err(format!(
+            "不支持的文档格式：.{ext}（支持 PDF、EPUB、PNG、JPG、WEBP）。"
+        ));
     }
 
     // Stream-hash in 64 KiB chunks so huge PDFs never load wholly into RAM.
@@ -141,6 +171,8 @@ pub async fn import_book(
         if let Ok(cnt) = state.pdf_backend.open_document(&book_id, &dest_file) {
             page_count = cnt;
         }
+    } else if is_image_format(&ext) {
+        page_count = 1;
     }
 
     let title = src
@@ -148,7 +180,7 @@ pub async fn import_book(
         .and_then(|s| s.to_str())
         .unwrap_or("未命名文档")
         .to_string();
-    let settings = get_settings(state.clone()).await?;
+    let settings = load_app_settings(&state).await?;
     let ocr_provider = settings
         .service_hub
         .routes
@@ -157,49 +189,64 @@ pub async fn import_book(
         .and_then(|r| r.provider_id.clone())
         .unwrap_or_else(|| "mineru_local".to_string());
     let now = unix_now_ms();
+    let existing = db
+        .get_book(book_id.clone())
+        .await
+        .map_err(|e| e.to_string())?;
     let record = BookRecord {
         id: book_id.clone(),
         title,
-        authors_json: "[]".to_string(),
+        authors_json: existing
+            .as_ref()
+            .map(|b| b.authors_json.clone())
+            .unwrap_or_else(|| "[]".to_string()),
         file_path: dest_file.to_string_lossy().into_owned(),
         file_sha256,
         file_format: ext.clone(),
         page_count,
-        last_page_idx: 0,
-        parse_tier: "flash".to_string(),
-        parse_mode: format!("{:?}", settings.service_hub.default_parse_mode).to_lowercase(),
-        engine_id: Some(ocr_provider.clone()),
-        added_at: now,
+        last_page_idx: existing.as_ref().map(|b| b.last_page_idx).unwrap_or(0),
+        parse_tier: existing
+            .as_ref()
+            .map(|b| b.parse_tier.clone())
+            .unwrap_or_else(|| "flash".to_string()),
+        parse_mode: existing
+            .as_ref()
+            .map(|b| b.parse_mode.clone())
+            .unwrap_or_else(|| {
+                format!("{:?}", settings.service_hub.default_parse_mode).to_lowercase()
+            }),
+        engine_id: existing
+            .as_ref()
+            .and_then(|b| b.engine_id.clone())
+            .or(Some(ocr_provider.clone())),
+        added_at: existing.as_ref().map(|b| b.added_at).unwrap_or(now),
         updated_at: now,
     };
     db.upsert_book(record.clone())
         .await
         .map_err(|e| e.to_string())?;
+    state
+        .book_paths
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(book_id.clone(), dest_file.clone());
 
-    // Schedule non-blocking flash pre-index job (gracefully reports if MinerU isn't running).
-    if ext == "pdf" {
-        let handles = enqueue_flash_then_refine(
+    if ext == "epub" {
+        let indexed = ensure_epub_indexed(&state, &record).await?;
+        return Ok(indexed);
+    }
+
+    if ext == "pdf" || is_image_format(&ext) {
+        let pages = record.page_count.max(1);
+        let visible = [record.last_page_idx.min(pages.saturating_sub(1))];
+        enqueue_flash_then_refine(
             &state.scheduler,
             &book_id,
-            1,
-            &[0],
+            pages,
+            &visible,
             settings.service_hub.default_parse_tier,
             &ocr_provider,
         );
-        let scheduler = state.scheduler.clone();
-        let mineru = Arc::clone(&state.mineru);
-        let http = state.http.clone();
-        tokio::spawn(async move {
-            let health = mineru.lock().await.check_health(&http).await;
-            if !health.reachable {
-                for h in handles {
-                    scheduler.mark_failed(
-                        &h.id,
-                        "MinerU 本地服务未运行，请在「设置」启动或切换 OCR 引擎。",
-                    );
-                }
-            }
-        });
     }
 
     Ok(record)
@@ -212,6 +259,11 @@ pub async fn delete_book(state: State<'_, AppState>, book_id: String) -> Result<
     state.scheduler.cancel_book(&book_id);
     state.pdf_backend.close_document(&book_id);
     state.tile_cache.invalidate_doc(&book_id);
+    state
+        .book_paths
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&book_id);
     let dir = state.asset_root.join(&book_id);
     if dir.is_dir() {
         let _ = tokio::fs::remove_dir_all(&dir).await;
@@ -323,6 +375,17 @@ pub async fn reparse_page(
     parse_mode: Option<ParseMode>,
     provider_id: Option<String>,
 ) -> Result<ReparsePageResult, String> {
+    reparse_page_inner(&state, book_id, page_idx, tier, parse_mode, provider_id).await
+}
+
+pub async fn reparse_page_inner(
+    state: &AppState,
+    book_id: String,
+    page_idx: u32,
+    tier: ParseTier,
+    parse_mode: Option<ParseMode>,
+    provider_id: Option<String>,
+) -> Result<ReparsePageResult, String> {
     validate_doc_id(&book_id).map_err(|e| e.to_string())?;
     let db = state.db_handle().await?;
     let book = db
@@ -330,7 +393,10 @@ pub async fn reparse_page(
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "未找到该文档记录。".to_string())?;
-    let settings = get_settings(state.clone()).await?;
+    if book.file_format == "epub" {
+        return Err("EPUB 使用本地章节抽取，无需页级 OCR 重排。".to_string());
+    }
+    let settings = load_app_settings(state).await?;
     let ocr_route = settings
         .service_hub
         .routes
@@ -340,7 +406,7 @@ pub async fn reparse_page(
         .or_else(|| ocr_route.and_then(|r| r.provider_id.clone()))
         .unwrap_or_else(|| "mineru_local".to_string());
     let (profile, api_key, base_override) =
-        resolve_provider_and_key(&state, &chosen_provider).await?;
+        resolve_provider_and_key(state, &chosen_provider).await?;
 
     let meta = tokio::fs::metadata(&book.file_path)
         .await
@@ -366,14 +432,14 @@ pub async fn reparse_page(
                 doc_id: book_id.clone(),
                 file_name: format!("source.{}", book.file_format),
                 file_bytes,
-                mime_type: if book.file_format == "pdf" {
-                    "application/pdf".to_string()
-                } else {
-                    "application/octet-stream".to_string()
-                },
+                mime_type: mime_for_book_format(&book.file_format),
                 tier,
                 parse_mode: mode,
-                page_range: Some(format!("{}", page_idx + 1)),
+                page_range: if book.file_format == "pdf" {
+                    Some(format!("{}", page_idx + 1))
+                } else {
+                    None
+                },
                 dpi: Some(settings.service_hub.memory_budget.pdf_render_dpi),
                 model_override: ocr_route.and_then(|r| r.model_id.clone()),
                 version_override: None,
@@ -388,10 +454,26 @@ pub async fn reparse_page(
             } else {
                 MinerUV1Driver::local(base_url, api_key)
             };
-            let (doc, extracted) = drv
-                .parse_with_assets(req, &state.http, CancellationToken::new())
+            let (doc, extracted) = match drv
+                .parse_with_assets(req.clone(), &state.http, CancellationToken::new())
                 .await
-                .map_err(|e| e.to_string())?;
+            {
+                Ok(parsed) => parsed,
+                Err(err)
+                    if req.tier != ParseTier::Flash
+                        && err
+                            .to_string()
+                            .to_ascii_lowercase()
+                            .contains("not available") =>
+                {
+                    let mut fallback = req;
+                    fallback.tier = ParseTier::Flash;
+                    drv.parse_with_assets(fallback, &state.http, CancellationToken::new())
+                        .await
+                        .map_err(|e| e.to_string())?
+                }
+                Err(err) => return Err(err.to_string()),
+            };
             persist_extracted_images(&state.asset_root, &book_id, &extracted.images).await?;
             (doc, extracted.middle_json)
         }
@@ -404,14 +486,14 @@ pub async fn reparse_page(
                 doc_id: book_id.clone(),
                 file_name: format!("source.{}", book.file_format),
                 file_bytes,
-                mime_type: if book.file_format == "pdf" {
-                    "application/pdf".to_string()
-                } else {
-                    "application/octet-stream".to_string()
-                },
+                mime_type: mime_for_book_format(&book.file_format),
                 tier,
                 parse_mode: mode,
-                page_range: Some(format!("{}", page_idx + 1)),
+                page_range: if book.file_format == "pdf" {
+                    Some(format!("{}", page_idx + 1))
+                } else {
+                    None
+                },
                 dpi: Some(settings.service_hub.memory_budget.pdf_render_dpi),
                 model_override: ocr_route.and_then(|r| r.model_id.clone()),
                 version_override: None,
@@ -449,7 +531,7 @@ pub async fn reparse_page(
                             .to_string(),
                     );
                 }
-                ensure_pdf_open(&state, &book_id).await?;
+                ensure_pdf_open(state, &book_id).await?;
                 let tile = state
                     .pdf_backend
                     .render_tile(&TileRequest::full_page(
@@ -471,7 +553,7 @@ pub async fn reparse_page(
                 (
                     bytes,
                     format!("source.{}", book.file_format),
-                    format!("image/{}", book.file_format),
+                    mime_for_book_format(&book.file_format),
                 )
             };
             let gw = build_llm_gateway(profile, api_key, base_override);
@@ -483,7 +565,11 @@ pub async fn reparse_page(
                 mime_type: mime,
                 tier,
                 parse_mode: ParseMode::Ocr,
-                page_range: Some(format!("{}", page_idx + 1)),
+                page_range: if book.file_format == "pdf" {
+                    Some(format!("{}", page_idx + 1))
+                } else {
+                    None
+                },
                 dpi: Some(settings.service_hub.memory_budget.pdf_render_dpi),
                 model_override: None,
                 version_override: None,
@@ -511,7 +597,9 @@ pub async fn reparse_page(
             blk.page_idx = page_idx;
         }
     }
-    parsed.tier = tier;
+    if parsed.tier != ParseTier::Flash {
+        parsed.tier = tier;
+    }
 
     persist_parsed_document(&db, &parsed, &raw_snapshot_bytes)
         .await
@@ -522,7 +610,7 @@ pub async fn reparse_page(
         .await
         .map_err(|e| e.to_string())?;
 
-    let tier_str = format!("{tier:?}").to_lowercase();
+    let tier_str = parsed.tier.as_str().to_string();
     let mode_str = format!("{mode:?}").to_lowercase();
     let _ = db
         .update_book_parse_meta(
@@ -613,6 +701,25 @@ pub async fn get_book_toc(
     book_id: String,
 ) -> Result<Vec<PdfTocEntry>, String> {
     validate_doc_id(&book_id).map_err(|e| e.to_string())?;
+    let db = state.db_handle().await?;
+    let book = db
+        .get_book(book_id.clone())
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "未找到该文档记录。".to_string())?;
+    if book.file_format == "epub" {
+        let chapters =
+            extract_epub_chapters(Path::new(&book.file_path)).map_err(|e| e.to_string())?;
+        return Ok(chapters
+            .into_iter()
+            .map(|ch| PdfTocEntry {
+                title: ch.title,
+                page_idx: Some(ch.index),
+                level: 1,
+                children: Vec::new(),
+            })
+            .collect());
+    }
     if !state.pdf_backend.is_available() {
         return Ok(Vec::new());
     }
@@ -623,7 +730,84 @@ pub async fn get_book_toc(
         .map_err(|e| e.to_string())
 }
 
-async fn ensure_pdf_open(state: &State<'_, AppState>, book_id: &str) -> Result<(), String> {
+#[tauri::command]
+pub async fn get_epub_chapter(
+    state: State<'_, AppState>,
+    book_id: String,
+    page_idx: u32,
+) -> Result<EpubChapterPayload, String> {
+    validate_doc_id(&book_id).map_err(|e| e.to_string())?;
+    let db = state.db_handle().await?;
+    let book = db
+        .get_book(book_id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "未找到该文档记录。".to_string())?;
+    if book.file_format != "epub" {
+        return Err("当前文档不是 EPUB。".to_string());
+    }
+    let indexed = ensure_epub_indexed(&state, &book).await?;
+    let chapters =
+        extract_epub_chapters(Path::new(&indexed.file_path)).map_err(|e| e.to_string())?;
+    let page_count = chapters.len() as u32;
+    let chapter = chapters
+        .into_iter()
+        .find(|ch| ch.index == page_idx)
+        .ok_or_else(|| "未找到该 EPUB 章节。".to_string())?;
+    Ok(EpubChapterPayload {
+        index: chapter.index,
+        title: chapter.title,
+        html: chapter.html,
+        text: chapter.text,
+        page_count,
+    })
+}
+
+pub async fn ensure_epub_indexed(
+    state: &AppState,
+    book: &BookRecord,
+) -> Result<BookRecord, String> {
+    let path = PathBuf::from(&book.file_path);
+    let chapters = tokio::task::spawn_blocking(move || extract_epub_chapters(&path))
+        .await
+        .map_err(|e| format!("EPUB 抽取任务失败：{e}"))?
+        .map_err(|e| e.to_string())?;
+    let db = state.db_handle().await?;
+    for chapter in &chapters {
+        let text = chapter.text.clone();
+        db.replace_page_blocks(
+            book.id.clone(),
+            chapter.index,
+            vec![ParsedBlockRow {
+                id: format!("{}-epub-{}", book.id, chapter.index),
+                book_id: book.id.clone(),
+                page_idx: chapter.index,
+                block_index: 0,
+                block_type: "paragraph".into(),
+                bbox_json: "{}".into(),
+                tokenized_text: tokenize_for_fts(&text),
+                text,
+                content_html: Some(chapter.html.clone()),
+                latex: None,
+                image_path: None,
+                level: Some(1),
+                rotation_deg: 0.0,
+            }],
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    let mut updated = book.clone();
+    updated.page_count = chapters.len() as u32;
+    updated.parse_tier = "flash".to_string();
+    updated.updated_at = unix_now_ms();
+    db.upsert_book(updated.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(updated)
+}
+
+async fn ensure_pdf_open(state: &AppState, book_id: &str) -> Result<(), String> {
     if state.pdf_backend.page_count(book_id).is_ok() {
         return Ok(());
     }
@@ -633,11 +817,21 @@ async fn ensure_pdf_open(state: &State<'_, AppState>, book_id: &str) -> Result<(
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "未找到该文档记录。".to_string())?;
-    state
+    let count = state
         .pdf_backend
         .open_document(book_id, Path::new(&book.file_path))
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    state
+        .book_paths
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(book_id.to_string(), PathBuf::from(&book.file_path));
+    if count > 0 && book.page_count != count {
+        let mut updated = book;
+        updated.page_count = count;
+        let _ = db.upsert_book(updated).await;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -664,10 +858,10 @@ pub async fn index_page_blocks(
 // ---- LLM & Companion ----
 
 async fn resolve_provider_and_key(
-    state: &State<'_, AppState>,
+    state: &AppState,
     provider_id: &str,
 ) -> Result<(ProviderProfile, Option<String>, Option<String>), String> {
-    let settings = get_settings(state.clone()).await?;
+    let settings = load_app_settings(state).await?;
     let profile = provider_presets()
         .into_iter()
         .find(|p| p.id == provider_id)
@@ -693,9 +887,13 @@ async fn resolve_provider_and_key(
 pub async fn test_provider_connection(
     state: State<'_, AppState>,
     provider_id: String,
+    base_url: Option<String>,
 ) -> Result<Vec<String>, String> {
     let (profile, api_key, base_override) = resolve_provider_and_key(&state, &provider_id).await?;
-    let gw = build_llm_gateway(profile, api_key, base_override);
+    let draft = base_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let gw = build_llm_gateway(profile, api_key, draft.or(base_override));
     gw.list_models(&state.http).await.map_err(|e| e.to_string())
 }
 
@@ -806,7 +1004,7 @@ pub async fn ask_companion(
     args: AskCompanionArgs,
 ) -> Result<CompanionReply, String> {
     let db = state.db_handle().await?;
-    let settings = get_settings(state.clone()).await?;
+    let settings = load_app_settings(&state).await?;
     let has_image = args
         .image_base64
         .as_deref()
@@ -1050,7 +1248,7 @@ pub async fn translate_blocks(
     glossary_hash: Option<String>,
 ) -> Result<Vec<TranslateBlockResult>, String> {
     let db = state.db_handle().await?;
-    let settings = get_settings(state.clone()).await?;
+    let settings = load_app_settings(&state).await?;
     let tr_route = settings
         .service_hub
         .routes
@@ -1388,8 +1586,16 @@ pub async fn restore_backup(
     state.tile_cache.clear();
     if let Ok(db) = state.db_handle().await {
         if let Ok(list) = db.list_books().await {
+            let mut paths = state.book_paths.lock().unwrap_or_else(|e| e.into_inner());
+            paths.clear();
             for b in list {
                 state.pdf_backend.close_document(&b.id);
+                paths.insert(b.id, PathBuf::from(b.file_path));
+            }
+        }
+        if let Ok(Some(raw)) = db.get_setting(MCP_CONFIG_DB_KEY.to_string()).await {
+            if let Ok(cfg) = serde_json::from_str::<McpServerConfig>(&raw) {
+                *state.mcp_config.lock().unwrap_or_else(|e| e.into_inner()) = cfg;
             }
         }
     }
@@ -1451,8 +1657,15 @@ pub async fn set_mcp_config(
         *srv_guard = Some(handle);
     }
 
-    let mut guard = state.mcp_config.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = enforced.clone();
+    {
+        let mut guard = state.mcp_config.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = enforced.clone();
+    }
+    let db = state.db_handle().await?;
+    let json = serde_json::to_string(&enforced).map_err(|e| e.to_string())?;
+    db.set_setting(MCP_CONFIG_DB_KEY.to_string(), json)
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(enforced)
 }
 
@@ -1488,5 +1701,15 @@ mod tests {
         assert!(validate_safe_rel_image_path("/images/abs.png").is_none());
         assert!(validate_safe_rel_image_path("other/file.png").is_none());
         assert!(validate_safe_rel_image_path("images\\win.png").is_none());
+    }
+
+    #[test]
+    fn import_accepts_pdf_epub_and_common_images() {
+        for ext in ["pdf", "epub", "png", "jpg", "jpeg", "webp"] {
+            assert!(is_supported_import_ext(ext), "{ext}");
+        }
+        assert!(!is_supported_import_ext("txt"));
+        assert_eq!(mime_for_book_format("jpg"), "image/jpeg");
+        assert_eq!(mime_for_book_format("png"), "image/png");
     }
 }

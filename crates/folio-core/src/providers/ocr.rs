@@ -916,17 +916,28 @@ impl MinerUV1Driver {
             return Err(OcrError::InvalidInput("输入文件内容为空".into()));
         }
         let create_url = format!("{}/tasks", self.base_url);
-        let create_body = json!({
+        let is_pdf = req.mime_type.eq_ignore_ascii_case("application/pdf")
+            || req.file_name.to_ascii_lowercase().ends_with(".pdf");
+        let page_range = if is_pdf {
+            req.page_range.clone().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut file_entry = json!({
+            "file_name": req.file_name,
+            "bytes": req.file_bytes.len(),
+        });
+        let mut create_body = json!({
             "tier": tier_str,
             "ocr_mode": mode_str,
-            "page_range": req.page_range.clone().unwrap_or_default(),
             "output_formats": ["default"],
-            "files": [{
-                "file_name": req.file_name,
-                "bytes": req.file_bytes.len(),
-                "page_range": req.page_range.unwrap_or_default()
-            }]
+            "files": []
         });
+        if !page_range.is_empty() {
+            create_body["page_range"] = json!(page_range.clone());
+            file_entry["page_range"] = json!(page_range);
+        }
+        create_body["files"] = json!([file_entry]);
 
         let resp = send_cancellable(
             self.apply_auth(http.request(Method::POST, &create_url)?.json(&create_body)),

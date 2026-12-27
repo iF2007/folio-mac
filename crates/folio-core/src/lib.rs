@@ -40,6 +40,7 @@ pub use engine::bench::{
     BenchError, BenchmarkComparison, StageTiming,
 };
 pub use engine::dict::{adler32, DictEntry, DictError, MdxDictionary, MAX_LINK_DEPTH};
+pub use engine::epub::{extract_epub_chapters, EpubChapter, EpubError};
 pub use engine::mcp::{
     handle_mcp_jsonrpc, is_loopback_bind_addr, mcp_tools_list, start_mcp_http_server,
     McpServerConfig, McpServerHandle, DEFAULT_MCP_BIND_ADDR, MCP_PROTOCOL_VERSION,
@@ -78,8 +79,9 @@ pub use providers::llm::{
     OverrideLlmGateway, RerankItem, StreamEvent, ThinkingMode, VisionLlmOcrDriver,
 };
 pub use providers::mineru::{
-    build_llama_vlm_args, build_mineru_api_args, build_mineru_env, BlueGreenEnvManager, EnvSlot,
-    LlamaCppVlmConfig, MinerUError, MinerUHealthStatus, MinerULaunchConfig, MinerUManager,
+    build_llama_vlm_args, build_mineru_api_args, build_mineru_env, resolve_mineru_api_binary,
+    BlueGreenEnvManager, EnvSlot, LlamaCppVlmConfig, MinerUError, MinerUHealthStatus,
+    MinerULaunchConfig, MinerUManager,
 };
 pub use providers::model_hub::{
     download_verified_file, find_model_entry, is_model_installed, is_safe_gguf_quant,

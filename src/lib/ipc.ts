@@ -263,10 +263,12 @@ export const ipc = {
   getPdfPageInfo: (bookId: string, pageIdx: number) =>
     invokeTauri<PdfPageInfo>('get_pdf_page_info', { bookId, pageIdx }),
   getBookToc: (bookId: string) => invokeTauri<PdfTocEntry[]>('get_book_toc', { bookId }),
+  getEpubChapter: (bookId: string, pageIdx: number) =>
+    invokeTauri<EpubChapterPayload>('get_epub_chapter', { bookId, pageIdx }),
   indexPageBlocks: (bookId: string, pageIdx: number, blocks: ParsedBlockRow[]) =>
     invokeTauri<number>('index_page_blocks', { bookId, pageIdx, blocks }),
-  testProviderConnection: (providerId: string) =>
-    invokeTauri<string[]>('test_provider_connection', { providerId }),
+  testProviderConnection: (providerId: string, baseUrl?: string | null) =>
+    invokeTauri<string[]>('test_provider_connection', { providerId, baseUrl: baseUrl ?? null }),
   listConversations: (bookId?: string | null) =>
     invokeTauri<ConversationRecord[]>('list_conversations', { bookId: bookId ?? null }),
   listMessages: (conversationId: string) =>
@@ -335,6 +337,22 @@ export async function listenCompanionStream(
   })
 }
 
+export interface ParseJobUpdatedEvent {
+  book_id: string
+  page_idx?: number | null
+  status: string
+  error?: string | null
+}
+
+export async function listenParseJobUpdated(
+  handler: (event: ParseJobUpdatedEvent) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {}
+  return listen<ParseJobUpdatedEvent>('parse-job-updated', (evt) => {
+    handler(evt.payload)
+  })
+}
+
 export interface NormalizedRect {
   x0: number
   y0: number
@@ -395,6 +413,14 @@ export interface PdfTocEntry {
   page_idx?: number | null
   level: number
   children?: PdfTocEntry[]
+}
+
+export interface EpubChapterPayload {
+  index: number
+  title: string
+  html: string
+  text: string
+  page_count: number
 }
 
 export interface CitationCandidate {
