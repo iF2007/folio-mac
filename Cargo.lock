@@ -1192,7 +1192,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "folio-core"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.7"
 dependencies = [
  "aes-gcm",
  "apple-native-keyring-store",
@@ -1226,7 +1226,7 @@ dependencies = [
 
 [[package]]
 name = "folio-mac"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.7"
 dependencies = [
  "folio-core",
  "serde",
@@ -2342,16 +2342,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "libzstd-rs-sys"
-version = "0.0.1-prerelease.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3d32cb930247d5359c4229b1a4c9244536a5402c9e9ed86451803450a47b25c"
-dependencies = [
- "cc",
- "libc",
-]
-
-[[package]]
 name = "link-section"
 version = "0.19.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2439,16 +2429,6 @@ name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5848f5a9e8117cf94f2f90faac24a87ff81600ff8628c1e3deaab572e76bfa1"
-
-[[package]]
-name = "mime_guess"
-version = "2.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
-dependencies = [
- "mime",
- "unicase",
-]
 
 [[package]]
 name = "miniz_oxide"
@@ -3360,7 +3340,6 @@ dependencies = [
  "js-sys",
  "log",
  "mime",
- "mime_guess",
  "percent-encoding",
  "pin-project-lite",
  "quinn",
@@ -4895,12 +4874,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "unicase"
-version = "2.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
-
-[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5913,7 +5886,6 @@ dependencies = [
  "typed-path",
  "windows-sys 0.101.0",
  "zeroize",
- "zstd",
 ]
 
 [[package]]
@@ -5953,7 +5925,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2942abde77c8e89708627091e1001f664c8f50e4979ca99d0d30a4ee5f40127"
 dependencies = [
  "cc",
- "libzstd-rs-sys",
  "pkg-config",
 ]
 

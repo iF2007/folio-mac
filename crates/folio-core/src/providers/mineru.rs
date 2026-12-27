@@ -6,13 +6,14 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::process::{Child, Command};
+use tokio_util::sync::CancellationToken;
 
 use crate::core::engine_config::{MinerUSmallBackend, MinerUTierCeiling, MinerUVlmEngine};
 use crate::core::http::{check_outbound_allowed, is_loopback_or_unix_url, HttpClient, HttpError};
-use crate::core::types::{ModelSource, ParseTier};
+use crate::core::parse_leading_u32;
+use crate::core::types::{MinerUPackChoice, ModelSource, ParseTier};
 use crate::providers::model_hub::{
-    default_folio_model_dir, ensure_mineru_complete_manifests, mineru_models_dir, mirror_env_vars,
-    sync_mineru_packs,
+    default_folio_model_dir, mineru_models_dir, mirror_env_vars, sync_mineru_packs,
 };
 
 #[derive(Debug, Error)]
@@ -21,8 +22,8 @@ pub enum MinerUError {
     Spawn(String),
     #[error("MinerU 健康检查超时: {0}")]
     HealthTimeout(String),
-    #[error("蓝绿环境切换失败（已回滚至上一版本）: {0}")]
-    BlueGreenSwapFailed(String),
+    #[error("MinerU 启动已取消")]
+    Canceled,
     #[error("HTTP 错误: {0}")]
     Http(#[from] HttpError),
     #[error("IO 错误: {0}")]
@@ -115,14 +116,6 @@ pub fn mineru_version_supported(version: Option<&str>) -> bool {
         return false;
     };
     let mut parts = raw.split('.');
-    let parse_leading_u32 = |part: &str| -> Option<u32> {
-        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if digits.is_empty() {
-            None
-        } else {
-            digits.parse::<u32>().ok()
-        }
-    };
     let Some(major) = parts.next().and_then(parse_leading_u32) else {
         return false;
     };
@@ -243,6 +236,35 @@ fn resolve_mineru_api_binary_in(explicit: Option<&Path>, dirs: &[PathBuf]) -> Pa
     first_existing.unwrap_or_else(|| PathBuf::from("mineru-api"))
 }
 
+fn should_reresolve_mineru_binary(current: &Path) -> bool {
+    if !current.is_file() {
+        return true;
+    }
+    match mineru_version_near(current) {
+        Some(ver) => !mineru_version_supported(Some(&ver)),
+        None => current.file_name().and_then(|n| n.to_str()) == Some("mineru-api"),
+    }
+}
+
+fn resolve_upgraded_binary_in(
+    current: &Path,
+    explicit: Option<&Path>,
+    dirs: &[PathBuf],
+) -> PathBuf {
+    if !should_reresolve_mineru_binary(current) {
+        return current.to_path_buf();
+    }
+    let resolved = resolve_mineru_api_binary_in(explicit, dirs);
+    if !current.is_file()
+        || (resolved.is_file()
+            && mineru_version_supported(mineru_version_near(&resolved).as_deref()))
+    {
+        resolved
+    } else {
+        current.to_path_buf()
+    }
+}
+
 /// Locate `mineru-api`: prefers `MINERU_API_BIN`, then scans candidate directories
 /// (`~/mineru-venv/bin` ahead of global `PATH`) returning the first binary matching
 /// `>= 4.5.0`, and falling back to the first existing binary if none meets `>= 4.5.0`.
@@ -254,6 +276,37 @@ pub fn resolve_mineru_api_binary() -> PathBuf {
         .map(PathBuf::from);
     let dirs = mineru_candidate_dirs();
     resolve_mineru_api_binary_in(explicit.as_deref(), &dirs)
+}
+
+/// Compute the effective MinerU `--tier` ceiling from engine config, user defaults,
+/// installed local packs, external VLM server availability, and strict offline lock.
+///
+/// Only tightens the ceiling to `Basic` (or `Flash` when small models are absent) when
+/// there is no external `vlm_server_url`, no local VLM pack installed, and either the
+/// user chose `SmallOnly` or `offline_lock` is enabled. Otherwise keeps
+/// `engine_ceiling.max(default_tier)`.
+pub fn effective_mineru_tier_ceiling(
+    engine_ceiling: ParseTier,
+    default_tier: ParseTier,
+    pack_choice: MinerUPackChoice,
+    vlm_installed: bool,
+    small_installed: bool,
+    has_external_vlm_url: bool,
+    offline_lock: bool,
+) -> ParseTier {
+    let requested = engine_ceiling.max(default_tier);
+    if !has_external_vlm_url
+        && !vlm_installed
+        && (pack_choice == MinerUPackChoice::SmallOnly || offline_lock)
+    {
+        if small_installed {
+            requested.min(ParseTier::Basic)
+        } else {
+            ParseTier::Flash
+        }
+    } else {
+        requested
+    }
 }
 
 impl MinerULaunchConfig {
@@ -268,7 +321,7 @@ impl MinerULaunchConfig {
             api_key,
             mineru_home,
             model_dir: default_folio_model_dir(),
-            model_source: ModelSource::Huggingface,
+            model_source: ModelSource::Modelscope,
             vlm_server_url: None,
             disable_image_analysis: false,
             p_cores: 6,
@@ -400,185 +453,153 @@ pub fn build_mineru_env(cfg: &MinerULaunchConfig) -> BTreeMap<String, String> {
     env
 }
 
-/// Configuration for the companion `llama.cpp` VLM server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlamaCppVlmConfig {
-    pub model_path: PathBuf,
-    pub mmproj_path: PathBuf,
-    pub port: u16,
-    pub n_gpu_layers: i32,
-    /// Explicitly defaults to `2` on 16GB M1 Pro (overriding MinerU's upstream default `4`).
-    pub parallel: u32,
-}
-
-impl LlamaCppVlmConfig {
-    pub fn default_m1_pro_16gb(model_path: PathBuf, mmproj_path: PathBuf) -> Self {
-        Self {
-            model_path,
-            mmproj_path,
-            port: 30000,
-            n_gpu_layers: 99,
-            parallel: 2,
+/// Check MinerU 4.5 health endpoint (`/v1/health`) without holding `MinerUManager`.
+pub async fn check_mineru_health_endpoint(http: &HttpClient, base_url: &str) -> MinerUHealthStatus {
+    let url = format!("{}/health", base_url.trim_end_matches('/'));
+    let req = match http.request(reqwest::Method::GET, &url) {
+        Ok(r) => r.timeout(Duration::from_secs(3)),
+        Err(e) => {
+            return MinerUHealthStatus {
+                reachable: false,
+                status: e.to_string(),
+                version: None,
+                device: None,
+                endpoint: url,
+            };
         }
-    }
-}
+    };
 
-/// Build `llama-server` CLI args overriding upstream `--parallel 4` to `--parallel 2`.
-pub fn build_llama_vlm_args(cfg: &LlamaCppVlmConfig) -> Vec<String> {
-    vec![
-        "--host".into(),
-        "127.0.0.1".into(),
-        "--port".into(),
-        cfg.port.to_string(),
-        "-m".into(),
-        cfg.model_path.display().to_string(),
-        "--mmproj".into(),
-        cfg.mmproj_path.display().to_string(),
-        "-ngl".into(),
-        cfg.n_gpu_layers.to_string(),
-        "--parallel".into(),
-        cfg.parallel.max(1).to_string(),
-        "--no-kv-unified".into(),
-        "--cache-ram".into(),
-        "0".into(),
-        "--grammar".into(),
-        "root ::= .*".into(),
-        "--special".into(),
-    ]
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EnvSlot {
-    Blue,
-    Green,
-}
-
-impl EnvSlot {
-    pub fn dir_name(self) -> &'static str {
-        match self {
-            Self::Blue => "env_blue",
-            Self::Green => "env_green",
-        }
-    }
-
-    pub fn other(self) -> Self {
-        match self {
-            Self::Blue => Self::Green,
-            Self::Green => Self::Blue,
-        }
-    }
-}
-
-/// Atomic blue-green external `uv.lock` venv manager.
-///
-/// Never overwrites the live environment in-place: stages upgrades into the inactive
-/// slot (`env_blue` / `env_green`), runs a health-check probe, atomically swaps the
-/// `current` symlink, and retains the previous slot for instant rollback.
-#[derive(Debug, Clone)]
-pub struct BlueGreenEnvManager {
-    root_dir: PathBuf,
-}
-
-impl BlueGreenEnvManager {
-    pub fn new(root_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            root_dir: root_dir.into(),
-        }
-    }
-
-    pub fn root_dir(&self) -> &Path {
-        &self.root_dir
-    }
-
-    pub fn slot_dir(&self, slot: EnvSlot) -> PathBuf {
-        self.root_dir.join(slot.dir_name())
-    }
-
-    pub fn current_link(&self) -> PathBuf {
-        self.root_dir.join("current")
-    }
-
-    pub fn active_slot(&self) -> Option<EnvSlot> {
-        let target = std::fs::read_link(self.current_link()).ok()?;
-        let name = target.file_name()?.to_str()?;
-        match name {
-            "env_blue" => Some(EnvSlot::Blue),
-            "env_green" => Some(EnvSlot::Green),
-            _ => None,
-        }
-    }
-
-    pub fn inactive_slot(&self) -> EnvSlot {
-        self.active_slot()
-            .map(EnvSlot::other)
-            .unwrap_or(EnvSlot::Blue)
-    }
-
-    #[cfg(unix)]
-    fn atomic_point_current_to(&self, slot: EnvSlot) -> Result<(), MinerUError> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static SWAP_SEQ: AtomicU64 = AtomicU64::new(0);
-        std::fs::create_dir_all(&self.root_dir)?;
-        let seq = SWAP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let tmp_link = self.root_dir.join(format!(".current.swap.{pid}.{seq}.tmp"));
-        let res = std::os::unix::fs::symlink(slot.dir_name(), &tmp_link)
-            .and_then(|()| std::fs::rename(&tmp_link, self.current_link()));
-        if let Err(err) = res {
-            let _ = std::fs::remove_file(&tmp_link);
-            return Err(err.into());
-        }
-        Ok(())
-    }
-
-    /// Promote `candidate` if `health_check(&candidate_dir)` succeeds; otherwise
-    /// leave (or restore) `current` pointing at the previous slot without destructive overwrite.
-    pub fn stage_and_swap<F>(&self, health_check: F) -> Result<EnvSlot, MinerUError>
-    where
-        F: FnOnce(&Path) -> Result<(), String>,
-    {
-        let previous = self.active_slot();
-        let candidate = self.inactive_slot();
-        let candidate_dir = self.slot_dir(candidate);
-        std::fs::create_dir_all(&candidate_dir)?;
-
-        if let Err(err) = health_check(&candidate_dir) {
-            return Err(MinerUError::BlueGreenSwapFailed(format!(
-                "候选环境 {} 健康检查未通过: {err}",
-                candidate.dir_name()
-            )));
-        }
-
-        #[cfg(unix)]
-        if let Err(err) = self.atomic_point_current_to(candidate) {
-            if let Some(prev) = previous {
-                let _ = self.atomic_point_current_to(prev);
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+            let status = body
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ok")
+                .to_string();
+            let version = body
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let device = body
+                .get("runtime")
+                .and_then(|r| r.get("device"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            MinerUHealthStatus {
+                reachable: true,
+                status,
+                version,
+                device,
+                endpoint: url,
             }
-            return Err(err);
         }
-
-        Ok(candidate)
+        Ok(resp) => MinerUHealthStatus {
+            reachable: false,
+            status: format!("HTTP {}", resp.status().as_u16()),
+            version: None,
+            device: None,
+            endpoint: url,
+        },
+        Err(err) => MinerUHealthStatus {
+            reachable: false,
+            status: err.to_string(),
+            version: None,
+            device: None,
+            endpoint: url,
+        },
     }
+}
 
-    /// Instantly roll back `current` to the alternate slot if it exists.
-    pub fn rollback(&self) -> Result<EnvSlot, MinerUError> {
-        let Some(active) = self.active_slot() else {
-            return Err(MinerUError::BlueGreenSwapFailed(
-                "当前无活跃环境可回滚。".into(),
-            ));
-        };
-        let target = active.other();
-        let target_dir = self.slot_dir(target);
-        if !target_dir.exists() {
-            return Err(MinerUError::BlueGreenSwapFailed(format!(
-                "备份环境 {} 不存在。",
-                target.dir_name()
-            )));
+/// List PDF/image tiers advertised by a MinerU server without holding `MinerUManager`.
+pub async fn list_mineru_tiers_endpoint(http: &HttpClient, base_url: &str) -> Vec<String> {
+    let url = format!("{}/tiers", base_url.trim_end_matches('/'));
+    let Ok(req) = http.request(reqwest::Method::GET, &url) else {
+        return Vec::new();
+    };
+    let Ok(resp) = req.timeout(Duration::from_secs(3)).send().await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+    body.get("data")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    item.get("id")
+                        .and_then(|id| id.as_str())
+                        .map(str::to_string)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
+fn format_health_timeout_error(status: &MinerUHealthStatus, tail: &[String]) -> MinerUError {
+    let stderr_note = if tail.is_empty() {
+        String::new()
+    } else {
+        format!("；stderr 尾部：{}", tail.join(" | "))
+    };
+    MinerUError::HealthTimeout(format!(
+        "{}（最后状态：{}{}）",
+        status.endpoint, status.status, stderr_note
+    ))
+}
+
+fn append_stderr_tail_if_missing(reason: &mut String, tail: &[String]) {
+    if !reason.contains("stderr 尾部") && !tail.is_empty() {
+        reason.push_str(&format!("；stderr 尾部：{}", tail.join(" | ")));
+    }
+}
+
+/// Wait for `mineru-api` to report healthy without holding the `MinerUManager` mutex
+/// across HTTP probes or sleep intervals. Reacts immediately to `cancel` and detects
+/// early subprocess crashes via [`MinerUManager::check_exited`].
+pub async fn wait_mineru_ready_unlocked(
+    manager: &tokio::sync::Mutex<MinerUManager>,
+    http: &HttpClient,
+    base_url: &str,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<MinerUHealthStatus, MinerUError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(MinerUError::Canceled);
         }
-        #[cfg(unix)]
-        self.atomic_point_current_to(target)?;
-        Ok(target)
+
+        let status = tokio::select! {
+            _ = cancel.cancelled() => return Err(MinerUError::Canceled),
+            s = check_mineru_health_endpoint(http, base_url) => s,
+        };
+        if status.reachable && status.status == "ok" {
+            return Ok(status);
+        }
+
+        let exited = { manager.lock().await.check_exited() };
+        if let Some(mut reason) = exited {
+            if !reason.contains("stderr 尾部") {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let tail = manager.lock().await.last_stderr_tail();
+                append_stderr_tail_if_missing(&mut reason, &tail);
+            }
+            return Err(MinerUError::Spawn(reason));
+        }
+
+        if Instant::now() >= deadline {
+            let tail = manager.lock().await.last_stderr_tail();
+            return Err(format_health_timeout_error(&status, &tail));
+        }
+
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(MinerUError::Canceled),
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+        }
     }
 }
 
@@ -591,6 +612,9 @@ pub struct MinerUManager {
 
 const MAX_STDERR_TAIL_LINES: usize = 64;
 const MAX_STDERR_LINE_BYTES: usize = 512;
+/// Compact SIGTERM grace window so full `stop()` + listener reclaim stays well under 1.2s
+/// (inside the 2s application SIGTERM exit budget).
+const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(800);
 
 impl MinerUManager {
     pub fn new(config: MinerULaunchConfig) -> Self {
@@ -629,14 +653,46 @@ impl MinerUManager {
         }
     }
 
+    /// Non-blocking check for unexpected early subprocess termination.
+    /// Returns `Some(reason)` when the spawned child has exited, clearing the handle.
+    pub fn check_exited(&mut self) -> Option<String> {
+        let child = self.child.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                self.child = None;
+                let tail = self.last_stderr_tail();
+                if tail.is_empty() {
+                    Some(format!("进程已提前退出（{status}）"))
+                } else {
+                    Some(format!(
+                        "进程已提前退出（{status}）；stderr 尾部：{}",
+                        tail.join(" | ")
+                    ))
+                }
+            }
+            Ok(None) => None,
+            Err(err) => {
+                self.child = None;
+                Some(format!("检查子进程状态失败: {err}"))
+            }
+        }
+    }
+
     pub fn start(&mut self) -> Result<(), MinerUError> {
         if self.is_running() {
             return Ok(());
         }
-        // Folio may have launched before MinerU was installed, or the saved path
-        // may point at a venv that was later removed. Resolve again on every start.
-        if !self.config.binary_path.is_file() {
-            self.config.binary_path = resolve_mineru_api_binary();
+        // Folio may have launched before MinerU 4.5.6 was installed, or an older
+        // `< 4.5.0` binary may still exist on disk after upgrading into `~/mineru-venv`.
+        if should_reresolve_mineru_binary(&self.config.binary_path) {
+            let explicit = std::env::var("MINERU_API_BIN")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let dirs = mineru_candidate_dirs();
+            self.config.binary_path =
+                resolve_upgraded_binary_in(&self.config.binary_path, explicit.as_deref(), &dirs);
         }
         self.stderr_tail
             .lock()
@@ -652,6 +708,8 @@ impl MinerUManager {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd.spawn().map_err(|e| {
             MinerUError::Spawn(format!("{}: {e}", self.config.binary_path.display()))
         })?;
@@ -682,136 +740,123 @@ impl MinerUManager {
 
     /// List PDF/image tiers advertised by the running MinerU server.
     pub async fn list_tiers(&self, http: &HttpClient) -> Vec<String> {
-        let url = format!("{}/tiers", self.config.base_url().trim_end_matches('/'));
-        let Ok(req) = http.request(reqwest::Method::GET, &url) else {
-            return Vec::new();
-        };
-        let Ok(resp) = req.timeout(Duration::from_secs(3)).send().await else {
-            return Vec::new();
-        };
-        if !resp.status().is_success() {
-            return Vec::new();
-        }
-        let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
-        body.get("data")
-            .and_then(|v| v.as_array())
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        item.get("id")
-                            .and_then(|id| id.as_str())
-                            .map(str::to_string)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
+        list_mineru_tiers_endpoint(http, &self.config.base_url()).await
     }
 
     /// Check MinerU 4.5 health endpoint (`/v1/health`).
     pub async fn check_health(&self, http: &HttpClient) -> MinerUHealthStatus {
-        let url = format!("{}/health", self.config.base_url().trim_end_matches('/'));
-        let req = match http.request(reqwest::Method::GET, &url) {
-            Ok(r) => r.timeout(Duration::from_secs(3)),
-            Err(e) => {
-                return MinerUHealthStatus {
-                    reachable: false,
-                    status: e.to_string(),
-                    version: None,
-                    device: None,
-                    endpoint: url,
-                };
-            }
-        };
-
-        match req.send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
-                let status = body
-                    .get("status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("ok")
-                    .to_string();
-                let version = body
-                    .get("version")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                let device = body
-                    .get("runtime")
-                    .and_then(|r| r.get("device"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                MinerUHealthStatus {
-                    reachable: true,
-                    status,
-                    version,
-                    device,
-                    endpoint: url,
-                }
-            }
-            Ok(resp) => MinerUHealthStatus {
-                reachable: false,
-                status: format!("HTTP {}", resp.status().as_u16()),
-                version: None,
-                device: None,
-                endpoint: url,
-            },
-            Err(err) => MinerUHealthStatus {
-                reachable: false,
-                status: err.to_string(),
-                version: None,
-                device: None,
-                endpoint: url,
-            },
-        }
+        check_mineru_health_endpoint(http, &self.config.base_url()).await
     }
 
     pub async fn wait_ready(
-        &self,
+        &mut self,
         http: &HttpClient,
         timeout: Duration,
     ) -> Result<MinerUHealthStatus, MinerUError> {
+        self.wait_ready_cancellable(http, timeout, CancellationToken::new())
+            .await
+    }
+
+    pub async fn wait_ready_cancellable(
+        &mut self,
+        http: &HttpClient,
+        timeout: Duration,
+        cancel: CancellationToken,
+    ) -> Result<MinerUHealthStatus, MinerUError> {
         let deadline = Instant::now() + timeout;
+        let base_url = self.config.base_url();
         loop {
-            let status = self.check_health(http).await;
+            if cancel.is_cancelled() {
+                return Err(MinerUError::Canceled);
+            }
+            let status = tokio::select! {
+                _ = cancel.cancelled() => return Err(MinerUError::Canceled),
+                s = check_mineru_health_endpoint(http, &base_url) => s,
+            };
             if status.reachable && status.status == "ok" {
                 return Ok(status);
             }
+            if let Some(mut reason) = self.check_exited() {
+                if !reason.contains("stderr 尾部") {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let tail = self.last_stderr_tail();
+                    append_stderr_tail_if_missing(&mut reason, &tail);
+                }
+                return Err(MinerUError::Spawn(reason));
+            }
             if Instant::now() >= deadline {
                 let tail = self.last_stderr_tail();
-                let stderr_note = if tail.is_empty() {
-                    String::new()
-                } else {
-                    format!("；stderr 尾部：{}", tail.join(" | "))
-                };
-                return Err(MinerUError::HealthTimeout(format!(
-                    "{}（最后状态：{}{}）",
-                    status.endpoint, status.status, stderr_note
-                )));
+                return Err(format_health_timeout_error(&status, &tail));
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(MinerUError::Canceled),
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
         }
     }
 
     pub async fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            #[cfg(unix)]
+            {
+                let pid = child.id();
+                if let Some(pgid) = pid {
+                    signal_process_group(pgid, "-TERM");
+                }
+                let waited = tokio::time::timeout(GRACEFUL_STOP_TIMEOUT, child.wait()).await;
+                if waited.is_err() {
+                    if let Some(pgid) = pid {
+                        signal_process_group(pgid, "-KILL");
+                    }
+                    let _ = child.kill().await;
+                    let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+                } else if let Some(pgid) = pid {
+                    signal_process_group(pgid, "-KILL");
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
         }
-        let _ = reclaim_mineru_listener(self.config.port);
+        let port = self.config.port;
+        let _ = tokio::task::spawn_blocking(move || reclaim_mineru_listener(port)).await;
     }
 }
 
 impl Drop for MinerUManager {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
+            if let Some(pgid) = child.id() {
+                signal_process_group(pgid, "-KILL");
+            }
             let _ = child.start_kill();
         }
     }
 }
 
+#[cfg(unix)]
+fn signal_process_group(pgid: u32, signal: &str) {
+    if pgid == 0 {
+        return;
+    }
+    let target = format!("-{pgid}");
+    let _ = std::process::Command::new("/bin/kill")
+        .args([signal, "--", &target])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 fn process_command_line(pid: u32) -> String {
-    std::process::Command::new("ps")
+    let ps_bin = if Path::new("/bin/ps").is_file() {
+        "/bin/ps"
+    } else {
+        "ps"
+    };
+    std::process::Command::new(ps_bin)
         .args(["-p", &pid.to_string(), "-o", "command="])
         .output()
         .ok()
@@ -819,9 +864,33 @@ fn process_command_line(pid: u32) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(unix)]
+fn process_pgid(pid: u32) -> Option<u32> {
+    let ps_bin = if Path::new("/bin/ps").is_file() {
+        "/bin/ps"
+    } else {
+        "ps"
+    };
+    std::process::Command::new(ps_bin)
+        .args(["-p", &pid.to_string(), "-o", "pgid="])
+        .output()
+        .ok()
+        .and_then(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<u32>()
+                .ok()
+        })
+}
+
 fn mineru_listener_pids(port: u16) -> Vec<u32> {
+    let lsof_bin = if Path::new("/usr/sbin/lsof").is_file() {
+        "/usr/sbin/lsof"
+    } else {
+        "lsof"
+    };
     let spec = format!("-iTCP:{port}");
-    let Ok(output) = std::process::Command::new("lsof")
+    let Ok(output) = std::process::Command::new(lsof_bin)
         .args(["-nP", &spec, "-sTCP:LISTEN", "-t"])
         .output()
     else {
@@ -834,9 +903,23 @@ fn mineru_listener_pids(port: u16) -> Vec<u32> {
         .collect()
 }
 
-fn signal_pid(pid: u32, signal: &str) {
-    let _ = std::process::Command::new("kill")
-        .args([signal, &pid.to_string()])
+fn signal_listener(pid: u32, signal: &str) {
+    #[cfg(unix)]
+    {
+        if process_pgid(pid) == Some(pid) && pid != std::process::id() {
+            signal_process_group(pid, signal);
+            return;
+        }
+    }
+    let kill_bin = if Path::new("/bin/kill").is_file() {
+        "/bin/kill"
+    } else {
+        "kill"
+    };
+    let _ = std::process::Command::new(kill_bin)
+        .args([signal, "--", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status();
 }
 
@@ -847,19 +930,19 @@ pub fn reclaim_mineru_listener(port: u16) -> Result<(), MinerUError> {
         return Ok(());
     }
     for pid in &pids {
-        signal_pid(*pid, "-TERM");
+        signal_listener(*pid, "-TERM");
     }
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
     while Instant::now() < deadline {
         if mineru_listener_pids(port).is_empty() {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(50));
     }
     for pid in mineru_listener_pids(port) {
-        signal_pid(pid, "-KILL");
+        signal_listener(pid, "-KILL");
     }
-    std::thread::sleep(Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(100));
     if mineru_listener_pids(port).is_empty() {
         Ok(())
     } else {
@@ -888,7 +971,6 @@ pub fn prepare_mineru_runtime(cfg: &MinerULaunchConfig) -> Result<(), MinerUErro
     std::fs::create_dir_all(&cfg.mineru_home)?;
     std::fs::create_dir_all(&cfg.model_dir)?;
     sync_mineru_packs(&mineru_models_dir(), &cfg.model_dir)?;
-    ensure_mineru_complete_manifests(&cfg.model_dir)?;
     write_mineru_model_config(cfg)?;
     Ok(())
 }
@@ -1008,57 +1090,8 @@ mod tests {
         let yaml = std::fs::read_to_string(mineru_home.join("config.yaml")).unwrap();
         assert!(yaml.contains("small_backend: onnx"));
         assert!(yaml.contains("engine: llama-cpp"));
+        assert!(yaml.contains("source: modelscope"));
         assert!(yaml.contains(&model_dir.display().to_string()));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn llama_vlm_args_override_parallel_to_2_for_16gb() {
-        let cfg = LlamaCppVlmConfig::default_m1_pro_16gb(
-            PathBuf::from("/models/MinerU2.5-Pro-2605-1.2B-Q8_0.gguf"),
-            PathBuf::from("/models/mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf"),
-        );
-        let args = build_llama_vlm_args(&cfg);
-        let idx = args.iter().position(|a| a == "--parallel").unwrap();
-        assert_eq!(args[idx + 1], "2");
-        assert!(args.contains(&"-ngl".into()));
-        assert!(args.contains(&"99".into()));
-        assert!(args.contains(&"--no-kv-unified".into()));
-        assert!(args.contains(&"--cache-ram".into()));
-        assert!(args.contains(&"0".into()));
-        assert!(args.contains(&"--mmproj".into()));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn blue_green_env_swaps_atomically_and_rolls_back_on_failure() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/test_tmp")
-            .join(format!("mineru_bg_{}", uuid::Uuid::new_v4()));
-        let mgr = BlueGreenEnvManager::new(&root);
-
-        // Initial promote -> blue
-        let slot1 = mgr.stage_and_swap(|_| Ok(())).unwrap();
-        assert_eq!(slot1, EnvSlot::Blue);
-        assert_eq!(mgr.active_slot(), Some(EnvSlot::Blue));
-
-        // Failed probe for green -> stays on blue!
-        let err = mgr
-            .stage_and_swap(|_| Err("import mineru failed".into()))
-            .unwrap_err();
-        assert!(matches!(err, MinerUError::BlueGreenSwapFailed(_)));
-        assert_eq!(mgr.active_slot(), Some(EnvSlot::Blue));
-
-        // Passing probe for green -> atomic swap to green
-        let slot2 = mgr.stage_and_swap(|_| Ok(())).unwrap();
-        assert_eq!(slot2, EnvSlot::Green);
-        assert_eq!(mgr.active_slot(), Some(EnvSlot::Green));
-
-        // Instant rollback -> blue
-        let rolled = mgr.rollback().unwrap();
-        assert_eq!(rolled, EnvSlot::Blue);
-        assert_eq!(mgr.active_slot(), Some(EnvSlot::Blue));
-
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1253,6 +1286,16 @@ mod tests {
         .unwrap();
         assert_eq!(mineru_version_near(&shim_api).as_deref(), Some("4.5.6"));
 
+        // S1: stale `< 4.5.0` binary still present on disk re-resolves to `4.5.6`.
+        assert!(should_reresolve_mineru_binary(&old_api));
+        assert!(!should_reresolve_mineru_binary(&new_api));
+        let upgraded = resolve_upgraded_binary_in(
+            &old_api,
+            None,
+            &[old_venv.join("bin"), new_venv.join("bin")],
+        );
+        assert_eq!(upgraded, new_api);
+
         // Version gate checks
         assert!(!mineru_version_supported(None));
         assert!(!mineru_version_supported(Some("4.0.12")));
@@ -1261,6 +1304,272 @@ mod tests {
         assert!(mineru_version_supported(Some("4.5.6")));
         assert!(mineru_version_supported(Some("4.5.7.post1")));
         assert!(mineru_version_supported(Some("5.0.0")));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn effective_mineru_tier_ceiling_handles_small_only_offline_and_external_vlm() {
+        // SmallOnly without VLM -> caps to Basic when small models exist, Flash otherwise.
+        assert_eq!(
+            effective_mineru_tier_ceiling(
+                ParseTier::Standard,
+                ParseTier::Standard,
+                MinerUPackChoice::SmallOnly,
+                false,
+                true,
+                false,
+                false,
+            ),
+            ParseTier::Basic
+        );
+        assert_eq!(
+            effective_mineru_tier_ceiling(
+                ParseTier::Standard,
+                ParseTier::Standard,
+                MinerUPackChoice::SmallOnly,
+                false,
+                false,
+                false,
+                false,
+            ),
+            ParseTier::Flash
+        );
+        // Flash stays Flash (never unexpectedly promoted).
+        assert_eq!(
+            effective_mineru_tier_ceiling(
+                ParseTier::Flash,
+                ParseTier::Flash,
+                MinerUPackChoice::SmallOnly,
+                false,
+                true,
+                false,
+                false,
+            ),
+            ParseTier::Flash
+        );
+        // Offline lock + missing local VLM (even with Recommended) -> caps to Basic.
+        assert_eq!(
+            effective_mineru_tier_ceiling(
+                ParseTier::Standard,
+                ParseTier::Standard,
+                MinerUPackChoice::Recommended,
+                false,
+                true,
+                false,
+                true,
+            ),
+            ParseTier::Basic
+        );
+        // External loopback VLM URL overrides missing local VLM even under offline_lock / SmallOnly.
+        assert_eq!(
+            effective_mineru_tier_ceiling(
+                ParseTier::Basic,
+                ParseTier::Standard,
+                MinerUPackChoice::SmallOnly,
+                false,
+                true,
+                true,
+                true,
+            ),
+            ParseTier::Standard
+        );
+        // Online Recommended without VLM yet keeps Standard ceiling.
+        assert_eq!(
+            effective_mineru_tier_ceiling(
+                ParseTier::Basic,
+                ParseTier::Standard,
+                MinerUPackChoice::Recommended,
+                false,
+                true,
+                false,
+                false,
+            ),
+            ParseTier::Standard
+        );
+        // Installed local VLM allows Standard/Advanced even offline.
+        assert_eq!(
+            effective_mineru_tier_ceiling(
+                ParseTier::Basic,
+                ParseTier::Advanced,
+                MinerUPackChoice::Recommended,
+                true,
+                true,
+                false,
+                true,
+            ),
+            ParseTier::Advanced
+        );
+    }
+
+    #[tokio::test]
+    async fn lock_free_health_and_tiers_endpoints_parse_mineru_responses() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /v1/health ") {
+                    r#"{"status":"ok","version":"4.5.6","runtime":{"device":"mps"}}"#
+                } else {
+                    r#"{"data":[{"id":"flash"},{"id":"basic"},{"id":"standard"}]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
+        let base_url = format!("http://{addr}/v1");
+        let health = check_mineru_health_endpoint(&http, &base_url).await;
+        assert!(health.reachable);
+        assert_eq!(health.status, "ok");
+        assert_eq!(health.version.as_deref(), Some("4.5.6"));
+        assert_eq!(health.device.as_deref(), Some("mps"));
+
+        let tiers = list_mineru_tiers_endpoint(&http, &base_url).await;
+        assert_eq!(tiers, vec!["flash", "basic", "standard"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn wait_ready_exits_early_on_crash_and_unlocked_wait_is_cancellable_and_non_blocking() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("mineru_wait_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Pick an ephemeral unused port so health probes fail fast.
+        let dead_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let http = HttpClient::new(Arc::new(AtomicBool::new(false))).unwrap();
+
+        // 1. S2: immediate subprocess crash returns `Spawn` with stderr in << 10s timeout.
+        let crash_script = root.join("crash.sh");
+        std::fs::write(
+            &crash_script,
+            "#!/bin/sh\necho 'fatal boom in mineru' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&crash_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = MinerULaunchConfig::default_m1_pro_16gb(root.join("home1"), String::new());
+        cfg.model_dir = root.join("models1");
+        cfg.port = dead_port;
+        cfg.binary_path = crash_script;
+        let mut mgr = MinerUManager::new(cfg);
+        mgr.start().unwrap();
+        let started = Instant::now();
+        let err = mgr
+            .wait_ready(&http, Duration::from_secs(10))
+            .await
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "wait_ready should detect early exit immediately, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(err, MinerUError::Spawn(ref msg) if msg.contains("fatal boom in mineru")),
+            "expected Spawn with stderr tail, got {err:?}"
+        );
+
+        // 2. B2 + B5: slow-starting child with grandchild; unlocked wait does NOT block
+        //    manager mutex, cancels cleanly, and `stop()` terminates grandchild process group.
+        let slow_script = root.join("slow_with_child.sh");
+        let child_pid_file = root.join("grandchild.pid");
+        std::fs::write(
+            &slow_script,
+            format!(
+                "#!/bin/sh\nsleep 30 &\necho $! > '{}'\nwait\n",
+                child_pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut slow_cfg =
+            MinerULaunchConfig::default_m1_pro_16gb(root.join("home2"), String::new());
+        slow_cfg.model_dir = root.join("models2");
+        slow_cfg.port = dead_port;
+        slow_cfg.binary_path = slow_script;
+        let base_url = slow_cfg.base_url();
+
+        let shared_mgr = Arc::new(tokio::sync::Mutex::new(MinerUManager::new(slow_cfg)));
+        shared_mgr.lock().await.start().unwrap();
+
+        let cancel = CancellationToken::new();
+        let mgr_bg = Arc::clone(&shared_mgr);
+        let http_bg = http.clone();
+        let cancel_bg = cancel.clone();
+        let wait_task = tokio::spawn(async move {
+            wait_mineru_ready_unlocked(
+                &mgr_bg,
+                &http_bg,
+                &base_url,
+                Duration::from_secs(30),
+                cancel_bg,
+            )
+            .await
+        });
+
+        // Wait until grandchild pid file is written, then verify mutex is immediately acquirable.
+        let mut grandchild_pid: Option<u32> = None;
+        for _ in 0..30 {
+            if let Ok(raw) = std::fs::read_to_string(&child_pid_file) {
+                if let Ok(pid) = raw.trim().parse::<u32>() {
+                    grandchild_pid = Some(pid);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let grandchild_pid = grandchild_pid.expect("grandchild pid should be recorded");
+
+        let lock_start = Instant::now();
+        {
+            let _guard = shared_mgr.lock().await;
+        }
+        assert!(
+            lock_start.elapsed() < Duration::from_millis(150),
+            "manager mutex was blocked during wait_mineru_ready_unlocked"
+        );
+
+        cancel.cancel();
+        let wait_res = wait_task.await.unwrap();
+        assert!(matches!(wait_res, Err(MinerUError::Canceled)));
+
+        let stop_start = Instant::now();
+        shared_mgr.lock().await.stop().await;
+        assert!(
+            stop_start.elapsed() < Duration::from_secs(2),
+            "stop() exceeded 2s budget: {:?}",
+            stop_start.elapsed()
+        );
+        // Verify grandchild in the process group was also terminated.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            process_command_line(grandchild_pid).is_empty(),
+            "grandchild pid {grandchild_pid} survived process-group stop()"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

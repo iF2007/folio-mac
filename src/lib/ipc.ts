@@ -14,6 +14,7 @@ export type CapabilityId =
 
 export type PresetId = 'local_offline' | 'hybrid_fast' | 'cloud_lite' | 'custom'
 export type ModelSource = 'huggingface' | 'hf_mirror' | 'modelscope' | 'local'
+export type PypiMirror = 'aliyun' | 'tsinghua' | 'official'
 export type ParseTier = 'flash' | 'basic' | 'standard' | 'advanced'
 export const PARSE_TIERS: readonly ParseTier[] = ['flash', 'basic', 'standard', 'advanced']
 
@@ -53,7 +54,6 @@ const MINERU_MODEL_IDS = new Set([
   'MinerU-4.5_models_torch',
   'MinerU2.5-Pro-2605-1.2B-GGUF',
   'MinerU2.5-Pro-2605-1.2B',
-  'ggml-org/GLM-OCR-GGUF',
 ])
 
 export function isMineruModelId(modelId: string): boolean {
@@ -114,6 +114,7 @@ export interface ServiceHubConfig {
   offline_lock: boolean
   model_dir: string
   model_source: ModelSource
+  pypi_mirror?: PypiMirror
   default_parse_tier: ParseTier
   default_parse_mode: ParseMode
   image_analysis_enabled: boolean
@@ -123,6 +124,50 @@ export interface ServiceHubConfig {
   memory_budget: MemoryBudget
   routes: CapabilityRoute[]
   provider_overrides?: Record<string, ProviderOverride>
+}
+
+/** Merge a scene preset template while preserving user-level directory, mirrors, and provider overrides. */
+export function applyPresetToConfig(
+  current: ServiceHubConfig,
+  template: ServiceHubConfig,
+  presetId: PresetId,
+): ServiceHubConfig {
+  return {
+    ...template,
+    model_dir: current.model_dir,
+    model_source: current.model_source,
+    pypi_mirror: current.pypi_mirror ?? template.pypi_mirror ?? 'aliyun',
+    provider_overrides: current.provider_overrides,
+    preset: presetId,
+  }
+}
+
+/** Return true when OCR is enabled and routed to local MinerU. */
+export function hasLocalMineruOcrRoute(hub: ServiceHubConfig): boolean {
+  return hub.routes.some(
+    (r) =>
+      r.capability === 'ocr' &&
+      r.enabled &&
+      r.target === 'local' &&
+      r.provider_id === 'mineru_local',
+  )
+}
+
+/**
+ * Update `default_parse_tier` and keep local MinerU OCR route's `model_id` synchronized
+ * (`MinerU-4.5-<tier>`) so routing matrix and backend launch config never drift.
+ */
+export function withSyncedParseTier(hub: ServiceHubConfig, tier: ParseTier): ServiceHubConfig {
+  const canonicalTier = normalizeParseTier(tier)
+  return {
+    ...hub,
+    default_parse_tier: canonicalTier,
+    routes: hub.routes.map((r) =>
+      r.capability === 'ocr' && r.target === 'local' && r.provider_id === 'mineru_local'
+        ? { ...r, model_id: `MinerU-4.5-${canonicalTier}` }
+        : r,
+    ),
+  }
 }
 
 export interface ReaderTypography {
@@ -201,8 +246,10 @@ export interface LocalRuntimeStatus {
   mineru_version_ok: boolean
   python_found: boolean
   python_version?: string | null
+  python_path?: string | null
   python_ok: boolean
   uv_found: boolean
+  uv_path?: string | null
   onnx_ready: boolean
   torch_ready: boolean
   gguf_ready: boolean
@@ -332,6 +379,27 @@ export interface MinerUHealthStatus {
   endpoint: string
 }
 
+export type MineruInstallStage =
+  | 'creating_venv'
+  | 'installing_packages'
+  | 'verifying'
+  | 'done'
+  | 'canceled'
+  | 'failed'
+
+export interface MineruInstallProgressEvent {
+  stage: MineruInstallStage
+  message: string
+  line?: string | null
+}
+
+export interface ModelDownloadProgressEvent {
+  model_id: string
+  filename: string
+  downloaded_bytes: number
+  total_bytes?: number | null
+}
+
 export interface CompanionStreamEvent {
   conversation_id: string
   kind: 'delta' | 'reasoning_delta' | 'done' | 'error'
@@ -373,6 +441,10 @@ export const ipc = {
   getMemoryBudget: () => invokeTauri<MemoryBudgetReport>('get_memory_budget'),
   listModelCatalog: () => invokeTauri<ModelCatalogStatus[]>('list_model_catalog'),
   setModelSource: (source: ModelSource) => invokeTauri<ServiceHubConfig>('set_model_source', { source }),
+  setPypiMirror: (mirror: PypiMirror) => invokeTauri<ServiceHubConfig>('set_pypi_mirror', { mirror }),
+  openModelDir: () => invokeTauri<string>('open_model_dir'),
+  installMineru: () => invokeTauri<SetupStatus>('install_mineru'),
+  cancelMineruInstall: () => invokeTauri<boolean>('cancel_mineru_install'),
   downloadModel: (modelId: string, filename: string) =>
     invokeTauri<DownloadOutcome>('download_model', { modelId, filename }),
   previewHfModelVariant: (catalogModelId: string, repo: string) =>
@@ -450,6 +522,8 @@ export const ipc = {
   deleteExcerpt: (excerptId: string) => invokeTauri<boolean>('delete_excerpt', { excerptId }),
   exportExcerptsMarkdown: (bookId?: string | null) =>
     invokeTauri<string>('export_excerpts_markdown', { bookId: bookId ?? null }),
+  exportExcerptsToFile: (bookId: string | null, outputPath: string) =>
+    invokeTauri<number>('export_excerpts_to_file', { bookId, outputPath }),
   listDictionaries: () => invokeTauri<DictionaryRecord[]>('list_dictionaries'),
   addDictionary: (filePath: string) => invokeTauri<DictionaryRecord>('add_dictionary', { filePath }),
   removeDictionary: (dictId: string) => invokeTauri<boolean>('remove_dictionary', { dictId }),
@@ -492,11 +566,21 @@ export async function restartMineruIfRunning(): Promise<MinerUHealthStatus | nul
   return ipc.startMineru()
 }
 
+function hasTauriEventBridge(): boolean {
+  if (!isTauriRuntime()) return false
+  const internals = (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+  return (
+    typeof internals === 'object' &&
+    internals !== null &&
+    typeof (internals as Record<string, unknown>).transformCallback === 'function'
+  )
+}
+
 /** Subscribe to `"companion-stream"` events emitted by Tauri `ask_companion`. */
 export async function listenCompanionStream(
   handler: (event: CompanionStreamEvent) => void,
 ): Promise<() => void> {
-  if (!isTauriRuntime()) return () => {}
+  if (!hasTauriEventBridge()) return () => {}
   return listen<CompanionStreamEvent>('companion-stream', (evt) => {
     handler(evt.payload)
   })
@@ -512,8 +596,26 @@ export interface ParseJobUpdatedEvent {
 export async function listenParseJobUpdated(
   handler: (event: ParseJobUpdatedEvent) => void,
 ): Promise<() => void> {
-  if (!isTauriRuntime()) return () => {}
+  if (!hasTauriEventBridge()) return () => {}
   return listen<ParseJobUpdatedEvent>('parse-job-updated', (evt) => {
+    handler(evt.payload)
+  })
+}
+
+export async function listenMineruInstallProgress(
+  handler: (event: MineruInstallProgressEvent) => void,
+): Promise<() => void> {
+  if (!hasTauriEventBridge()) return () => {}
+  return listen<MineruInstallProgressEvent>('mineru-install-progress', (evt) => {
+    handler(evt.payload)
+  })
+}
+
+export async function listenModelDownloadProgress(
+  handler: (event: ModelDownloadProgressEvent) => void,
+): Promise<() => void> {
+  if (!hasTauriEventBridge()) return () => {}
+  return listen<ModelDownloadProgressEvent>('model-download-progress', (evt) => {
     handler(evt.payload)
   })
 }

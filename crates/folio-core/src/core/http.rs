@@ -178,7 +178,9 @@ impl HttpClient {
     pub fn new(offline_lock: Arc<AtomicBool>) -> Result<Self, HttpError> {
         let direct = Client::builder()
             .no_proxy()
+            .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(8)
             .redirect(make_redirect_policy(Arc::clone(&offline_lock)))
             .user_agent(concat!("folio-mac/", env!("CARGO_PKG_VERSION")))
@@ -186,7 +188,9 @@ impl HttpClient {
             .map_err(|e| HttpError::BuildClient(e.to_string()))?;
 
         let proxied = Client::builder()
+            .tcp_nodelay(true)
             .connect_timeout(Duration::from_secs(15))
+            .pool_idle_timeout(Duration::from_secs(90))
             .pool_max_idle_per_host(8)
             .redirect(make_redirect_policy(Arc::clone(&offline_lock)))
             .user_agent(concat!("folio-mac/", env!("CARGO_PKG_VERSION")))

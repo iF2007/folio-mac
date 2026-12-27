@@ -32,17 +32,19 @@ export function DictPopover({
   onExplainWithCompanion,
 }: DictPopoverProps) {
   const rootRef = useRef<HTMLDivElement | null>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') {
         e.stopPropagation()
-        onClose()
+        onCloseRef.current()
       }
     }
     function onPointerDown(e: PointerEvent) {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        onClose()
+        onCloseRef.current()
       }
     }
     document.addEventListener('keydown', onKeyDown)
@@ -51,7 +53,7 @@ export function DictPopover({
       document.removeEventListener('keydown', onKeyDown)
       document.removeEventListener('pointerdown', onPointerDown)
     }
-  }, [onClose])
+  }, [])
 
   return (
     <div
@@ -59,7 +61,7 @@ export function DictPopover({
       role="dialog"
       aria-label="快速查词"
       data-testid="dict-popover"
-      className="w-80 rounded-lg border border-hairline bg-surface-elevated p-3 shadow-xl"
+      className="w-80 max-w-[calc(100vw-2rem)] rounded-lg border border-hairline bg-surface-elevated p-3 shadow-xl"
     >
       <div className="flex items-center justify-between gap-2 border-b border-hairline pb-2">
         <div className="flex min-w-0 items-center gap-1.5">

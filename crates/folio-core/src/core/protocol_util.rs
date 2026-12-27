@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
@@ -217,6 +218,42 @@ pub fn resolve_safe_path(
         return Err(ProtocolUtilError::PathTraversal(relative_path.to_string()));
     }
     Ok(canonical_target)
+}
+
+/// Decode percent-encoded URI path/href segments (`%XX`), borrowing input
+/// with zero allocation when no `%` is present.
+pub fn percent_decode(input: &str) -> Cow<'_, str> {
+    if !input.as_bytes().contains(&b'%') {
+        return Cow::Borrowed(input);
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Cow::Owned(
+        String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+    )
+}
+
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Guess MIME type for local assets served via `folio://`.
@@ -449,5 +486,21 @@ mod tests {
             plan_protocol_response(Some("bytes=9999-"), 1024, cap),
             RangeResponsePlan::NotSatisfiable { total_size: 1024 }
         );
+    }
+
+    #[test]
+    fn percent_decode_borrows_plain_and_decodes_utf8_and_malformed() {
+        assert!(matches!(
+            percent_decode("books/plain-name.pdf"),
+            Cow::Borrowed("books/plain-name.pdf")
+        ));
+        assert_eq!(
+            percent_decode("Text/ch%201%2B%E4%B8%AD%E6%96%87.xhtml"),
+            "Text/ch 1+中文.xhtml"
+        );
+        // Malformed or incomplete `%` sequences are preserved verbatim.
+        assert_eq!(percent_decode("100%25_%ZZ_%2_%"), "100%_%ZZ_%2_%");
+        // Invalid UTF-8 bytes fall back lossily without panicking.
+        assert_eq!(percent_decode("a%FFb"), "a\u{FFFD}b");
     }
 }

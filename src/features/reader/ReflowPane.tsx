@@ -7,7 +7,6 @@ import { parseBboxOrDefault } from '@/lib/bbox'
 import type { ParsedBlockRow, TranslateBlockResult } from '@/lib/ipc'
 import {
   estimateBlockHeightPx,
-  renderLatexAsync,
   renderLatexCached,
   sanitizeHtml,
   tokenizeInlineMath,
@@ -27,7 +26,7 @@ interface ReflowPaneProps {
   onSelectBlock: (block: ParsedBlockRow) => void
   onUpgradeAdvanced: (pageIdx: number) => void
   onTextSelection?: (text: string, block: ParsedBlockRow) => void
-  onRequestTranslateVisible?: (blocks: ParsedBlockRow[]) => void
+  onRequestTranslateVisible?: (blocks: ParsedBlockRow[]) => void | Promise<boolean | void>
 }
 
 export function resolveBlockImageUrl(bookId: string, imagePath: string): string {
@@ -88,28 +87,11 @@ function FormulaBlock({
   onUpgradeAdvanced: (pageIdx: number) => void
 }) {
   const normalizedLatex = latex?.trim() ?? ''
-  const [rendered, setRendered] = useState(() =>
-    normalizedLatex ? renderLatexCached(normalizedLatex, true) : null,
+  const rendered = useMemo(
+    () => (normalizedLatex ? renderLatexCached(normalizedLatex, true) : null),
+    [normalizedLatex],
   )
   const [showOriginalImage, setShowOriginalImage] = useState(false)
-
-  useEffect(() => {
-    if (!normalizedLatex) {
-      setRendered(null)
-      return
-    }
-    let alive = true
-    renderLatexAsync(normalizedLatex, true)
-      .then((res) => {
-        if (alive) setRendered(res)
-      })
-      .catch(() => {
-        if (alive) setRendered(renderLatexCached(normalizedLatex, true))
-      })
-    return () => {
-      alive = false
-    }
-  }, [normalizedLatex])
 
   if (!normalizedLatex || !rendered?.ok || showOriginalImage) {
     const notice = !normalizedLatex
@@ -184,6 +166,10 @@ export function ReflowPane({
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const requestedTranslateRef = useRef<Set<string>>(new Set())
 
+  useEffect(() => {
+    requestedTranslateRef.current.clear()
+  }, [bookId])
+
   const baseHeights = useMemo(
     () =>
       blocks.map((b) =>
@@ -239,7 +225,18 @@ export function ReflowPane({
         .slice(0, 6)
       if (visible.length > 0) {
         for (const b of visible) requestedTranslateRef.current.add(b.id)
-        onRequestTranslateVisible(visible)
+        const pendingResult = onRequestTranslateVisible(visible)
+        if (pendingResult && typeof (pendingResult as Promise<unknown>).then === 'function') {
+          void (pendingResult as Promise<boolean | void>)
+            .then((ok) => {
+              if (ok === false) {
+                for (const b of visible) requestedTranslateRef.current.delete(b.id)
+              }
+            })
+            .catch(() => {
+              for (const b of visible) requestedTranslateRef.current.delete(b.id)
+            })
+        }
       }
     }, 120)
     return () => clearTimeout(timer)
@@ -303,13 +300,16 @@ export function ReflowPane({
                 left: 0,
                 width: '100%',
                 transform: `translateY(${vRow.start}px)`,
-                contentVisibility: 'auto',
               }}
               className="pb-3"
             >
               <article
                 data-testid={`reflow-block-${block.id}`}
-                onClick={() => onSelectBlock(block)}
+                onClick={() => {
+                  const sel = String(window.getSelection() ?? '').trim()
+                  if (sel.length > 0) return
+                  onSelectBlock(block)
+                }}
                 onMouseUp={() => {
                   const sel = String(window.getSelection() ?? '').trim()
                   if (sel.length > 0 && onTextSelection) {

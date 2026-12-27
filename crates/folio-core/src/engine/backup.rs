@@ -87,6 +87,7 @@ pub fn export_library_backup(
 
     // Create a consistent SQLite snapshot via VACUUM INTO, then delete secrets rows.
     let src_conn = Connection::open(db_path)?;
+    src_conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let escaped = tmp_db.to_string_lossy().replace('\'', "''");
     src_conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
     drop(src_conn);

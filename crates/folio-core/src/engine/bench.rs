@@ -35,8 +35,8 @@ pub struct BenchmarkComparison {
 }
 
 /// Parse `MINERU_PROFILE_STAGES=1` output lines:
-/// - Real MinerU 4.5.3 `mineru/utils/timing.py`: `MinerU stage: name=<stage>, elapsed_s=<float>, pid=<pid>`
-/// - Real MinerU 4.5.3 `mineru/backend/analyze.py`: `model_list infer finished, file_suffix=<ext>, pages=<n>, cost=<float>s, speed=<float> page/s`
+/// - Real MinerU 4.5.6 `mineru/utils/timing.py`: `MinerU stage: name=<stage>, elapsed_s=<float>, pid=<pid>`
+/// - Real MinerU 4.5.6 `mineru/backend/analyze.py`: `model_list infer finished, file_suffix=<ext>, pages=<n>, cost=<float>s, speed=<float> page/s`
 /// - Legacy/custom `[profile] name: 123.4ms`, `[stage] name: 1.2s`, and JSON objects (`{"stage":...,"duration_ms":...}`).
 pub fn parse_mineru_profile_stages(raw: &str) -> Vec<StageTiming> {
     let mut out = Vec::new();
@@ -45,12 +45,12 @@ pub fn parse_mineru_profile_stages(raw: &str) -> Vec<StageTiming> {
         if trimmed.is_empty() {
             continue;
         }
-        // Real MinerU 4.5.3 stage_timer line (possibly prefixed with loguru metadata).
+        // Real MinerU 4.5.6 stage_timer line (possibly prefixed with loguru metadata).
         if let Some(timing) = parse_mineru_45_stage_line(trimmed) {
             out.push(timing);
             continue;
         }
-        // Real MinerU 4.5.3 infer summary line.
+        // Real MinerU 4.5.6 infer summary line.
         if let Some(timing) = parse_mineru_45_infer_summary(trimmed) {
             out.push(timing);
             continue;

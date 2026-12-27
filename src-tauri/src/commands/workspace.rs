@@ -1,12 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use folio_core::{
     build_llm_gateway, compare_backends, enqueue_flash_then_refine, export_library_backup,
     extract_epub_chapter_at, extract_epub_chapters, handle_mcp_jsonrpc, hybrid_retrieve,
-    parse_mineru_profile_stages, persist_parsed_document, provider_presets,
-    repair_parsed_document_from_native, repair_parsed_document_ocr_text,
+    list_mineru_tiers_endpoint, parse_mineru_profile_stages, persist_parsed_document,
+    provider_presets, repair_parsed_document_from_native, repair_parsed_document_ocr_text,
     restore_library_backup_staged, start_mcp_http_server, tokenize_for_fts,
     translate_blocks_cached, unix_now_ms, validate_citations, validate_doc_id, AppSettings,
     BackendBenchmarkReport, BackupManifest, BenchmarkComparison, BookRecord, CapabilityId,
@@ -24,10 +25,12 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    apply_runtime_settings, load_app_settings, AppState, MCP_CONFIG_DB_KEY, SETTINGS_DB_KEY,
+    apply_runtime_settings, compute_effective_mineru_ceiling, load_app_settings,
+    restart_mineru_and_wait, start_mineru_and_wait, AppState, MCP_CONFIG_DB_KEY, SETTINGS_DB_KEY,
 };
 
 const MAX_REPARSE_FILE_BYTES: u64 = 200 * 1024 * 1024; // 200 MiB cap for HTTP upload
+const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn is_embedding_model_id(model_id: &str) -> bool {
     model_id.to_ascii_lowercase().contains("embed")
@@ -144,7 +147,10 @@ async fn probe_local_generation_model(
         .get(&profile.id)
         .and_then(|o| o.base_url.clone());
     let gw = build_llm_gateway(profile.clone(), api_key.clone(), base_override.clone());
-    let models = gw.list_models(&state.http).await.ok()?;
+    let models = tokio::time::timeout(LOCAL_PROBE_TIMEOUT, gw.list_models(&state.http))
+        .await
+        .ok()?
+        .ok()?;
     let model_id = pick_first_generation_model(&models)?;
     Some(ResolvedGenerationTarget {
         provider_id: profile.id.clone(),
@@ -164,6 +170,7 @@ async fn resolve_generation_target(
     explicit_provider: Option<String>,
     explicit_model: Option<String>,
     probe_configured_local: bool,
+    preloaded_cloud_keys: Option<&HashSet<String>>,
 ) -> Result<Option<ResolvedGenerationTarget>, String> {
     let providers = provider_presets();
     let offline_locked = settings.service_hub.offline_lock || state.http.is_offline_locked();
@@ -174,7 +181,7 @@ async fn resolve_generation_target(
             .or_else(|| effective_route.and_then(|r| r.provider_id.clone()))
             .unwrap_or_else(|| "omlx".to_string());
         let (profile, api_key, base_override) =
-            resolve_provider_and_key(state, &provider_id).await?;
+            resolve_provider_and_key(state, settings, &provider_id).await?;
         let Some(model_id) = resolve_generation_model_id(
             explicit_model.or_else(|| effective_route.and_then(|r| r.model_id.clone())),
             &profile,
@@ -213,7 +220,7 @@ async fn resolve_generation_target(
     }
 
     if let Ok((profile, api_key, base_override)) =
-        resolve_provider_and_key(state, &configured_provider_id).await
+        resolve_provider_and_key(state, settings, &configured_provider_id).await
     {
         if let Some(model_id) = configured_model {
             if profile.kind == ProviderKind::Cloud {
@@ -222,7 +229,10 @@ async fn resolve_generation_target(
                 }
             } else if probe_configured_local {
                 let gw = build_llm_gateway(profile.clone(), api_key.clone(), base_override.clone());
-                if gw.list_models(&state.http).await.is_err() {
+                if !matches!(
+                    tokio::time::timeout(LOCAL_PROBE_TIMEOUT, gw.list_models(&state.http)).await,
+                    Ok(Ok(_))
+                ) {
                     return Ok(None);
                 }
             }
@@ -237,6 +247,7 @@ async fn resolve_generation_target(
 
         // Route has no explicit model_id: prefer a non-embedding default on the configured
         // provider when usable (e.g. cloud provider with key, or llama_cpp/mlx_lm).
+        let mut configured_local_probed = false;
         if let Some(model_id) = resolve_generation_model_id(None, &profile) {
             let cloud_ready = profile.kind == ProviderKind::Cloud
                 && !offline_locked
@@ -251,8 +262,12 @@ async fn resolve_generation_target(
                         model_id,
                     }));
                 }
+                configured_local_probed = true;
                 let gw = build_llm_gateway(profile.clone(), api_key.clone(), base_override.clone());
-                if gw.list_models(&state.http).await.is_ok() {
+                if matches!(
+                    tokio::time::timeout(LOCAL_PROBE_TIMEOUT, gw.list_models(&state.http)).await,
+                    Ok(Ok(_))
+                ) {
                     return Ok(Some(ResolvedGenerationTarget {
                         provider_id: configured_provider_id,
                         profile,
@@ -265,7 +280,11 @@ async fn resolve_generation_target(
         }
 
         // 1. If the configured local provider is listening and serves a generation model, use it.
-        if profile.kind == ProviderKind::Local && profile.capabilities.contains(&capability) {
+        //    Skip re-probing when the probe above already timed out or failed (L3).
+        if !configured_local_probed
+            && profile.kind == ProviderKind::Local
+            && profile.capabilities.contains(&capability)
+        {
             if let Some(live) = probe_local_generation_model(state, settings, &profile).await {
                 return Ok(Some(live));
             }
@@ -274,9 +293,16 @@ async fn resolve_generation_target(
 
     // 2. If not offline-locked and the user saved a cloud key, route to that cloud provider.
     if !offline_locked {
-        let configured_keys = configured_cloud_key_ids(state, &providers).await;
+        let fetched_keys;
+        let configured_keys = match preloaded_cloud_keys {
+            Some(keys) => keys,
+            None => {
+                fetched_keys = configured_cloud_key_ids(state, &providers).await;
+                &fetched_keys
+            }
+        };
         if let Some((profile, model_id)) =
-            pick_fallback_cloud_provider(capability, &providers, &configured_keys, false)
+            pick_fallback_cloud_provider(capability, &providers, configured_keys, false)
         {
             let api_key = if let Some(ref kid) = profile.secret_key_id {
                 state.secrets.get_key(kid).await.ok().flatten()
@@ -298,7 +324,10 @@ async fn resolve_generation_target(
         }
     }
 
-    // 3. Otherwise probe other local generation runtimes that are actually listening.
+    // 3. Concurrently probe other local generation runtimes with a short 2s timeout,
+    //    preserving the exact priority order (S6).
+    let mut probe_tasks = tokio::task::JoinSet::new();
+    let mut priority_idx = 0_usize;
     for candidate_id in ["omlx", "ollama", "llama_cpp", "mlx_lm", "custom_local"] {
         if candidate_id == configured_provider_id {
             continue;
@@ -312,9 +341,58 @@ async fn resolve_generation_target(
         if !profile.capabilities.contains(&capability) {
             continue;
         }
-        if let Some(live) = probe_local_generation_model(state, settings, profile).await {
-            return Ok(Some(live));
+        let api_key = if let Some(ref kid) = profile.secret_key_id {
+            state.secrets.get_key(kid).await.ok().flatten()
+        } else {
+            None
+        };
+        let base_override = settings
+            .service_hub
+            .provider_overrides
+            .get(&profile.id)
+            .and_then(|o| o.base_url.clone());
+        let http = state.http.clone();
+        let profile_owned = profile.clone();
+        let idx = priority_idx;
+        priority_idx += 1;
+        probe_tasks.spawn(async move {
+            let gw = build_llm_gateway(
+                profile_owned.clone(),
+                api_key.clone(),
+                base_override.clone(),
+            );
+            let models = tokio::time::timeout(LOCAL_PROBE_TIMEOUT, gw.list_models(&http))
+                .await
+                .ok()?
+                .ok()?;
+            let model_id = pick_first_generation_model(&models)?;
+            Some((
+                idx,
+                ResolvedGenerationTarget {
+                    provider_id: profile_owned.id.clone(),
+                    profile: profile_owned,
+                    api_key,
+                    base_override,
+                    model_id,
+                },
+            ))
+        });
+    }
+
+    let mut best: Option<(usize, ResolvedGenerationTarget)> = None;
+    while let Some(joined) = probe_tasks.join_next().await {
+        if let Ok(Some((idx, target))) = joined {
+            if best.as_ref().is_none_or(|(best_idx, _)| idx < *best_idx) {
+                best = Some((idx, target));
+                if idx == 0 {
+                    probe_tasks.abort_all();
+                    break;
+                }
+            }
         }
+    }
+    if let Some((_, target)) = best {
+        return Ok(Some(target));
     }
 
     Ok(None)
@@ -326,9 +404,8 @@ pub async fn check_chat_readiness(
 ) -> Result<ChatReadinessStatus, String> {
     let settings = load_app_settings(&state).await?;
     let providers = provider_presets();
-    let has_cloud_key = !configured_cloud_key_ids(&state, &providers)
-        .await
-        .is_empty();
+    let cloud_keys = configured_cloud_key_ids(&state, &providers).await;
+    let has_cloud_key = !cloud_keys.is_empty();
     let chat_route = settings
         .service_hub
         .routes
@@ -342,6 +419,7 @@ pub async fn check_chat_readiness(
         None,
         None,
         true,
+        Some(&cloud_keys),
     )
     .await?;
     Ok(match target {
@@ -547,12 +625,10 @@ fn mineru_error_broken_pipe(err: &str) -> bool {
 }
 
 async fn restart_local_mineru(state: &AppState) -> Result<(), String> {
-    let mut mgr = state.mineru.lock().await;
-    mgr.stop().await;
-    super::start_mineru_and_wait(
+    restart_mineru_and_wait(
         state,
-        &mut mgr,
-        std::time::Duration::from_secs(90),
+        None,
+        Duration::from_secs(90),
         "MinerU 健康检查未通过",
     )
     .await
@@ -561,76 +637,126 @@ async fn restart_local_mineru(state: &AppState) -> Result<(), String> {
 
 async fn ensure_local_mineru_for_tier(
     state: &AppState,
+    settings: &AppSettings,
     requested_tier: ParseTier,
     explicit_manual: bool,
-) -> Result<(), String> {
-    let mut mgr = state.mineru.lock().await;
+) -> Result<Vec<String>, String> {
+    let (max_ceiling, small_installed, vlm_installed, _has_external_vlm) =
+        compute_effective_mineru_ceiling(state, settings, requested_tier).await;
+    if explicit_manual && requested_tier > max_ceiling {
+        let offline_lock = settings.service_hub.offline_lock || state.http.is_offline_locked();
+        if !small_installed {
+            return Err(format!(
+                "本地尚未安装 MinerU 模型包，当前仅支持 flash 档。请先在「设置 → 服务与模型」下载所需模型包后再使用 {} 档。",
+                requested_tier.as_str()
+            ));
+        }
+        if offline_lock && !vlm_installed {
+            return Err(format!(
+                "严格离线锁已开启且本地尚未安装视觉模型（VLM）包，无法在离线状态下启动 {} 档。请先关闭离线锁并在「设置 → 服务与模型」下载视觉模型，或改选 flash / basic 档。",
+                requested_tier.as_str()
+            ));
+        }
+        return Err(format!(
+            "当前仅安装了小模型包（未包含视觉模型），不支持 {} 档。请前往「设置 → 服务与模型」切换为推荐模型包并下载视觉模型，或改选 flash / basic 档。",
+            requested_tier.as_str()
+        ));
+    }
+
+    let (is_running, current_ceiling, current_cfg) = {
+        let mut mgr = state.mineru.lock().await;
+        let running = mgr.is_running();
+        let cfg = mgr.config().clone();
+        (running, cfg.tier_ceiling, cfg)
+    };
     let mut restarted = false;
 
-    if explicit_manual && requested_tier > mgr.config().tier_ceiling {
-        let mut next_cfg = mgr.config().clone();
-        next_cfg.tier_ceiling = requested_tier;
-        next_cfg.tier = requested_tier;
-        mgr.set_config(next_cfg);
-        if mgr.is_running() {
-            mgr.stop().await;
-        }
-        super::start_mineru_and_wait(
+    if explicit_manual && requested_tier > current_ceiling {
+        let mut next_cfg = current_cfg;
+        next_cfg.tier_ceiling = requested_tier.min(max_ceiling);
+        next_cfg.tier = requested_tier.min(max_ceiling);
+        restart_mineru_and_wait(
             state,
-            &mut mgr,
-            std::time::Duration::from_secs(90),
+            Some(next_cfg),
+            Duration::from_secs(90),
             "MinerU 升档重启健康检查未通过",
         )
         .await?;
         restarted = true;
-    } else if !mgr.is_running() {
-        super::start_mineru_and_wait(
-            state,
-            &mut mgr,
-            std::time::Duration::from_secs(90),
-            "MinerU 健康检查未通过",
-        )
-        .await?;
+    } else if !is_running {
+        apply_runtime_settings(state, settings).await;
+        start_mineru_and_wait(state, Duration::from_secs(90), "MinerU 健康检查未通过").await?;
         restarted = true;
     }
 
-    if explicit_manual {
-        let mut advertised = mgr.list_tiers(&state.http).await;
+    let base_url = state.mineru_base_url();
+    let mut advertised = list_mineru_tiers_endpoint(&state.http, &base_url).await;
+    if explicit_manual && !advertised.is_empty() && !tier_is_advertised(requested_tier, &advertised)
+    {
+        if !restarted {
+            let mut next_cfg = { state.mineru.lock().await.config().clone() };
+            let target_ceiling = next_cfg.tier_ceiling.max(requested_tier).min(max_ceiling);
+            next_cfg.tier_ceiling = target_ceiling;
+            next_cfg.tier = requested_tier.min(target_ceiling);
+            restart_mineru_and_wait(
+                state,
+                Some(next_cfg),
+                Duration::from_secs(90),
+                "MinerU 升档重启健康检查未通过",
+            )
+            .await?;
+            let next_base = state.mineru_base_url();
+            advertised = list_mineru_tiers_endpoint(&state.http, &next_base).await;
+        }
         if !advertised.is_empty() && !tier_is_advertised(requested_tier, &advertised) {
-            if !restarted {
-                let mut next_cfg = mgr.config().clone();
-                next_cfg.tier_ceiling = next_cfg.tier_ceiling.max(requested_tier);
-                next_cfg.tier = requested_tier;
-                mgr.set_config(next_cfg);
-                mgr.stop().await;
-                super::start_mineru_and_wait(
-                    state,
-                    &mut mgr,
-                    std::time::Duration::from_secs(90),
-                    "MinerU 升档重启健康检查未通过",
-                )
-                .await?;
-                advertised = mgr.list_tiers(&state.http).await;
-            }
-            if !advertised.is_empty() && !tier_is_advertised(requested_tier, &advertised) {
-                return Err(format!(
-                    "本地 MinerU 当前未开放 {} 档（已开放：{}）。请先在「设置 → 服务与模型」确认对应模型包已下载完整，或改选可用档位。",
-                    requested_tier.as_str(),
-                    advertised.join(", ")
-                ));
-            }
+            return Err(format!(
+                "本地 MinerU 当前未开放 {} 档（已开放：{}）。请先在「设置 → 服务与模型」确认对应模型包已下载完整，或改选可用档位。",
+                requested_tier.as_str(),
+                advertised.join(", ")
+            ));
         }
     }
 
-    Ok(())
+    Ok(advertised)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_file_ocr_request(
+    book_id: &str,
+    book_format: &str,
+    file_bytes: Arc<Vec<u8>>,
+    tier: ParseTier,
+    parse_mode: ParseMode,
+    page_idx: u32,
+    dpi: u32,
+    model_override: Option<String>,
+) -> OcrRequest {
+    OcrRequest {
+        doc_id: book_id.to_string(),
+        file_name: format!("source.{book_format}"),
+        file_bytes,
+        mime_type: mime_for_book_format(book_format),
+        tier,
+        parse_mode,
+        page_range: if book_format == "pdf" {
+            Some(format!("{}", page_idx + 1))
+        } else {
+            None
+        },
+        dpi: Some(dpi),
+        model_override,
+        version_override: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn parse_mineru_best_available(
     state: &AppState,
     drv: &MinerUV1Driver,
     req: OcrRequest,
     local: bool,
     explicit_manual: bool,
+    advertised: Vec<String>,
     cancel: CancellationToken,
 ) -> Result<
     (
@@ -643,12 +769,6 @@ async fn parse_mineru_best_available(
     if cancel.is_cancelled() {
         return Err(folio_core::OcrError::Canceled.to_string());
     }
-    let advertised = if local {
-        let mgr = state.mineru.lock().await;
-        mgr.list_tiers(&state.http).await
-    } else {
-        Vec::new()
-    };
     let mut chain: Vec<ParseTier> = if local && explicit_manual {
         if !advertised.is_empty() && !tier_is_advertised(req.tier, &advertised) {
             return Err(format!(
@@ -811,8 +931,15 @@ pub async fn import_book(
     state: State<'_, AppState>,
     file_path: String,
 ) -> Result<BookRecord, String> {
+    import_book_inner(&state, &file_path).await
+}
+
+pub(crate) async fn import_book_inner(
+    state: &AppState,
+    file_path: &str,
+) -> Result<BookRecord, String> {
     let db = state.db_handle().await?;
-    let src = PathBuf::from(&file_path);
+    let src = PathBuf::from(file_path);
     if !src.is_file() {
         return Err("未找到指定文档文件。".to_string());
     }
@@ -853,7 +980,14 @@ pub async fn import_book(
 
     let mut page_count = 0_u32;
     if ext == "pdf" && state.pdf_backend.is_available() {
-        if let Ok(cnt) = state.pdf_backend.open_document(&book_id, &dest_file) {
+        let pdf_backend = Arc::clone(&state.pdf_backend);
+        let id_for_open = book_id.clone();
+        let file_for_open = dest_file.clone();
+        if let Ok(Ok(cnt)) = tokio::task::spawn_blocking(move || {
+            pdf_backend.open_document(&id_for_open, &file_for_open)
+        })
+        .await
+        {
             page_count = cnt;
         }
     } else if is_image_format(&ext) {
@@ -865,7 +999,7 @@ pub async fn import_book(
         .and_then(|s| s.to_str())
         .unwrap_or("未命名文档")
         .to_string();
-    let settings = load_app_settings(&state).await?;
+    let settings = load_app_settings(state).await?;
     let ocr_provider = settings
         .service_hub
         .routes
@@ -917,21 +1051,28 @@ pub async fn import_book(
         .insert(book_id.clone(), dest_file.clone());
 
     if ext == "epub" {
-        let indexed = ensure_epub_indexed(&state, &record).await?;
+        let indexed = ensure_epub_indexed(state, &record).await?;
         return Ok(indexed);
     }
 
     if ext == "pdf" || is_image_format(&ext) {
         let pages = record.page_count.max(1);
-        let visible = [record.last_page_idx.min(pages.saturating_sub(1))];
-        enqueue_flash_then_refine(
-            &state.scheduler,
-            &book_id,
-            pages,
-            &visible,
-            settings.service_hub.default_parse_tier,
-            &ocr_provider,
-        );
+        let indexed = db
+            .list_indexed_pages(book_id.clone())
+            .await
+            .unwrap_or_default();
+        let has_missing_page = (0..pages).any(|page| !indexed.contains(&page));
+        if has_missing_page {
+            let visible = [record.last_page_idx.min(pages.saturating_sub(1))];
+            enqueue_flash_then_refine(
+                &state.scheduler,
+                &book_id,
+                pages,
+                &visible,
+                settings.service_hub.default_parse_tier,
+                &ocr_provider,
+            );
+        }
     }
 
     Ok(record)
@@ -1121,7 +1262,7 @@ pub async fn reparse_page_inner(
         .unwrap_or_else(|| "mineru_local".to_string());
     let chosen_provider = canonical_ocr_provider_id(&raw_provider).to_string();
     let (profile, api_key, base_override) =
-        resolve_provider_and_key(state, &chosen_provider).await?;
+        resolve_provider_and_key(state, &settings, &chosen_provider).await?;
 
     let meta = tokio::fs::metadata(&book.file_path)
         .await
@@ -1136,29 +1277,25 @@ pub async fn reparse_page_inner(
         .clone()
         .unwrap_or_else(|| profile.base_url.clone());
 
-    if chosen_provider == "mineru_local" {
-        ensure_local_mineru_for_tier(state, tier, explicit_manual).await?;
-    }
+    let advertised_tiers = if chosen_provider == "mineru_local" {
+        ensure_local_mineru_for_tier(state, &settings, tier, explicit_manual).await?
+    } else {
+        Vec::new()
+    };
 
     let (mut parsed, raw_snapshot_bytes) =
         if matches!(chosen_provider.as_str(), "mineru_local" | "mineru_cloud") {
             let file_bytes = read_source_bytes(state, &book.file_path).await?;
-            let req = OcrRequest {
-                doc_id: book_id.clone(),
-                file_name: format!("source.{}", book.file_format),
+            let req = build_file_ocr_request(
+                &book_id,
+                &book.file_format,
                 file_bytes,
-                mime_type: mime_for_book_format(&book.file_format),
                 tier,
-                parse_mode: mode,
-                page_range: if book.file_format == "pdf" {
-                    Some(format!("{}", page_idx + 1))
-                } else {
-                    None
-                },
-                dpi: Some(settings.service_hub.memory_budget.pdf_render_dpi),
+                mode,
+                page_idx,
+                settings.service_hub.memory_budget.pdf_render_dpi,
                 model_override,
-                version_override: None,
-            };
+            );
             let drv = if chosen_provider == "mineru_cloud" {
                 let key = api_key.ok_or_else(|| "未配置 MinerU 云端 API Key。".to_string())?;
                 let mut d = MinerUV1Driver::cloud(key);
@@ -1175,6 +1312,7 @@ pub async fn reparse_page_inner(
                 req,
                 chosen_provider == "mineru_local",
                 explicit_manual,
+                advertised_tiers,
                 cancel.clone(),
             )
             .await?;
@@ -1184,22 +1322,16 @@ pub async fn reparse_page_inner(
             (doc, extracted.middle_json)
         } else if let Some(kind) = structured_ocr_kind_for_provider(&chosen_provider) {
             let file_bytes = read_source_bytes(state, &book.file_path).await?;
-            let req = OcrRequest {
-                doc_id: book_id.clone(),
-                file_name: format!("source.{}", book.file_format),
+            let req = build_file_ocr_request(
+                &book_id,
+                &book.file_format,
                 file_bytes,
-                mime_type: mime_for_book_format(&book.file_format),
                 tier,
-                parse_mode: mode,
-                page_range: if book.file_format == "pdf" {
-                    Some(format!("{}", page_idx + 1))
-                } else {
-                    None
-                },
-                dpi: Some(settings.service_hub.memory_budget.pdf_render_dpi),
+                mode,
+                page_idx,
+                settings.service_hub.memory_budget.pdf_render_dpi,
                 model_override,
-                version_override: None,
-            };
+            );
             let app_id = if kind == StructuredOcrKind::TextInXParse {
                 state.secrets.get_key("textin_app_id").await.ok().flatten()
             } else {
@@ -1225,14 +1357,11 @@ pub async fn reparse_page_inner(
                     );
                 }
                 ensure_pdf_open(state, &book_id).await?;
-                let tile = state
-                    .pdf_backend
-                    .render_tile(&TileRequest::full_page(
-                        book_id.clone(),
-                        page_idx,
-                        2.0,
-                        false,
-                    ))
+                let pdf_backend = Arc::clone(&state.pdf_backend);
+                let tile_req = TileRequest::full_page(book_id.clone(), page_idx, 2.0, false);
+                let tile = tokio::task::spawn_blocking(move || pdf_backend.render_tile(&tile_req))
+                    .await
+                    .map_err(|e| format!("渲染 PDF 页面任务失败：{e}"))?
                     .map_err(|e| format!("渲染 PDF 页面失败：{e}"))?;
                 (
                     Arc::new(tile.png_bytes),
@@ -1290,22 +1419,27 @@ pub async fn reparse_page_inner(
         && state.pdf_backend.is_available()
         && ensure_pdf_open(state, &book_id).await.is_ok()
     {
-        let mut native_by_page = HashMap::new();
-        for page in &parsed.pages {
-            if let Ok(lines) = state
-                .pdf_backend
-                .extract_line_rects(&book_id, page.page_idx)
-            {
-                let native = lines
-                    .into_iter()
-                    .map(|line| line.text)
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if !native.trim().is_empty() {
-                    native_by_page.insert(page.page_idx, native);
+        let page_indices: Vec<u32> = parsed.pages.iter().map(|p| p.page_idx).collect();
+        let pdf_backend = Arc::clone(&state.pdf_backend);
+        let id_for_native = book_id.clone();
+        let native_by_page = tokio::task::spawn_blocking(move || {
+            let mut map = HashMap::new();
+            for p_idx in page_indices {
+                if let Ok(lines) = pdf_backend.extract_line_rects(&id_for_native, p_idx) {
+                    let native = lines
+                        .into_iter()
+                        .map(|line| line.text)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !native.trim().is_empty() {
+                        map.insert(p_idx, native);
+                    }
                 }
             }
-        }
+            map
+        })
+        .await
+        .unwrap_or_default();
         if !native_by_page.is_empty() {
             repair_parsed_document_from_native(&mut parsed, &native_by_page);
         }
@@ -1362,9 +1496,10 @@ pub async fn get_pdf_page_info(
 ) -> Result<PdfPageInfo, String> {
     validate_doc_id(&book_id).map_err(|e| e.to_string())?;
     ensure_pdf_open(&state, &book_id).await?;
-    state
-        .pdf_backend
-        .page_info(&book_id, page_idx)
+    let pdf_backend = Arc::clone(&state.pdf_backend);
+    tokio::task::spawn_blocking(move || pdf_backend.page_info(&book_id, page_idx))
+        .await
+        .map_err(|e| format!("读取 PDF 页面信息任务失败：{e}"))?
         .map_err(|e| e.to_string())
 }
 
@@ -1378,40 +1513,43 @@ pub async fn get_book_native_blocks(
         return Ok(Vec::new());
     }
     ensure_pdf_open(&state, &book_id).await?;
-    let page_count = state
-        .pdf_backend
-        .page_count(&book_id)
-        .map_err(|e| e.to_string())?;
-    let mut blocks = Vec::new();
-    for page_idx in 0..page_count {
-        let lines = state
-            .pdf_backend
-            .extract_line_rects(&book_id, page_idx)
+    let pdf_backend = Arc::clone(&state.pdf_backend);
+    tokio::task::spawn_blocking(move || -> Result<Vec<ParsedBlockRow>, String> {
+        let page_count = pdf_backend
+            .page_count(&book_id)
             .map_err(|e| e.to_string())?;
-        for (block_index, line) in lines.into_iter().enumerate() {
-            let text = line.text.trim().to_string();
-            if text.is_empty() {
-                continue;
+        let mut blocks = Vec::new();
+        for page_idx in 0..page_count {
+            let lines = pdf_backend
+                .extract_line_rects(&book_id, page_idx)
+                .map_err(|e| e.to_string())?;
+            for (block_index, line) in lines.into_iter().enumerate() {
+                let text = line.text.trim().to_string();
+                if text.is_empty() {
+                    continue;
+                }
+                let bbox_json = serde_json::to_string(&line.bbox).unwrap_or_else(|_| "{}".into());
+                blocks.push(ParsedBlockRow {
+                    id: format!("{book_id}-native-{page_idx}-{block_index}"),
+                    book_id: book_id.clone(),
+                    page_idx,
+                    block_index: block_index as u32,
+                    block_type: "paragraph".into(),
+                    bbox_json,
+                    tokenized_text: tokenize_for_fts(&text),
+                    text,
+                    content_html: None,
+                    latex: None,
+                    image_path: None,
+                    level: None,
+                    rotation_deg: 0.0,
+                });
             }
-            let bbox_json = serde_json::to_string(&line.bbox).unwrap_or_else(|_| "{}".into());
-            blocks.push(ParsedBlockRow {
-                id: format!("{book_id}-native-{page_idx}-{block_index}"),
-                book_id: book_id.clone(),
-                page_idx,
-                block_index: block_index as u32,
-                block_type: "paragraph".into(),
-                bbox_json,
-                tokenized_text: tokenize_for_fts(&text),
-                text,
-                content_html: None,
-                latex: None,
-                image_path: None,
-                level: None,
-                rotation_deg: 0.0,
-            });
         }
-    }
-    Ok(blocks)
+        Ok(blocks)
+    })
+    .await
+    .map_err(|e| format!("提取 PDF 原生文本块任务失败：{e}"))?
 }
 
 #[tauri::command]
@@ -1446,9 +1584,10 @@ pub async fn get_book_toc(
         return Ok(Vec::new());
     }
     ensure_pdf_open(&state, &book_id).await?;
-    state
-        .pdf_backend
-        .extract_toc(&book_id)
+    let pdf_backend = Arc::clone(&state.pdf_backend);
+    tokio::task::spawn_blocking(move || pdf_backend.extract_toc(&book_id))
+        .await
+        .map_err(|e| format!("提取 PDF 目录任务失败：{e}"))?
         .map_err(|e| e.to_string())
 }
 
@@ -1515,37 +1654,46 @@ pub async fn ensure_epub_indexed(
         return Ok(updated);
     }
 
+    type IndexedPageBatch = (u32, Vec<ParsedBlockRow>);
     let path = PathBuf::from(&book.file_path);
-    let chapters = tokio::task::spawn_blocking(move || extract_epub_chapters(&path))
+    let book_id = book.id.clone();
+    let (chapter_count, pages_batch) =
+        tokio::task::spawn_blocking(move || -> Result<(u32, Vec<IndexedPageBatch>), String> {
+            let chapters = extract_epub_chapters(&path).map_err(|e| e.to_string())?;
+            let count = chapters.len() as u32;
+            let pages = chapters
+                .into_iter()
+                .map(|chapter| {
+                    let tokenized_text = tokenize_for_fts(&chapter.text);
+                    let row = ParsedBlockRow {
+                        id: format!("{book_id}-epub-{}", chapter.index),
+                        book_id: book_id.clone(),
+                        page_idx: chapter.index,
+                        block_index: 0,
+                        block_type: "paragraph".into(),
+                        bbox_json: "{}".into(),
+                        tokenized_text,
+                        text: chapter.text,
+                        content_html: Some(chapter.html),
+                        latex: None,
+                        image_path: None,
+                        level: Some(1),
+                        rotation_deg: 0.0,
+                    };
+                    (chapter.index, vec![row])
+                })
+                .collect();
+            Ok((count, pages))
+        })
         .await
-        .map_err(|e| format!("EPUB 抽取任务失败：{e}"))?
-        .map_err(|e| e.to_string())?;
-    for chapter in &chapters {
-        let text = chapter.text.clone();
-        db.replace_page_blocks(
-            book.id.clone(),
-            chapter.index,
-            vec![ParsedBlockRow {
-                id: format!("{}-epub-{}", book.id, chapter.index),
-                book_id: book.id.clone(),
-                page_idx: chapter.index,
-                block_index: 0,
-                block_type: "paragraph".into(),
-                bbox_json: "{}".into(),
-                tokenized_text: tokenize_for_fts(&text),
-                text,
-                content_html: Some(chapter.html.clone()),
-                latex: None,
-                image_path: None,
-                level: Some(1),
-                rotation_deg: 0.0,
-            }],
-        )
+        .map_err(|e| format!("EPUB 抽取任务失败：{e}"))??;
+
+    db.replace_book_blocks_batch(book.id.clone(), pages_batch)
         .await
         .map_err(|e| e.to_string())?;
-    }
+
     let mut updated = book.clone();
-    updated.page_count = chapters.len() as u32;
+    updated.page_count = chapter_count;
     updated.parse_tier = "flash".to_string();
     updated.updated_at = unix_now_ms();
     db.upsert_book(updated.clone())
@@ -1555,7 +1703,12 @@ pub async fn ensure_epub_indexed(
 }
 
 async fn ensure_pdf_open(state: &AppState, book_id: &str) -> Result<(), String> {
-    if state.pdf_backend.page_count(book_id).is_ok() {
+    let pdf_probe = Arc::clone(&state.pdf_backend);
+    let probe_id = book_id.to_string();
+    if tokio::task::spawn_blocking(move || pdf_probe.page_count(&probe_id).is_ok())
+        .await
+        .unwrap_or(false)
+    {
         return Ok(());
     }
     let db = state.db_handle().await?;
@@ -1564,9 +1717,12 @@ async fn ensure_pdf_open(state: &AppState, book_id: &str) -> Result<(), String> 
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "未找到该文档记录。".to_string())?;
-    let count = state
-        .pdf_backend
-        .open_document(book_id, Path::new(&book.file_path))
+    let pdf_backend = Arc::clone(&state.pdf_backend);
+    let doc_id = book_id.to_string();
+    let file_path = PathBuf::from(&book.file_path);
+    let count = tokio::task::spawn_blocking(move || pdf_backend.open_document(&doc_id, &file_path))
+        .await
+        .map_err(|e| format!("打开 PDF 文档任务失败：{e}"))?
         .map_err(|e| e.to_string())?;
     state
         .book_paths
@@ -1586,15 +1742,21 @@ pub async fn index_page_blocks(
     state: State<'_, AppState>,
     book_id: String,
     page_idx: u32,
-    mut blocks: Vec<ParsedBlockRow>,
+    blocks: Vec<ParsedBlockRow>,
 ) -> Result<usize, String> {
     validate_doc_id(&book_id).map_err(|e| e.to_string())?;
     let db = state.db_handle().await?;
-    for b in &mut blocks {
-        if b.tokenized_text.trim().is_empty() && !b.text.trim().is_empty() {
-            b.tokenized_text = tokenize_for_fts(&b.text);
+    let blocks = tokio::task::spawn_blocking(move || {
+        let mut out = blocks;
+        for b in &mut out {
+            if b.tokenized_text.trim().is_empty() && !b.text.trim().is_empty() {
+                b.tokenized_text = tokenize_for_fts(&b.text);
+            }
         }
-    }
+        out
+    })
+    .await
+    .map_err(|e| format!("分词索引任务失败：{e}"))?;
     let n = blocks.len();
     db.replace_page_blocks(book_id, page_idx, blocks)
         .await
@@ -1606,9 +1768,9 @@ pub async fn index_page_blocks(
 
 async fn resolve_provider_and_key(
     state: &AppState,
+    settings: &AppSettings,
     provider_id: &str,
 ) -> Result<(ProviderProfile, Option<String>, Option<String>), String> {
-    let settings = load_app_settings(state).await?;
     let profile = provider_presets()
         .into_iter()
         .find(|p| p.id == provider_id)
@@ -1636,7 +1798,9 @@ pub async fn test_provider_connection(
     provider_id: String,
     base_url: Option<String>,
 ) -> Result<Vec<String>, String> {
-    let (profile, api_key, base_override) = resolve_provider_and_key(&state, &provider_id).await?;
+    let settings = load_app_settings(&state).await?;
+    let (profile, api_key, base_override) =
+        resolve_provider_and_key(&state, &settings, &provider_id).await?;
     let draft = base_url
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
@@ -1716,9 +1880,10 @@ async fn try_embed_query(
     let (_, dim, space_version, _) = spaces
         .into_iter()
         .find(|(m, _, _, cnt)| m == emb_model_id && *cnt > 0)?;
-    let (profile, api_key, base_override) = resolve_provider_and_key(state, emb_provider_id)
-        .await
-        .ok()?;
+    let (profile, api_key, base_override) =
+        resolve_provider_and_key(state, settings, emb_provider_id)
+            .await
+            .ok()?;
     let gw = build_llm_gateway(profile, api_key, base_override);
     let vecs = gw
         .embed(emb_model_id, &[query.to_string()], &state.http)
@@ -1768,7 +1933,12 @@ async fn resolve_reranker_target(
         tracing::warn!("Reranker 路由已启用但未指定供应商，回退至 RRF 顺序");
         return None;
     };
-    let (profile, api_key, base_override) = match resolve_provider_and_key(state, provider_id).await
+    let (profile, api_key, base_override) = match resolve_provider_and_key(
+        state,
+        settings,
+        provider_id,
+    )
+    .await
     {
         Ok(res) => res,
         Err(err) => {
@@ -1899,6 +2069,7 @@ pub async fn ask_companion(
         args.provider_id,
         args.model_id,
         false,
+        None,
     )
     .await?
     .ok_or_else(|| "尚未配置对话模型或密钥，请前往「设置 → 服务与模型」配置。".to_string())?;
@@ -2191,6 +2362,7 @@ pub async fn translate_blocks(
         None,
         None,
         false,
+        None,
     )
     .await?
     .ok_or_else(|| "未配置翻译模型，请前往「设置 → 服务与模型」设置。".to_string())?;
@@ -2268,13 +2440,7 @@ pub async fn delete_excerpt(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub async fn export_excerpts_markdown(
-    state: State<'_, AppState>,
-    book_id: Option<String>,
-) -> Result<String, String> {
-    let db = state.db_handle().await?;
-    let items = db.list_excerpts(book_id).await.map_err(|e| e.to_string())?;
+fn render_excerpts_markdown(items: &[ExcerptRecord]) -> String {
     let mut out = String::from("# Folio 摘录导出\n\n");
     for exc in items {
         out.push_str(&format!(
@@ -2287,7 +2453,85 @@ pub async fn export_excerpts_markdown(
         }
         out.push_str("---\n\n");
     }
-    Ok(out)
+    out
+}
+
+#[tauri::command]
+pub async fn export_excerpts_markdown(
+    state: State<'_, AppState>,
+    book_id: Option<String>,
+) -> Result<String, String> {
+    let db = state.db_handle().await?;
+    let items = db.list_excerpts(book_id).await.map_err(|e| e.to_string())?;
+    Ok(render_excerpts_markdown(&items))
+}
+
+#[tauri::command]
+pub async fn export_excerpts_to_file(
+    state: State<'_, AppState>,
+    book_id: Option<String>,
+    output_path: String,
+) -> Result<usize, String> {
+    export_excerpts_to_file_inner(&state, book_id, &output_path).await
+}
+
+pub(crate) async fn export_excerpts_to_file_inner(
+    state: &AppState,
+    book_id: Option<String>,
+    output_path: &str,
+) -> Result<usize, String> {
+    let trimmed = output_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("导出文件路径无效。".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() || path.file_name().is_none() {
+        return Err("导出路径必须是完整的本地文件路径。".to_string());
+    }
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Err("导出路径缺少有效的父目录。".to_string());
+    };
+    let parent_buf = parent.to_path_buf();
+
+    let db = state.db_handle().await?;
+    let items = db.list_excerpts(book_id).await.map_err(|e| e.to_string())?;
+    let count = items.len();
+    let md = render_excerpts_markdown(&items);
+
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        use std::io::Write;
+        if !parent_buf.is_dir() {
+            return Err("导出目标的父目录不存在。".to_string());
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() {
+                return Err("出于安全限制，拒绝覆盖符号链接目标。".to_string());
+            }
+            if meta.is_dir() {
+                return Err("导出目标路径是目录而非文件。".to_string());
+            }
+        }
+        let tmp_path = parent_buf.join(format!(".folio_excerpts_{}.tmp", folio_core::new_uuid()));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(md.as_bytes())?;
+            file.sync_all()?;
+            std::fs::rename(&tmp_path, &path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("写入摘录文件失败：{err}"));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("写入摘录文件任务失败：{e}"))??;
+
+    Ok(count)
 }
 
 // ---- Dictionaries (.mdx) ----
@@ -2315,10 +2559,16 @@ pub async fn add_dictionary(
     if ext != "mdx" {
         return Err("仅支持 .mdx 格式离线词典文件。".to_string());
     }
-    if !p.is_file() {
-        return Err("未找到指定的 .mdx 词典文件。".to_string());
-    }
-    let dict = Arc::new(MdxDictionary::open(&p).map_err(|e| e.to_string())?);
+    let dict = tokio::task::spawn_blocking(move || -> Result<Arc<MdxDictionary>, String> {
+        if !p.is_file() {
+            return Err("未找到指定的 .mdx 词典文件。".to_string());
+        }
+        MdxDictionary::open(&p)
+            .map(Arc::new)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("加载词典任务失败：{e}"))??;
     let rec = DictionaryRecord {
         id: format!("dict_{}", folio_core::new_uuid()),
         name: dict.title().to_string(),
@@ -2367,17 +2617,37 @@ pub async fn lookup_word_inner(
     word: &str,
 ) -> Result<Option<DictLookupHit>, String> {
     let db = state.db_handle().await?;
-    let dicts = db.list_dictionaries().await.map_err(|e| e.to_string())?;
-    for d in dicts.into_iter().filter(|d| d.enabled) {
-        let loaded = {
-            let mut cache = state.dict_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = cache.get(&d.file_path) {
-                Arc::clone(hit)
+    let dicts: Vec<DictionaryRecord> = db
+        .list_dictionaries()
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .filter(|d| d.enabled)
+        .collect();
+    if dicts.is_empty() {
+        return Ok(None);
+    }
+    let dict_cache = Arc::clone(&state.dict_cache);
+    let query = word.to_string();
+    tokio::task::spawn_blocking(move || -> Option<DictLookupHit> {
+        for d in dicts {
+            let cached = {
+                dict_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&d.file_path)
+                    .cloned()
+            };
+            let loaded = if let Some(hit) = cached {
+                hit
             } else {
                 match MdxDictionary::open(Path::new(&d.file_path)) {
                     Ok(dict) => {
                         let opened = Arc::new(dict);
-                        cache.insert(d.file_path.clone(), Arc::clone(&opened));
+                        dict_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(d.file_path.clone(), Arc::clone(&opened));
                         opened
                     }
                     Err(err) => {
@@ -2391,35 +2661,36 @@ pub async fn lookup_word_inner(
                         continue;
                     }
                 }
-            }
-        };
-        match loaded.lookup(word) {
-            Ok(Some(entry)) => {
-                return Ok(Some(DictLookupHit {
-                    word: entry.word,
-                    resolved_word: entry.resolved_word,
-                    dict_name: d.name,
-                    html: entry.html,
-                }));
-            }
-            Ok(None) => {}
-            Err(err) => {
-                tracing::warn!(
-                    dict_id = %d.id,
-                    dict_name = %d.name,
-                    path = %d.file_path,
-                    error = %err,
-                    "词典查询失败，跳过并继续查询后续已启用词典"
-                );
-                state
-                    .dict_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&d.file_path);
+            };
+            match loaded.lookup(&query) {
+                Ok(Some(entry)) => {
+                    return Some(DictLookupHit {
+                        word: entry.word,
+                        resolved_word: entry.resolved_word,
+                        dict_name: d.name,
+                        html: entry.html,
+                    });
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        dict_id = %d.id,
+                        dict_name = %d.name,
+                        path = %d.file_path,
+                        error = %err,
+                        "词典查询失败，跳过并继续查询后续已启用词典"
+                    );
+                    dict_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&d.file_path);
+                }
             }
         }
-    }
-    Ok(None)
+        None
+    })
+    .await
+    .map_err(|e| format!("查词任务失败：{e}"))
 }
 
 // ---- Phase 5: Benchmark, Backup/Restore, Read-Only Local MCP ----
@@ -3291,41 +3562,7 @@ mod tests {
     }
 
     fn build_test_app_state(data_dir: &Path, spy_pdf: Arc<SpyPdfBackend>) -> AppState {
-        let asset_root = data_dir.join("library");
-        std::fs::create_dir_all(&asset_root).unwrap();
-        let db = DbHandle::open(data_dir.join("folio.db")).unwrap();
-        let http = folio_core::HttpClient::new(Arc::new(std::sync::atomic::AtomicBool::new(false)))
-            .unwrap();
-        let secrets =
-            folio_core::SecretVault::open(db.clone(), &folio_core::InMemoryDekStore::new_random())
-                .unwrap();
-        let mineru_cfg = folio_core::MinerULaunchConfig::default_m1_pro_16gb(
-            data_dir.join("mineru"),
-            String::new(),
-        );
-        AppState {
-            db: Arc::new(tokio::sync::RwLock::new(Some(db))),
-            http,
-            secrets: Arc::new(secrets),
-            data_dir: data_dir.to_path_buf(),
-            asset_root,
-            memory_guard: Arc::new(std::sync::Mutex::new(
-                folio_core::MemoryGuard::new_m1_pro_16gb(),
-            )),
-            scheduler: folio_core::PriorityScheduler::default(),
-            mineru: Arc::new(tokio::sync::Mutex::new(folio_core::MinerUManager::new(
-                mineru_cfg,
-            ))),
-            pdf_backend: spy_pdf,
-            tile_cache: Arc::new(folio_core::TileCache::default()),
-            dict_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            mcp_config: Arc::new(std::sync::Mutex::new(McpServerConfig::default())),
-            mcp_server: Arc::new(tokio::sync::Mutex::new(None)),
-            download_tokens: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            pack_sync: Arc::new(std::sync::Mutex::new(())),
-            book_paths: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            source_bytes: std::sync::Mutex::new(None),
-        }
+        super::super::tests::build_isolated_test_state(data_dir, spy_pdf)
     }
 
     #[tokio::test]
@@ -3848,6 +4085,239 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err, folio_core::OcrError::Canceled.to_string());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ensure_local_mineru_for_tier_blocks_manual_vlm_without_vlm_pack_or_remote_terms() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("b3_tier_guard_{}", folio_core::new_uuid()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let spy = Arc::new(SpyPdfBackend {
+            close_all_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let state = build_test_app_state(&root, spy);
+        let model_dir = root.join("models");
+        let entry = folio_core::find_model_entry("MinerU-4.5_models_onnx").unwrap();
+        let pack_dir = model_dir.join(&entry.id);
+        for spec in &entry.default_files {
+            let p = pack_dir.join(&spec.filename);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::File::create(&p)
+                .unwrap()
+                .set_len(spec.size_bytes.unwrap_or(2048))
+                .unwrap();
+        }
+
+        // Case 1: SmallOnly without VLM rejects manual `standard` without crashing or restarting.
+        let mut small_settings = folio_core::default_app_settings();
+        small_settings.service_hub.model_dir = model_dir.to_string_lossy().into_owned();
+        small_settings.setup.pack_choice = folio_core::MinerUPackChoice::SmallOnly;
+        let err_small =
+            ensure_local_mineru_for_tier(&state, &small_settings, ParseTier::Standard, true)
+                .await
+                .unwrap_err();
+        assert!(err_small.contains("视觉模型"), "err: {err_small}");
+        assert!(
+            !err_small.contains("远程"),
+            "excluded term leaked: {err_small}"
+        );
+
+        // Case 2: Strict offline_lock without local VLM rejects manual `advanced`.
+        let mut offline_settings = folio_core::default_app_settings();
+        offline_settings.service_hub.model_dir = model_dir.to_string_lossy().into_owned();
+        offline_settings.service_hub.offline_lock = true;
+        let err_offline =
+            ensure_local_mineru_for_tier(&state, &offline_settings, ParseTier::Advanced, true)
+                .await
+                .unwrap_err();
+        assert!(err_offline.contains("离线锁"), "err: {err_offline}");
+        assert!(
+            !err_offline.contains("远程"),
+            "excluded term leaked: {err_offline}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn export_excerpts_to_file_filters_by_book_id_and_writes_markdown() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("b7_export_excerpts_{}", folio_core::new_uuid()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let spy = Arc::new(SpyPdfBackend {
+            close_all_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let state = build_test_app_state(&root, spy);
+        let db = state.db_handle().await.unwrap();
+        for (book_id, title) in [("bk_alpha", "Alpha Book"), ("bk_beta", "Beta Book")] {
+            db.upsert_book(BookRecord {
+                id: book_id.into(),
+                title: title.into(),
+                authors_json: "[]".into(),
+                file_path: root
+                    .join(format!("{book_id}.pdf"))
+                    .to_string_lossy()
+                    .into_owned(),
+                file_sha256: format!("sha_{book_id}"),
+                file_format: "pdf".into(),
+                page_count: 1,
+                last_page_idx: 0,
+                parse_tier: "flash".into(),
+                parse_mode: "auto".into(),
+                engine_id: None,
+                added_at: 1,
+                updated_at: 1,
+            })
+            .await
+            .unwrap();
+        }
+        for (id, book_id, quote, note) in [
+            ("exc_1", "bk_alpha", "Alpha quote", "Alpha note"),
+            ("exc_2", "bk_beta", "Beta quote", ""),
+        ] {
+            db.upsert_excerpt(ExcerptRecord {
+                id: id.into(),
+                book_id: book_id.into(),
+                page_idx: 0,
+                block_id: None,
+                bbox_json: "{}".into(),
+                quote_text: quote.into(),
+                note_text: note.into(),
+                color: "amber".into(),
+                created_at: 1,
+                updated_at: 1,
+            })
+            .await
+            .unwrap();
+        }
+
+        let nested_dir = root.join("nested");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let single_out = nested_dir.join("alpha.md");
+        let single_cnt = export_excerpts_to_file_inner(
+            &state,
+            Some("bk_alpha".into()),
+            &single_out.to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(single_cnt, 1);
+        let single_text = std::fs::read_to_string(&single_out).unwrap();
+        assert!(single_text.contains("Alpha quote"));
+        assert!(single_text.contains("Alpha note"));
+        assert!(!single_text.contains("Beta quote"));
+
+        // Reject invalid export targets: directory, missing parent, relative path, NUL, symlink (M4).
+        assert!(
+            export_excerpts_to_file_inner(&state, None, &nested_dir.to_string_lossy())
+                .await
+                .is_err()
+        );
+        assert!(export_excerpts_to_file_inner(
+            &state,
+            None,
+            &root.join("no_such_parent/out.md").to_string_lossy(),
+        )
+        .await
+        .is_err());
+        assert!(export_excerpts_to_file_inner(&state, None, "relative.md")
+            .await
+            .is_err());
+        assert!(export_excerpts_to_file_inner(
+            &state,
+            None,
+            &format!("{}/bad\0.md", root.display()),
+        )
+        .await
+        .is_err());
+        #[cfg(unix)]
+        {
+            let link_out = root.join("link.md");
+            std::os::unix::fs::symlink(&single_out, &link_out).unwrap();
+            assert!(
+                export_excerpts_to_file_inner(&state, None, &link_out.to_string_lossy())
+                    .await
+                    .is_err()
+            );
+        }
+
+        let all_out = root.join("all.md");
+        let all_cnt = export_excerpts_to_file_inner(&state, None, &all_out.to_string_lossy())
+            .await
+            .unwrap();
+        assert_eq!(all_cnt, 2);
+        let all_text = std::fs::read_to_string(&all_out).unwrap();
+        assert!(all_text.contains("Alpha quote"));
+        assert!(all_text.contains("Beta quote"));
+        // Verify atomic write left zero `.folio_excerpts_*.tmp` temp files behind.
+        let leftover_tmp = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".folio_excerpts_"));
+        assert!(!leftover_tmp);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn reimport_of_already_indexed_pdf_skips_redundant_scheduler_enqueue() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("s7_reimport_{}", folio_core::new_uuid()));
+        std::fs::create_dir_all(&root).unwrap();
+        let src_pdf = root.join("sample.pdf");
+        std::fs::write(&src_pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
+
+        let spy = Arc::new(SpyPdfBackend {
+            close_all_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let state = build_test_app_state(&root, spy);
+
+        // First import enqueues missing page 0.
+        let rec = import_book_inner(&state, &src_pdf.to_string_lossy())
+            .await
+            .unwrap();
+        assert!(!state.scheduler.list_jobs().is_empty());
+
+        // Cancel existing queued jobs and mark page 0 indexed in SQLite.
+        state.scheduler.cancel_book(&rec.id);
+        let jobs_before = state.scheduler.list_jobs().len();
+        let db = state.db_handle().await.unwrap();
+        db.replace_page_blocks(
+            rec.id.clone(),
+            0,
+            vec![ParsedBlockRow {
+                id: format!("{}-p0-b0", rec.id),
+                book_id: rec.id.clone(),
+                page_idx: 0,
+                block_index: 0,
+                block_type: "paragraph".into(),
+                bbox_json: "{}".into(),
+                tokenized_text: "indexed text".into(),
+                text: "indexed text".into(),
+                content_html: None,
+                latex: None,
+                image_path: None,
+                level: None,
+                rotation_deg: 0.0,
+            }],
+        )
+        .await
+        .unwrap();
+
+        // Re-importing the already-indexed PDF must NOT enqueue new parse jobs (S7).
+        let _ = import_book_inner(&state, &src_pdf.to_string_lossy())
+            .await
+            .unwrap();
+        assert_eq!(state.scheduler.list_jobs().len(), jobs_before);
 
         let _ = std::fs::remove_dir_all(&root);
     }

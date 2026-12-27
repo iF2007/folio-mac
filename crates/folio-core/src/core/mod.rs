@@ -9,6 +9,16 @@ pub mod secrets;
 pub mod setup;
 pub mod types;
 
+/// Parse leading ASCII decimal digits from a version component (e.g. `"14rc1"` -> `Some(14)`).
+pub(crate) fn parse_leading_u32(part: &str) -> Option<u32> {
+    let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok()
+    }
+}
+
 /// Decode a single HTML/XML entity starting immediately after `'&'`.
 ///
 /// Returns `Some((decoded_char, consumed_bytes_including_semicolon))` when valid.

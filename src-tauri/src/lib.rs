@@ -4,7 +4,7 @@ pub mod pdf_bridge;
 pub mod protocol;
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 use commands::AppState;
@@ -25,26 +25,30 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .register_uri_scheme_protocol("folio", |ctx, request| {
-            let state = ctx.app_handle().state::<AppState>();
-            let opener = |doc_id: &str| {
-                let path = state
-                    .book_paths
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(doc_id)
-                    .cloned();
-                if let Some(path) = path {
-                    let _ = state.pdf_backend.open_document(doc_id, &path);
-                }
-            };
-            protocol::handle_folio_protocol_with_opener(
-                &state.asset_root,
-                state.pdf_backend.as_ref(),
-                &state.tile_cache,
-                request,
-                Some(&opener),
-            )
+        .register_asynchronous_uri_scheme_protocol("folio", |ctx, request, responder| {
+            let app_handle = ctx.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let state = app_handle.state::<AppState>();
+                let opener = |doc_id: &str| {
+                    let path = state
+                        .book_paths
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(doc_id)
+                        .cloned();
+                    if let Some(path) = path {
+                        let _ = state.pdf_backend.open_document(doc_id, &path);
+                    }
+                };
+                let resp = protocol::handle_folio_protocol_with_opener(
+                    &state.asset_root,
+                    state.pdf_backend.as_ref(),
+                    &state.tile_cache,
+                    request,
+                    Some(&opener),
+                );
+                responder.respond(resp);
+            });
         })
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
@@ -77,6 +81,8 @@ pub fn run() {
                 MinerULaunchConfig::default_m1_pro_16gb(mineru_home, String::new());
             mineru_cfg.model_dir = folio_core::default_folio_model_dir();
             mineru_cfg.offline_lock = initial_offline;
+            let mineru_base_url = mineru_cfg.base_url();
+            let mineru_port = mineru_cfg.port;
             let pdf_backend: Arc<dyn folio_core::NativePdfBackend> =
                 Arc::from(pdf_bridge::create_platform_pdf_backend());
 
@@ -86,9 +92,17 @@ pub fn run() {
                 secrets: Arc::new(secrets),
                 data_dir,
                 asset_root,
+                mineru_models_root: folio_core::mineru_models_dir(),
                 memory_guard: Arc::new(Mutex::new(detect_memory_guard())),
                 scheduler: PriorityScheduler::default(),
                 mineru: Arc::new(tokio::sync::Mutex::new(MinerUManager::new(mineru_cfg))),
+                mineru_base_url: Arc::new(Mutex::new(mineru_base_url)),
+                mineru_port: Arc::new(AtomicU16::new(mineru_port)),
+                mineru_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
+                mineru_lifecycle_epoch: Arc::new(AtomicU64::new(0)),
+                mineru_start_cancel: Arc::new(Mutex::new(None)),
+                mineru_install_state: Arc::new(Mutex::new(None)),
+                shutdown_once: Arc::new(tokio::sync::OnceCell::new()),
                 pdf_backend,
                 tile_cache: Arc::new(TileCache::default()),
                 dict_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -99,6 +113,41 @@ pub fn run() {
                 book_paths: Arc::new(Mutex::new(HashMap::new())),
                 source_bytes: Mutex::new(None),
             });
+            #[cfg(unix)]
+            {
+                let sig_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    use tokio::signal::unix::{signal, SignalKind};
+                    let mut sigterm = signal(SignalKind::terminate()).ok();
+                    let mut sigint = signal(SignalKind::interrupt()).ok();
+                    match (sigterm.as_mut(), sigint.as_mut()) {
+                        (Some(term), Some(int)) => {
+                            tokio::select! {
+                                _ = term.recv() => {
+                                    tracing::info!("收到 SIGTERM，开始清理子进程并退出");
+                                }
+                                _ = int.recv() => {
+                                    tracing::info!("收到 SIGINT，开始清理子进程并退出");
+                                }
+                            }
+                        }
+                        (Some(term), None) => {
+                            let _ = term.recv().await;
+                        }
+                        (None, Some(int)) => {
+                            let _ = int.recv().await;
+                        }
+                        (None, None) => return,
+                    }
+                    let state = sig_handle.state::<AppState>();
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(2_000),
+                        commands::shutdown_app_state(&state),
+                    )
+                    .await;
+                    std::process::exit(0);
+                });
+            }
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 parse_worker::bootstrap_runtime(handle).await;
@@ -119,6 +168,10 @@ pub fn run() {
             commands::get_memory_budget,
             commands::list_model_catalog,
             commands::set_model_source,
+            commands::set_pypi_mirror,
+            commands::open_model_dir,
+            commands::install_mineru,
+            commands::cancel_mineru_install,
             commands::download_model,
             commands::preview_hf_model_variant,
             commands::download_hf_model_file,
@@ -156,6 +209,7 @@ pub fn run() {
             commands::workspace::save_excerpt,
             commands::workspace::delete_excerpt,
             commands::workspace::export_excerpts_markdown,
+            commands::workspace::export_excerpts_to_file,
             commands::workspace::list_dictionaries,
             commands::workspace::add_dictionary,
             commands::workspace::remove_dictionary,
@@ -177,7 +231,11 @@ pub fn run() {
             if matches!(event, tauri::RunEvent::Exit) {
                 let state = app.state::<AppState>();
                 tauri::async_runtime::block_on(async {
-                    state.mineru.lock().await.stop().await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(2_000),
+                        commands::shutdown_app_state(&state),
+                    )
+                    .await;
                 });
             }
         });

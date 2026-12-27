@@ -23,8 +23,8 @@ pub use core::presets::{
     migrate_legacy_model_id, provider_presets, scene_preset_config,
 };
 pub use core::protocol_util::{
-    guess_mime_type, parse_range_header, plan_protocol_response, resolve_safe_path, ByteRange,
-    ProtocolUtilError, RangeParseError, RangeResponsePlan, MAX_PROTOCOL_CHUNK_BYTES,
+    guess_mime_type, parse_range_header, percent_decode, plan_protocol_response, resolve_safe_path,
+    ByteRange, ProtocolUtilError, RangeParseError, RangeResponsePlan, MAX_PROTOCOL_CHUNK_BYTES,
 };
 #[cfg(target_os = "macos")]
 pub use core::secrets::KeychainDekStore;
@@ -32,14 +32,15 @@ pub use core::secrets::{
     DekStore, FileDekStore, InMemoryDekStore, KeyStatus, SecretError, SecretVault,
 };
 pub use core::setup::{
-    inspect_local_runtime, inspect_local_runtime_with_sync, required_mineru_model_ids,
-    LocalRuntimeStatus, SetupDownloadItem,
+    inspect_local_runtime, inspect_local_runtime_for_mirror, inspect_local_runtime_with_sync,
+    required_mineru_model_ids, resolve_install_command_spec, LocalRuntimeStatus, MinerUInstallPlan,
+    SetupDownloadItem,
 };
 pub use core::types::{
     AppSettings, BlockType, CapabilityId, CapabilityRoute, DocumentBlock, FallbackPolicy,
     InlineSpan, MemoryBudget, MinerUPackChoice, MinerUSetupChoice, ModelSource, NormalizedRect,
     ParseMode, ParseTier, ParsedDocument, ParsedPage, PresetId, ProviderKind, ProviderOverride,
-    ProviderProfile, ProviderProtocol, ProviderRegion, ReaderTypography, RectError,
+    ProviderProfile, ProviderProtocol, ProviderRegion, PypiMirror, ReaderTypography, RectError,
     RouteTargetKind, ServiceHubConfig, SetupPreferences, ThemeMode, ViewMode,
 };
 pub use engine::backup::{
@@ -93,20 +94,23 @@ pub use providers::llm::{
     OverrideLlmGateway, RerankItem, StreamEvent, ThinkingMode, VisionLlmOcrDriver,
 };
 pub use providers::mineru::{
-    build_llama_vlm_args, build_mineru_api_args, build_mineru_env, mineru_version_near,
+    build_mineru_api_args, build_mineru_env, check_mineru_health_endpoint,
+    effective_mineru_tier_ceiling, list_mineru_tiers_endpoint, mineru_version_near,
     mineru_version_supported, prepare_mineru_runtime, reclaim_mineru_listener,
-    resolve_mineru_api_binary, BlueGreenEnvManager, EnvSlot, LlamaCppVlmConfig, MinerUError,
-    MinerUHealthStatus, MinerULaunchConfig, MinerUManager,
+    resolve_mineru_api_binary, wait_mineru_ready_unlocked, MinerUError, MinerUHealthStatus,
+    MinerULaunchConfig, MinerUManager,
 };
 pub use providers::model_hub::{
-    default_folio_model_dir, download_verified_file, ensure_mineru_complete_manifests,
-    existing_download_outcome, expand_user_path, find_model_entry, is_mineru_manifest_pack,
-    is_mineru_pack, is_model_installed, is_safe_gguf_quant, list_hf_repo_files,
-    list_model_catalog_status, list_model_catalog_status_with_mineru, loose_series_match,
-    mineru_home_dir, mineru_models_dir, mirror_env_vars, model_registry, normalize_hf_repo,
-    resolve_download_url, resolve_hf_repo_file_url, resolve_model_target_path, safe_model_dir_name,
-    sync_mineru_packs, validate_model_filename, DownloadOutcome, HfModelPreview, HfRepoFile,
-    ModelCatalogStatus, ModelEntry, ModelFileSpec, ModelHubError, MINERU_COMPLETE_MARKER,
+    default_folio_model_dir, download_verified_file, download_verified_file_with_progress,
+    ensure_mineru_complete_manifests, existing_download_outcome, existing_download_outcome_checked,
+    expand_user_path, find_model_entry, is_mineru_manifest_pack, is_mineru_pack,
+    is_model_file_ready, is_model_installed, is_safe_gguf_quant, legacy_folio_model_dir,
+    list_hf_repo_files, list_model_catalog_status, list_model_catalog_status_with_mineru,
+    loose_series_match, mineru_home_dir, mineru_models_dir, mirror_env_vars, model_registry,
+    normalize_hf_repo, resolve_download_url, resolve_hf_repo_file_url, resolve_model_target_path,
+    safe_model_dir_name, sync_mineru_packs, sync_mineru_packs_from_sources,
+    validate_model_filename, DownloadOutcome, HfModelPreview, HfRepoFile, ModelCatalogStatus,
+    ModelEntry, ModelFileSpec, ModelHubError, MINERU_COMPLETE_MARKER,
 };
 pub use providers::ocr::{
     apply_source_transform_bbox, extract_mineru_zip, normalize_azure_v4, normalize_llamaparse_bbox,

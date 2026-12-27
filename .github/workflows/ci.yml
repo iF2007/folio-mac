@@ -14,55 +14,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  linux:
-    name: Linux (ubuntu-24.04) — Core, Frontend & Tauri Check
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Node 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: '1.100.0'
-          components: clippy
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install Tauri v2 Linux system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev build-essential curl wget file \
-            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev cmake
-
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Frontend typecheck, unit tests & build
-        run: |
-          npm run typecheck
-          npm run test
-          npm run build
-
-      - name: Rust folio-core clippy & tests
-        run: |
-          cargo clippy -p folio-core --all-targets -- -D warnings
-          cargo test -p folio-core
-
-      - name: Rust Tauri workspace check & unit tests
-        run: |
-          cargo check -p folio-mac --all-targets
-          cargo test -p folio-mac --lib
-
   macos-arm64:
-    name: macOS Apple Silicon (macos-15) — Build & Codesign Smoke Check
+    name: macOS Apple Silicon (macos-15) — Checks, Build & Codesign
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -78,6 +31,7 @@ jobs:
         with:
           toolchain: '1.100.0'
           targets: aarch64-apple-darwin
+          components: rustfmt, clippy
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -91,8 +45,15 @@ jobs:
           npm run test
           npm run build
 
-      - name: Rust folio-core tests
-        run: cargo test -p folio-core
+      - name: Rust format & clippy
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy -p folio-core -p folio-mac --all-targets -- -D warnings
+
+      - name: Rust workspace tests
+        run: |
+          cargo test -p folio-core
+          cargo test -p folio-mac --lib
 
       - name: Build unsigned macOS arm64 .app bundle
         run: npx tauri build --debug --bundles app --target aarch64-apple-darwin

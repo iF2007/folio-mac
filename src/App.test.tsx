@@ -5,8 +5,11 @@ import App from './App'
 import {
   BANNED_COPY_WORDS,
   EXCLUDED_SCOPE_TERMS,
+  MODEL_SOURCE_META,
   NAV_ITEMS,
+  PYPI_MIRROR_META,
   SECTION_EMPTY_STATES,
+  SERVICE_HUB_COPY,
   SETUP_COPY,
   STATUS_COPY,
   TIER_META,
@@ -92,6 +95,9 @@ describe('Quiet Atelier Shell', () => {
         ...s.details,
       ]),
       ...Object.values(SETUP_COPY),
+      ...Object.values(SERVICE_HUB_COPY),
+      ...MODEL_SOURCE_META.map((m) => m.label),
+      ...PYPI_MIRROR_META.map((m) => m.label),
       ...Object.values(TIER_META).flatMap((t) => [t.short, t.label, t.note]),
     ].join('\n')
     assertCleanCopy(tableCopy, 'copy.ts')
@@ -131,7 +137,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.0-alpha.5',
+      version: '0.1.0-alpha.7',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -273,6 +279,96 @@ describe('Quiet Atelier Shell', () => {
       spyHealth.mockRestore()
       spyListJobs.mockRestore()
       spySetInterval.mockRestore()
+    }
+  })
+
+  it('hydrates fast local workspace state without waiting on slow getSetupStatus probe (B2)', async () => {
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      transformCallback: () => 0,
+      invoke: async () => 0,
+      unregisterCallback: () => {},
+    }
+    ;(window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: () => {},
+    }
+    let resolveSetup: ((value: Awaited<ReturnType<typeof ipc.getSetupStatus>>) => void) | null = null
+    const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([
+      {
+        id: 'bk_fast',
+        title: 'Fast Hydrated Paper',
+        authors_json: '[]',
+        file_path: '/tmp/fast.pdf',
+        file_sha256: 'sha',
+        file_format: 'pdf',
+        page_count: 5,
+        last_page_idx: 0,
+        parse_tier: 'standard',
+        parse_mode: 'auto',
+        engine_id: 'mineru_local',
+        added_at: 1,
+        updated_at: 1,
+      },
+    ])
+    const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
+    const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
+    const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
+      name: 'Folio',
+      version: '0.1.0-alpha.7',
+      platform: 'macos',
+      arch: 'aarch64',
+      target_baseline: 'M1 Pro 16GB',
+      active_cloud_count: 0,
+      offline_lock: true,
+    })
+    const spySettings = vi.spyOn(ipc, 'getSettings').mockResolvedValue({
+      theme: 'dark',
+      locale: 'zh-CN',
+      typography: {
+        font_family: 'sans',
+        font_size_px: 16,
+        line_height: 1.75,
+        measure_ch: 68,
+        preload_pages: 2,
+        original_dark_invert: false,
+        view_mode: 'split',
+      },
+      service_hub: structuredClone(FALLBACK_PRESETS.local_offline),
+      setup: {
+        completed: true,
+        deferred: false,
+        auto_start_mineru: true,
+        mineru_choice: 'local',
+        pack_choice: 'recommended',
+      },
+    })
+    const spyChatReadiness = vi.spyOn(ipc, 'checkChatReadiness').mockReturnValue(new Promise(() => {}))
+    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockReturnValue(
+      new Promise((resolve) => {
+        resolveSetup = resolve
+      }),
+    )
+    const spyListJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+
+    let unmountApp: (() => void) | null = null
+    try {
+      const rendered = render(<App />)
+      unmountApp = rendered.unmount
+      // Books and offline lock hydrate immediately even while getSetupStatus & checkChatReadiness are pending.
+      expect(await screen.findByText('Fast Hydrated Paper')).toBeInTheDocument()
+      expect(screen.getByTestId('offline-lock-status')).toHaveTextContent(STATUS_COPY.offlineLockOn)
+      expect(resolveSetup).not.toBeNull()
+    } finally {
+      unmountApp?.()
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      delete (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__
+      spyListBooks.mockRestore()
+      spyListExcerpts.mockRestore()
+      spyNativePdf.mockRestore()
+      spyAppInfo.mockRestore()
+      spySettings.mockRestore()
+      spyChatReadiness.mockRestore()
+      spySetupStatus.mockRestore()
+      spyListJobs.mockRestore()
     }
   })
 })

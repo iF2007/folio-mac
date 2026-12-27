@@ -1,12 +1,12 @@
-# Folio engine config. Edit this file, then restart Folio.
-# MinerU reads the values Folio writes into its own mineru/config.yaml.
+# Folio engine configuration for MinerU 4.5.6 on Apple Silicon macOS.
+# Live path: ~/Library/Application Support/com.folio-mac.app/folio.yaml
+# Edit this file and restart Folio; Folio writes matching values into MinerU's config.yaml.
 #
-# Defaults prefer correctness first, then speed on Apple Silicon:
-# - small_backend onnx: flash/basic stayed faster and kept readable text on this host
-# - vlm_engine llama-cpp: MinerU's macOS default, uses the Q8_0 GGUF pack
-# - tier_ceiling standard: keeps flash, basic, and standard available
-#   auto can hide standard when ONNX runs on CPU and the host has fewer than 12 cores
-# - max_concurrent_windows 1: two MPS windows need at least 16 GB unified memory
+# Defaults balance accuracy and memory safety on a 16 GB Apple Silicon baseline:
+# - tier_ceiling standard: enables flash, basic, and standard tiers (auto can hide standard on CPU ONNX hosts)
+# - small_backend onnx: lower memory footprint and faster warm latency for flash/basic on Apple Silicon
+# - vlm_engine llama-cpp: MinerU's macOS default, runs MinerU2.5-Pro-2605-1.2B-GGUF (Q8_0) over Metal
+# - max_concurrent_windows 1: keeps peak memory within the 8,704 MB 16 GB safe line
 
 mineru:
   # flash | basic | standard | advanced

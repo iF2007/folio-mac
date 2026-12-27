@@ -898,8 +898,14 @@ impl AnthropicDriver {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&self.profile.base_url)
+            .trim()
             .trim_end_matches('/');
-        let full = format!("{base}/{}", path.trim_start_matches('/'));
+        let rel = path.trim_start_matches('/');
+        let full = if base.ends_with("/v1") || rel.starts_with("v1/") {
+            format!("{base}/{rel}")
+        } else {
+            format!("{base}/v1/{rel}")
+        };
         Url::parse(&full).map_err(|e| LlmError::InvalidUrl(e.to_string()))
     }
 
@@ -1635,11 +1641,42 @@ mod tests {
 
     #[tokio::test]
     async fn anthropic_driver_complete_works() {
-        let body = r#"{"model":"claude-sonnet","content":[{"type":"thinking","thinking":"step"},{"type":"text","text":"ok"}],"usage":{"input_tokens":5,"output_tokens":2}}"#.to_string();
-        let base = serve_http_once("application/json", body).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = r#"{"model":"claude-sonnet","content":[{"type":"thinking","thinking":"step"},{"type":"text","text":"ok"}],"usage":{"input_tokens":5,"output_tokens":2}}"#;
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.starts_with("POST /v1/messages HTTP/"),
+                "expected POST /v1/messages, got: {}",
+                req.lines().next().unwrap_or("")
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
         let http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
         let mut drv = AnthropicDriver::new(find_preset("anthropic"), Some("test".into()));
-        drv.base_url_override = Some(base);
+        assert_eq!(
+            drv.endpoint("messages").unwrap().as_str(),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            drv.endpoint("models").unwrap().as_str(),
+            "https://api.anthropic.com/v1/models"
+        );
+        drv.base_url_override = Some(format!("http://{addr}/v1/"));
+        assert_eq!(
+            drv.endpoint("messages").unwrap().as_str(),
+            format!("http://{addr}/v1/messages")
+        );
+        drv.base_url_override = Some(format!("http://{addr}"));
         let res = drv
             .complete(
                 ChatRequest::simple(
@@ -1651,6 +1688,7 @@ mod tests {
             )
             .await
             .unwrap();
+        server.await.unwrap();
         assert_eq!(res.content, "ok");
         assert_eq!(res.reasoning_content.as_deref(), Some("step"));
     }
@@ -1731,6 +1769,11 @@ mod tests {
             let mut buf = [0u8; 4096];
             let n = sock.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                req.starts_with("POST /v1/messages HTTP/"),
+                "expected POST /v1/messages, got: {}",
+                req.lines().next().unwrap_or("")
+            );
             assert!(req.contains("\"thinking\""));
             assert!(req.contains("budget_tokens"));
             let body = r#"{"error":{"message":"invalid key"}}"#;

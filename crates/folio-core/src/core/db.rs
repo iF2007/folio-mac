@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 3;
 pub const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024; // 64 MiB decompression cap
 const MMAP_SIZE_BYTES: i64 = 268_435_456; // 256 MB
 const CACHE_SIZE_KIB: i64 = -65_536; // 64 MB (negative = KiB)
@@ -656,57 +656,22 @@ impl DbHandle {
         page_idx: u32,
         blocks: Vec<ParsedBlockRow>,
     ) -> Result<(), DbError> {
+        self.replace_book_blocks_batch(book_id, vec![(page_idx, blocks)])
+            .await
+    }
+
+    /// Atomically replace blocks and FTS5/trigram rows for multiple pages of a book in one transaction.
+    pub async fn replace_book_blocks_batch(
+        &self,
+        book_id: String,
+        pages: Vec<(u32, Vec<ParsedBlockRow>)>,
+    ) -> Result<(), DbError> {
+        if pages.is_empty() {
+            return Ok(());
+        }
         self.call(move |conn| {
             let tx = conn.transaction()?;
-            {
-                let mut del_fts = tx.prepare_cached(
-                    "DELETE FROM blocks_fts WHERE book_id = ?1 AND page_idx = ?2",
-                )?;
-                let mut del_tri = tx.prepare_cached(
-                    "DELETE FROM blocks_trigram WHERE book_id = ?1 AND page_idx = ?2",
-                )?;
-                let mut del_blk = tx.prepare_cached(
-                    "DELETE FROM blocks WHERE book_id = ?1 AND page_idx = ?2",
-                )?;
-                let mut ins_blk = tx.prepare_cached(
-                    "INSERT INTO blocks (id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path, level, rotation_deg)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                )?;
-                let mut ins_fts = tx.prepare_cached(
-                    "INSERT INTO blocks_fts (block_id, book_id, page_idx, content) VALUES (?1, ?2, ?3, ?4)",
-                )?;
-                let mut ins_tri = tx.prepare_cached(
-                    "INSERT INTO blocks_trigram (block_id, book_id, page_idx, content) VALUES (?1, ?2, ?3, ?4)",
-                )?;
-
-                del_fts.execute(params![book_id, page_idx])?;
-                del_tri.execute(params![book_id, page_idx])?;
-                del_blk.execute(params![book_id, page_idx])?;
-
-                for b in blocks {
-                    ins_blk.execute(params![
-                        b.id,
-                        b.book_id,
-                        b.page_idx,
-                        b.block_index,
-                        b.block_type,
-                        b.bbox_json,
-                        b.text,
-                        b.tokenized_text,
-                        b.content_html,
-                        b.latex,
-                        b.image_path,
-                        b.level.map(i64::from),
-                        b.rotation_deg,
-                    ])?;
-                    if !b.tokenized_text.trim().is_empty() {
-                        ins_fts.execute(params![b.id, b.book_id, b.page_idx, b.tokenized_text])?;
-                    }
-                    if !b.text.trim().is_empty() {
-                        ins_tri.execute(params![b.id, b.book_id, b.page_idx, b.text])?;
-                    }
-                }
-            }
+            replace_book_blocks_tx(&tx, &book_id, &pages)?;
             tx.commit()?;
             Ok(())
         })
@@ -1178,6 +1143,62 @@ impl DbHandle {
     }
 }
 
+/// Shared transactional helper replacing `blocks`, `blocks_fts`, and `blocks_trigram`
+/// for one or more pages of `book_id` using cached prepared statements.
+pub(crate) fn replace_book_blocks_tx(
+    tx: &rusqlite::Transaction<'_>,
+    book_id: &str,
+    pages: &[(u32, Vec<ParsedBlockRow>)],
+) -> Result<(), DbError> {
+    let mut del_fts =
+        tx.prepare_cached("DELETE FROM blocks_fts WHERE book_id = ?1 AND page_idx = ?2")?;
+    let mut del_tri =
+        tx.prepare_cached("DELETE FROM blocks_trigram WHERE book_id = ?1 AND page_idx = ?2")?;
+    let mut del_blk =
+        tx.prepare_cached("DELETE FROM blocks WHERE book_id = ?1 AND page_idx = ?2")?;
+    let mut ins_blk = tx.prepare_cached(
+        "INSERT INTO blocks (id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path, level, rotation_deg)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+    )?;
+    let mut ins_fts = tx.prepare_cached(
+        "INSERT INTO blocks_fts (block_id, book_id, page_idx, content) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    let mut ins_tri = tx.prepare_cached(
+        "INSERT INTO blocks_trigram (block_id, book_id, page_idx, content) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+
+    for (page_idx, blocks) in pages {
+        del_fts.execute(params![book_id, page_idx])?;
+        del_tri.execute(params![book_id, page_idx])?;
+        del_blk.execute(params![book_id, page_idx])?;
+
+        for b in blocks {
+            ins_blk.execute(params![
+                b.id,
+                b.book_id,
+                b.page_idx,
+                b.block_index,
+                b.block_type,
+                b.bbox_json,
+                b.text,
+                b.tokenized_text,
+                b.content_html,
+                b.latex,
+                b.image_path,
+                b.level.map(i64::from),
+                b.rotation_deg,
+            ])?;
+            if !b.tokenized_text.trim().is_empty() {
+                ins_fts.execute(params![b.id, b.book_id, b.page_idx, b.tokenized_text])?;
+            }
+            if !b.text.trim().is_empty() {
+                ins_tri.execute(params![b.id, b.book_id, b.page_idx, b.text])?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn map_book_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BookRecord> {
     Ok(BookRecord {
         id: r.get(0)?,
@@ -1440,16 +1461,6 @@ pub fn decompress_zstd(compressed: &[u8]) -> Result<Vec<u8>, DbError> {
     Ok(out)
 }
 
-/// Fast SIMD JSON deserialization via `sonic-rs` (NEON-accelerated on Apple Silicon).
-pub fn from_json_fast<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, DbError> {
-    sonic_rs::from_slice(bytes).map_err(|e| DbError::Json(e.to_string()))
-}
-
-/// Fast SIMD JSON serialization via `sonic-rs`.
-pub fn to_json_fast<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, DbError> {
-    sonic_rs::to_vec(value).map_err(|e| DbError::Json(e.to_string()))
-}
-
 pub fn unix_now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1461,6 +1472,7 @@ fn configure_pragmas(conn: &Connection) -> Result<(), DbError> {
     conn.execute_batch(&format!(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
+         PRAGMA temp_store = MEMORY;
          PRAGMA mmap_size = {MMAP_SIZE_BYTES};
          PRAGMA cache_size = {CACHE_SIZE_KIB};
          PRAGMA foreign_keys = ON;
@@ -1565,6 +1577,20 @@ fn run_migrations(conn: &mut Connection) -> Result<(), DbError> {
         tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
             params![2_i64, "normalize_parse_tiers_v2", unix_now_ms()],
+        )?;
+        tx.commit()?;
+    }
+
+    if current < 3 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_conversations_book_updated ON conversations(book_id, updated_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_translations_book ON translations(book_id);
+             CREATE INDEX IF NOT EXISTS idx_tasks_book ON tasks(book_id);",
+        )?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+            params![3_i64, "add_book_lookup_indexes_v3", unix_now_ms()],
         )?;
         tx.commit()?;
     }
@@ -1784,8 +1810,32 @@ mod tests {
         assert_eq!(pragmas.busy_timeout, BUSY_TIMEOUT_MS);
 
         let migrations = db.applied_migrations().await.unwrap();
-        assert_eq!(migrations.len(), 2);
+        assert_eq!(migrations.len(), 3);
         assert_eq!(migrations.last().unwrap().version, CURRENT_SCHEMA_VERSION);
+
+        let (temp_store, indexes): (i64, Vec<String>) = db
+            .call(|conn| {
+                let ts: i64 = conn.query_row("PRAGMA temp_store", [], |r| r.get(0))?;
+                let mut stmt = conn.prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                )?;
+                let rows = stmt.query_map([], |r| r.get(0))?;
+                let idxs = rows.collect::<Result<Vec<String>, _>>()?;
+                Ok((ts, idxs))
+            })
+            .await
+            .unwrap();
+        assert_eq!(temp_store, 2, "PRAGMA temp_store must be MEMORY (2)");
+        for expected_idx in [
+            "idx_conversations_book_updated",
+            "idx_translations_book",
+            "idx_tasks_book",
+        ] {
+            assert!(
+                indexes.contains(&expected_idx.to_string()),
+                "missing v3 index: {expected_idx}"
+            );
+        }
 
         // Verify all 14 core tables exist
         let tables: Vec<String> = db
@@ -1883,7 +1933,7 @@ mod tests {
                 "blocks": [{ "type": "text", "bbox": [0.1, 0.2, 0.9, 0.4], "content": "反复出现的中文学术段落。".repeat(40) }]
             }]
         });
-        let raw_bytes = to_json_fast(&payload).unwrap();
+        let raw_bytes = serde_json::to_vec(&payload).unwrap();
         let comp_len = db
             .put_parse_snapshot(ParseSnapshotRecord {
                 book_id: "bk1".into(),
@@ -1907,7 +1957,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(loaded.payload_json, raw_bytes);
-        let parsed: serde_json::Value = from_json_fast(&loaded.payload_json).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&loaded.payload_json).unwrap();
         assert_eq!(parsed["schema"], "docvortex.middle");
     }
 
@@ -2418,5 +2468,104 @@ mod tests {
 
         db.close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn replace_book_blocks_batch_commits_multiple_pages_and_updates_fts_idempotently() {
+        let db = DbHandle::open_in_memory().unwrap();
+        db.upsert_book(BookRecord {
+            id: "bk_epub".into(),
+            title: "Batch EPUB".into(),
+            authors_json: "[]".into(),
+            file_path: "/tmp/batch.epub".into(),
+            file_sha256: "e".repeat(64),
+            file_format: "epub".into(),
+            page_count: 3,
+            last_page_idx: 0,
+            parse_tier: "standard".into(),
+            parse_mode: "auto".into(),
+            engine_id: Some("epub_native".into()),
+            added_at: 1,
+            updated_at: 1,
+        })
+        .await
+        .unwrap();
+
+        let make_row = |page_idx: u32, idx: u32, text: &str| ParsedBlockRow {
+            id: format!("bk_epub-p{page_idx}-b{idx}"),
+            book_id: "bk_epub".into(),
+            page_idx,
+            block_index: idx,
+            block_type: "text".into(),
+            bbox_json: r#"{"x0":0.0,"y0":0.0,"x1":1.0,"y1":1.0}"#.into(),
+            text: text.into(),
+            tokenized_text: text.into(),
+            content_html: None,
+            latex: None,
+            image_path: None,
+            level: None,
+            rotation_deg: 0.0,
+        };
+
+        // Empty batch is a clean no-op.
+        db.replace_book_blocks_batch("bk_epub".into(), Vec::new())
+            .await
+            .unwrap();
+
+        db.replace_book_blocks_batch(
+            "bk_epub".into(),
+            vec![
+                (0, vec![make_row(0, 0, "第一章 注意力机制")]),
+                (1, vec![make_row(1, 0, "第二章 反向传播算法")]),
+                (2, vec![make_row(2, 0, "第三章 梯度下降优化")]),
+            ],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            db.list_indexed_pages("bk_epub".into()).await.unwrap(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            db.list_book_blocks("bk_epub".into(), None)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
+        let hits = db
+            .search_blocks_trigram(Some("bk_epub".into()), "反向传播".into(), 5)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].page_idx, 1);
+
+        // Overwrite chapter 1 only; chapter 0 and 2 remain intact and old FTS text is purged.
+        db.replace_book_blocks_batch(
+            "bk_epub".into(),
+            vec![(1, vec![make_row(1, 0, "第二章 残差连接结构")])],
+        )
+        .await
+        .unwrap();
+
+        assert!(db
+            .search_blocks_trigram(Some("bk_epub".into()), "反向传播".into(), 5)
+            .await
+            .unwrap()
+            .is_empty());
+        let new_hits = db
+            .search_blocks_trigram(Some("bk_epub".into()), "残差连接".into(), 5)
+            .await
+            .unwrap();
+        assert_eq!(new_hits.len(), 1);
+        assert_eq!(new_hits[0].page_idx, 1);
+        assert_eq!(
+            db.list_book_blocks("bk_epub".into(), None)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
     }
 }

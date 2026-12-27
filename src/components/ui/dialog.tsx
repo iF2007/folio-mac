@@ -19,7 +19,7 @@ export function DialogContent({
       <BaseDialog.Backdrop className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[1px]" />
       <BaseDialog.Popup
         className={cn(
-          'fixed left-1/2 top-1/2 z-50 w-[min(92vw,32rem)] -translate-x-1/2 -translate-y-1/2 rounded-xl border border-hairline bg-surface-elevated p-5 text-ink shadow-2xl focus:outline-none',
+          'folio-scroll fixed left-1/2 top-1/2 z-50 max-h-[calc(100vh-2rem)] w-[min(92vw,32rem)] -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-xl border border-hairline bg-surface-elevated p-5 text-ink shadow-2xl focus:outline-none',
           className,
         )}
         {...props}

@@ -3,8 +3,9 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use folio_core::{
-    guess_mime_type, parse_tile_query, plan_protocol_response, resolve_safe_path, NativePdfBackend,
-    PdfNativeError, ProtocolUtilError, RangeResponsePlan, TileCache, MAX_PROTOCOL_CHUNK_BYTES,
+    guess_mime_type, parse_tile_query, percent_decode, plan_protocol_response, resolve_safe_path,
+    NativePdfBackend, PdfNativeError, ProtocolUtilError, RangeResponsePlan, TileCache,
+    MAX_PROTOCOL_CHUNK_BYTES,
 };
 use tauri::http::{header, Method, Request, Response, StatusCode};
 
@@ -226,33 +227,6 @@ fn plain_response(status: StatusCode, msg: &str) -> Response<Vec<u8>> {
         .header("X-Content-Type-Options", "nosniff")
         .body(msg.as_bytes().to_vec())
         .expect("valid static response")
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

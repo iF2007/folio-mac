@@ -9,7 +9,7 @@ embedded text layer). Makes zero network requests.
 Usage:
     python3 scripts/generate_ocr_cases.py
     # or with the MinerU eval venv:
-    <venv>/bin/python scripts/generate_ocr_cases.py --repo-root /home/antigravity/folio-mac
+    ~/mineru-venv/bin/python scripts/generate_ocr_cases.py --repo-root /path/to/folio-mac
 """
 
 from __future__ import annotations

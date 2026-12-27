@@ -551,4 +551,172 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn blank_pdf_page_renders_pure_opaque_white_without_double_fill() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("pdf_white_{}", folio_core::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("blank.pdf");
+        let objects = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 64 64] >>\nendobj\n",
+        ];
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = vec![0usize];
+        for obj in &objects {
+            offsets.push(out.len());
+            out.extend_from_slice(obj.as_bytes());
+        }
+        let xref_pos = out.len();
+        writeln!(out, "xref\n0 {}", objects.len() + 1).unwrap();
+        writeln!(out, "0000000000 65535 f ").unwrap();
+        for off in offsets.iter().skip(1) {
+            writeln!(out, "{off:010} 00000 n ").unwrap();
+        }
+        writeln!(
+            out,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF",
+            objects.len() + 1
+        )
+        .unwrap();
+        std::fs::write(&pdf_path, out).unwrap();
+
+        let bridge = MacOsPdfBridge::default();
+        bridge.open_document("blank_doc", &pdf_path).unwrap();
+        let req = TileRequest::full_page("blank_doc", 0, 1.0, false);
+        let (w, h, rgba) = bridge.render_tile_rgba(&req).unwrap();
+        assert_eq!((w, h), (64, 64));
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+        assert!(
+            rgba.iter().all(|&b| b == 255),
+            "expected pure opaque white RGBA"
+        );
+
+        bridge.close_document("blank_doc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_single_page_pdf_with_mediabox(media_box: &str) -> Vec<u8> {
+        let objects = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
+            format!("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [{media_box}] >>\nendobj\n"),
+        ];
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = vec![0usize];
+        for obj in &objects {
+            offsets.push(out.len());
+            out.extend_from_slice(obj.as_bytes());
+        }
+        let xref_pos = out.len();
+        writeln!(out, "xref\n0 {}", objects.len() + 1).unwrap();
+        writeln!(out, "0000000000 65535 f ").unwrap();
+        for off in offsets.iter().skip(1) {
+            writeln!(out, "{off:010} 00000 n ").unwrap();
+        }
+        writeln!(
+            out,
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF",
+            objects.len() + 1
+        )
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn extreme_mediabox_pdfs_return_error_without_sigtrap_crash() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("pdf_extreme_mb_{}", folio_core::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bridge = MacOsPdfBridge::default();
+        let overflow_cases = [
+            ("mb_1e20", "0 0 100000000000000000000 100000000000000000000"),
+            (
+                "mb_1e30",
+                "0 0 1000000000000000000000000000000.0 1000000000000000000000000000000.0",
+            ),
+        ];
+
+        for (doc_id, box_spec) in overflow_cases {
+            let pdf_path = dir.join(format!("{doc_id}.pdf"));
+            std::fs::write(&pdf_path, build_single_page_pdf_with_mediabox(box_spec)).unwrap();
+            if bridge.open_document(doc_id, &pdf_path).is_ok() {
+                let req = TileRequest::full_page(doc_id, 0, 1.0, false);
+                assert!(
+                    matches!(
+                        bridge.render_tile(&req),
+                        Err(PdfNativeError::RenderFailed(_))
+                    ),
+                    "extreme MediaBox {doc_id} must cleanly return RenderFailed without SIGTRAP"
+                );
+                let _ = bridge.extract_line_rects(doc_id, 0);
+                let _ = bridge.extract_toc(doc_id);
+                bridge.close_document(doc_id);
+            }
+        }
+
+        // Empty `/MediaBox [0 0 0 0]`: macOS 27 preserves 0x0 and returns `RenderFailed`,
+        // whereas macOS 15 Sequoia PDFKit defaults empty rects to US Letter (612x792).
+        // Both outcomes are safe as long as rendering never traps and produces valid RGBA/PNG.
+        let zero_path = dir.join("mb_zero.pdf");
+        std::fs::write(&zero_path, build_single_page_pdf_with_mediabox("0 0 0 0")).unwrap();
+        if bridge.open_document("mb_zero", &zero_path).is_ok() {
+            let req = TileRequest::full_page("mb_zero", 0, 1.0, false);
+            match bridge.render_tile_rgba(&req) {
+                Err(PdfNativeError::RenderFailed(_)) => {}
+                Ok((w, h, rgba)) => {
+                    assert!(
+                        w > 0 && h > 0,
+                        "fallback tile must have positive dimensions"
+                    );
+                    assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+                    let tile = bridge.render_tile(&req).unwrap();
+                    assert_eq!((tile.width, tile.height), (w, h));
+                    assert!(!tile.png_bytes.is_empty());
+                }
+                Err(other) => panic!("unexpected error for mb_zero: {other:?}"),
+            }
+            let _ = bridge.extract_line_rects("mb_zero", 0);
+            let _ = bridge.extract_toc("mb_zero");
+            bridge.close_document("mb_zero");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repeated_worker_thread_renders_complete_cleanly_under_autoreleasepool() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("pdf_arp_{}", folio_core::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_path = dir.join("loop.pdf");
+        std::fs::write(&pdf_path, build_quadrant_pdf(0, 0, 200, 100, 0)).unwrap();
+
+        let bridge = Arc::new(MacOsPdfBridge::default());
+        bridge.open_document("arp_doc", &pdf_path).unwrap();
+
+        let b = Arc::clone(&bridge);
+        // Plain OS thread has no Cocoa RunLoop, matching Tokio `spawn_blocking` threads (C11).
+        std::thread::spawn(move || {
+            let req = TileRequest::full_page("arp_doc", 0, 1.0, false);
+            for _ in 0..200 {
+                let tile = b.render_tile(&req).unwrap();
+                assert!(!tile.png_bytes.is_empty());
+                let _ = b.extract_line_rects("arp_doc", 0).unwrap();
+            }
+        })
+        .join()
+        .unwrap();
+
+        bridge.close_document("arp_doc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

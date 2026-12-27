@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -12,6 +13,7 @@ use crate::engine::rag::hybrid_retrieve;
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 pub const DEFAULT_MCP_BIND_ADDR: &str = "127.0.0.1:47120";
 const MAX_MCP_REQUEST_BYTES: usize = 256 * 1024;
+const MCP_CONNECTION_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerConfig {
@@ -249,7 +251,13 @@ pub async fn start_mcp_http_server(
                     let db = db.clone();
                     let cfg = config.clone();
                     tokio::spawn(async move {
-                        let _ = serve_single_mcp_http(&mut sock, &db, &cfg).await;
+                        let _ = serve_single_mcp_http_with_timeout(
+                            &mut sock,
+                            &db,
+                            &cfg,
+                            MCP_CONNECTION_TIMEOUT,
+                        )
+                        .await;
                     });
                 }
             }
@@ -260,6 +268,21 @@ pub async fn start_mcp_http_server(
         local_addr,
         shutdown: Some(tx),
     })
+}
+
+async fn serve_single_mcp_http_with_timeout(
+    sock: &mut tokio::net::TcpStream,
+    db: &DbHandle,
+    config: &McpServerConfig,
+    timeout: Duration,
+) -> Result<(), std::io::Error> {
+    match tokio::time::timeout(timeout, serve_single_mcp_http(sock, db, config)).await {
+        Ok(res) => res,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "MCP 单连接处理超时",
+        )),
+    }
 }
 
 async fn serve_single_mcp_http(
@@ -498,5 +521,29 @@ mod tests {
         assert!(!resp.contains("/Users/secret/private.pdf"));
         assert!(!resp.contains("file_path"));
         handle.stop();
+    }
+
+    #[tokio::test]
+    async fn mcp_single_connection_times_out_when_client_stalls() {
+        let db = DbHandle::open_in_memory().unwrap();
+        let cfg = McpServerConfig {
+            enabled: true,
+            bind_addr: "127.0.0.1:0".into(),
+            read_only: true,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let _stalled_client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut server_sock, _) = listener.accept().await.unwrap();
+        let err = serve_single_mcp_http_with_timeout(
+            &mut server_sock,
+            &db,
+            &cfg,
+            Duration::from_millis(80),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 }

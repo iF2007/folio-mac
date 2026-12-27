@@ -11,15 +11,15 @@ neither the source --model-dir / --mineru-home nor the repository working tree
 is polluted with caches, ZIP archives, or large binary WEBP crops.
 
 Usage:
-    # Local ONNX (flash, basic_auto, basic_ocr) using Folio's model directory
+    # Local ONNX (flash, basic_auto, basic_ocr) using Folio's default model directory
     ~/mineru-venv/bin/python scripts/eval_ocr.py \
-        --model-dir "$HOME/Library/Application Support/Folio/models" \
+        --model-dir "$HOME/Library/Application Support/com.folio-mac.app/models" \
         --modes flash,basic_auto,basic_ocr \
         --output-json tests/ocr_cases/results/mineru_4_5_6_apple_silicon_onnx.json
 
     # Local llama-cpp Metal VLM (standard, simple single-page cases only on 16 GB)
     ~/mineru-venv/bin/python scripts/eval_ocr.py \
-        --model-dir "$HOME/Library/Application Support/Folio/models" \
+        --model-dir "$HOME/Library/Application Support/com.folio-mac.app/models" \
         --modes standard \
         --cases 05_img_clean_printed,08_img_bilingual_para \
         --local-vlm \
@@ -27,11 +27,11 @@ Usage:
 
     # External OpenAI-compatible VLM server
     ~/mineru-venv/bin/python scripts/eval_ocr.py \
-        --model-dir "$HOME/Library/Application Support/Folio/models" \
+        --model-dir "$HOME/Library/Application Support/com.folio-mac.app/models" \
         --modes flash,basic_auto,basic_ocr,standard \
         --vlm-server-url http://127.0.0.1:18080/v1 \
         --vlm-model MinerU2.5-Pro-2605-1.2B \
-        --output-json tests/ocr_cases/results/apple_silicon_vlm.json
+        --output-json tests/ocr_cases/results/mineru_4_5_6_apple_silicon_vlm.json
 """
 
 from __future__ import annotations
@@ -487,13 +487,7 @@ def read_process_tree_rss_mb(root_pid: int | None = None) -> tuple[float, float]
 
 
 def read_rss_mb() -> float:
-    """Return current process RSS (MiB)."""
-    try:
-        for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
-            if line.startswith("VmRSS:"):
-                return round(int(line.split()[1]) / 1024.0, 2)
-    except OSError:
-        pass
+    """Return current process RSS (MiB) on macOS."""
     try:
         out = subprocess.check_output(
             ["ps", "-o", "rss=", "-p", str(os.getpid())],
@@ -505,12 +499,12 @@ def read_rss_mb() -> float:
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
     ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return round((ru / 1024.0) if sys.platform == "linux" else (ru / (1024.0 * 1024.0)), 2)
+    return round(ru / (1024.0 * 1024.0), 2)
 
 
 def peak_rss_mb() -> float:
     ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return round((ru / 1024.0) if sys.platform == "linux" else (ru / (1024.0 * 1024.0)), 2)
+    return round(ru / (1024.0 * 1024.0), 2)
 
 
 class _TreeRssSampler:
@@ -712,40 +706,17 @@ def collect_host_metadata() -> dict[str, Any]:
     mem_gib: float | None = None
     os_pretty = f"{platform.system()} {platform.release()}"
 
-    if sys.platform == "darwin":
-        brand = _run_cmd_line(["sysctl", "-n", "machdep.cpu.brand_string"])
-        if brand:
-            cpu_model = brand
-        mem_raw = _run_cmd_line(["sysctl", "-n", "hw.memsize"])
-        if mem_raw and mem_raw.isdigit():
-            mem_gib = round(int(mem_raw) / (1024.0 ** 3), 2)
-        prod_name = _run_cmd_line(["sw_vers", "-productName"]) or "macOS"
-        prod_ver = _run_cmd_line(["sw_vers", "-productVersion"])
-        build_ver = _run_cmd_line(["sw_vers", "-buildVersion"])
-        if prod_ver:
-            os_pretty = f"{prod_name} {prod_ver}" + (f" ({build_ver})" if build_ver else "")
-    else:
-        try:
-            for line in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
-                if line.startswith("model name"):
-                    cpu_model = line.split(":", 1)[1].strip()
-                    break
-        except OSError:
-            pass
-        try:
-            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-                if line.startswith("MemTotal:"):
-                    mem_gib = round(int(line.split()[1]) / (1024.0 * 1024.0), 2)
-                    break
-        except OSError:
-            pass
-        try:
-            for line in Path("/etc/os-release").read_text(encoding="utf-8").splitlines():
-                if line.startswith("PRETTY_NAME="):
-                    os_pretty = line.split("=", 1)[1].strip().strip('"')
-                    break
-        except OSError:
-            pass
+    brand = _run_cmd_line(["sysctl", "-n", "machdep.cpu.brand_string"])
+    if brand:
+        cpu_model = brand
+    mem_raw = _run_cmd_line(["sysctl", "-n", "hw.memsize"])
+    if mem_raw and mem_raw.isdigit():
+        mem_gib = round(int(mem_raw) / (1024.0 ** 3), 2)
+    prod_name = _run_cmd_line(["sw_vers", "-productName"]) or "macOS"
+    prod_ver = _run_cmd_line(["sw_vers", "-productVersion"])
+    build_ver = _run_cmd_line(["sw_vers", "-buildVersion"])
+    if prod_ver:
+        os_pretty = f"{prod_name} {prod_ver}" + (f" ({build_ver})" if build_ver else "")
 
     return {
         "os": os_pretty,
@@ -765,7 +736,7 @@ def build_vlm_config(
     api_key: str | None,
     vlm_model: str | None,
 ) -> Any:
-    """Build a MinerU VlmConfig compatible with both 4.5.6 (`model`) and 4.5.3 (`model_name`)."""
+    """Build a MinerU VlmConfig supporting `model` and legacy `model_name` fields across 4.5.x."""
     model_fields = getattr(type(base_vlm), "model_fields", {})
     if "model" in model_fields or hasattr(base_vlm, "model"):
         model_field = "model"
@@ -1223,7 +1194,7 @@ def main() -> int:
         "--model-dir",
         type=Path,
         default=None,
-        help="Directory containing downloaded MinerU model packs (e.g. ~/Library/Application Support/Folio/models). Makes --mineru-home optional.",
+        help="Directory containing downloaded MinerU model packs (default: ~/Library/Application Support/com.folio-mac.app/models). Makes --mineru-home optional.",
     )
     parser.add_argument(
         "--mineru-home",
@@ -1281,7 +1252,18 @@ def main() -> int:
     parser.add_argument("--skip-page-range-check", action="store_true")
     args = parser.parse_args()
     if args.model_dir is None and args.mineru_home is None:
-        parser.error("Provide --model-dir (recommended) or --mineru-home.")
+        default_model_dir = (
+            Path.home() / "Library" / "Application Support" / "com.folio-mac.app" / "models"
+        )
+        legacy_model_dir = Path.home() / "Library" / "Application Support" / "Folio" / "models"
+        if default_model_dir.is_dir():
+            args.model_dir = default_model_dir
+        elif legacy_model_dir.is_dir():
+            args.model_dir = legacy_model_dir
+        else:
+            parser.error(
+                f"Model directory not found at {default_model_dir}. Pass --model-dir or --mineru-home."
+            )
     if not [m.strip() for m in args.modes.split(",") if m.strip()]:
         parser.error(
             f"--modes must specify at least one mode. Supported: {', '.join(MODE_SPECS)}"

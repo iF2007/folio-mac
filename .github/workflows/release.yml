@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.0-alpha.1). Leave empty to build artifacts only.'
+        description: 'Release tag name (e.g. v0.1.0-alpha.7). Leave empty to build artifacts only.'
         required: false
         type: string
       create_release:
@@ -119,73 +119,10 @@ jobs:
           path: release-assets/*
           if-no-files-found: error
 
-  build-linux-x86_64:
-    name: Build Linux x86_64 (.deb & .AppImage)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Node 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: '1.100.0'
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install Tauri v2 Linux system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev build-essential curl wget file \
-            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
-            patchelf cmake libfuse2t64
-
-      - name: Install frontend dependencies
-        run: npm ci
-
-      - name: Frontend typecheck & build
-        run: |
-          npm run typecheck
-          npm run build
-
-      - name: Build Linux .deb and .AppImage bundles
-        env:
-          APPIMAGE_EXTRACT_AND_RUN: '1'
-          NO_STRIP: 'true'
-        run: npx tauri build --bundles deb,appimage
-
-      - name: Collect Linux release artifacts
-        run: |
-          mkdir -p release-assets
-          find target/release/bundle src-tauri/target/release/bundle -type f \( -name 'Folio*.deb' -o -name 'Folio*.AppImage' \) 2>/dev/null -exec cp -v {} release-assets/ \; || true
-          DEB_COUNT="$(find release-assets -name 'Folio*.deb' | wc -l)"
-          APPIMAGE_COUNT="$(find release-assets -name 'Folio*.AppImage' | wc -l)"
-          if [ "$DEB_COUNT" -lt 1 ] || [ "$APPIMAGE_COUNT" -lt 1 ]; then
-            echo "Error: expected both Folio*.deb and Folio*.AppImage artifacts (found deb=$DEB_COUNT, appimage=$APPIMAGE_COUNT)." >&2
-            ls -la release-assets/
-            exit 1
-          fi
-          chmod +x release-assets/Folio*.AppImage
-          ls -lh release-assets/
-
-      - name: Upload Linux release artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: folio-linux-x86_64
-          path: release-assets/*
-          if-no-files-found: error
-
   publish-release:
     name: Publish GitHub Release
     runs-on: ubuntu-24.04
-    needs: [build-macos-arm64, build-linux-x86_64]
+    needs: [build-macos-arm64]
     if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.create_release == true && inputs.tag != '') }}
     steps:
       - uses: actions/checkout@v4
@@ -222,50 +159,36 @@ jobs:
               ;;
           esac
 
-          (cd release-assets && sha256sum -- * | sort -k2 > SHA256SUMS.txt)
+          (cd release-assets && sha256sum -- * | sort -k2 > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt ./SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
 
           cat <<EOF > RELEASE_NOTES.md
           ## Folio ${TAG}
 
-          > **Platform support:** **macOS Apple Silicon (\`arm64\`)** is the primary target (16 GB M1 Pro baseline). Linux \`x86_64\` bundles (\`.deb\`, \`.AppImage\`) run with the \`pdfjs-dist\` fallback and do not include native \`CoreGraphics\`/\`PDFKit\`, MPS, or Metal acceleration.
+          > **Target platform:** **macOS Apple Silicon (\`arm64\`, macOS 14.0+)** with native CoreGraphics/PDFKit rendering and local **MinerU 4.5.6** OCR reflow (16 GB M1 Pro baseline).
 
-          ### macOS Apple Silicon (un-notarized build)
+          ### Install on macOS Apple Silicon (un-notarized build)
 
           Release bundles are ad-hoc signed with \`--pagesize=4096\` (mitigating \`tauri#15801\` AMFI kills on macOS 26.5+) and are not notarized yet. After dragging \`Folio.app\` into \`/Applications\`, remove the Gatekeeper quarantine attribute before launching:
 
           \`\`\`bash
           xattr -dr com.apple.quarantine /Applications/Folio.app
-          # 若仍提示已损坏或来自未识别开发者，可执行：
+          # If macOS still reports damaged or unidentified developer:
           xattr -cr /Applications/Folio.app
-          \`\`\`
-
-          ### Linux x86_64
-
-          \`\`\`bash
-          # AppImage
-          chmod +x Folio_*_amd64.AppImage
-          ./Folio_*_amd64.AppImage
-
-          # Debian / Ubuntu
-          sudo dpkg -i Folio_*_amd64.deb
           \`\`\`
 
           ### Checksum verification
 
           \`\`\`bash
-          # macOS
           shasum -a 256 -c SHA256SUMS.txt
-
-          # Linux
-          sha256sum -c SHA256SUMS.txt
           \`\`\`
 
           ### Documentation
 
-          - [OCR Benchmark (MinerU 4.5.3 Baseline & 4.5.6 Apple Silicon)](https://github.com/${{ github.repository }}/blob/${TAG}/docs/OCR_BENCHMARK.md)
+          - [OCR Benchmark (MinerU 4.5.6 on Apple Silicon)](https://github.com/${{ github.repository }}/blob/${TAG}/docs/OCR_BENCHMARK.md)
           - [macOS Packaging & Signing](https://github.com/${{ github.repository }}/blob/${TAG}/docs/PACKAGING_MACOS.md)
           - [Release Policy](https://github.com/${{ github.repository }}/blob/${TAG}/docs/RELEASE.md)
+          - [End-to-End Verification Report](https://github.com/${{ github.repository }}/blob/${TAG}/docs/E2E_VERIFICATION_REPORT.md)
           EOF
 
           {

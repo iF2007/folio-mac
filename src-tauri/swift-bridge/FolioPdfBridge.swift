@@ -23,9 +23,14 @@ private struct FolioTocItem: Encodable {
 }
 
 private func normalizeRect(_ rect: CGRect, box: CGRect, rotation: Int) -> (Float, Float, Float, Float)? {
-    guard box.width > 0, box.height > 0, rect.width > 0, rect.height > 0 else { return nil }
+    guard box.origin.x.isFinite, box.origin.y.isFinite,
+          box.width.isFinite, box.height.isFinite,
+          rect.minX.isFinite, rect.maxX.isFinite,
+          rect.minY.isFinite, rect.maxY.isFinite,
+          box.width > 0, box.height > 0, rect.width > 0, rect.height > 0 else { return nil }
     let ux0 = Float((rect.minX - box.origin.x) / box.width), ux1 = Float((rect.maxX - box.origin.x) / box.width)
     let uy0 = Float(1.0 - (rect.maxY - box.origin.y) / box.height), uy1 = Float(1.0 - (rect.minY - box.origin.y) / box.height)
+    guard ux0.isFinite, ux1.isFinite, uy0.isFinite, uy1.isFinite else { return nil }
     let rot = ((rotation % 360) + 360) % 360
     let coords: (Float, Float, Float, Float)
     switch rot {
@@ -50,22 +55,28 @@ private func allocCopy(_ bytes: Data, outLen: UnsafeMutablePointer<Int32>?) -> U
 
 @_cdecl("folio_pdf_open")
 public func folio_pdf_open(_ pathUtf8: UnsafePointer<CChar>?) -> UnsafeMutableRawPointer? {
-    guard let pathUtf8 = pathUtf8, let path = String(validatingUTF8: pathUtf8) else { return nil }
-    let url = URL(fileURLWithPath: path)
-    guard let doc = PDFDocument(url: url) else { return nil }
-    return Unmanaged.passRetained(FolioPdfDoc(doc)).toOpaque()
+    autoreleasepool {
+        guard let pathUtf8 = pathUtf8, let path = String(validatingCString: pathUtf8) else { return nil }
+        let url = URL(fileURLWithPath: path)
+        guard let doc = PDFDocument(url: url) else { return nil }
+        return Unmanaged.passRetained(FolioPdfDoc(doc)).toOpaque()
+    }
 }
 
 @_cdecl("folio_pdf_close")
 public func folio_pdf_close(_ handle: UnsafeMutableRawPointer?) {
-    guard let handle = handle else { return }
-    Unmanaged<FolioPdfDoc>.fromOpaque(handle).release()
+    autoreleasepool {
+        guard let handle = handle else { return }
+        Unmanaged<FolioPdfDoc>.fromOpaque(handle).release()
+    }
 }
 
 @_cdecl("folio_pdf_page_count")
 public func folio_pdf_page_count(_ handle: UnsafeMutableRawPointer?) -> Int32 {
-    guard let handle = handle else { return -1 }
-    return Int32(Unmanaged<FolioPdfDoc>.fromOpaque(handle).takeUnretainedValue().document.pageCount)
+    autoreleasepool {
+        guard let handle = handle else { return -1 }
+        return Int32(Unmanaged<FolioPdfDoc>.fromOpaque(handle).takeUnretainedValue().document.pageCount)
+    }
 }
 
 @_cdecl("folio_pdf_page_info")
@@ -73,16 +84,19 @@ public func folio_pdf_page_info(
     _ handle: UnsafeMutableRawPointer?, _ pageIdx: Int32,
     _ outW: UnsafeMutablePointer<Float>?, _ outH: UnsafeMutablePointer<Float>?, _ outRot: UnsafeMutablePointer<Int32>?
 ) -> Int32 {
-    guard let handle = handle, pageIdx >= 0 else { return -1 }
-    let doc = Unmanaged<FolioPdfDoc>.fromOpaque(handle).takeUnretainedValue().document
-    guard let page = doc.page(at: Int(pageIdx)) else { return -1 }
-    let box = page.bounds(for: .mediaBox)
-    let rot = ((page.rotation % 360) + 360) % 360
-    let swapsAxes = (rot == 90 || rot == 270)
-    outW?.pointee = Float(swapsAxes ? box.height : box.width)
-    outH?.pointee = Float(swapsAxes ? box.width : box.height)
-    outRot?.pointee = Int32(rot)
-    return 0
+    autoreleasepool {
+        guard let handle = handle, pageIdx >= 0 else { return -1 }
+        let doc = Unmanaged<FolioPdfDoc>.fromOpaque(handle).takeUnretainedValue().document
+        guard let page = doc.page(at: Int(pageIdx)) else { return -1 }
+        let box = page.bounds(for: .mediaBox)
+        guard box.width.isFinite, box.height.isFinite else { return -1 }
+        let rot = ((page.rotation % 360) + 360) % 360
+        let swapsAxes = (rot == 90 || rot == 270)
+        outW?.pointee = Float(swapsAxes ? box.height : box.width)
+        outH?.pointee = Float(swapsAxes ? box.width : box.height)
+        outRot?.pointee = Int32(rot)
+        return 0
+    }
 }
 
 @_cdecl("folio_pdf_render_tile")
@@ -91,59 +105,67 @@ public func folio_pdf_render_tile(
     _ nx: Float, _ ny: Float, _ nw: Float, _ nh: Float, _ scale: Float,
     _ outW: UnsafeMutablePointer<Int32>?, _ outH: UnsafeMutablePointer<Int32>?, _ outLen: UnsafeMutablePointer<Int32>?
 ) -> UnsafeMutablePointer<UInt8>? {
-    guard let handle = handle, pageIdx >= 0 else { return nil }
-    guard nx.isFinite, ny.isFinite, nw.isFinite, nh.isFinite, scale.isFinite,
-          nx >= 0, ny >= 0, nw > 0, nh > 0, nx + nw <= 1.0001, ny + nh <= 1.0001,
-          scale >= 0.25, scale <= 4.0 else { return nil }
-    let doc = Unmanaged<FolioPdfDoc>.fromOpaque(handle).takeUnretainedValue().document
-    guard let page = doc.page(at: Int(pageIdx)) else { return nil }
-    let box = page.bounds(for: .mediaBox)
-    let rot = ((page.rotation % 360) + 360) % 360
-    let swapsAxes = (rot == 90 || rot == 270)
-    let effW = swapsAxes ? box.height : box.width
-    let effH = swapsAxes ? box.width : box.height
-    let pxW = Int(ceil(Float(effW) * nw * scale))
-    let pxH = Int(ceil(Float(effH) * nh * scale))
-    guard pxW >= 1, pxH >= 1, pxW <= 2048, pxH <= 2048 else { return nil }
-    let byteCount = pxW * pxH * 4
-    guard byteCount <= 16 * 1024 * 1024 else { return nil }
+    autoreleasepool {
+        guard let handle = handle, pageIdx >= 0 else { return nil }
+        guard nx.isFinite, ny.isFinite, nw.isFinite, nh.isFinite, scale.isFinite,
+              nx >= 0, ny >= 0, nw > 0, nh > 0, nx + nw <= 1.0001, ny + nh <= 1.0001,
+              scale >= 0.25, scale <= 4.0 else { return nil }
+        let doc = Unmanaged<FolioPdfDoc>.fromOpaque(handle).takeUnretainedValue().document
+        guard let page = doc.page(at: Int(pageIdx)) else { return nil }
+        let box = page.bounds(for: .mediaBox)
+        let rot = ((page.rotation % 360) + 360) % 360
+        let swapsAxes = (rot == 90 || rot == 270)
+        let effW = swapsAxes ? Double(box.height) : Double(box.width)
+        let effH = swapsAxes ? Double(box.width) : Double(box.height)
+        guard effW.isFinite, effH.isFinite, effW > 0, effH > 0 else { return nil }
+        let rawW = ceil(effW * Double(nw) * Double(scale))
+        let rawH = ceil(effH * Double(nh) * Double(scale))
+        guard rawW.isFinite, rawH.isFinite,
+              rawW >= 1, rawH >= 1, rawW <= 2048, rawH <= 2048 else { return nil }
+        let pxW = Int(rawW)
+        let pxH = Int(rawH)
+        let byteCount = pxW * pxH * 4
+        guard byteCount <= 16 * 1024 * 1024 else { return nil }
+        let cropOriginX = Double(nx) * effW
+        let cropOriginY = Double(1.0 - ny - nh) * effH
+        guard cropOriginX.isFinite, cropOriginY.isFinite else { return nil }
 
-    let ptr = UnsafeMutablePointer<UInt8>.allocate(capacity: byteCount)
-    ptr.initialize(repeating: 255, count: byteCount)
-    let colorSpace = CGColorSpaceCreateDeviceRGB()
-    let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
-    guard let ctx = CGContext(data: ptr, width: pxW, height: pxH, bitsPerComponent: 8, bytesPerRow: pxW * 4, space: colorSpace, bitmapInfo: bitmapInfo) else {
-        ptr.deallocate(); return nil
+        let ptr = UnsafeMutablePointer<UInt8>.allocate(capacity: byteCount)
+        // Single opaque white RGBA (255, 255, 255, 255) fill avoids a second full-tile CGContext fill pass.
+        ptr.initialize(repeating: 255, count: byteCount)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let ctx = CGContext(data: ptr, width: pxW, height: pxH, bitsPerComponent: 8, bytesPerRow: pxW * 4, space: colorSpace, bitmapInfo: bitmapInfo) else {
+            ptr.deallocate(); return nil
+        }
+        ctx.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+        // `PDFPage.draw(with: .mediaBox, to:)` already applies `page.transform(for: .mediaBox)`
+        // internally (handling both `page.rotation` and non-zero `mediaBox.origin`) so the page
+        // lands in `(0, 0, effW, effH)`. Only apply the normalized tile crop offset here.
+        ctx.translateBy(x: -CGFloat(cropOriginX), y: -CGFloat(cropOriginY))
+        page.draw(with: .mediaBox, to: ctx)
+        outW?.pointee = Int32(pxW)
+        outH?.pointee = Int32(pxH)
+        outLen?.pointee = Int32(byteCount)
+        return ptr
     }
-    ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
-    ctx.fill(CGRect(x: 0, y: 0, width: pxW, height: pxH))
-    ctx.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
-    // `PDFPage.draw(with: .mediaBox, to:)` already applies `page.transform(for: .mediaBox)`
-    // internally (handling both `page.rotation` and non-zero `mediaBox.origin`) so the page
-    // lands in `(0, 0, effW, effH)`. Only apply the normalized tile crop offset here.
-    let cropOriginX = CGFloat(nx) * effW
-    let cropOriginY = CGFloat(1.0 - ny - nh) * effH
-    ctx.translateBy(x: -cropOriginX, y: -cropOriginY)
-    page.draw(with: .mediaBox, to: ctx)
-    outW?.pointee = Int32(pxW)
-    outH?.pointee = Int32(pxH)
-    outLen?.pointee = Int32(byteCount)
-    return ptr
 }
 
 @_cdecl("folio_pdf_extract_line_rects_json")
 public func folio_pdf_extract_line_rects_json(_ handle: UnsafeMutableRawPointer?, _ pageIdx: Int32, _ outLen: UnsafeMutablePointer<Int32>?) -> UnsafeMutablePointer<UInt8>? {
-    guard let handle = handle, pageIdx >= 0 else { return nil }
-    let doc = Unmanaged<FolioPdfDoc>.fromOpaque(handle).takeUnretainedValue().document
-    guard let page = doc.page(at: Int(pageIdx)), let fullSel = page.selection(for: page.bounds(for: .mediaBox)) else { return nil }
-    let box = page.bounds(for: .mediaBox)
-    let lines: [FolioLineRect] = fullSel.selectionsByLine().compactMap { sel in
-        let text = sel.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !text.isEmpty, let r = normalizeRect(sel.bounds(for: page), box: box, rotation: page.rotation) else { return nil }
-        return FolioLineRect(text: text, x0: r.0, y0: r.1, x1: r.2, y1: r.3)
+    autoreleasepool {
+        guard let handle = handle, pageIdx >= 0 else { return nil }
+        let doc = Unmanaged<FolioPdfDoc>.fromOpaque(handle).takeUnretainedValue().document
+        guard let page = doc.page(at: Int(pageIdx)), let fullSel = page.selection(for: page.bounds(for: .mediaBox)) else { return nil }
+        let box = page.bounds(for: .mediaBox)
+        let lines: [FolioLineRect] = fullSel.selectionsByLine().compactMap { sel in
+            let text = sel.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !text.isEmpty, let r = normalizeRect(sel.bounds(for: page), box: box, rotation: page.rotation) else { return nil }
+            return FolioLineRect(text: text, x0: r.0, y0: r.1, x1: r.2, y1: r.3)
+        }
+        guard let data = try? JSONEncoder().encode(lines) else { return nil }
+        return allocCopy(data, outLen: outLen)
     }
-    guard let data = try? JSONEncoder().encode(lines) else { return nil }
-    return allocCopy(data, outLen: outLen)
 }
 
 private let maxOutlineDepth = 32
@@ -161,17 +183,19 @@ private func walkOutline(_ node: PDFOutline, doc: PDFDocument, level: Int, visit
 
 @_cdecl("folio_pdf_extract_toc_json")
 public func folio_pdf_extract_toc_json(_ handle: UnsafeMutableRawPointer?, _ outLen: UnsafeMutablePointer<Int32>?) -> UnsafeMutablePointer<UInt8>? {
-    guard let handle = handle else { return nil }
-    let doc = Unmanaged<FolioPdfDoc>.fromOpaque(handle).takeUnretainedValue().document
-    let root = doc.outlineRoot
-    var visited = Set<ObjectIdentifier>()
-    let items: [FolioTocItem] = root.map { r in
-        (0..<r.numberOfChildren)
-            .compactMap { r.child(at: $0) }
-            .compactMap { walkOutline($0, doc: doc, level: 0, visited: &visited) }
-    } ?? []
-    guard let data = try? JSONEncoder().encode(items) else { return nil }
-    return allocCopy(data, outLen: outLen)
+    autoreleasepool {
+        guard let handle = handle else { return nil }
+        let doc = Unmanaged<FolioPdfDoc>.fromOpaque(handle).takeUnretainedValue().document
+        let root = doc.outlineRoot
+        var visited = Set<ObjectIdentifier>()
+        let items: [FolioTocItem] = root.map { r in
+            (0..<r.numberOfChildren)
+                .compactMap { r.child(at: $0) }
+                .compactMap { walkOutline($0, doc: doc, level: 0, visited: &visited) }
+        } ?? []
+        guard let data = try? JSONEncoder().encode(items) else { return nil }
+        return allocCopy(data, outLen: outLen)
+    }
 }
 
 @_cdecl("folio_pdf_free_buffer")
