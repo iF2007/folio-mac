@@ -195,11 +195,27 @@ fn html_to_text(html: &str) -> String {
     let mut out = String::new();
     let mut in_tag = false;
     let mut in_script = false;
+    let mut in_head = false;
     let lower = html.to_ascii_lowercase();
     let chars: Vec<char> = html.chars().collect();
     let lower_chars: Vec<char> = lower.chars().collect();
     let mut i = 0;
     while i < chars.len() {
+        if !in_tag && starts_with_at(&lower_chars, i, "<head") {
+            let next = lower_chars.get(i + 5).copied().unwrap_or('>');
+            if next == '>' || next == '/' || next.is_whitespace() {
+                in_head = true;
+            }
+        }
+        if in_head && starts_with_at(&lower_chars, i, "</head>") {
+            in_head = false;
+            i += "</head>".len();
+            continue;
+        }
+        if in_head {
+            i += 1;
+            continue;
+        }
         if !in_tag && starts_with_at(&lower_chars, i, "<script") {
             in_script = true;
         }
@@ -273,12 +289,12 @@ mod tests {
         .unwrap();
         zip.start_file("OEBPS/chap1.xhtml", deflated).unwrap();
         zip.write_all(
-            "<html><body><h1>Chapter One</h1><p>EPUB-MARKER-CH1</p></body></html>".as_bytes(),
+            "<html><head><title>Chapter</title></head><body><h1>Chapter One</h1><p>EPUB-MARKER-CH1</p></body></html>".as_bytes(),
         )
         .unwrap();
         zip.start_file("OEBPS/chap2.xhtml", deflated).unwrap();
         zip.write_all(
-            "<html><body><h1>Chapter Two</h1><p>EPUB-MARKER-CH2</p></body></html>".as_bytes(),
+            "<html><head><title>Chapter</title></head><body><h1>Chapter Two</h1><p>EPUB-MARKER-CH2</p></body></html>".as_bytes(),
         )
         .unwrap();
         zip.finish().unwrap();
@@ -294,6 +310,8 @@ mod tests {
         assert_eq!(chapters.len(), 2);
         assert_eq!(chapters[0].title, "Chapter One");
         assert!(chapters[0].text.contains("EPUB-MARKER-CH1"));
+        assert!(chapters[0].text.starts_with("Chapter One"));
+        assert!(!chapters[0].text.starts_with("Chapter Chapter"));
         assert!(chapters[1].text.contains("EPUB-MARKER-CH2"));
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -334,26 +334,38 @@ export function ReaderView({
     }
   }
 
-  const renderReflow = () => (
-    <ReflowPane
-      bookId={book.id}
-      blocks={pageBlocks}
-      activeBlockId={activeBlockId}
-      bilingualEnabled={bilingualEnabled}
-      translations={translations}
-      fontFamily={fontFamily}
-      fontSizePx={typography.font_size_px}
-      lineHeight={typography.line_height}
-      measureCh={typography.measure_ch}
-      onSelectBlock={onSelectBlock}
-      onUpgradeAdvanced={(p) => {
-        onChangePage(p)
-        onReparsePage('xhigh')
-      }}
-      onTextSelection={(text, block) => setSelectionBar({ text, block })}
-      onRequestTranslateVisible={onRequestTranslateVisible}
-    />
-  )
+  const renderReflow = () =>
+    isEpub ? (
+      <EpubSandbox
+        title={book.title}
+        chapterHtml={epubHtml ?? '<p>正在载入 EPUB 章节…</p>'}
+        theme={effectiveTheme}
+        fontFamily={fontFamily}
+        fontSizePx={typography.font_size_px}
+        lineHeight={typography.line_height}
+        measureCh={typography.measure_ch}
+        onSelectText={(text) => onAskSelection(text)}
+      />
+    ) : (
+      <ReflowPane
+        bookId={book.id}
+        blocks={pageBlocks}
+        activeBlockId={activeBlockId}
+        bilingualEnabled={bilingualEnabled}
+        translations={translations}
+        fontFamily={fontFamily}
+        fontSizePx={typography.font_size_px}
+        lineHeight={typography.line_height}
+        measureCh={typography.measure_ch}
+        onSelectBlock={onSelectBlock}
+        onUpgradeAdvanced={(p) => {
+          onChangePage(p)
+          onReparsePage('xhigh')
+        }}
+        onTextSelection={(text, block) => setSelectionBar({ text, block })}
+        onRequestTranslateVisible={onRequestTranslateVisible}
+      />
+    )
 
   const renderOriginal = () =>
     isEpub ? (
@@ -800,7 +812,7 @@ export function ReaderView({
 
         {/* Main Split / Single / PiP Area */}
         <div className="relative min-w-0 flex-1">
-          {viewMode === 'split' ? (
+          {viewMode === 'split' && !isEpub ? (
             <Group orientation="horizontal" className="h-full w-full">
               <Panel defaultSize={50} minSize={25}>
                 {renderOriginal()}
@@ -810,7 +822,7 @@ export function ReaderView({
                 {renderReflow()}
               </Panel>
             </Group>
-          ) : viewMode === 'original' ? (
+          ) : viewMode === 'original' || (viewMode === 'split' && isEpub) ? (
             renderOriginal()
           ) : (
             <div className="relative h-full w-full">

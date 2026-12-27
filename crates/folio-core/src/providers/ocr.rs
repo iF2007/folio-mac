@@ -2586,6 +2586,152 @@ pub fn repair_inline_math_from_native(text: &str, native: &str) -> String {
     out
 }
 
+fn is_cjk(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{3000}'..='\u{303f}'
+    )
+}
+
+fn widen_cjk_punct(ch: char) -> Option<char> {
+    match ch {
+        ',' => Some('，'),
+        ';' => Some('；'),
+        ':' => Some('：'),
+        '(' => Some('（'),
+        ')' => Some('）'),
+        _ => None,
+    }
+}
+
+fn latin_run_len_before(chars: &[char], idx: usize) -> usize {
+    let mut n = 0;
+    let mut i = idx;
+    while i > 0 && chars[i - 1].is_ascii_alphabetic() {
+        n += 1;
+        i -= 1;
+    }
+    n
+}
+
+fn starts_dotted_version(chars: &[char], idx: usize) -> bool {
+    let mut i = idx;
+    let mut digits = 0;
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        digits += 1;
+        i += 1;
+    }
+    digits > 0
+        && chars.get(i) == Some(&'.')
+        && chars.get(i + 1).is_some_and(|ch| ch.is_ascii_digit())
+}
+
+fn latin_run_len_after(chars: &[char], idx: usize) -> usize {
+    let mut n = 0;
+    let mut i = idx;
+    while i < chars.len() && chars[i].is_ascii_alphabetic() {
+        n += 1;
+        i += 1;
+    }
+    n
+}
+
+/// Repair recognition slips that the local small OCR model makes on Chinese pages
+/// and page images: ASCII punctuation beside Chinese, corner-quoted semicolons,
+/// and dropped spaces between Chinese and Latin tokens.
+pub fn repair_ocr_recognition_text(text: &str) -> String {
+    if !text.chars().any(is_cjk) {
+        return text.to_string();
+    }
+    let normalized = text
+        .replace("「;」", "「；」")
+        .replace("「:」", "「：」")
+        .replace("「,」", "「，」");
+    let chars: Vec<char> = normalized.chars().collect();
+    let mut out = String::with_capacity(normalized.len());
+    for (idx, ch) in chars.iter().copied().enumerate() {
+        let prev = idx.checked_sub(1).map(|i| chars[i]);
+        let next = chars.get(idx + 1).copied();
+        if let Some(wide) = widen_cjk_punct(ch) {
+            let near_cjk = prev.is_some_and(is_cjk) || next.is_some_and(is_cjk);
+            let closes_widened_paren = ch == ')' && last_unmatched_opener(&out) == Some('（');
+            if near_cjk || closes_widened_paren {
+                if let Some(p) = prev {
+                    if needs_ocr_space(p, wide, &chars, idx) {
+                        out.push(' ');
+                    }
+                }
+                out.push(wide);
+                continue;
+            }
+        }
+        if let Some(p) = prev {
+            if needs_ocr_space(p, ch, &chars, idx) {
+                out.push(' ');
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn last_unmatched_opener(text: &str) -> Option<char> {
+    let mut depth = 0;
+    for ch in text.chars().rev() {
+        if ch == ')' || ch == '）' {
+            depth += 1;
+        } else if ch == '(' || ch == '（' {
+            if depth == 0 {
+                return Some(ch);
+            }
+            depth -= 1;
+        }
+    }
+    None
+}
+
+fn needs_ocr_space(prev: char, ch: char, chars: &[char], idx: usize) -> bool {
+    if is_cjk(prev) && ch.is_ascii_alphanumeric() {
+        return true;
+    }
+    if prev.is_ascii_alphanumeric() && is_cjk(ch) {
+        return true;
+    }
+    if prev.is_ascii_alphabetic()
+        && ch.is_ascii_digit()
+        && latin_run_len_before(chars, idx) >= 2
+        && starts_dotted_version(chars, idx)
+    {
+        return true;
+    }
+    if prev.is_ascii_digit() && ch.is_ascii_alphabetic() && latin_run_len_after(chars, idx) >= 2 {
+        let mut start = idx;
+        while start > 0 && (chars[start - 1].is_ascii_digit() || chars[start - 1] == '.') {
+            start -= 1;
+        }
+        let boundary = start == 0 || chars[start - 1].is_whitespace() || is_cjk(chars[start - 1]);
+        return boundary;
+    }
+    false
+}
+
+pub fn repair_parsed_document_ocr_text(doc: &mut crate::core::types::ParsedDocument) {
+    for page in &mut doc.pages {
+        for block in &mut page.blocks {
+            let repaired = repair_ocr_recognition_text(&block.text);
+            if repaired != block.text {
+                block.text = repaired;
+            }
+            if let Some(html) = block.content_html.as_mut() {
+                let repaired_html = repair_ocr_recognition_text(html);
+                if repaired_html != *html {
+                    *html = repaired_html;
+                }
+            }
+        }
+    }
+}
+
 pub fn repair_parsed_document_from_native(
     doc: &mut crate::core::types::ParsedDocument,
     native_by_page: &std::collections::HashMap<u32, String>,
@@ -3716,5 +3862,33 @@ mod tests {
     fn scanned_page_without_native_text_keeps_inline_math() {
         let parsed = "面积 $x^2$ 保持不变";
         assert_eq!(repair_inline_math_from_native(parsed, ""), parsed);
+    }
+
+    #[test]
+    fn ocr_repair_restores_chinese_punctuation_and_search_spaces() {
+        let raw = "本测试图片基于 MinerU 4.5.3 与 ONNX Runtime1.32.0 评估中文识别质量。常见全角标点包括逗号「，」、句号「。」和分号「;」，并混合出现英文版本号（如Q8_0、v2.0）与括号注记。 在16GB内存设备上，「本地优先」策略先执行快速预览，再按需触发高精度重排；所有推理产物均保留normalized bbox坐标，确保原文与重排视图严格同步。";
+        let fixed = repair_ocr_recognition_text(raw);
+        assert!(fixed.contains("「；」"), "{fixed}");
+        assert!(fixed.contains("ONNX Runtime 1.32.0"), "{fixed}");
+        assert!(fixed.contains("如 Q8_0"), "{fixed}");
+        assert!(fixed.contains("在 16 GB"), "{fixed}");
+        assert!(fixed.contains("保留 normalized bbox"), "{fixed}");
+        assert!(fixed.contains("「。」"), "{fixed}");
+
+        let scanned = "预期读取编号:SCAN-2026-03;精度评估采用归一化字符错误率(CER)与关键词召回率。";
+        let scanned_fixed = repair_ocr_recognition_text(scanned);
+        assert!(
+            scanned_fixed.contains("编号：SCAN-2026-03；精度"),
+            "{scanned_fixed}"
+        );
+        assert!(scanned_fixed.contains("（CER）"), "{scanned_fixed}");
+        let closed = repair_ocr_recognition_text("错误率(CER).");
+        assert!(closed.contains("（CER）"), "{closed}");
+
+        let intentional = "若 OCR 将「。」误识别为「.」，或丢失「；」后的英文缩写 API";
+        assert_eq!(repair_ocr_recognition_text(intentional), intentional);
+
+        let math = "条件概率 p(y | x) 与 O(n log n)";
+        assert_eq!(repair_ocr_recognition_text(math), math);
     }
 }

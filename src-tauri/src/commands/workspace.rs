@@ -6,11 +6,11 @@ use folio_core::{
     build_llm_gateway, compare_backends, enqueue_flash_then_refine, export_library_backup,
     extract_epub_chapters, handle_mcp_jsonrpc, hybrid_retrieve, parse_mineru_profile_stages,
     persist_parsed_document, provider_presets, repair_parsed_document_from_native,
-    restore_library_backup_staged, start_mcp_http_server, tokenize_for_fts,
-    translate_blocks_cached, unix_now_ms, validate_citations, validate_doc_id, AppSettings,
-    BackendBenchmarkReport, BackupManifest, BenchmarkComparison, BookRecord, CapabilityId,
-    ChatMessage, ChatRequest, ChatRole, CitationCandidate, ConversationRecord, DbHandle,
-    DictionaryRecord, DocumentParser, EmbeddingSpace, ExcerptRecord, McpServerConfig,
+    repair_parsed_document_ocr_text, restore_library_backup_staged, start_mcp_http_server,
+    tokenize_for_fts, translate_blocks_cached, unix_now_ms, validate_citations, validate_doc_id,
+    AppSettings, BackendBenchmarkReport, BackupManifest, BenchmarkComparison, BookRecord,
+    CapabilityId, ChatMessage, ChatRequest, ChatRole, CitationCandidate, ConversationRecord,
+    DbHandle, DictionaryRecord, DocumentParser, EmbeddingSpace, ExcerptRecord, McpServerConfig,
     MdxDictionary, MessageRecord, MinerUV1Driver, OcrRequest, OverrideLlmGateway, ParseMode,
     ParseSnapshotRecord, ParseTier, ParsedBlockRow, PdfPageInfo, PdfTocEntry, ProviderProfile,
     RouteTargetKind, SnapshotMeta, StageTiming, StreamEvent, StructuredDocApiDriver,
@@ -746,6 +746,7 @@ pub async fn reparse_page_inner(
             repair_parsed_document_from_native(&mut parsed, &native_by_page);
         }
     }
+    repair_parsed_document_ocr_text(&mut parsed);
 
     persist_parsed_document(&db, &parsed, &raw_snapshot_bytes)
         .await

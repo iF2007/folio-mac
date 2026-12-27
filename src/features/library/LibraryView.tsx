@@ -136,7 +136,8 @@ export function LibraryView({
         !['png', 'jpg', 'jpeg', 'webp'].includes(b.file_format.toLowerCase())
       )
         return false
-      if (formatFilter === 'flash' && b.parse_tier !== 'flash') return false
+      if (formatFilter === 'flash' && (b.parse_tier !== 'flash' || b.file_format.toLowerCase() === 'epub'))
+        return false
       if (!q) return true
       return (
         b.title.toLowerCase().includes(q) ||
@@ -165,7 +166,7 @@ export function LibraryView({
   return (
     <section
       className={cn(
-        'mx-auto flex w-full max-w-5xl flex-1 flex-col gap-5 rounded-xl pb-4 transition-colors',
+        'mx-auto flex w-full max-w-5xl flex-1 flex-col gap-5 rounded-xl pb-10 transition-colors',
         draggingOver && 'ring-2 ring-accent-blue ring-offset-4 ring-offset-canvas',
       )}
       onDragOver={(e) => {
@@ -360,6 +361,7 @@ export function LibraryView({
               ? Math.min(100, Math.round(((book.last_page_idx + 1) / book.page_count) * 100))
               : 0
             const tierInfo = TIER_META[book.parse_tier as ParseTier]
+            const isEpub = book.file_format.toLowerCase() === 'epub'
             return (
               <article
                 key={book.id}
@@ -377,13 +379,15 @@ export function LibraryView({
                     <Badge tone="neutral">{book.file_format.toUpperCase()}</Badge>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge tone={book.parse_tier === 'flash' ? 'amber' : 'neutral'}>
-                      {book.parse_tier === 'flash'
-                        ? '预览·待精排'
-                        : tierInfo?.short ?? book.parse_tier}
+                    <Badge tone={!isEpub && book.parse_tier === 'flash' ? 'amber' : 'neutral'}>
+                      {isEpub
+                        ? '已索引'
+                        : book.parse_tier === 'flash'
+                          ? '预览·待精排'
+                          : tierInfo?.short ?? book.parse_tier}
                     </Badge>
-                    <Badge tone="neutral">{book.parse_mode}</Badge>
-                    {book.engine_id && <Badge tone="neutral">{book.engine_id}</Badge>}
+                    {!isEpub && <Badge tone="neutral">{book.parse_mode}</Badge>}
+                    {!isEpub && book.engine_id && <Badge tone="neutral">{book.engine_id}</Badge>}
                   </div>
                 </div>
 
