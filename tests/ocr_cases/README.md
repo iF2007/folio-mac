@@ -1,6 +1,6 @@
 # OCR Test Dataset (`tests/ocr_cases`)
 
-100% self-authored, deterministic, license-safe (`CC0-1.0`) synthetic PDF and image fixtures for validating MinerU 4.5.3 OCR accuracy, schema integrity (`docvortex.middle 2.0`), reading order, bounding-box normalization, and CPU/VLM performance. No copyrighted third-party documents or network downloads are used.
+100% self-authored, deterministic, license-safe (`CC0-1.0`) synthetic PDF and image fixtures for validating MinerU 4.5.x OCR accuracy, schema integrity (`docvortex.middle 2.0`), reading order, bounding-box normalization, and ONNX/VLM performance. No copyrighted third-party documents or network downloads are used.
 
 ## Dataset Inventory
 
@@ -20,36 +20,49 @@
 
 ## Directory Layout
 
-Committed footprint: **54 files, 1,119,256 B (~1.07 MiB / `1.2M` on disk)**. No binary WebP crops are committed.
+No binary WebP crops are committed.
 
 - `inputs/`: 10 generated PDF/PNG/JPG test inputs (`805,804` B / `786.9 KiB`).
 - `gt/`: 10 matching ground-truth JSON specs (`19,281` B / `18.8 KiB`: `expected_text`, `expected_headings`, `expected_key_terms`, `expected_reading_order`, `expected_table_cells`, `expected_latex`, `bbox_invariants`).
 - `manifest.json`: Exact byte counts, embedded text-layer char counts, and SHA-256 digests (`3,013` B).
-- `golden/`: 30 compact golden `middle_json.json` outputs under `mineru_4_5_3_{flash,basic_auto,basic_ocr}/` + `sample_profile_stages.log` (`31` files, `168,363` B / `164.4 KiB`).
-- `results/mineru_4_5_3_cpu_onnx.json`: Structured metrics and timings from the reference CPU ONNX run (`118,327` B / `115.6 KiB`).
+- `golden/`: 30 compact golden `middle_json.json` outputs under `mineru_4_5_3_{flash,basic_auto,basic_ocr}/` + `sample_profile_stages.log` (`31` files, `168,363` B / `164.4 KiB`). Preserved intact for Rust `ocr_cases_integration` regression tests.
+- `results/`:
+  - `mineru_4_5_3_cpu_onnx.json`: Reference MinerU 4.5.3 x86_64 CPU ONNX baseline (`118,327` B).
+  - `mineru_4_5_6_apple_silicon_onnx.json`: MinerU 4.5.6 Apple Silicon ONNX (`flash`, `basic_auto`, `basic_ocr` full 10-case suite + `--pages 2` slice).
+  - `mineru_4_5_6_apple_silicon_standard_simple.json`: MinerU 4.5.6 Apple Silicon local `llama-cpp` Metal `standard` tier on simple single-page cases (`05_img_clean_printed`, `08_img_bilingual_para`).
 
 > Note: root `.gitignore` ignores `*.log`, so commit `golden/sample_profile_stages.log` with `git add -f tests/ocr_cases/golden/sample_profile_stages.log`.
 
 ## Reproduce
 
-1. **Regenerate inputs & ground truth** (requires local Chrome/Chromium, `npm install` for local `node_modules/katex/dist`, `pypdfium2`, `pillow`, `numpy`, and `reportlab`):
+1. **Regenerate inputs & ground truth** (requires local Chrome/Chromium, `npm ci` for local `node_modules/katex/dist`, `pypdfium2`, `pillow`, `numpy`, and `reportlab`):
    ```bash
    python3 scripts/generate_ocr_cases.py
    ```
-2. **Run local CPU ONNX evaluation** (`flash`, `basic_auto`, `basic_ocr`):
+2. **Run local ONNX evaluation** (`flash`, `basic_auto`, `basic_ocr` — uses a clean temporary `MINERU_HOME`, never mutates `--model-dir`):
    ```bash
-   <mineru_venv>/bin/python scripts/eval_ocr.py \
-     --mineru-home /path/to/mineru_home \
-     --save-golden
+   ~/mineru-venv/bin/python scripts/eval_ocr.py \
+     --model-dir "$HOME/Library/Application Support/Folio/models" \
+     --modes flash,basic_auto,basic_ocr \
+     --output-json tests/ocr_cases/results/mineru_4_5_6_apple_silicon_onnx.json
    ```
-3. **Compare Apple Silicon / VLM tiers** (`standard`, `advanced` via OpenAI-compatible server):
+3. **Run local `llama-cpp` Metal `standard` tier on simple single-page cases (16 GB hosts)**:
    ```bash
-   <mineru_venv>/bin/python scripts/eval_ocr.py \
-     --mineru-home /path/to/mineru_home \
-     --modes flash,basic_auto,basic_ocr,standard,advanced \
+   ~/mineru-venv/bin/python scripts/eval_ocr.py \
+     --model-dir "$HOME/Library/Application Support/Folio/models" \
+     --modes standard \
+     --cases 05_img_clean_printed,08_img_bilingual_para \
+     --local-vlm \
+     --output-json tests/ocr_cases/results/mineru_4_5_6_apple_silicon_standard_simple.json
+   ```
+4. **Run against an external OpenAI-compatible VLM server**:
+   ```bash
+   ~/mineru-venv/bin/python scripts/eval_ocr.py \
+     --model-dir "$HOME/Library/Application Support/Folio/models" \
+     --modes flash,basic_auto,basic_ocr,standard \
      --vlm-server-url http://127.0.0.1:18080/v1 \
      --vlm-model MinerU2.5-Pro-2605-1.2B \
-     --output-json tests/ocr_cases/results/apple_silicon_vlm.json
+     --output-json tests/ocr_cases/results/mineru_4_5_6_apple_silicon_vlm.json
    ```
 
-See [`docs/OCR_BENCHMARK.md`](../../docs/OCR_BENCHMARK.md) for measured results, error analysis, and hardware limitations.
+See [`docs/OCR_BENCHMARK.md`](../../docs/OCR_BENCHMARK.md) for measured results, error analysis, and process-tree memory footprints.

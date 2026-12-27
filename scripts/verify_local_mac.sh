@@ -6,7 +6,12 @@ BUILD_APP=0
 BENCH_MINERU=0
 MINERU_VENV=""
 MINERU_HOME=""
+MODEL_DIR=""
 VLM_URL=""
+LOCAL_VLM=0
+BENCH_MODES=""
+BENCH_CASES=""
+BENCH_OUTPUT_JSON=""
 
 usage() {
   cat <<'EOF'
@@ -15,11 +20,19 @@ Usage: scripts/verify_local_mac.sh [OPTIONS]
 Run local verification checks for folio-mac (designed for a 16 GB Apple Silicon MacBook Pro).
 
 Options:
-  --build-app                                Build unsigned .app, ad-hoc sign (--pagesize=4096), verify codesign
-  --bench-mineru <venv> <mineru_home> [url]  Run scripts/eval_ocr.py with MINERU_PROFILE_STAGES=1
-                                             (pass optional VLM base URL, e.g. http://127.0.0.1:18080/v1,
-                                             to benchmark standard/advanced tiers)
-  -h, --help                                 Show this help message
+  --build-app                                       Build unsigned .app, ad-hoc sign (--pagesize=4096), verify codesign
+  --bench-mineru <venv> [mineru_home] [vlm_url]     Run scripts/eval_ocr.py with MINERU_PROFILE_STAGES=1
+                                                    (defaults to --model-dir "$HOME/Library/Application Support/Folio/models"
+                                                    when neither --model-dir nor <mineru_home> is passed)
+  --model-dir <dir>                                 Model pack directory passed to eval_ocr.py --model-dir
+  --mineru-home <dir>                               Optional MINERU_HOME directory passed to eval_ocr.py
+  --local-vlm                                       Enable local llama-cpp Metal VLM for standard tier
+                                                    (defaults to simple single-page cases on 16 GB hosts unless --cases is set)
+  --vlm-url <url>                                   OpenAI-compatible VLM base URL (e.g. http://127.0.0.1:18080/v1)
+  --modes <csv>                                     Comma-separated modes (flash,basic_auto,basic_ocr,standard,advanced)
+  --cases <csv>                                     Comma-separated OCR case IDs (e.g. 05_img_clean_printed,08_img_bilingual_para)
+  --output-json <path>                              Override benchmark JSON output path
+  -h, --help                                        Show this help message
 EOF
 }
 
@@ -30,18 +43,73 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --bench-mineru)
-      if [[ $# -lt 3 ]]; then
-        echo "Error: --bench-mineru requires <mineru_venv> <mineru_home> [vlm_url]" >&2
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --bench-mineru requires <mineru_venv> [mineru_home] [vlm_url]" >&2
         exit 2
       fi
       BENCH_MINERU=1
       MINERU_VENV="$2"
-      MINERU_HOME="$3"
-      shift 3
+      shift 2
+      if [[ $# -gt 0 && "$1" != -* ]]; then
+        MINERU_HOME="$1"
+        shift
+      fi
       if [[ $# -gt 0 && "$1" != -* ]]; then
         VLM_URL="$1"
         shift
       fi
+      ;;
+    --model-dir)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --model-dir requires <dir>" >&2
+        exit 2
+      fi
+      MODEL_DIR="$2"
+      shift 2
+      ;;
+    --mineru-home)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --mineru-home requires <dir>" >&2
+        exit 2
+      fi
+      MINERU_HOME="$2"
+      shift 2
+      ;;
+    --local-vlm)
+      LOCAL_VLM=1
+      shift
+      ;;
+    --vlm-url)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --vlm-url requires <url>" >&2
+        exit 2
+      fi
+      VLM_URL="$2"
+      shift 2
+      ;;
+    --modes)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --modes requires <csv>" >&2
+        exit 2
+      fi
+      BENCH_MODES="$2"
+      shift 2
+      ;;
+    --cases)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --cases requires <csv>" >&2
+        exit 2
+      fi
+      BENCH_CASES="$2"
+      shift 2
+      ;;
+    --output-json)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --output-json requires <path>" >&2
+        exit 2
+      fi
+      BENCH_OUTPUT_JSON="$2"
+      shift 2
       ;;
     -h|--help)
       usage
@@ -113,8 +181,8 @@ section "Rust Core Unit & Golden OCR Integration Tests"
 cargo test -p folio-core
 
 if [[ "$OS_NAME" == "Darwin" ]] || (command -v pkg-config >/dev/null 2>&1 && pkg-config --exists webkit2gtk-4.1); then
-  section "Tauri Shell Check & Unit Tests"
-  cargo check -p folio-mac --all-targets
+  section "Tauri Shell Clippy & Unit Tests"
+  cargo clippy -p folio-mac --all-targets -- -D warnings
   cargo test -p folio-mac --lib
 else
   section "Tauri Shell Check (skipped: webkit2gtk-4.1 not installed)"
@@ -173,25 +241,59 @@ if [[ "$BENCH_MINERU" -eq 1 ]]; then
     echo "Error: Python executable not found at $PYTHON_BIN" >&2
     exit 1
   fi
-  if [[ ! -d "$MINERU_HOME" ]]; then
-    echo "Error: MINERU_HOME directory not found at $MINERU_HOME" >&2
-    exit 1
+
+  BENCH_ARGS=()
+  if [[ -n "$MODEL_DIR" ]]; then
+    if [[ ! -d "$MODEL_DIR" ]]; then
+      echo "Error: --model-dir directory not found at $MODEL_DIR" >&2
+      exit 1
+    fi
+    BENCH_ARGS+=(--model-dir "$MODEL_DIR")
+  elif [[ -n "$MINERU_HOME" ]]; then
+    if [[ ! -d "$MINERU_HOME" ]]; then
+      echo "Error: MINERU_HOME directory not found at $MINERU_HOME" >&2
+      exit 1
+    fi
+    BENCH_ARGS+=(--mineru-home "$MINERU_HOME")
+  else
+    DEFAULT_MODEL_DIR="$HOME/Library/Application Support/Folio/models"
+    if [[ ! -d "$DEFAULT_MODEL_DIR" ]]; then
+      echo "Error: default model directory not found at $DEFAULT_MODEL_DIR (pass --model-dir or --mineru-home)" >&2
+      exit 1
+    fi
+    BENCH_ARGS+=(--model-dir "$DEFAULT_MODEL_DIR")
   fi
 
-  BENCH_ARGS=(
-    --mineru-home "$MINERU_HOME"
-  )
   if [[ -n "$VLM_URL" ]]; then
+    MODES="${BENCH_MODES:-flash,basic_auto,basic_ocr,standard}"
+    OUT_JSON="${BENCH_OUTPUT_JSON:-$REPO_ROOT/tests/ocr_cases/results/mineru_4_5_6_apple_silicon_vlm.json}"
     BENCH_ARGS+=(
-      --modes "flash,basic_auto,basic_ocr,standard,advanced"
+      --modes "$MODES"
       --vlm-server-url "$VLM_URL"
-      --output-json "$REPO_ROOT/tests/ocr_cases/results/apple_silicon_vlm.json"
+      --output-json "$OUT_JSON"
     )
-  else
+  elif [[ "$LOCAL_VLM" -eq 1 ]]; then
+    MODES="${BENCH_MODES:-standard}"
+    CASES="${BENCH_CASES:-05_img_clean_printed,08_img_bilingual_para}"
+    OUT_JSON="${BENCH_OUTPUT_JSON:-$REPO_ROOT/tests/ocr_cases/results/mineru_4_5_6_apple_silicon_standard_simple.json}"
     BENCH_ARGS+=(
-      --modes "flash,basic_auto,basic_ocr"
-      --output-json "$REPO_ROOT/tests/ocr_cases/results/apple_silicon_local.json"
+      --modes "$MODES"
+      --cases "$CASES"
+      --local-vlm
+      --output-json "$OUT_JSON"
     )
+    BENCH_CASES=""
+  else
+    MODES="${BENCH_MODES:-flash,basic_auto,basic_ocr}"
+    OUT_JSON="${BENCH_OUTPUT_JSON:-$REPO_ROOT/tests/ocr_cases/results/mineru_4_5_6_apple_silicon_onnx.json}"
+    BENCH_ARGS+=(
+      --modes "$MODES"
+      --output-json "$OUT_JSON"
+    )
+  fi
+
+  if [[ -n "$BENCH_CASES" ]]; then
+    BENCH_ARGS+=(--cases "$BENCH_CASES")
   fi
 
   MINERU_PROFILE_STAGES=1 \

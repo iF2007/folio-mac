@@ -14,7 +14,51 @@ export type CapabilityId =
 
 export type PresetId = 'local_offline' | 'hybrid_fast' | 'cloud_lite' | 'custom'
 export type ModelSource = 'huggingface' | 'hf_mirror' | 'modelscope' | 'local'
-export type ParseTier = 'flash' | 'medium' | 'high' | 'xhigh'
+export type ParseTier = 'flash' | 'basic' | 'standard' | 'advanced'
+export const PARSE_TIERS: readonly ParseTier[] = ['flash', 'basic', 'standard', 'advanced']
+
+/** Normalize current or legacy (`medium`/`high`/`xhigh`) parse tier names to the canonical 4-tier set. */
+export function normalizeParseTier(raw: string | null | undefined): ParseTier {
+  switch ((raw ?? '').trim().toLowerCase()) {
+    case 'flash':
+      return 'flash'
+    case 'basic':
+    case 'medium':
+      return 'basic'
+    case 'standard':
+    case 'high':
+      return 'standard'
+    case 'advanced':
+    case 'xhigh':
+      return 'advanced'
+    default:
+      return 'standard'
+  }
+}
+
+const LEGACY_MINERU_MODEL_IDS: Record<string, string> = {
+  'mineru-4.5-medium': 'MinerU-4.5-basic',
+  'mineru-4.5-high': 'MinerU-4.5-standard',
+  'mineru-4.5-xhigh': 'MinerU-4.5-advanced',
+}
+
+/** Migrate legacy MinerU 4.5 model IDs (`high`/`medium`/`xhigh`) to canonical names. */
+export function migrateLegacyModelId(modelId: string): string {
+  const mapped = LEGACY_MINERU_MODEL_IDS[modelId.trim().toLowerCase()]
+  return mapped ?? modelId
+}
+
+const MINERU_MODEL_IDS = new Set([
+  'MinerU-4.5_models_onnx',
+  'MinerU-4.5_models_torch',
+  'MinerU2.5-Pro-2605-1.2B-GGUF',
+  'MinerU2.5-Pro-2605-1.2B',
+  'ggml-org/GLM-OCR-GGUF',
+])
+
+export function isMineruModelId(modelId: string): boolean {
+  return MINERU_MODEL_IDS.has(modelId) || modelId.startsWith('MinerU')
+}
 export type ParseMode = 'auto' | 'txt' | 'ocr'
 export type FallbackPolicy = 'never_escalate_to_cloud' | 'ask_before_cloud'
 export type RouteTargetKind = 'local' | 'cloud' | 'follow_chat' | 'disabled'
@@ -91,6 +135,39 @@ export interface ReaderTypography {
   view_mode: ViewMode
 }
 
+export const DEFAULT_TYPOGRAPHY: ReaderTypography = {
+  font_family: 'sans',
+  font_size_px: 16,
+  line_height: 1.75,
+  measure_ch: 68,
+  preload_pages: 2,
+  original_dark_invert: false,
+  view_mode: 'split',
+}
+
+/** Count currently enabled capabilities that route to cloud providers (including follow_chat). */
+export function computeActiveCloudCount(config: ServiceHubConfig): number {
+  const chatIsCloud = config.routes.some(
+    (r) => r.capability === 'chat' && r.enabled && r.target === 'cloud',
+  )
+  return config.routes.filter((r) => {
+    if (!r.enabled) return false
+    if (r.target === 'cloud') return true
+    if (r.target === 'follow_chat') return chatIsCloud
+    return false
+  }).length
+}
+
+/** Trim non-alphanumeric/CJK edge punctuation from a lookup phrase (optionally capped to maxWords). */
+export function cleanLookupPhrase(raw: string, maxWords?: number): string {
+  const trimmed = raw
+    .trim()
+    .replace(/^[^A-Za-z0-9\u4e00-\u9fa5]+|[^A-Za-z0-9\u4e00-\u9fa5]+$/g, '')
+  if (!maxWords) return trimmed
+  const words = trimmed.split(/\s+/).filter(Boolean)
+  return words.length <= maxWords ? trimmed : words.slice(0, maxWords).join(' ')
+}
+
 export type MinerUSetupChoice = 'local' | 'later'
 export type MinerUPackChoice = 'recommended' | 'small_only' | 'later'
 
@@ -121,6 +198,7 @@ export interface LocalRuntimeStatus {
   mineru_api_found: boolean
   mineru_api_path?: string | null
   mineru_version?: string | null
+  mineru_version_ok: boolean
   python_found: boolean
   python_version?: string | null
   python_ok: boolean
@@ -400,6 +478,18 @@ export const ipc = {
   restoreBackup: (zipPath: string) => invokeTauri<BackupManifest>('restore_backup', { zipPath }),
   getMcpConfig: () => invokeTauri<McpServerConfig>('get_mcp_config'),
   setMcpConfig: (config: McpServerConfig) => invokeTauri<McpServerConfig>('set_mcp_config', { config }),
+}
+
+/**
+ * Restart local `mineru-api` once if it is currently reachable, reusing existing health/stop/start IPCs.
+ * Returns the latest health status, or `null` outside the Tauri desktop runtime.
+ */
+export async function restartMineruIfRunning(): Promise<MinerUHealthStatus | null> {
+  if (!isTauriRuntime()) return null
+  const health = await ipc.checkMineruHealth()
+  if (!health.reachable) return health
+  await ipc.stopMineru()
+  return ipc.startMineru()
 }
 
 /** Subscribe to `"companion-stream"` events emitted by Tauri `ask_companion`. */

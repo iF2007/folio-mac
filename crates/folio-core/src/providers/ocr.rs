@@ -143,7 +143,7 @@ impl OcrRequest {
             file_name: file_name.into(),
             file_bytes: Arc::new(file_bytes),
             mime_type: "application/pdf".to_string(),
-            tier: ParseTier::High,
+            tier: ParseTier::Standard,
             parse_mode: ParseMode::Auto,
             page_range: None,
             dpi: None,
@@ -294,14 +294,14 @@ pub fn extract_mineru_zip(zip_bytes: &[u8]) -> Result<ExtractedMinerUZip, OcrErr
 
 fn parse_block_type(raw: &str) -> BlockType {
     match raw {
-        "image" => BlockType::Image,
-        "table" => BlockType::Table,
-        "chart" => BlockType::Chart,
-        "text" => BlockType::Text,
-        "equation" | "display_formula" | "formula" | "Formula" => BlockType::Equation,
-        "list" | "list_item" | "List Item" => BlockType::List,
-        "index" => BlockType::Index,
-        "code" => BlockType::Code,
+        "image" | "Image" | "figure" | "Figure" => BlockType::Image,
+        "table" | "Table" => BlockType::Table,
+        "chart" | "Chart" => BlockType::Chart,
+        "text" | "Text" => BlockType::Text,
+        "equation" | "Equation" | "display_formula" | "formula" | "Formula" => BlockType::Equation,
+        "list" | "List" | "list_item" | "List Item" => BlockType::List,
+        "index" | "Index" => BlockType::Index,
+        "code" | "Code" => BlockType::Code,
         "ref_text" => BlockType::RefText,
         "header" | "pageHeader" | "Header" => BlockType::Header,
         "footer" | "pageFooter" | "Footer" => BlockType::Footer,
@@ -339,78 +339,331 @@ fn append_extracted_text(text: &mut String, piece: &str, separate_block: bool) {
     text.push_str(piece);
 }
 
-fn parse_content_value(val: &Value) -> (Vec<InlineSpan>, String) {
-    if let Some(content) = val.as_str() {
-        return (
-            vec![InlineSpan::Text {
-                content: content.to_string(),
-                styles: Vec::new(),
-            }],
-            content.to_string(),
-        );
+struct NumCell(Option<f64>);
+
+impl<'de> Deserialize<'de> for NumCell {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = NumCell;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("number")
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(NumCell(Some(v)))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(NumCell(Some(v as f64)))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(NumCell(Some(v as f64)))
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(NumCell(None))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(NumCell(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(NumCell(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(NumCell(None))
+            }
+        }
+        deserializer.deserialize_any(V)
     }
-    parse_spans(val)
 }
 
-fn parse_spans(val: &Value) -> (Vec<InlineSpan>, String) {
-    let Some(arr) = val.as_array() else {
-        return (Vec::new(), String::new());
-    };
-    let mut spans = Vec::new();
+#[derive(Debug)]
+enum RawBbox {
+    Valid([f64; 4]),
+    BadLen(usize),
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for RawBbox {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BboxVisitor;
+        impl<'de> serde::de::Visitor<'de> for BboxVisitor {
+            type Value = RawBbox;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a 4-element numeric bbox array")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut vals = [0.0_f64; 4];
+                let mut count = 0usize;
+                let mut invalid = false;
+                while let Some(NumCell(opt)) = seq.next_element::<NumCell>()? {
+                    match opt {
+                        Some(f) if count < 4 => vals[count] = f,
+                        Some(_) => {}
+                        None => invalid = true,
+                    }
+                    count += 1;
+                }
+                if count != 4 {
+                    Ok(RawBbox::BadLen(count))
+                } else if invalid {
+                    Ok(RawBbox::Invalid)
+                } else {
+                    Ok(RawBbox::Valid(vals))
+                }
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawBbox::Invalid)
+            }
+        }
+        deserializer.deserialize_any(BboxVisitor)
+    }
+}
+
+impl RawBbox {
+    fn to_rect(&self) -> Result<NormalizedRect, OcrError> {
+        match *self {
+            RawBbox::Valid([x0, y0, x1, y1]) => {
+                NormalizedRect::clamped(x0 as f32, y0 as f32, x1 as f32, y1 as f32)
+                    .map_err(|e| OcrError::Bbox(e.to_string()))
+            }
+            RawBbox::BadLen(n) => Err(OcrError::Bbox(format!("bbox 长度异常: {n}"))),
+            RawBbox::Invalid => Err(OcrError::Bbox("bbox 坐标非数字".into())),
+        }
+    }
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+enum RawContent {
+    Text(String),
+    Array(Vec<RawContentItem>),
+    Other,
+}
+
+impl<'de> Deserialize<'de> for RawContent {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ContentVisitor;
+        impl<'de> serde::de::Visitor<'de> for ContentVisitor {
+            type Value = RawContent;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("string, span/sub-block array, scalar, map, or null")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(RawContent::Text(v.to_string()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(RawContent::Text(v))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(item) = seq.next_element::<RawContentItem>()? {
+                    items.push(item);
+                }
+                Ok(RawContent::Array(items))
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(RawContent::Other)
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(RawContent::Other)
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(RawContent::Other)
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(RawContent::Other)
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawContent::Other)
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(RawContent::Other)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(RawContent::Other)
+            }
+        }
+        deserializer.deserialize_any(ContentVisitor)
+    }
+}
+
+#[derive(Deserialize)]
+struct RawContentItem {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    content: Option<RawContent>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    styles: Vec<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    image_path: Option<String>,
+    #[serde(default)]
+    bbox: Option<RawBbox>,
+}
+
+#[derive(Deserialize)]
+struct RawMiddleDoc {
+    #[serde(default)]
+    schema: Option<String>,
+    #[serde(default)]
+    schema_version: Option<String>,
+    #[serde(default)]
+    extensions: Option<RawMiddleExtensions>,
+    #[serde(default)]
+    pages: Option<Vec<RawMiddlePage>>,
+}
+
+#[derive(Deserialize)]
+struct RawMiddleExtensions {
+    #[serde(default)]
+    mineru: Option<RawMinerUExt>,
+    #[serde(default)]
+    docvortex_layout: Option<RawLayoutExt>,
+    #[serde(default)]
+    mineru_source_transforms: Option<HashMap<String, Value>>,
+}
+
+#[derive(Deserialize)]
+struct RawMinerUExt {
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    tier: Option<String>,
+    #[serde(default)]
+    parse_mode: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawLayoutExt {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pages: Vec<RawLayoutPage>,
+}
+
+#[derive(Deserialize)]
+struct RawLayoutPage {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    page_idx: u32,
+    #[serde(default)]
+    width_pt: Option<f64>,
+    #[serde(default)]
+    height_pt: Option<f64>,
+    #[serde(default)]
+    image_rotations: Option<HashMap<String, Value>>,
+}
+
+#[derive(Deserialize)]
+struct RawMiddlePage {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    page_idx: u32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    blocks: Vec<RawMiddleBlock>,
+}
+
+#[derive(Deserialize)]
+struct RawMiddleBlock {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    index: Option<u64>,
+    #[serde(default)]
+    bbox: Option<RawBbox>,
+    #[serde(default)]
+    level: Option<u64>,
+    #[serde(default)]
+    image_path: Option<String>,
+    #[serde(default)]
+    content: Option<RawContent>,
+}
+
+fn parse_raw_content_value(content: RawContent) -> (Vec<InlineSpan>, String) {
+    match content {
+        RawContent::Text(s) => (
+            vec![InlineSpan::Text {
+                content: s.clone(),
+                styles: Vec::new(),
+            }],
+            s,
+        ),
+        RawContent::Array(arr) => parse_raw_spans(arr),
+        RawContent::Other => (Vec::new(), String::new()),
+    }
+}
+
+fn parse_raw_spans(arr: Vec<RawContentItem>) -> (Vec<InlineSpan>, String) {
+    let mut spans = Vec::with_capacity(arr.len());
     let mut text = String::new();
     for item in arr {
-        let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("text");
+        let ty = item.kind.as_deref().unwrap_or("text");
         match ty {
-            "text" => {
-                if let Some(content) = item.get("content").and_then(|v| v.as_str()) {
-                    let content = content.to_string();
-                    let styles = item
-                        .get("styles")
-                        .and_then(|v| v.as_array())
-                        .map(|s| {
-                            s.iter()
-                                .filter_map(|x| x.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
+            "text" => match item.content {
+                Some(RawContent::Text(content)) => {
                     text.push_str(&content);
-                    spans.push(InlineSpan::Text { content, styles });
-                } else if let Some(nested) = item.get("content") {
-                    // MinerU list items are blocks whose `content` is another span array.
-                    let (child_spans, child_txt) = parse_content_value(nested);
+                    spans.push(InlineSpan::Text {
+                        content,
+                        styles: item.styles,
+                    });
+                }
+                Some(nested) => {
+                    let (child_spans, child_txt) = parse_raw_content_value(nested);
                     append_extracted_text(&mut text, &child_txt, true);
                     spans.extend(child_spans);
                 }
-            }
+                None => {}
+            },
             "equation_inline" => {
-                let content = item
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let content = match item.content {
+                    Some(RawContent::Text(s)) => s,
+                    _ => String::new(),
+                };
                 text.push('$');
                 text.push_str(&content);
                 text.push('$');
                 spans.push(InlineSpan::EquationInline { content });
             }
             "code_inline" => {
-                let content = item
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let content = match item.content {
+                    Some(RawContent::Text(s)) => s,
+                    _ => String::new(),
+                };
                 text.push_str(&content);
                 spans.push(InlineSpan::CodeInline { content });
             }
             "hyperlink" => {
-                let url = item
-                    .get("url")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
+                let url = item.url.unwrap_or_default();
                 let (children, child_txt) = item
-                    .get("content")
-                    .map(parse_content_value)
+                    .content
+                    .map(parse_raw_content_value)
                     .unwrap_or_default();
                 text.push_str(&child_txt);
                 spans.push(InlineSpan::Hyperlink {
@@ -419,8 +672,8 @@ fn parse_spans(val: &Value) -> (Vec<InlineSpan>, String) {
                 });
             }
             _ => {
-                if let Some(nested) = item.get("content") {
-                    let (child_spans, child_txt) = parse_content_value(nested);
+                if let Some(nested) = item.content {
+                    let (child_spans, child_txt) = parse_raw_content_value(nested);
                     append_extracted_text(&mut text, &child_txt, true);
                     spans.extend(child_spans);
                 }
@@ -428,22 +681,6 @@ fn parse_spans(val: &Value) -> (Vec<InlineSpan>, String) {
         }
     }
     (spans, text)
-}
-
-fn rect_from_norm_array(val: &Value) -> Result<NormalizedRect, OcrError> {
-    let arr = val
-        .as_array()
-        .ok_or_else(|| OcrError::Bbox("bbox 必须是 4 元素数组".into()))?;
-    if arr.len() != 4 {
-        return Err(OcrError::Bbox(format!("bbox 长度异常: {}", arr.len())));
-    }
-    let f = |i: usize| -> Result<f32, OcrError> {
-        arr[i]
-            .as_f64()
-            .map(|x| x as f32)
-            .ok_or_else(|| OcrError::Bbox("bbox 坐标非数字".into()))
-    };
-    NormalizedRect::clamped(f(0)?, f(1)?, f(2)?, f(3)?).map_err(|e| OcrError::Bbox(e.to_string()))
 }
 
 /// Project a normalized `[0, 1]` bbox from MinerU's rectified page space back
@@ -492,16 +729,11 @@ pub fn apply_source_transform_bbox(
     }
 }
 
-fn parse_source_transforms(root: &Value) -> HashMap<u32, [[f64; 3]; 3]> {
+fn parse_source_transforms(raw: Option<HashMap<String, Value>>) -> HashMap<u32, [[f64; 3]; 3]> {
     let mut out = HashMap::new();
-    let Some(obj) = root
-        .get("extensions")
-        .and_then(|e| e.get("mineru_source_transforms"))
-        .and_then(|t| t.as_object())
-    else {
+    let Some(obj) = raw else {
         return out;
     };
-
     for (key, val) in obj {
         let Ok(page_idx) = key.parse::<u32>() else {
             continue;
@@ -543,8 +775,8 @@ fn parse_source_transforms(root: &Value) -> HashMap<u32, [[f64; 3]; 3]> {
     out
 }
 
-/// Parse canonical `docvortex.middle 2.0` (`middle_json.json`) bytes using `sonic-rs`
-/// SIMD validation followed by IR normalization.
+/// Parse canonical `docvortex.middle 2.0` (`middle_json.json`) bytes via single-pass
+/// typed `sonic-rs` SIMD deserialization followed by IR normalization.
 ///
 /// Tolerates:
 /// - omitted `extensions.docvortex_layout.pages[].image_rotations`
@@ -556,130 +788,117 @@ pub fn parse_docvortex_middle_json(
     engine_id: &str,
     bytes: &[u8],
 ) -> Result<ParsedDocument, OcrError> {
-    // Single-pass SIMD parse via sonic-rs directly into serde_json::Value.
-    let root: Value = sonic_rs::from_slice(bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+    let root: RawMiddleDoc =
+        sonic_rs::from_slice(bytes).map_err(|e| OcrError::Json(e.to_string()))?;
 
-    let schema = root
-        .get("schema")
-        .and_then(|v| v.as_str())
-        .unwrap_or("docvortex.middle");
-    let schema_ver = root
-        .get("schema_version")
-        .and_then(|v| v.as_str())
-        .unwrap_or("2.0");
+    let schema = root.schema.as_deref().unwrap_or("docvortex.middle");
+    let schema_ver = root.schema_version.as_deref().unwrap_or("2.0");
+    let is_v21 = schema_ver == "2.1";
 
-    let mineru_ext = root.get("extensions").and_then(|e| e.get("mineru"));
-    let tier = mineru_ext
-        .and_then(|m| m.get("effort").or_else(|| m.get("tier")))
-        .and_then(|v| v.as_str())
-        .and_then(ParseTier::from_mineru_wire)
-        .unwrap_or(ParseTier::High);
-    let parse_mode = match mineru_ext
-        .and_then(|m| m.get("parse_mode"))
-        .and_then(|v| v.as_str())
-    {
-        Some("txt") => ParseMode::Txt,
-        Some("ocr") => ParseMode::Ocr,
-        _ => ParseMode::Auto,
-    };
-
-    type PageLayoutMeta = (Option<f32>, Option<f32>, HashMap<String, f32>);
-    // Map page_idx -> (width_pt, height_pt, image_rotations[str(block.index) -> deg])
-    let mut layout_map: HashMap<u32, PageLayoutMeta> = HashMap::new();
-    if let Some(layout_pages) = root
-        .get("extensions")
-        .and_then(|e| e.get("docvortex_layout"))
-        .and_then(|l| l.get("pages"))
-        .and_then(|p| p.as_array())
-    {
-        for lp in layout_pages {
-            let p_idx = lp.get("page_idx").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let w = lp
-                .get("width_pt")
-                .and_then(|v| v.as_f64())
-                .map(|x| x as f32);
-            let h = lp
-                .get("height_pt")
-                .and_then(|v| v.as_f64())
-                .map(|x| x as f32);
-            let mut rots = HashMap::new();
-            if let Some(rot_obj) = lp.get("image_rotations").and_then(|v| v.as_object()) {
-                for (k, v) in rot_obj {
-                    if let Some(deg) = v.as_f64() {
-                        rots.insert(k.clone(), deg as f32);
+    let (tier, parse_mode, layout_map, source_transforms) = match root.extensions {
+        Some(ext) => {
+            let (tier, parse_mode) = match ext.mineru {
+                Some(m) => {
+                    let tier = m
+                        .effort
+                        .as_deref()
+                        .or(m.tier.as_deref())
+                        .and_then(ParseTier::from_mineru_wire)
+                        .unwrap_or(ParseTier::Standard);
+                    let parse_mode = match m.parse_mode.as_deref() {
+                        Some("txt") => ParseMode::Txt,
+                        Some("ocr") => ParseMode::Ocr,
+                        _ => ParseMode::Auto,
+                    };
+                    (tier, parse_mode)
+                }
+                None => (ParseTier::Standard, ParseMode::Auto),
+            };
+            type PageLayoutMeta = (Option<f32>, Option<f32>, HashMap<u32, f32>);
+            let mut layout_map: HashMap<u32, PageLayoutMeta> = HashMap::new();
+            if let Some(layout) = ext.docvortex_layout {
+                for lp in layout.pages {
+                    let mut rots = HashMap::new();
+                    if let Some(rot_obj) = lp.image_rotations {
+                        for (k, v) in rot_obj {
+                            if let (Ok(idx), Some(deg)) = (k.parse::<u32>(), v.as_f64()) {
+                                rots.insert(idx, deg as f32);
+                            }
+                        }
                     }
+                    layout_map.insert(
+                        lp.page_idx,
+                        (
+                            lp.width_pt.map(|x| x as f32),
+                            lp.height_pt.map(|x| x as f32),
+                            rots,
+                        ),
+                    );
                 }
             }
-            layout_map.insert(p_idx, (w, h, rots));
+            let source_transforms = parse_source_transforms(ext.mineru_source_transforms);
+            (tier, parse_mode, layout_map, source_transforms)
         }
-    }
-
-    let source_transforms = parse_source_transforms(&root);
+        None => (
+            ParseTier::Standard,
+            ParseMode::Auto,
+            HashMap::new(),
+            HashMap::new(),
+        ),
+    };
 
     let raw_pages = root
-        .get("pages")
-        .and_then(|v| v.as_array())
+        .pages
         .ok_or_else(|| OcrError::Json("middle_json 缺少 pages 数组".into()))?;
 
     let mut pages = Vec::with_capacity(raw_pages.len());
     for raw_page in raw_pages {
-        let page_idx = raw_page
-            .get("page_idx")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as u32;
-        let (width_pt, height_pt, rots) =
-            layout_map
-                .get(&page_idx)
-                .cloned()
-                .unwrap_or((None, None, HashMap::new()));
+        let page_idx = raw_page.page_idx;
+        let layout_entry = layout_map.get(&page_idx);
+        let width_pt = layout_entry.and_then(|e| e.0);
+        let height_pt = layout_entry.and_then(|e| e.1);
+        let rots = layout_entry.map(|e| &e.2);
         let page_transform = source_transforms.get(&page_idx);
 
-        let mut blocks = Vec::new();
-        if let Some(raw_blocks) = raw_page.get("blocks").and_then(|v| v.as_array()) {
-            for (pos, rb) in raw_blocks.iter().enumerate() {
-                let raw_type = rb.get("type").and_then(|v| v.as_str()).unwrap_or("text");
-                let block_type = parse_block_type(raw_type);
-                let index = rb
-                    .get("index")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(pos as u64) as u32;
-                let bbox_value = visual_body_bbox(rb, schema_ver)
-                    .or_else(|| rb.get("bbox"))
-                    .ok_or_else(|| OcrError::Bbox("block 缺少 bbox 字段".into()))?;
-                let raw_bbox = rect_from_norm_array(bbox_value)?;
-                let bbox = page_transform
-                    .and_then(|mat| apply_source_transform_bbox(raw_bbox, mat))
-                    .unwrap_or(raw_bbox);
-                let level = rb.get("level").and_then(|v| v.as_u64()).map(|l| l as u8);
-                let rotation_deg = rots.get(&index.to_string()).copied().unwrap_or(0.0);
-                let mut image_path = rb
-                    .get("image_path")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string);
-                let mut content_html: Option<String> = None;
-                let mut latex: Option<String> = None;
-                let mut text = String::new();
-                let mut spans = Vec::new();
+        let mut blocks = Vec::with_capacity(raw_page.blocks.len());
+        for (pos, rb) in raw_page.blocks.into_iter().enumerate() {
+            let block_type = parse_block_type(rb.kind.as_deref().unwrap_or("text"));
+            let index = rb.index.unwrap_or(pos as u64) as u32;
+            let body_bbox = if is_v21 {
+                visual_body_bbox(&rb.content)
+            } else {
+                None
+            };
+            let bbox_ref = body_bbox
+                .or(rb.bbox.as_ref())
+                .ok_or_else(|| OcrError::Bbox("block 缺少 bbox 字段".into()))?;
+            let raw_bbox = bbox_ref.to_rect()?;
+            let bbox = page_transform
+                .and_then(|mat| apply_source_transform_bbox(raw_bbox, mat))
+                .unwrap_or(raw_bbox);
+            let level = rb.level.map(|l| l as u8);
+            let rotation_deg = rots.and_then(|r| r.get(&index).copied()).unwrap_or(0.0);
+            let mut image_path = rb.image_path;
+            let mut content_html: Option<String> = None;
+            let mut latex: Option<String> = None;
+            let mut text = String::new();
+            let mut spans = Vec::new();
 
-                if let Some(content) = rb.get("content") {
-                    match block_type {
-                        BlockType::Equation => {
-                            if let Some(s) = content.as_str() {
-                                if !s.is_empty() {
-                                    latex = Some(s.to_string());
-                                    text = s.to_string();
-                                }
-                                // Keep image_path intact even when flash returns content: ""
+            if let Some(content) = rb.content {
+                match block_type {
+                    BlockType::Equation => {
+                        if let RawContent::Text(s) = content {
+                            if !s.is_empty() {
+                                latex = Some(s.clone());
+                                text = s;
                             }
                         }
-                        BlockType::Table
-                        | BlockType::Image
-                        | BlockType::Chart
-                        | BlockType::Code => {
-                            if let Some(sub_arr) = content.as_array() {
+                    }
+                    BlockType::Table | BlockType::Image | BlockType::Chart | BlockType::Code => {
+                        match content {
+                            RawContent::Array(sub_arr) => {
                                 for sub in sub_arr {
-                                    let sub_ty =
-                                        sub.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                                    let sub_ty = sub.kind.as_deref().unwrap_or("");
                                     if matches!(
                                         sub_ty,
                                         "table_body"
@@ -689,69 +908,72 @@ pub fn parse_docvortex_middle_json(
                                             | "algorithm_body"
                                     ) {
                                         if image_path.is_none() {
-                                            image_path = sub
-                                                .get("image_path")
-                                                .and_then(|v| v.as_str())
-                                                .map(str::to_string);
+                                            image_path = sub.image_path;
                                         }
-                                        if let Some(html) =
-                                            sub.get("content").and_then(|v| v.as_str())
-                                        {
-                                            content_html = Some(html.to_string());
+                                        if let Some(RawContent::Text(html)) = sub.content {
                                             if text.is_empty() {
-                                                text = strip_html_tags(html);
+                                                text = strip_html_tags(&html);
                                             }
+                                            content_html = Some(html);
                                         }
-                                    } else if let Some(s) =
-                                        sub.get("content").and_then(|v| v.as_str())
-                                    {
-                                        if !text.is_empty() {
-                                            text.push('\n');
-                                        }
-                                        text.push_str(s);
-                                    } else if let Some(sp) = sub.get("content") {
-                                        let (sub_spans, sub_txt) = parse_spans(sp);
-                                        spans.extend(sub_spans);
-                                        if !sub_txt.is_empty() {
-                                            if !text.is_empty() {
-                                                text.push('\n');
+                                    } else if let Some(sub_content) = sub.content {
+                                        match sub_content {
+                                            RawContent::Text(s) => {
+                                                if !text.is_empty() {
+                                                    text.push('\n');
+                                                }
+                                                text.push_str(&s);
                                             }
-                                            text.push_str(&sub_txt);
+                                            RawContent::Array(sp) => {
+                                                let (sub_spans, sub_txt) = parse_raw_spans(sp);
+                                                spans.extend(sub_spans);
+                                                if !sub_txt.is_empty() {
+                                                    if !text.is_empty() {
+                                                        text.push('\n');
+                                                    }
+                                                    text.push_str(&sub_txt);
+                                                }
+                                            }
+                                            RawContent::Other => {}
                                         }
                                     }
                                 }
-                            } else if let Some(s) = content.as_str() {
-                                content_html = Some(s.to_string());
-                                text = strip_html_tags(s);
                             }
-                        }
-                        _ => {
-                            if content.is_array() {
-                                let (parsed_spans, joined) = parse_spans(content);
-                                spans = parsed_spans;
-                                text = joined;
-                            } else if let Some(s) = content.as_str() {
-                                text = s.to_string();
+                            RawContent::Text(s) => {
+                                text = strip_html_tags(&s);
+                                content_html = Some(s);
                             }
+                            RawContent::Other => {}
                         }
                     }
+                    _ => match content {
+                        RawContent::Array(arr) => {
+                            let (parsed_spans, joined) = parse_raw_spans(arr);
+                            spans = parsed_spans;
+                            text = joined;
+                        }
+                        RawContent::Text(s) => {
+                            text = s;
+                        }
+                        RawContent::Other => {}
+                    },
                 }
-
-                blocks.push(DocumentBlock {
-                    id: format!("{doc_id}-p{page_idx}-b{index}"),
-                    page_idx,
-                    index,
-                    block_type,
-                    bbox,
-                    content_html,
-                    text,
-                    latex,
-                    image_path,
-                    level,
-                    rotation_deg,
-                    spans,
-                });
             }
+
+            blocks.push(DocumentBlock {
+                id: format!("{doc_id}-p{page_idx}-b{index}"),
+                page_idx,
+                index,
+                block_type,
+                bbox,
+                content_html,
+                text,
+                latex,
+                image_path,
+                level,
+                rotation_deg,
+                spans,
+            });
         }
 
         pages.push(ParsedPage {
@@ -774,18 +996,17 @@ pub fn parse_docvortex_middle_json(
 
 /// Middle JSON 2.1 stores the body-plus-caption union on the parent block.
 /// Folio overlays and crops keep the body box when the body carries its own bbox.
-fn visual_body_bbox<'a>(block: &'a Value, schema_ver: &str) -> Option<&'a Value> {
-    if schema_ver != "2.1" {
+fn visual_body_bbox(content: &Option<RawContent>) -> Option<&RawBbox> {
+    let Some(RawContent::Array(items)) = content else {
         return None;
-    }
-    let content = block.get("content")?.as_array()?;
-    for sub in content {
-        let sub_ty = sub.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    };
+    for sub in items {
+        let sub_ty = sub.kind.as_deref().unwrap_or("");
         if matches!(
             sub_ty,
             "table_body" | "image_body" | "chart_body" | "code_body" | "algorithm_body"
         ) {
-            if let Some(bbox) = sub.get("bbox") {
+            if let Some(bbox) = sub.bbox.as_ref() {
                 return Some(bbox);
             }
         }
@@ -794,65 +1015,56 @@ fn visual_body_bbox<'a>(block: &'a Value, schema_ver: &str) -> Option<&'a Value>
 }
 
 fn strip_html_tags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
     let bytes = html.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut need_space = false;
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'<' {
+        let b = bytes[i];
+        if b == b'<' {
             let next = bytes.get(i + 1).copied();
             let looks_like_tag =
-                next.is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?'));
+                next.is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, b'/' | b'!' | b'?'));
             if looks_like_tag {
-                if let Some(gt_rel) = html[i + 1..].find('>') {
-                    if !out.ends_with(' ') && !out.is_empty() {
-                        out.push(' ');
-                    }
+                if let Some(gt_rel) = bytes[i + 1..].iter().position(|&c| c == b'>') {
+                    need_space = true;
                     i += 1 + gt_rel + 1;
                     continue;
                 }
             }
         }
-        let ch = html[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    let decoded = decode_html_entities(&out);
-    decoded.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn decode_html_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';') {
-            let ent = &after[..semi];
-            let replacement = match ent {
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "amp" => Some('&'),
-                "quot" => Some('"'),
-                "apos" | "#39" => Some('\''),
-                "nbsp" => Some(' '),
-                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                    u32::from_str_radix(&ent[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
+        if b == b'&' {
+            if let Some((ch, consumed)) = crate::core::decode_entity_at(&html[i + 1..]) {
+                if ch.is_whitespace() {
+                    need_space = true;
+                } else {
+                    if need_space && !out.is_empty() {
+                        out.push(' ');
+                    }
+                    need_space = false;
+                    out.push(ch);
                 }
-                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
-                _ => None,
-            };
-            if let Some(ch) = replacement {
-                out.push(ch);
-                rest = &after[semi + 1..];
+                i += 1 + consumed;
                 continue;
             }
         }
-        out.push('&');
-        rest = after;
+        if b.is_ascii_whitespace() {
+            need_space = true;
+            i += 1;
+            continue;
+        }
+        let ch = html[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            need_space = true;
+        } else {
+            if need_space && !out.is_empty() {
+                out.push(' ');
+            }
+            need_space = false;
+            out.push(ch);
+        }
+        i += ch.len_utf8();
     }
-    out.push_str(rest);
     out
 }
 
@@ -1304,7 +1516,7 @@ impl StructuredDocApiDriver {
             StructuredOcrKind::PaddleOcrVl => "paddleocr_vl",
             StructuredOcrKind::TextInXParse => "textin",
             StructuredOcrKind::LlamaParseV2 => "llamaparse",
-            StructuredOcrKind::MistralOcr41 => "mistral_ocr",
+            StructuredOcrKind::MistralOcr41 => "mistral",
             StructuredOcrKind::Reducto => "reducto",
             StructuredOcrKind::AzureDocIntelV4 => "azure_doc_intel",
         }
@@ -1416,6 +1628,39 @@ pub fn normalize_llamaparse_bbox(
     aabb_from_flat_points(&flat, page_w, page_h)
 }
 
+fn make_simple_block(
+    doc_id: &str,
+    page_idx: u32,
+    index: u32,
+    block_type: BlockType,
+    bbox: NormalizedRect,
+    content: String,
+    strip_table_html: bool,
+) -> DocumentBlock {
+    let content_html =
+        (strip_table_html && block_type == BlockType::Table).then(|| content.clone());
+    let latex = (strip_table_html && block_type == BlockType::Equation).then(|| content.clone());
+    let text = if strip_table_html && block_type == BlockType::Table {
+        strip_html_tags(&content)
+    } else {
+        content
+    };
+    DocumentBlock {
+        id: format!("{doc_id}-p{page_idx}-b{index}"),
+        page_idx,
+        index,
+        block_type,
+        bbox,
+        content_html,
+        text,
+        latex,
+        image_path: None,
+        level: None,
+        rotation_deg: 0.0,
+        spans: Vec::new(),
+    }
+}
+
 /// Normalize PaddleOCR-VL 1.8 self-hosted `/layout-parsing` JSON response.
 pub fn normalize_paddleocr_vl(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocument, OcrError> {
     let root: Value =
@@ -1452,24 +1697,9 @@ pub fn normalize_paddleocr_vl(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedD
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                blocks.push(DocumentBlock {
-                    id: format!("{doc_id}-p{idx}-b{bi}"),
-                    page_idx: idx as u32,
-                    index: bi as u32,
-                    block_type: bt,
-                    bbox,
-                    content_html: (bt == BlockType::Table).then(|| content.clone()),
-                    text: if bt == BlockType::Table {
-                        strip_html_tags(&content)
-                    } else {
-                        content.clone()
-                    },
-                    latex: (bt == BlockType::Equation).then_some(content),
-                    image_path: None,
-                    level: None,
-                    rotation_deg: 0.0,
-                    spans: Vec::new(),
-                });
+                blocks.push(make_simple_block(
+                    doc_id, idx as u32, bi as u32, bt, bbox, content, true,
+                ));
             }
         }
         pages.push(ParsedPage {
@@ -1483,7 +1713,7 @@ pub fn normalize_paddleocr_vl(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedD
     Ok(ParsedDocument {
         schema_version: "paddleocr_vl 1.8".into(),
         doc_id: doc_id.into(),
-        tier: ParseTier::High,
+        tier: ParseTier::Standard,
         parse_mode: ParseMode::Ocr,
         engine_id: "paddleocr_vl".into(),
         pages,
@@ -1598,7 +1828,7 @@ pub fn normalize_textin_xparse(
     Ok(ParsedDocument {
         schema_version: "textin_xparse v1".into(),
         doc_id: doc_id.into(),
-        tier: ParseTier::High,
+        tier: ParseTier::Standard,
         parse_mode: ParseMode::Auto,
         engine_id: "textin".into(),
         pages,
@@ -1696,7 +1926,7 @@ pub fn normalize_llamaparse_v2(
     Ok(ParsedDocument {
         schema_version: "llamaparse v2".into(),
         doc_id: doc_id.into(),
-        tier: ParseTier::High,
+        tier: ParseTier::Standard,
         parse_mode: ParseMode::Auto,
         engine_id: "llamaparse".into(),
         pages,
@@ -1754,24 +1984,9 @@ pub fn normalize_mistral_ocr_4_1(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                blocks.push(DocumentBlock {
-                    id: format!("{doc_id}-p{page_idx}-b{bi}"),
-                    page_idx,
-                    index: bi as u32,
-                    block_type: bt,
-                    bbox,
-                    content_html: (bt == BlockType::Table).then(|| content.clone()),
-                    latex: (bt == BlockType::Equation).then(|| content.clone()),
-                    text: if bt == BlockType::Table {
-                        strip_html_tags(&content)
-                    } else {
-                        content
-                    },
-                    image_path: None,
-                    level: None,
-                    rotation_deg: 0.0,
-                    spans: Vec::new(),
-                });
+                blocks.push(make_simple_block(
+                    doc_id, page_idx, bi as u32, bt, bbox, content, true,
+                ));
             }
         }
         pages.push(ParsedPage {
@@ -1785,9 +2000,9 @@ pub fn normalize_mistral_ocr_4_1(
     Ok(ParsedDocument {
         schema_version: "mistral-ocr-4-1".into(),
         doc_id: doc_id.into(),
-        tier: ParseTier::High,
+        tier: ParseTier::Standard,
         parse_mode: ParseMode::Ocr,
-        engine_id: "mistral_ocr".into(),
+        engine_id: "mistral".into(),
         pages,
     })
 }
@@ -1842,20 +2057,9 @@ pub fn normalize_reducto_parse(
                 .to_string();
             let list = grouped.entry(page_idx).or_default();
             let bi = list.len() as u32;
-            list.push(DocumentBlock {
-                id: format!("{doc_id}-p{page_idx}-b{bi}"),
-                page_idx,
-                index: bi,
-                block_type: bt,
-                bbox,
-                content_html: (bt == BlockType::Table).then(|| content.clone()),
-                text: content.clone(),
-                latex: (bt == BlockType::Equation).then_some(content),
-                image_path: None,
-                level: None,
-                rotation_deg: 0.0,
-                spans: Vec::new(),
-            });
+            list.push(make_simple_block(
+                doc_id, page_idx, bi, bt, bbox, content, true,
+            ));
         }
     }
 
@@ -1874,7 +2078,7 @@ pub fn normalize_reducto_parse(
     Ok(ParsedDocument {
         schema_version: "reducto parse".into(),
         doc_id: doc_id.into(),
-        tier: ParseTier::High,
+        tier: ParseTier::Standard,
         parse_mode: ParseMode::Auto,
         engine_id: "reducto".into(),
         pages,
@@ -2068,7 +2272,7 @@ pub fn normalize_azure_v4(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocum
     Ok(ParsedDocument {
         schema_version: "azure_doc_intel 2024-11-30".into(),
         doc_id: doc_id.into(),
-        tier: ParseTier::High,
+        tier: ParseTier::Standard,
         parse_mode: ParseMode::Ocr,
         engine_id: "azure_doc_intel".into(),
         pages,
@@ -2721,6 +2925,72 @@ fn last_unmatched_opener(text: &str) -> Option<char> {
     None
 }
 
+fn is_common_unit_suffix(chars: &[char], idx: usize, run_len: usize) -> bool {
+    if run_len == 0 || run_len > 4 || idx + run_len > chars.len() {
+        return false;
+    }
+    let mut buf = [0u8; 4];
+    for (i, ch) in chars[idx..idx + run_len].iter().enumerate() {
+        if !ch.is_ascii_alphabetic() {
+            return false;
+        }
+        buf[i] = (*ch as u8).to_ascii_lowercase();
+    }
+    let unit = std::str::from_utf8(&buf[..run_len]).unwrap_or("");
+    matches!(
+        unit,
+        "px" | "pt"
+            | "em"
+            | "rem"
+            | "vh"
+            | "vw"
+            | "ch"
+            | "ex"
+            | "ms"
+            | "ns"
+            | "us"
+            | "hz"
+            | "khz"
+            | "mhz"
+            | "ghz"
+            | "kb"
+            | "mb"
+            | "gb"
+            | "tb"
+            | "pb"
+            | "kib"
+            | "mib"
+            | "gib"
+            | "tib"
+            | "kbps"
+            | "mbps"
+            | "gbps"
+            | "dpi"
+            | "ppi"
+            | "fps"
+            | "rpm"
+            | "db"
+            | "kg"
+            | "mg"
+            | "ug"
+            | "cm"
+            | "mm"
+            | "um"
+            | "nm"
+            | "km"
+            | "ml"
+            | "kv"
+            | "mv"
+            | "ma"
+            | "kw"
+            | "mw"
+            | "gw"
+            | "wh"
+            | "kwh"
+            | "mah"
+    )
+}
+
 fn needs_ocr_space(prev: char, ch: char, chars: &[char], idx: usize) -> bool {
     if is_han(prev) && ch.is_ascii_alphanumeric() {
         return true;
@@ -2735,15 +3005,123 @@ fn needs_ocr_space(prev: char, ch: char, chars: &[char], idx: usize) -> bool {
     {
         return true;
     }
-    if prev.is_ascii_digit() && ch.is_ascii_alphabetic() && latin_run_len_after(chars, idx) >= 2 {
-        let mut start = idx;
-        while start > 0 && (chars[start - 1].is_ascii_digit() || chars[start - 1] == '.') {
-            start -= 1;
+    if prev.is_ascii_digit() && ch.is_ascii_alphabetic() {
+        let run_len = latin_run_len_after(chars, idx);
+        if run_len >= 2 && !is_common_unit_suffix(chars, idx, run_len) {
+            let mut start = idx;
+            while start > 0 && (chars[start - 1].is_ascii_digit() || chars[start - 1] == '.') {
+                start -= 1;
+            }
+            let boundary =
+                start == 0 || chars[start - 1].is_whitespace() || is_han(chars[start - 1]);
+            return boundary;
         }
-        let boundary = start == 0 || chars[start - 1].is_whitespace() || is_han(chars[start - 1]);
-        return boundary;
     }
     false
+}
+
+fn repair_ocr_recognition_text_preserving_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return repair_ocr_recognition_text(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut seg_start = 0_usize;
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let mut j = i + 1;
+            while j < bytes.len()
+                && j - i <= 16
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'#')
+            {
+                j += 1;
+            }
+            if j > i + 1 && j < bytes.len() && bytes[j] == b';' {
+                if seg_start < i {
+                    out.push_str(&repair_ocr_recognition_text(&text[seg_start..i]));
+                }
+                out.push_str(&text[i..=j]);
+                i = j + 1;
+                seg_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if seg_start < text.len() {
+        out.push_str(&repair_ocr_recognition_text(&text[seg_start..]));
+    }
+    out
+}
+
+/// Apply OCR text repair strictly to HTML text nodes, skipping `<...>` tags and `&...;` entities.
+fn repair_ocr_recognition_html(html: &str) -> String {
+    if !html.chars().any(is_cjk) {
+        return html.to_string();
+    }
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut text_start = 0_usize;
+    let mut i = 0_usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            // Find matching closing '>' while respecting quoted attribute values.
+            let mut j = i + 1;
+            let mut quote: Option<u8> = None;
+            let mut found_end = None;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    found_end = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(tag_end) = found_end {
+                if text_start < i {
+                    out.push_str(&repair_ocr_recognition_text_preserving_entities(
+                        &html[text_start..i],
+                    ));
+                }
+                out.push_str(&html[i..=tag_end]);
+                i = tag_end + 1;
+                text_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if text_start < html.len() {
+        out.push_str(&repair_ocr_recognition_text_preserving_entities(
+            &html[text_start..],
+        ));
+    }
+    out
+}
+
+fn repair_inline_spans(spans: &mut [InlineSpan]) {
+    for span in spans {
+        match span {
+            InlineSpan::Text { content, .. } => {
+                let repaired = repair_ocr_recognition_text(content);
+                if repaired != *content {
+                    *content = repaired;
+                }
+            }
+            InlineSpan::Hyperlink { content, .. } => {
+                repair_inline_spans(content);
+            }
+            InlineSpan::EquationInline { .. } | InlineSpan::CodeInline { .. } => {}
+        }
+    }
 }
 
 pub fn repair_parsed_document_ocr_text(doc: &mut crate::core::types::ParsedDocument) {
@@ -2754,11 +3132,12 @@ pub fn repair_parsed_document_ocr_text(doc: &mut crate::core::types::ParsedDocum
                 block.text = repaired;
             }
             if let Some(html) = block.content_html.as_mut() {
-                let repaired_html = repair_ocr_recognition_text(html);
+                let repaired_html = repair_ocr_recognition_html(html);
                 if repaired_html != *html {
                     *html = repaired_html;
                 }
             }
+            repair_inline_spans(&mut block.spans);
         }
     }
 }
@@ -2998,7 +3377,7 @@ mod tests {
             &fixture("mineru_basic_auto_middle.json"),
         )
         .unwrap();
-        assert_eq!(auto.tier, ParseTier::Medium);
+        assert_eq!(auto.tier, ParseTier::Basic);
         assert_eq!(auto.parse_mode, ParseMode::Txt);
         assert_eq!(auto.pages[0].width_pt, Some(612.0));
         assert_eq!(auto.pages[0].height_pt, Some(792.0));
@@ -3146,7 +3525,7 @@ mod tests {
           ]
         }"#;
         let doc = parse_docvortex_middle_json("st1", "mineru_local", raw).unwrap();
-        assert_eq!(doc.tier, ParseTier::Xhigh);
+        assert_eq!(doc.tier, ParseTier::Advanced);
         assert_eq!(doc.parse_mode, ParseMode::Ocr);
 
         let b0 = doc.pages[0].blocks[0].bbox;
@@ -3161,27 +3540,38 @@ mod tests {
         assert!((b1.x1 - 0.3).abs() < 1e-5);
         assert!((b1.y1 - 0.5).abs() < 1e-5);
 
-        // Settings written by older builds used MinerU wire names; accept them on read.
+        // Accept both canonical MinerU 4.5.6 tier names and legacy effort aliases.
         assert_eq!(
             serde_json::from_str::<ParseTier>("\"basic\"").unwrap(),
-            ParseTier::Medium
+            ParseTier::Basic
         );
         assert_eq!(
             serde_json::from_str::<ParseTier>("\"standard\"").unwrap(),
-            ParseTier::High
+            ParseTier::Standard
         );
         assert_eq!(
             serde_json::from_str::<ParseTier>("\"advanced\"").unwrap(),
-            ParseTier::Xhigh
+            ParseTier::Advanced
+        );
+        assert_eq!(
+            serde_json::from_str::<ParseTier>("\"medium\"").unwrap(),
+            ParseTier::Basic
         );
         assert_eq!(
             serde_json::from_str::<ParseTier>("\"high\"").unwrap(),
-            ParseTier::High
+            ParseTier::Standard
         );
-        assert_eq!(serde_json::to_string(&ParseTier::High).unwrap(), "\"high\"");
-        assert_eq!(ParseTier::High.mineru_tier(), "standard");
-        assert_eq!(ParseTier::Medium.mineru_tier(), "basic");
-        assert_eq!(ParseTier::Xhigh.mineru_tier(), "advanced");
+        assert_eq!(
+            serde_json::from_str::<ParseTier>("\"xhigh\"").unwrap(),
+            ParseTier::Advanced
+        );
+        assert_eq!(
+            serde_json::to_string(&ParseTier::Standard).unwrap(),
+            "\"standard\""
+        );
+        assert_eq!(ParseTier::Standard.mineru_tier(), "standard");
+        assert_eq!(ParseTier::Basic.mineru_tier(), "basic");
+        assert_eq!(ParseTier::Advanced.mineru_tier(), "advanced");
     }
 
     #[test]
@@ -3353,7 +3743,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(doc.doc_id, "doc-rt");
-        assert_eq!(doc.tier, ParseTier::Medium);
+        assert_eq!(doc.tier, ParseTier::Basic);
         assert_eq!(doc.pages[0].blocks.len(), 11);
         server.await.unwrap();
     }
@@ -3928,9 +4318,12 @@ mod tests {
         assert!(fixed.contains("ONNX Runtime 1.32.0"), "{fixed}");
         assert!(fixed.contains("如 Q8_0、v2.0"), "{fixed}");
         assert!(!fixed.contains("Q8_0 、"), "{fixed}");
-        assert!(fixed.contains("在 16 GB"), "{fixed}");
+        assert!(fixed.contains("在 16GB 内存"), "{fixed}");
         assert!(fixed.contains("保留 normalized bbox"), "{fixed}");
         assert!(fixed.contains("「。」"), "{fixed}");
+
+        let units = repair_ocr_recognition_text("字号12px、行高14pt、延迟50ms、显存256MiB");
+        assert_eq!(units, "字号 12px、行高 14pt、延迟 50ms、显存 256MiB");
 
         let scanned = "预期读取编号:SCAN-2026-03;精度评估采用归一化字符错误率(CER)与关键词召回率。";
         let scanned_fixed = repair_ocr_recognition_text(scanned);
@@ -3947,5 +4340,156 @@ mod tests {
 
         let math = "条件概率 p(y | x) 与 O(n log n)";
         assert_eq!(repair_ocr_recognition_text(math), math);
+
+        // HTML repair must only touch text nodes (never tags or entities) and must sync InlineSpan::Text.
+        let mut doc = ParsedDocument {
+            schema_version: "docvortex.middle 2.0".into(),
+            doc_id: "d-html".into(),
+            tier: ParseTier::Standard,
+            parse_mode: ParseMode::Ocr,
+            engine_id: "mineru_local".into(),
+            pages: vec![ParsedPage {
+                page_idx: 0,
+                width_pt: None,
+                height_pt: None,
+                blocks: vec![DocumentBlock {
+                    id: "b0".into(),
+                    page_idx: 0,
+                    index: 0,
+                    block_type: BlockType::Table,
+                    bbox: NormalizedRect::new(0.1, 0.1, 0.9, 0.3).unwrap(),
+                    content_html: Some(
+                        "<table data-note=\"中文,属性\"><tr><td>中文&amp;中文,字号12px</td></tr></table>"
+                            .into(),
+                    ),
+                    text: "中文,字号12px".into(),
+                    latex: None,
+                    image_path: None,
+                    level: None,
+                    rotation_deg: 0.0,
+                    spans: vec![
+                        InlineSpan::Text {
+                            content: "中文,字号12px".into(),
+                            styles: Vec::new(),
+                        },
+                        InlineSpan::EquationInline {
+                            content: "p(x,y)".into(),
+                        },
+                    ],
+                }],
+            }],
+        };
+        repair_parsed_document_ocr_text(&mut doc);
+        let blk = &doc.pages[0].blocks[0];
+        assert_eq!(blk.text, "中文，字号 12px");
+        assert_eq!(
+            blk.content_html.as_deref(),
+            Some(
+                "<table data-note=\"中文,属性\"><tr><td>中文&amp;中文，字号 12px</td></tr></table>"
+            )
+        );
+        assert_eq!(
+            blk.spans[0],
+            InlineSpan::Text {
+                content: "中文，字号 12px".into(),
+                styles: Vec::new()
+            }
+        );
+        assert_eq!(
+            blk.spans[1],
+            InlineSpan::EquationInline {
+                content: "p(x,y)".into()
+            }
+        );
+
+        // Reducto table blocks must strip HTML tags in `text` while keeping `content_html`.
+        let reducto_tbl = br#"{
+          "result": {
+            "chunks": [{
+              "blocks": [{
+                "type": "Table",
+                "bbox": { "left": 0.1, "top": 0.1, "width": 0.8, "height": 0.2, "page": 1 },
+                "content": "<table><tr><td>Alpha</td><td>Beta</td></tr></table>"
+              }]
+            }]
+          }
+        }"#;
+        let rdoc = normalize_reducto_parse("r-tbl", reducto_tbl).unwrap();
+        assert_eq!(rdoc.pages[0].blocks[0].text, "Alpha Beta");
+        assert!(rdoc.pages[0].blocks[0]
+            .content_html
+            .as_deref()
+            .unwrap()
+            .contains("<table>"));
+
+        // Mistral driver_id and engine_id unified to "mistral".
+        let mdrv = StructuredDocApiDriver::new(
+            StructuredOcrKind::MistralOcr41,
+            "https://api.mistral.ai/v1",
+            None,
+            None,
+        );
+        assert_eq!(mdrv.id(), "mistral");
+        let mdoc = normalize_mistral_ocr_4_1("m", &fixture("mistral_ocr_4_1.json")).unwrap();
+        assert_eq!(mdoc.engine_id, "mistral");
+    }
+
+    #[test]
+    fn parse_docvortex_middle_json_tolerates_explicit_nulls_and_scalar_content() {
+        let payload = br#"{
+            "schema": "docvortex.middle",
+            "schema_version": "2.0",
+            "extensions": {
+                "docvortex_layout": { "pages": null }
+            },
+            "pages": [
+                {
+                    "page_idx": null,
+                    "blocks": null
+                },
+                {
+                    "page_idx": 1,
+                    "blocks": [
+                        {
+                            "type": "text",
+                            "bbox": [0.1, 0.1, 0.9, 0.2],
+                            "content": [
+                                { "type": "text", "content": "Hello", "styles": null }
+                            ]
+                        },
+                        {
+                            "type": "text",
+                            "bbox": [0.1, 0.2, 0.9, 0.3],
+                            "content": true
+                        },
+                        {
+                            "type": "text",
+                            "bbox": [0.1, 0.3, 0.9, 0.4],
+                            "content": -42
+                        },
+                        {
+                            "type": "text",
+                            "bbox": [0.1, 0.4, 0.9, 0.5],
+                            "content": 123
+                        },
+                        {
+                            "type": "text",
+                            "bbox": [0.1, 0.5, 0.9, 0.6],
+                            "content": 3.14
+                        }
+                    ]
+                }
+            ]
+        }"#;
+
+        let doc = parse_docvortex_middle_json("null-doc", "mineru_local", payload).unwrap();
+        assert_eq!(doc.pages.len(), 2);
+        assert_eq!(doc.pages[0].page_idx, 0);
+        assert!(doc.pages[0].blocks.is_empty());
+        assert_eq!(doc.pages[1].blocks.len(), 5);
+        assert_eq!(doc.pages[1].blocks[0].text, "Hello");
+        for i in 1..5 {
+            assert_eq!(doc.pages[1].blocks[i].text, "");
+        }
     }
 }

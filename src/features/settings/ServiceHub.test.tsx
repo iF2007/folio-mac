@@ -310,4 +310,149 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       '严格离线锁已开启，已阻止请求 hf-mirror.com。',
     )
   })
+
+  it('filters default models by capability and never assigns embed/rerank/ocr models to chat or translation (P0-7)', async () => {
+    const { pickDefaultModelForCapability } = await import('./ServiceHub')
+    const byId = (id: string) => FALLBACK_PROVIDERS.find((p) => p.id === id)
+
+    expect(pickDefaultModelForCapability(byId('omlx'), 'chat')).toBeNull()
+    expect(pickDefaultModelForCapability(byId('omlx'), 'translation')).toBeNull()
+    expect(pickDefaultModelForCapability(byId('omlx'), 'embedding')).toBe('embeddinggemma-2')
+
+    expect(pickDefaultModelForCapability(byId('dashscope'), 'chat')).toBeNull()
+    expect(pickDefaultModelForCapability(byId('dashscope'), 'translation')).toBeNull()
+    expect(pickDefaultModelForCapability(byId('dashscope'), 'ocr')).toBe('qwen3.5-ocr')
+    expect(pickDefaultModelForCapability(byId('dashscope'), 'embedding')).toBe('qwen3.7-text-embedding')
+    expect(pickDefaultModelForCapability(byId('dashscope'), 'reranker')).toBe('qwen3.7-text-rerank')
+
+    expect(pickDefaultModelForCapability(byId('siliconflow'), 'chat')).toBeNull()
+    expect(pickDefaultModelForCapability(byId('siliconflow'), 'translation')).toBeNull()
+    expect(pickDefaultModelForCapability(byId('siliconflow'), 'reranker')).toBe('Qwen/Qwen3-Reranker-0.6B')
+
+    expect(pickDefaultModelForCapability(byId('mistral'), 'chat')).toBeNull()
+    expect(pickDefaultModelForCapability(byId('mistral'), 'translation')).toBeNull()
+    expect(pickDefaultModelForCapability(byId('mistral'), 'ocr')).toBe('mistral-ocr-4-1')
+
+    expect(pickDefaultModelForCapability(byId('zhipu_glm'), 'chat')).toBe('glm-5.4')
+    expect(pickDefaultModelForCapability(byId('zhipu_glm'), 'ocr')).toBe('zai-org/glm-ocr')
+    expect(pickDefaultModelForCapability(byId('openai'), 'chat')).toBe('gpt-6.3-astra')
+    expect(pickDefaultModelForCapability(byId('openai'), 'embedding')).toBe('text-embedding-3-small')
+    expect(pickDefaultModelForCapability(byId('mineru_local'), 'ocr')).toBe('MinerU-4.5-standard')
+  })
+
+  it('clamps advanced tuning fields to Rust engine_config bounds (P0-7)', () => {
+    render(<Harness />)
+    fireEvent.click(screen.getByTestId('settings-tab-advanced'))
+
+    const concurrentInput = screen.getByLabelText('并发窗口数') as HTMLInputElement
+    expect(concurrentInput.min).toBe('1')
+    expect(concurrentInput.max).toBe('2')
+    fireEvent.change(concurrentInput, { target: { value: '4' } })
+    expect(concurrentInput.value).toBe('2')
+
+    const dpiInput = screen.getByLabelText('PDF 渲染 DPI') as HTMLInputElement
+    expect(dpiInput.min).toBe('72')
+    expect(dpiInput.max).toBe('300')
+    fireEvent.change(dpiInput, { target: { value: '600' } })
+    expect(dpiInput.value).toBe('300')
+    fireEvent.change(dpiInput, { target: { value: '20' } })
+    expect(dpiInput.value).toBe('72')
+
+    const windowInput = screen.getByLabelText('滑动窗口页数') as HTMLInputElement
+    expect(windowInput.min).toBe('4')
+    expect(windowInput.max).toBe('64')
+    fireEvent.change(windowInput, { target: { value: '128' } })
+    expect(windowInput.value).toBe('64')
+  })
+
+  it('normalizes legacy ParseTier values and MinerU model IDs (P0-8)', async () => {
+    const { migrateLegacyModelId, normalizeParseTier } = await import('@/lib/ipc')
+    expect(normalizeParseTier('flash')).toBe('flash')
+    expect(normalizeParseTier('medium')).toBe('basic')
+    expect(normalizeParseTier('basic')).toBe('basic')
+    expect(normalizeParseTier('high')).toBe('standard')
+    expect(normalizeParseTier('standard')).toBe('standard')
+    expect(normalizeParseTier('xhigh')).toBe('advanced')
+    expect(normalizeParseTier('advanced')).toBe('advanced')
+
+    expect(migrateLegacyModelId('MinerU-4.5-medium')).toBe('MinerU-4.5-basic')
+    expect(migrateLegacyModelId('MinerU-4.5-high')).toBe('MinerU-4.5-standard')
+    expect(migrateLegacyModelId('MinerU-4.5-xhigh')).toBe('MinerU-4.5-advanced')
+    expect(migrateLegacyModelId('deepseek-v4-pro')).toBe('deepseek-v4-pro')
+  })
+
+  it('disables download-all against re-entry and restarts running MinerU only once after batch completion (P1-4)', async () => {
+    const { FALLBACK_MODELS } = await import('./defaults')
+    const { ProviderEditor } = await import('./ProviderEditor')
+    const { ipc } = await import('@/lib/ipc')
+
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
+    const mineruProvider = FALLBACK_PROVIDERS.find((p) => p.id === 'mineru_local')!
+    const ggufModel = FALLBACK_MODELS.find((m) => m.entry.id === 'MinerU2.5-Pro-2605-1.2B-GGUF')!
+
+    const resolvers: Array<() => void> = []
+    const onDownloadModel = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolvers.push(() => resolve(true))
+        }),
+    )
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: true,
+      status: 'ok',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+    const spyStop = vi.spyOn(ipc, 'stopMineru').mockResolvedValue()
+    const spyStart = vi.spyOn(ipc, 'startMineru').mockResolvedValue({
+      reachable: true,
+      status: 'ok',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+
+    try {
+      render(
+        <ProviderEditor
+          provider={mineruProvider}
+          keyConfigured={false}
+          modelDir="/tmp/models"
+          modelSource="huggingface"
+          models={[ggufModel]}
+          offlineLock={false}
+          onModelDirChange={vi.fn()}
+          onModelSourceChange={vi.fn()}
+          onSaveKey={vi.fn()}
+          onDeleteKey={vi.fn()}
+          onSaveConfig={vi.fn()}
+          onDownloadModel={onDownloadModel}
+          onTestConnection={vi.fn()}
+        />,
+      )
+
+      const btn = screen.getByTestId('download-all-MinerU2.5-Pro-2605-1.2B-GGUF') as HTMLButtonElement
+      expect(btn.disabled).toBe(false)
+      fireEvent.click(btn)
+
+      await waitFor(() => {
+        expect(btn.disabled).toBe(true)
+        expect(onDownloadModel).toHaveBeenCalledTimes(2)
+      })
+      // Second click while downloading is ignored
+      fireEvent.click(btn)
+      expect(onDownloadModel).toHaveBeenCalledTimes(2)
+
+      for (const resolve of resolvers) resolve()
+
+      await waitFor(() => {
+        expect(btn.disabled).toBe(false)
+      })
+      expect(spyHealth).toHaveBeenCalledTimes(1)
+      expect(spyStop).toHaveBeenCalledTimes(1)
+      expect(spyStart).toHaveBeenCalledTimes(1)
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      spyHealth.mockRestore()
+      spyStop.mockRestore()
+      spyStart.mockRestore()
+    }
+  })
 })

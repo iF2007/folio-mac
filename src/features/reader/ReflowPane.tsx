@@ -1,6 +1,6 @@
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { Image as ImageIcon, Languages, Sparkles } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { parseBboxOrDefault } from '@/lib/bbox'
@@ -64,6 +64,16 @@ function RichText({ text }: { text: string }) {
   )
 }
 
+function SanitizedTableBlock({ html }: { html: string }) {
+  const safeHtml = useMemo(() => sanitizeHtml(html), [html])
+  return (
+    <div
+      className="overflow-x-auto text-[0.88em] [&_table]:w-full [&_table]:border-collapse [&_td]:border [&_td]:border-hairline [&_td]:px-2 [&_td]:py-1 [&_th]:border [&_th]:border-hairline [&_th]:bg-surface [&_th]:px-2 [&_th]:py-1"
+      dangerouslySetInnerHTML={{ __html: safeHtml }}
+    />
+  )
+}
+
 function FormulaBlock({
   bookId,
   latex,
@@ -72,53 +82,64 @@ function FormulaBlock({
   onUpgradeAdvanced,
 }: {
   bookId: string
-  latex: string
+  latex?: string | null
   pageIdx: number
   imagePath?: string | null
   onUpgradeAdvanced: (pageIdx: number) => void
 }) {
-  const [rendered, setRendered] = useState(() => renderLatexCached(latex, true))
+  const normalizedLatex = latex?.trim() ?? ''
+  const [rendered, setRendered] = useState(() =>
+    normalizedLatex ? renderLatexCached(normalizedLatex, true) : null,
+  )
   const [showOriginalImage, setShowOriginalImage] = useState(false)
 
   useEffect(() => {
+    if (!normalizedLatex) {
+      setRendered(null)
+      return
+    }
     let alive = true
-    renderLatexAsync(latex, true)
+    renderLatexAsync(normalizedLatex, true)
       .then((res) => {
         if (alive) setRendered(res)
       })
       .catch(() => {
-        if (alive) setRendered(renderLatexCached(latex, true))
+        if (alive) setRendered(renderLatexCached(normalizedLatex, true))
       })
     return () => {
       alive = false
     }
-  }, [latex])
+  }, [normalizedLatex])
 
-  if (!rendered.ok || showOriginalImage) {
+  if (!normalizedLatex || !rendered?.ok || showOriginalImage) {
+    const notice = !normalizedLatex
+      ? '预览档仅保留公式原图，点击升档重排识别 LaTeX'
+      : rendered?.ok
+        ? `第 ${pageIdx + 1} 页公式原图预览。`
+        : `第 ${pageIdx + 1} 页公式解析失败，已显示原图。可点击「升档重排」。`
     return (
-      <div className="space-y-2 rounded-md border border-amber-highlight/40 bg-amber-soft px-3 py-2.5 text-xs">
-        <p className="text-ink">
-          {rendered.ok
-            ? `第 ${pageIdx + 1} 页公式原图预览。`
-            : `第 ${pageIdx + 1} 页公式解析失败，已显示原图。可点击「升档重排」。`}
-        </p>
+      <div
+        data-testid={!normalizedLatex ? 'formula-image-only' : undefined}
+        className="space-y-2 rounded-md border border-amber-highlight/40 bg-amber-soft px-3 py-2.5 text-xs"
+      >
+        <p className="text-ink">{notice}</p>
         {imagePath ? (
           <img
             src={resolveBlockImageUrl(bookId, imagePath)}
             alt={`第 ${pageIdx + 1} 页公式原图`}
             className="max-h-40 max-w-full rounded border border-hairline bg-white object-contain p-1"
           />
-        ) : (
+        ) : normalizedLatex ? (
           <pre className="overflow-x-auto rounded bg-canvas/80 p-2 font-mono text-[11px] text-ink-secondary">
-            {latex}
+            {normalizedLatex}
           </pre>
-        )}
+        ) : null}
         <div className="flex items-center gap-2">
           <Button size="sm" variant="secondary" onClick={() => onUpgradeAdvanced(pageIdx)}>
             <Sparkles className="h-3 w-3" aria-hidden="true" />
             升档重排
           </Button>
-          {rendered.ok && (
+          {normalizedLatex && rendered?.ok && (
             <Button size="sm" variant="ghost" onClick={() => setShowOriginalImage(false)}>
               返回公式
             </Button>
@@ -163,15 +184,34 @@ export function ReflowPane({
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const requestedTranslateRef = useRef<Set<string>>(new Set())
 
+  const baseHeights = useMemo(
+    () =>
+      blocks.map((b) =>
+        estimateBlockHeightPx(parseBboxOrDefault(b.bbox_json), b.block_type),
+      ),
+    [blocks],
+  )
+
+  const blockIndexById = useMemo(() => {
+    const map = new Map<string, number>()
+    for (let i = 0; i < blocks.length; i += 1) map.set(blocks[i].id, i)
+    return map
+  }, [blocks])
+
+  const estimateSize = useCallback(
+    (idx: number) => {
+      const b = blocks[idx]
+      if (!b) return 72
+      const base = baseHeights[idx] ?? 72
+      return bilingualEnabled && translations[b.id] ? Math.round(base * 1.75) : base
+    },
+    [blocks, baseHeights, bilingualEnabled, translations],
+  )
+
   const virtualizer = useVirtualizer({
     count: blocks.length,
     getScrollElement: () => scrollRef.current,
-    estimateSize: (idx) => {
-      const b = blocks[idx]
-      if (!b) return 72
-      const base = estimateBlockHeightPx(parseBboxOrDefault(b.bbox_json), b.block_type)
-      return bilingualEnabled && translations[b.id] ? Math.round(base * 1.75) : base
-    },
+    estimateSize,
     overscan: 6,
   })
 
@@ -208,11 +248,11 @@ export function ReflowPane({
   // Auto-scroll to active block when jumping from citation or original highlight
   useEffect(() => {
     if (!activeBlockId) return
-    const idx = blocks.findIndex((b) => b.id === activeBlockId)
-    if (idx >= 0) {
+    const idx = blockIndexById.get(activeBlockId)
+    if (idx !== undefined) {
       virtualizer.scrollToIndex(idx, { align: 'center' })
     }
-  }, [activeBlockId, blocks, virtualizer])
+  }, [activeBlockId, blockIndexById, virtualizer])
 
   if (blocks.length === 0) {
     return (
@@ -291,7 +331,7 @@ export function ReflowPane({
                   <h2 className="text-[1.18em] font-semibold text-ink">
                     <RichText text={block.text} />
                   </h2>
-                ) : block.block_type === 'equation' && block.latex ? (
+                ) : block.block_type === 'equation' && (block.latex || block.image_path) ? (
                   <FormulaBlock
                     bookId={bookId}
                     latex={block.latex}
@@ -300,10 +340,7 @@ export function ReflowPane({
                     onUpgradeAdvanced={onUpgradeAdvanced}
                   />
                 ) : block.block_type === 'table' && block.content_html ? (
-                  <div
-                    className="overflow-x-auto text-[0.88em] [&_table]:w-full [&_table]:border-collapse [&_td]:border [&_td]:border-hairline [&_td]:px-2 [&_td]:py-1 [&_th]:border [&_th]:border-hairline [&_th]:bg-surface [&_th]:px-2 [&_th]:py-1"
-                    dangerouslySetInnerHTML={{ __html: sanitizeHtml(block.content_html) }}
-                  />
+                  <SanitizedTableBlock html={block.content_html} />
                 ) : block.block_type === 'image' && block.image_path ? (
                   <figure className="space-y-1.5">
                     <img

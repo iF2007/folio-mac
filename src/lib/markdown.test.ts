@@ -42,15 +42,24 @@ describe('markdown & safety pipeline', () => {
     )
   })
 
-  it('transforms valid prose citations while preserving code brackets and math spans', () => {
+  it('transforms valid prose citations while preserving code brackets and math spans (P1-8)', () => {
     const out = prepareMarkdownWithCitations(
-      '结论[1]与伪引[9]，代码 `arr[0]` 和 arr[1] 以及公式 $x[2]$。',
+      '结论[1]与伪引[9]，代码 `arr[0]`、arr[1]、myArr[1]、v2[0]、V2[0]、foo_bar[2]、Foo_Bar[3]、_buf[0]，英文伪引 Theorem[99] 与 Figure[1]，以及公式 $x[2]$。',
       new Set([1]),
     )
     expect(out).toContain('[1](#folio-cite-1)')
     expect(out).not.toContain('[9]')
+    expect(out).not.toContain('[99]')
+    expect(out).toContain('Theorem')
+    expect(out).toContain('Figure[1](#folio-cite-1)')
     expect(out).toContain('`arr[0]`')
     expect(out).toContain('arr[1]')
+    expect(out).toContain('myArr[1]')
+    expect(out).toContain('v2[0]')
+    expect(out).toContain('V2[0]')
+    expect(out).toContain('foo_bar[2]')
+    expect(out).toContain('Foo_Bar[3]')
+    expect(out).toContain('_buf[0]')
     expect(out).toContain('$x[2]$')
   })
 

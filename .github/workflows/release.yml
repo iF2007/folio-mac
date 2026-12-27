@@ -263,7 +263,7 @@ jobs:
 
           ### Documentation
 
-          - [OCR Benchmark (MinerU 4.5.3)](https://github.com/${{ github.repository }}/blob/${TAG}/docs/OCR_BENCHMARK.md)
+          - [OCR Benchmark (MinerU 4.5.3 Baseline & 4.5.6 Apple Silicon)](https://github.com/${{ github.repository }}/blob/${TAG}/docs/OCR_BENCHMARK.md)
           - [macOS Packaging & Signing](https://github.com/${{ github.repository }}/blob/${TAG}/docs/PACKAGING_MACOS.md)
           - [Release Policy](https://github.com/${{ github.repository }}/blob/${TAG}/docs/RELEASE.md)
           EOF

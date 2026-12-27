@@ -55,7 +55,7 @@ pub fn scene_preset_config(preset: PresetId) -> ServiceHubConfig {
                     true,
                     RouteTargetKind::Local,
                     Some("mineru_local"),
-                    Some("MinerU-4.5-high"),
+                    Some("MinerU-4.5-standard"),
                 ),
                 route(
                     CapabilityId::Chat,
@@ -193,7 +193,7 @@ fn hybrid_fast_routes() -> Vec<CapabilityRoute> {
             true,
             RouteTargetKind::Local,
             Some("mineru_local"),
-            Some("MinerU-4.5-high"),
+            Some("MinerU-4.5-standard"),
         ),
         route(
             CapabilityId::Chat,
@@ -271,7 +271,7 @@ pub fn default_service_hub_config() -> ServiceHubConfig {
         offline_lock: false,
         model_dir: "~/Library/Application Support/Folio/models".to_string(),
         model_source: ModelSource::Huggingface,
-        default_parse_tier: ParseTier::High,
+        default_parse_tier: ParseTier::Standard,
         default_parse_mode: ParseMode::Auto,
         image_analysis_enabled: true,
         citation_validation_enabled: true,
@@ -315,10 +315,10 @@ pub fn local_runtime_presets() -> Vec<ProviderProfile> {
             rerank_url: None,
             capabilities: vec![CapabilityId::Ocr],
             default_models: vec![
-                "MinerU-4.5-high".into(),
-                "MinerU-4.5-medium".into(),
+                "MinerU-4.5-standard".into(),
+                "MinerU-4.5-basic".into(),
                 "MinerU-4.5-flash".into(),
-                "MinerU-4.5-xhigh".into(),
+                "MinerU-4.5-advanced".into(),
             ],
             secret_key_id: Some("mineru_local_api_key".into()),
             requires_api_key: false,
@@ -786,9 +786,9 @@ pub fn provider_presets() -> Vec<ProviderProfile> {
 /// Map a saved route model id onto the current default when the old id is retired or superseded.
 pub fn migrate_legacy_model_id(model_id: &str) -> Option<&'static str> {
     match model_id {
-        "MinerU-4.5-basic" => Some("MinerU-4.5-medium"),
-        "MinerU-4.5-standard" => Some("MinerU-4.5-high"),
-        "MinerU-4.5-advanced" => Some("MinerU-4.5-xhigh"),
+        "MinerU-4.5-medium" => Some("MinerU-4.5-basic"),
+        "MinerU-4.5-high" => Some("MinerU-4.5-standard"),
+        "MinerU-4.5-xhigh" => Some("MinerU-4.5-advanced"),
         "Hy-MT2-1.8B-Q8_0" | "Hy-MT2-1.8B" => Some("Hy-MT3-1.8B-Q8_0"),
         "Hy-MT3-7B-8bit" => Some("Hy-MT3-1.8B-8bit"),
         "gpt-5" => Some("gpt-6.2-sol"),
@@ -824,7 +824,7 @@ mod tests {
         assert_eq!(hub.preset, PresetId::HybridFast);
         assert!(!hub.offline_lock);
         assert_eq!(hub.model_source, ModelSource::Huggingface);
-        assert_eq!(hub.default_parse_tier, ParseTier::High);
+        assert_eq!(hub.default_parse_tier, ParseTier::Standard);
         assert_eq!(hub.default_parse_mode, ParseMode::Auto);
         assert_eq!(hub.fallback_policy, FallbackPolicy::NeverEscalateToCloud);
         assert_eq!(hub.memory_budget.processing_window_size, 16);
@@ -897,6 +897,18 @@ mod tests {
             Some("Hy-MT3-1.8B-Q8_0")
         );
         assert_eq!(migrate_legacy_model_id("gpt-5"), Some("gpt-6.2-sol"));
+        assert_eq!(
+            migrate_legacy_model_id("MinerU-4.5-medium"),
+            Some("MinerU-4.5-basic")
+        );
+        assert_eq!(
+            migrate_legacy_model_id("MinerU-4.5-high"),
+            Some("MinerU-4.5-standard")
+        );
+        assert_eq!(
+            migrate_legacy_model_id("MinerU-4.5-xhigh"),
+            Some("MinerU-4.5-advanced")
+        );
 
         for us_id in [
             "openai",

@@ -1192,7 +1192,7 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "folio-core"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 dependencies = [
  "aes-gcm",
  "apple-native-keyring-store",
@@ -1226,9 +1226,8 @@ dependencies = [
 
 [[package]]
 name = "folio-mac"
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 dependencies = [
- "apple-native-keyring-store",
  "folio-core",
  "serde",
  "serde_json",
@@ -1236,12 +1235,10 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-opener",
- "thiserror 2.0.24",
  "tokio",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
- "url",
 ]
 
 [[package]]

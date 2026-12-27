@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::core::db::{unix_now_ms, DbError, DbHandle, ParseSnapshotRecord};
+use crate::core::db::{unix_now_ms, DbError, DbHandle};
 use crate::core::types::{ParseTier, ParsedDocument};
 use crate::engine::rag::tokenize_for_fts;
 
@@ -469,9 +469,7 @@ impl PriorityScheduler {
     }
 
     pub fn get_job(&self, job_id: &str) -> Option<JobSnapshot> {
-        self.inner
-            .lock()
-            .unwrap()
+        self.lock_inner()
             .jobs
             .get(job_id)
             .map(|e| e.snapshot.clone())
@@ -545,24 +543,21 @@ pub fn enqueue_flash_then_refine(
         }));
     }
 
+    if refine_tier == ParseTier::Flash {
+        return handles;
+    }
+
     // Step 2: Refine jobs preempted by visible viewport.
     let refine_kind = match refine_tier {
-        ParseTier::Xhigh => JobKind::AdvancedRefine,
+        ParseTier::Advanced => JobKind::AdvancedRefine,
         _ => JobKind::StandardRefine,
     };
     for page in 0..page_count {
-        let priority = if vis_set.contains(&page) {
-            JobPriority::P1VisiblePage
-        } else if vis_set.iter().any(|&vp| vp.abs_diff(page) <= radius) {
-            JobPriority::P2AdjacentPreload
-        } else {
-            JobPriority::P3BackgroundIndex
-        };
         let tier_label = refine_tier.as_str();
         handles.push(scheduler.submit(JobSpec {
             book_id: book_id.to_string(),
             page_idx: Some(page),
-            priority,
+            priority: page_priority(page),
             kind: refine_kind,
             tier: Some(refine_tier),
             engine_id: engine_id.to_string(),
@@ -575,108 +570,140 @@ pub fn enqueue_flash_then_refine(
 
 /// Persist a parsed document's raw `middle_json` snapshot (`zstd` compressed)
 /// and indexed blocks (`blocks`, `blocks_fts`, `blocks_trigram`) into SQLite.
+///
+/// Performs Jieba tokenization, JSON serialization, and zstd compression outside the
+/// SQLite actor/transaction, then writes all pages and snapshot in a single transaction
+/// with `prepare_cached` statements.
 pub async fn persist_parsed_document(
     db: &DbHandle,
     doc: &ParsedDocument,
     raw_middle_json: &[u8],
 ) -> Result<usize, DbError> {
-    let tier_str = doc.tier.as_str();
     let now = unix_now_ms();
-    let mut stored_blocks = 0_usize;
-
-    if !doc.pages.is_empty() && !raw_middle_json.is_empty() {
+    let compressed_snapshot = if !doc.pages.is_empty() && !raw_middle_json.is_empty() {
         let snapshot_page_idx = if doc.pages.len() == 1 {
             doc.pages[0].page_idx
         } else {
             DOC_SNAPSHOT_PAGE_IDX
         };
-        db.put_parse_snapshot(ParseSnapshotRecord {
-            book_id: doc.doc_id.clone(),
-            page_idx: snapshot_page_idx,
-            tier: tier_str.to_string(),
-            engine_id: doc.engine_id.clone(),
-            schema_version: doc.schema_version.clone(),
-            payload_json: raw_middle_json.to_vec(),
-            updated_at: now,
-        })
-        .await?;
-    }
+        Some((
+            snapshot_page_idx,
+            doc.tier.as_str().to_string(),
+            doc.engine_id.clone(),
+            doc.schema_version.clone(),
+            crate::core::db::compress_zstd(raw_middle_json)?,
+        ))
+    } else {
+        None
+    };
+
+    let total_blocks: usize = doc.pages.iter().map(|p| p.blocks.len()).sum();
+    let page_indices: Vec<u32> = doc.pages.iter().map(|p| p.page_idx).collect();
+    let mut prepared = Vec::with_capacity(total_blocks);
 
     for page in &doc.pages {
-        let book_id = doc.doc_id.clone();
-        let page_idx = page.page_idx;
-        let blocks = page.blocks.clone();
-        stored_blocks += blocks.len();
-
-        db.call(move |conn| {
-            let tx = conn.transaction()?;
-            tx.execute(
-                "DELETE FROM blocks_fts WHERE book_id = ?1 AND page_idx = ?2",
-                params![book_id, page_idx],
-            )?;
-            tx.execute(
-                "DELETE FROM blocks_trigram WHERE book_id = ?1 AND page_idx = ?2",
-                params![book_id, page_idx],
-            )?;
-            tx.execute(
-                "DELETE FROM blocks WHERE book_id = ?1 AND page_idx = ?2",
-                params![book_id, page_idx],
-            )?;
-
-            for blk in &blocks {
-                let block_type = serde_json::to_string(&blk.block_type)
-                    .map_err(|e| DbError::Json(e.to_string()))?;
-                let block_type = block_type.trim_matches('"');
-                let bbox_json = serde_json::to_string(&blk.bbox)
-                    .map_err(|e| DbError::Json(e.to_string()))?;
-                let tokenized = if blk.text.trim().is_empty() {
-                    String::new()
-                } else {
-                    tokenize_for_fts(&blk.text)
-                };
-
-                tx.execute(
-                    "INSERT INTO blocks (
-                        id, book_id, page_idx, block_index, block_type, bbox_json,
-                        text, tokenized_text, content_html, latex, image_path, level, rotation_deg
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                    params![
-                        blk.id,
-                        book_id,
-                        page_idx,
-                        blk.index,
-                        block_type,
-                        bbox_json,
-                        blk.text,
-                        tokenized,
-                        blk.content_html,
-                        blk.latex,
-                        blk.image_path,
-                        blk.level.map(i64::from),
-                        blk.rotation_deg,
-                    ],
-                )?;
-
-                if !blk.text.trim().is_empty() {
-                    if !tokenized.trim().is_empty() {
-                        tx.execute(
-                            "INSERT INTO blocks_fts (block_id, book_id, page_idx, content) VALUES (?1, ?2, ?3, ?4)",
-                            params![blk.id, book_id, page_idx, tokenized],
-                        )?;
-                    }
-                    tx.execute(
-                        "INSERT INTO blocks_trigram (block_id, book_id, page_idx, content) VALUES (?1, ?2, ?3, ?4)",
-                        params![blk.id, book_id, page_idx, blk.text],
-                    )?;
-                }
-            }
-            tx.commit()?;
-            Ok(())
-        })
-        .await?;
+        for blk in &page.blocks {
+            let bbox_json =
+                serde_json::to_string(&blk.bbox).map_err(|e| DbError::Json(e.to_string()))?;
+            let has_text = !blk.text.trim().is_empty();
+            let tokenized = if has_text {
+                tokenize_for_fts(&blk.text)
+            } else {
+                String::new()
+            };
+            prepared.push((
+                page.page_idx,
+                blk.clone(),
+                blk.block_type.as_str(),
+                bbox_json,
+                tokenized,
+                has_text,
+            ));
+        }
     }
 
-    Ok(stored_blocks)
+    let book_id = doc.doc_id.clone();
+    db.call(move |conn| {
+        let tx = conn.transaction()?;
+        {
+            if let Some((snapshot_page_idx, tier, engine_id, schema_version, compressed)) =
+                compressed_snapshot
+            {
+                tx.prepare_cached(
+                    "INSERT INTO parse_snapshots (book_id, page_idx, tier, engine_id, schema_version, payload_zstd, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT(book_id, page_idx, tier, engine_id) DO UPDATE SET
+                       schema_version = excluded.schema_version,
+                       payload_zstd = excluded.payload_zstd,
+                       updated_at = excluded.updated_at",
+                )?
+                .execute(params![
+                    book_id,
+                    snapshot_page_idx,
+                    tier,
+                    engine_id,
+                    schema_version,
+                    compressed,
+                    now,
+                ])?;
+            }
+
+            let mut del_fts =
+                tx.prepare_cached("DELETE FROM blocks_fts WHERE book_id = ?1 AND page_idx = ?2")?;
+            let mut del_tri = tx.prepare_cached(
+                "DELETE FROM blocks_trigram WHERE book_id = ?1 AND page_idx = ?2",
+            )?;
+            let mut del_blk =
+                tx.prepare_cached("DELETE FROM blocks WHERE book_id = ?1 AND page_idx = ?2")?;
+            for page_idx in page_indices {
+                del_fts.execute(params![book_id, page_idx])?;
+                del_tri.execute(params![book_id, page_idx])?;
+                del_blk.execute(params![book_id, page_idx])?;
+            }
+
+            let mut ins_blk = tx.prepare_cached(
+                "INSERT INTO blocks (
+                    id, book_id, page_idx, block_index, block_type, bbox_json,
+                    text, tokenized_text, content_html, latex, image_path, level, rotation_deg
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            )?;
+            let mut ins_fts = tx.prepare_cached(
+                "INSERT INTO blocks_fts (block_id, book_id, page_idx, content) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            let mut ins_tri = tx.prepare_cached(
+                "INSERT INTO blocks_trigram (block_id, book_id, page_idx, content) VALUES (?1, ?2, ?3, ?4)",
+            )?;
+
+            for (page_idx, blk, block_type, bbox_json, tokenized, has_text) in &prepared {
+                ins_blk.execute(params![
+                    blk.id,
+                    book_id,
+                    page_idx,
+                    blk.index,
+                    block_type,
+                    bbox_json,
+                    blk.text,
+                    tokenized,
+                    blk.content_html,
+                    blk.latex,
+                    blk.image_path,
+                    blk.level.map(i64::from),
+                    blk.rotation_deg,
+                ])?;
+                if *has_text {
+                    if !tokenized.trim().is_empty() {
+                        ins_fts.execute(params![blk.id, book_id, page_idx, tokenized])?;
+                    }
+                    ins_tri.execute(params![blk.id, book_id, page_idx, blk.text])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })
+    .await?;
+
+    Ok(total_blocks)
 }
 
 #[cfg(test)]
@@ -694,7 +721,7 @@ mod tests {
             page_idx: Some(0),
             priority: JobPriority::P1VisiblePage,
             kind: JobKind::StandardRefine,
-            tier: Some(ParseTier::High),
+            tier: Some(ParseTier::Standard),
             engine_id: "mineru_local".into(),
             label: "p0".into(),
         });
@@ -703,7 +730,7 @@ mod tests {
             page_idx: Some(1),
             priority: JobPriority::P1VisiblePage,
             kind: JobKind::StandardRefine,
-            tier: Some(ParseTier::High),
+            tier: Some(ParseTier::Standard),
             engine_id: "mineru_local".into(),
             label: "p1".into(),
         });
@@ -726,8 +753,14 @@ mod tests {
     #[test]
     fn viewport_preemption_promotes_visible_and_demotes_offscreen() {
         let sched = PriorityScheduler::new(1);
-        let handles =
-            enqueue_flash_then_refine(&sched, "book-1", 8, &[0], ParseTier::High, "mineru_local");
+        let handles = enqueue_flash_then_refine(
+            &sched,
+            "book-1",
+            8,
+            &[0],
+            ParseTier::Standard,
+            "mineru_local",
+        );
         assert!(!handles.is_empty());
 
         // First claim MUST be FlashPreIndex on visible page 0
@@ -759,7 +792,7 @@ mod tests {
             page_idx: Some(0),
             priority: JobPriority::P1VisiblePage,
             kind: JobKind::StandardRefine,
-            tier: Some(ParseTier::High),
+            tier: Some(ParseTier::Standard),
             engine_id: "mineru_local".into(),
             label: "b1-p0".into(),
         });
@@ -768,7 +801,7 @@ mod tests {
             page_idx: Some(1),
             priority: JobPriority::P2AdjacentPreload,
             kind: JobKind::StandardRefine,
-            tier: Some(ParseTier::High),
+            tier: Some(ParseTier::Standard),
             engine_id: "mineru_local".into(),
             label: "b1-p1".into(),
         });
@@ -777,7 +810,7 @@ mod tests {
             page_idx: Some(0),
             priority: JobPriority::P1VisiblePage,
             kind: JobKind::StandardRefine,
-            tier: Some(ParseTier::High),
+            tier: Some(ParseTier::Standard),
             engine_id: "mineru_local".into(),
             label: "b2-p0".into(),
         });
@@ -866,7 +899,7 @@ mod tests {
             page_idx: Some(0),
             priority: JobPriority::P1VisiblePage,
             kind: JobKind::StandardRefine,
-            tier: Some(ParseTier::High),
+            tier: Some(ParseTier::Standard),
             engine_id: "mineru_local".into(),
             label: "p0".into(),
         });
@@ -875,7 +908,7 @@ mod tests {
             page_idx: Some(0),
             priority: JobPriority::P1VisiblePage,
             kind: JobKind::StandardRefine,
-            tier: Some(ParseTier::High),
+            tier: Some(ParseTier::Standard),
             engine_id: "mineru_local".into(),
             label: "p0".into(),
         });
@@ -948,7 +981,7 @@ mod tests {
                 page_idx: Some(i),
                 priority: JobPriority::P1VisiblePage,
                 kind: JobKind::StandardRefine,
-                tier: Some(ParseTier::High),
+                tier: Some(ParseTier::Standard),
                 engine_id: "mineru_local".into(),
                 label: format!("p{i}"),
             });
@@ -1008,7 +1041,7 @@ mod tests {
         let doc = ParsedDocument {
             schema_version: "docvortex.middle 2.0".into(),
             doc_id: "book-mp".into(),
-            tier: ParseTier::High,
+            tier: ParseTier::Standard,
             parse_mode: crate::core::types::ParseMode::Auto,
             engine_id: "mineru_local".into(),
             pages: vec![make_page(0), make_page(1), make_page(2)],
@@ -1037,7 +1070,7 @@ mod tests {
             .get_parse_snapshot(
                 "book-mp".into(),
                 DOC_SNAPSHOT_PAGE_IDX,
-                "high".into(),
+                "standard".into(),
                 "mineru_local".into(),
             )
             .await
@@ -1058,7 +1091,7 @@ mod tests {
             file_format: "pdf".into(),
             page_count: 1,
             last_page_idx: 0,
-            parse_tier: "high".into(),
+            parse_tier: "standard".into(),
             parse_mode: "auto".into(),
             engine_id: Some("mineru_local".into()),
             added_at: 0,
@@ -1070,7 +1103,7 @@ mod tests {
         let doc = ParsedDocument {
             schema_version: "docvortex.middle 2.0".into(),
             doc_id: "book-cjk".into(),
-            tier: ParseTier::High,
+            tier: ParseTier::Standard,
             parse_mode: crate::core::types::ParseMode::Auto,
             engine_id: "mineru_local".into(),
             pages: vec![ParsedPage {
@@ -1114,5 +1147,33 @@ mod tests {
             );
             assert_eq!(hits[0].block_id, "book-cjk-p0-b0");
         }
+    }
+
+    #[test]
+    fn enqueue_flash_only_submits_single_round_and_empty_visible_prioritizes_page_zero() {
+        let sched = PriorityScheduler::new(1);
+        let flash_handles =
+            enqueue_flash_then_refine(&sched, "b-flash", 4, &[], ParseTier::Flash, "mineru_local");
+        assert_eq!(flash_handles.len(), 4);
+        assert!(flash_handles
+            .iter()
+            .all(|h| sched.get_job(&h.id).unwrap().kind == JobKind::FlashPreIndex));
+
+        let sched2 = PriorityScheduler::new(1);
+        let refine_handles = enqueue_flash_then_refine(
+            &sched2,
+            "b-std",
+            3,
+            &[],
+            ParseTier::Standard,
+            "mineru_local",
+        );
+        assert_eq!(refine_handles.len(), 6);
+        let p0_refine = refine_handles
+            .iter()
+            .map(|h| sched2.get_job(&h.id).unwrap())
+            .find(|j| j.kind == JobKind::StandardRefine && j.page_idx == Some(0))
+            .unwrap();
+        assert_eq!(p0_refine.priority, JobPriority::P1VisiblePage);
     }
 }

@@ -6,7 +6,15 @@
  * - Zero excluded modules
  */
 
-import type { CapabilityId, ModelSource, ParseMode, ParseTier, PresetId, ViewMode } from './ipc'
+import {
+  normalizeParseTier,
+  type CapabilityId,
+  type ModelSource,
+  type ParseMode,
+  type ParseTier,
+  type PresetId,
+  type ViewMode,
+} from './ipc'
 
 export type NavSection = 'library' | 'reader' | 'excerpts' | 'settings'
 export type ServiceHubTab = 'overview' | 'routing' | 'providers' | 'typography' | 'advanced'
@@ -39,10 +47,18 @@ export const VIEW_MODE_LABELS: Record<ViewMode, string> = {
 }
 
 export const TIER_META: Record<ParseTier, { short: string; label: string; note: string }> = {
-  flash: { short: 'flash', label: 'flash (flash)', note: '极速建索引，公式保留原图。' },
-  medium: { short: 'medium', label: 'medium (basic)', note: '本地小模型解析文字与表格。' },
-  high: { short: 'high', label: 'high (standard)', note: '默认档：小模型 + 1.2B VLM 精排公式与复杂版面。' },
-  xhigh: { short: 'xhigh', label: 'xhigh (advanced)', note: '全量 VLM 解析复杂版面。' },
+  flash: { short: 'flash', label: 'flash · 极速预览', note: '快速建索引，公式保留原图。' },
+  basic: { short: 'basic', label: 'basic · 本地小模型', note: '本地小模型解析文字与表格。' },
+  standard: {
+    short: 'standard',
+    label: 'standard · 均衡精排',
+    note: '默认档：小模型 + 1.2B VLM 精排公式与复杂版面。',
+  },
+  advanced: { short: 'advanced', label: 'advanced · 全量视觉', note: '全量 VLM 解析复杂版面。' },
+}
+
+export function getTierMeta(tier: string | null | undefined): { short: string; label: string; note: string } {
+  return TIER_META[normalizeParseTier(tier)]
 }
 
 export const MODE_META: Record<ParseMode, { label: string; note: string }> = {
@@ -72,7 +88,7 @@ export const SECTION_EMPTY_STATES: Record<
     description: '尚未导入文档。拖入 PDF / EPUB / 图片或点击导入；导入后先以预览档建索引，再精排当前页。',
     actionLabel: '导入文档',
     details: [
-      '默认解析档：MinerU 4.5.6（high / standard）',
+      '默认解析档：MinerU 4.5.6（standard）',
       '滑动窗口：16 页 · 并发窗口：1',
       '默认下载源：Hugging Face（支持切换 HF-Mirror / ModelScope / 本地）',
     ],
@@ -167,6 +183,10 @@ export const PRESET_META: ReadonlyArray<{
   { id: 'custom', label: '自定义组合', description: '单项能力独立覆写，保持其余路由不变。' },
 ]
 
+export const PRESET_LABELS: Record<PresetId, string> = Object.fromEntries(
+  PRESET_META.map((p) => [p.id, p.label]),
+) as Record<PresetId, string>
+
 export const MODEL_SOURCE_META: ReadonlyArray<{
   id: ModelSource
   label: string
@@ -206,7 +226,8 @@ export const SETUP_COPY = {
   mineruReady: '已找到 mineru-api',
   mineruMissing: '未找到 mineru-api',
   mineruVersion: (version: string) => `当前版本 ${version}`,
-  mineruUpgrade: '当前不是 4.5.6。可先继续，或重新执行安装命令升级。',
+  mineruIncompatible: '当前版本低于 4.5.0，不兼容 Folio 所需的 v1 解析接口。请安装 MinerU 4.5.6 后再继续。',
+  mineruUpgrade: '当前版本低于 4.5.6，建议重新执行安装命令升级到 4.5.6。',
   pythonReady: '已找到可用的 Python',
   pythonMissing: '未找到 python3',
   pythonOld: '当前 Python 版本不能安装 MinerU。需要 3.11 到 3.14，推荐 3.12。',
@@ -222,12 +243,13 @@ export const SETUP_COPY = {
   chinaMirror: '国内网络可在安装命令末尾加上 -i https://mirrors.aliyun.com/pypi/simple。',
   afterInstall: '安装完成后点重新检查。Folio 会查找 PATH、~/.local/bin 和 ~/mineru-venv。',
   downloadBlocked: '先安装 MinerU，再下载模型。',
+  downloadBlockedVersion: '当前 MinerU 版本过旧（需 4.5.0 及以上），请先升级再下载模型。',
   downloadSource: '模型下载源',
   recheck: '重新检查',
   recommended: '推荐：ONNX 小模型 + GGUF 视觉模型',
-  recommendedNote: '约 1.7 GB。对应默认 high 档，适合论文、扫描件和公式。',
+  recommendedNote: '约 1.7 GB。对应默认 standard 档，适合论文、扫描件和公式。',
   smallOnly: '仅小模型：ONNX',
-  smallOnlyNote: '约 433 MB。适合 flash 和 medium。之后仍可再下载视觉模型。',
+  smallOnlyNote: '约 433 MB。适合 flash 和 basic。之后仍可再下载视觉模型。',
   later: '稍后配置',
   laterNote: '先用书库。需要本地解析时再从提示条继续。',
   download: '下载所选模型',

@@ -40,60 +40,6 @@ private func normalizeRect(_ rect: CGRect, box: CGRect, rotation: Int) -> (Float
     return (x0, y0, x1, y1)
 }
 
-private func applyDarkPreserveImages(_ buf: UnsafeMutablePointer<UInt8>, width: Int, height: Int) {
-    let block = 8, bxCount = (width + block - 1) / block, byCount = (height + block - 1) / block
-    var preserve = [Bool](repeating: false, count: bxCount * byCount)
-    for by in 0..<byCount {
-        for bx in 0..<bxCount {
-            let x0 = bx * block, y0 = by * block
-            let x1 = min(x0 + block, width), y1 = min(y0 + block, height)
-            var count = 0, colorful = 0, midtone = 0
-            var sum: Float = 0, sq: Float = 0
-            for py in y0..<y1 {
-                for px in x0..<x1 {
-                    let i = (py * width + px) * 4
-                    let r = buf[i], g = buf[i + 1], b = buf[i + 2]
-                    if buf[i + 3] < 16 { continue }
-                    let chroma = Int(max(r, max(g, b))) - Int(min(r, min(g, b)))
-                    let luma = (0.299 * Float(r) + 0.587 * Float(g) + 0.114 * Float(b)) / 255.0
-                    if chroma > 24 { colorful += 1 }
-                    if luma > 0.22 && luma < 0.78 { midtone += 1 }
-                    sum += luma; sq += luma * luma; count += 1
-                }
-            }
-            if count == 0 { continue }
-            let mean = sum / Float(count)
-            let variance = max(0, sq / Float(count) - mean * mean)
-            if Float(colorful) / Float(count) >= 0.08 || (Float(midtone) / Float(count) >= 0.45 && variance >= 0.008) {
-                preserve[by * bxCount + bx] = true
-            }
-        }
-    }
-    var dilated = preserve
-    for by in 0..<byCount {
-        for bx in 0..<bxCount where preserve[by * bxCount + bx] {
-            for dy in -1...1 {
-                for dx in -1...1 {
-                    let nx = bx + dx, ny = by + dy
-                    if nx >= 0 && ny >= 0 && nx < bxCount && ny < byCount { dilated[ny * bxCount + nx] = true }
-                }
-            }
-        }
-    }
-    for py in 0..<height {
-        let by = py / block
-        for px in 0..<width where !dilated[by * bxCount + px / block] {
-            let i = (py * width + px) * 4
-            let r = buf[i], g = buf[i + 1], b = buf[i + 2]
-            if buf[i + 3] < 16 || Int(max(r, max(g, b))) - Int(min(r, min(g, b))) > 40 { continue }
-            let inv = 1.0 - (0.299 * Float(r) + 0.587 * Float(g) + 0.114 * Float(b)) / 255.0
-            buf[i] = UInt8(max(0, min(255, (15.0 + inv * 217.0).rounded())))
-            buf[i + 1] = UInt8(max(0, min(255, (16.0 + inv * 214.0).rounded())))
-            buf[i + 2] = UInt8(max(0, min(255, (18.0 + inv * 206.0).rounded())))
-        }
-    }
-}
-
 private func allocCopy(_ bytes: Data, outLen: UnsafeMutablePointer<Int32>?) -> UnsafeMutablePointer<UInt8>? {
     guard bytes.count <= Int(Int32.max), !bytes.isEmpty else { return nil }
     let ptr = UnsafeMutablePointer<UInt8>.allocate(capacity: bytes.count)
@@ -142,7 +88,7 @@ public func folio_pdf_page_info(
 @_cdecl("folio_pdf_render_tile")
 public func folio_pdf_render_tile(
     _ handle: UnsafeMutableRawPointer?, _ pageIdx: Int32,
-    _ nx: Float, _ ny: Float, _ nw: Float, _ nh: Float, _ scale: Float, _ darkPreserveImages: Bool,
+    _ nx: Float, _ ny: Float, _ nw: Float, _ nh: Float, _ scale: Float,
     _ outW: UnsafeMutablePointer<Int32>?, _ outH: UnsafeMutablePointer<Int32>?, _ outLen: UnsafeMutablePointer<Int32>?
 ) -> UnsafeMutablePointer<UInt8>? {
     guard let handle = handle, pageIdx >= 0 else { return nil }
@@ -172,11 +118,13 @@ public func folio_pdf_render_tile(
     ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
     ctx.fill(CGRect(x: 0, y: 0, width: pxW, height: pxH))
     ctx.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
-    let cropOriginX = (swapsAxes ? 0 : box.origin.x) + CGFloat(nx) * effW
-    let cropOriginY = (swapsAxes ? 0 : box.origin.y) + CGFloat(1.0 - ny - nh) * effH
+    // `PDFPage.draw(with: .mediaBox, to:)` already applies `page.transform(for: .mediaBox)`
+    // internally (handling both `page.rotation` and non-zero `mediaBox.origin`) so the page
+    // lands in `(0, 0, effW, effH)`. Only apply the normalized tile crop offset here.
+    let cropOriginX = CGFloat(nx) * effW
+    let cropOriginY = CGFloat(1.0 - ny - nh) * effH
     ctx.translateBy(x: -cropOriginX, y: -cropOriginY)
     page.draw(with: .mediaBox, to: ctx)
-    if darkPreserveImages { applyDarkPreserveImages(ptr, width: pxW, height: pxH) }
     outW?.pointee = Int32(pxW)
     outH?.pointee = Int32(pxH)
     outLen?.pointee = Int32(byteCount)

@@ -14,6 +14,21 @@ pub const DEFAULT_TRANSLATOR_IDLE_UNLOAD_SECS: u64 = 180;
 pub const DEFAULT_EMBEDDING_IDLE_UNLOAD_SECS: u64 = 300;
 pub const LARGE_MODEL_THRESHOLD_MB: u32 = 2_800;
 
+/// Single authoritative formula for Folio's application unified-memory safe ceiling (MB).
+///
+/// - On `<= 16 GB` Macs (`total_mb <= 16_384`), scales proportionally from the 16 GB
+///   golden ceiling (`8,704 MB` / 8.5 GiB) with a `2,048 MB` floor.
+/// - On `> 16 GB` Macs, allocates 60% of total unified memory.
+pub fn recommended_app_safe_limit_mb(total_mb: u32) -> u32 {
+    if total_mb <= DEFAULT_TOTAL_UNIFIED_MEMORY_MB {
+        ((u64::from(total_mb) * u64::from(DEFAULT_APP_SAFE_LIMIT_MB))
+            / u64::from(DEFAULT_TOTAL_UNIFIED_MEMORY_MB))
+        .max(2_048) as u32
+    } else {
+        ((u64::from(total_mb) * 60) / 100) as u32
+    }
+}
+
 /// Functional role used for idle timeout and mutual-exclusion policies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -777,6 +792,15 @@ mod tests {
     use super::*;
     use crate::core::presets::{provider_presets, scene_preset_config};
     use crate::core::types::PresetId;
+
+    #[test]
+    fn recommended_app_safe_limit_matches_16gb_and_larger_host_contract() {
+        assert_eq!(recommended_app_safe_limit_mb(16_384), 8_704);
+        assert_eq!(recommended_app_safe_limit_mb(8_192), 4_352);
+        assert_eq!(recommended_app_safe_limit_mb(2_048), 2_048);
+        assert_eq!(recommended_app_safe_limit_mb(32_768), 19_660);
+        assert_eq!(recommended_app_safe_limit_mb(65_536), 39_321);
+    }
 
     #[test]
     fn dynamic_budget_report_fixes_local_offline_undercount() {

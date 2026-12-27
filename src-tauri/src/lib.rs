@@ -76,6 +76,7 @@ pub fn run() {
             let mut mineru_cfg =
                 MinerULaunchConfig::default_m1_pro_16gb(mineru_home, String::new());
             mineru_cfg.model_dir = folio_core::default_folio_model_dir();
+            mineru_cfg.offline_lock = initial_offline;
             let pdf_backend: Arc<dyn folio_core::NativePdfBackend> =
                 Arc::from(pdf_bridge::create_platform_pdf_backend());
 
@@ -226,31 +227,14 @@ fn fit_main_window_to_work_area(app: &tauri::AppHandle) {
 }
 
 fn detect_memory_guard() -> MemoryGuard {
-    let total_mb = host_memory_mb().unwrap_or(16_384);
-    let safe_mb = ((total_mb as u64) * 85 / 100).min(total_mb as u64) as u32;
-    let profile = if total_mb >= 15_000 {
-        "M1 Pro 16GB".to_string()
-    } else {
-        format!("{:.0} GB", (total_mb as f64) / 1024.0)
-    };
-    MemoryGuard::with_budget(profile, total_mb, safe_mb.max(2_048), 90)
+    let total_mb = commands::host_memory_mb().unwrap_or(16_384);
+    memory_guard_for_host_mb(total_mb)
 }
 
-fn host_memory_mb() -> Option<u32> {
-    #[cfg(target_os = "macos")]
-    {
-        let output = std::process::Command::new("sysctl")
-            .args(["-n", "hw.memsize"])
-            .output()
-            .ok()?;
-        let raw = String::from_utf8_lossy(&output.stdout);
-        let bytes: u64 = raw.trim().parse().ok()?;
-        Some((bytes / (1024 * 1024)) as u32)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
+fn memory_guard_for_host_mb(total_mb: u32) -> MemoryGuard {
+    let safe_mb = folio_core::recommended_app_safe_limit_mb(total_mb);
+    let profile = commands::device_profile_for_host_mb(total_mb);
+    MemoryGuard::with_budget(profile, total_mb, safe_mb, 90)
 }
 
 fn init_secret_vault(
@@ -297,4 +281,32 @@ fn init_secret_vault(
     }
     let file_store = FileDekStore::new(data_dir.join("master.dek"));
     SecretVault::open(db, &file_store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_guard_16gb_uses_recommended_8704_mb_safe_limit() {
+        let guard = memory_guard_for_host_mb(16_384);
+        let settings = default_app_settings();
+        let providers = folio_core::provider_presets();
+        let report = guard.calculate_budget_report(&settings.service_hub, &providers);
+        assert_eq!(report.total_unified_memory_mb, 16_384);
+        assert_eq!(report.app_safe_limit_mb, 8_704);
+        assert_eq!(report.device_profile, "M1 Pro 16GB");
+
+        let guard_24 = memory_guard_for_host_mb(24_576);
+        let report_24 = guard_24.calculate_budget_report(&settings.service_hub, &providers);
+        assert_eq!(report_24.device_profile, "24 GB");
+
+        let guard_32 = memory_guard_for_host_mb(32_768);
+        let report_32 = guard_32.calculate_budget_report(&settings.service_hub, &providers);
+        assert_eq!(report_32.device_profile, "32 GB");
+        assert_eq!(
+            report_32.app_safe_limit_mb,
+            folio_core::recommended_app_safe_limit_mb(32_768)
+        );
+    }
 }

@@ -8,10 +8,11 @@ use thiserror::Error;
 use tokio::process::{Child, Command};
 
 use crate::core::engine_config::{MinerUSmallBackend, MinerUTierCeiling, MinerUVlmEngine};
-use crate::core::http::{HttpClient, HttpError};
+use crate::core::http::{check_outbound_allowed, is_loopback_or_unix_url, HttpClient, HttpError};
 use crate::core::types::{ModelSource, ParseTier};
 use crate::providers::model_hub::{
-    default_folio_model_dir, mineru_models_dir, mirror_env_vars, sync_mineru_packs,
+    default_folio_model_dir, ensure_mineru_complete_manifests, mineru_models_dir, mirror_env_vars,
+    sync_mineru_packs,
 };
 
 #[derive(Debug, Error)]
@@ -62,44 +63,197 @@ pub struct MinerULaunchConfig {
     pub tier_ceiling: MinerUTierCeiling,
     pub small_backend: MinerUSmallBackend,
     pub vlm_engine: MinerUVlmEngine,
+    /// When enabled, forces `source: local`, `MINERU_MODEL_SOURCE=local`, and `HF_HUB_OFFLINE=1`
+    /// so the local `mineru-api` subprocess cannot escape strict offline mode.
+    #[serde(default)]
+    pub offline_lock: bool,
 }
 
-/// Locate `mineru-api` from `MINERU_API_BIN`, `PATH`, or common user install dirs.
-pub fn resolve_mineru_api_binary() -> PathBuf {
-    if let Ok(explicit) = std::env::var("MINERU_API_BIN") {
-        let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return path;
+/// Inspect the installed `mineru` distribution version near a `mineru-api` binary.
+///
+/// Resolves symlinks (`canonicalize`) and falls back to parsing the script's `#!`
+/// Python shebang (including `'''exec' "..."` wrappers used when venv paths have spaces).
+pub fn mineru_version_near(api_bin: &Path) -> Option<String> {
+    let mut venv_roots: Vec<PathBuf> = Vec::new();
+    let mut push_venv_from_bin = |bin: &Path| {
+        if let Some(venv) = bin.parent().and_then(Path::parent) {
+            let p = venv.to_path_buf();
+            if !venv_roots.contains(&p) {
+                venv_roots.push(p);
+            }
         }
+    };
+
+    push_venv_from_bin(api_bin);
+    if let Ok(canon) = std::fs::canonicalize(api_bin) {
+        push_venv_from_bin(&canon);
+        if let Some(py) = parse_shebang_python(&canon) {
+            push_venv_from_bin(&py);
+            if let Ok(canon_py) = std::fs::canonicalize(&py) {
+                push_venv_from_bin(&canon_py);
+            }
+        }
+    }
+    if let Some(py) = parse_shebang_python(api_bin) {
+        push_venv_from_bin(&py);
+        if let Ok(canon_py) = std::fs::canonicalize(&py) {
+            push_venv_from_bin(&canon_py);
+        }
+    }
+
+    for venv in venv_roots {
+        if let Some(version) = find_mineru_dist_version_in_venv(&venv) {
+            return Some(version);
+        }
+    }
+    None
+}
+
+/// Returns true when the detected MinerU version satisfies `>= 4.5.0`.
+pub fn mineru_version_supported(version: Option<&str>) -> bool {
+    let Some(raw) = version.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let mut parts = raw.split('.');
+    let parse_leading_u32 = |part: &str| -> Option<u32> {
+        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            None
+        } else {
+            digits.parse::<u32>().ok()
+        }
+    };
+    let Some(major) = parts.next().and_then(parse_leading_u32) else {
+        return false;
+    };
+    let minor = parts.next().and_then(parse_leading_u32).unwrap_or(0);
+    major > 4 || (major == 4 && minor >= 5)
+}
+
+fn parse_shebang_python(script: &Path) -> Option<PathBuf> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(script).ok()?;
+    let mut buf = [0u8; 512];
+    let n = file.read(&mut buf).ok()?;
+    let head = std::str::from_utf8(&buf[..n]).ok()?;
+    let mut lines = head.lines();
+    let first = lines.next()?.trim();
+    let rest = first.strip_prefix("#!")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    if rest == "/bin/sh" {
+        // pip/uv wrapper for paths with spaces: `'''exec' "/path/to/python" "$0" "$@"`
+        if let Some(second) = lines.next() {
+            if let Some(start) = second.find("exec' \"") {
+                let after = &second[start + "exec' \"".len()..];
+                if let Some(end) = after.find('"') {
+                    let candidate = PathBuf::from(&after[..end]);
+                    if candidate.is_absolute() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    let token = rest.split_whitespace().next()?;
+    let path = PathBuf::from(token);
+    path.is_absolute().then_some(path)
+}
+
+fn find_mineru_dist_version_in_venv(venv: &Path) -> Option<String> {
+    let lib = venv.join("lib");
+    let entries = std::fs::read_dir(&lib).ok()?;
+    for entry in entries.flatten() {
+        let site = entry.path().join("site-packages");
+        let Ok(packages) = std::fs::read_dir(&site) else {
+            continue;
+        };
+        for package in packages.flatten() {
+            let name = package.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("mineru-") && name.ends_with(".dist-info") {
+                if let Some(version) = read_dist_version(&package.path().join("METADATA")) {
+                    return Some(version);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_dist_version(metadata: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(metadata).ok()?;
+    for line in text.lines() {
+        if let Some(version) = line.strip_prefix("Version: ") {
+            let version = version.trim();
+            if !version.is_empty() {
+                return Some(version.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn mineru_candidate_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        push_unique(home.join("mineru-venv/bin"));
+        push_unique(home.join(".local/bin"));
     }
     if let Some(path_os) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_os) {
-            let candidate = dir.join("mineru-api");
-            if candidate.is_file() {
-                return candidate;
-            }
+            push_unique(dir);
         }
     }
     if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        for rel in [
-            ".local/bin/mineru-api",
-            "mineru-venv/bin/mineru-api",
-            ".venv/bin/mineru-api",
-        ] {
-            let candidate = home.join(rel);
-            if candidate.is_file() {
-                return candidate;
-            }
+        push_unique(PathBuf::from(home).join(".venv/bin"));
+    }
+    push_unique(PathBuf::from("/opt/homebrew/bin"));
+    push_unique(PathBuf::from("/usr/local/bin"));
+    dirs
+}
+
+fn resolve_mineru_api_binary_in(explicit: Option<&Path>, dirs: &[PathBuf]) -> PathBuf {
+    if let Some(path) = explicit {
+        if path.is_file() {
+            return path.to_path_buf();
         }
     }
-    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
-        let candidate = PathBuf::from(dir).join("mineru-api");
-        if candidate.is_file() {
+    let mut first_existing: Option<PathBuf> = None;
+    for dir in dirs {
+        let candidate = dir.join("mineru-api");
+        if !candidate.is_file() {
+            continue;
+        }
+        if first_existing.is_none() {
+            first_existing = Some(candidate.clone());
+        }
+        if mineru_version_supported(mineru_version_near(&candidate).as_deref()) {
             return candidate;
         }
     }
-    PathBuf::from("mineru-api")
+    first_existing.unwrap_or_else(|| PathBuf::from("mineru-api"))
+}
+
+/// Locate `mineru-api`: prefers `MINERU_API_BIN`, then scans candidate directories
+/// (`~/mineru-venv/bin` ahead of global `PATH`) returning the first binary matching
+/// `>= 4.5.0`, and falling back to the first existing binary if none meets `>= 4.5.0`.
+pub fn resolve_mineru_api_binary() -> PathBuf {
+    let explicit = std::env::var("MINERU_API_BIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let dirs = mineru_candidate_dirs();
+    resolve_mineru_api_binary_in(explicit.as_deref(), &dirs)
 }
 
 impl MinerULaunchConfig {
@@ -108,7 +262,7 @@ impl MinerULaunchConfig {
             binary_path: resolve_mineru_api_binary(),
             host: "127.0.0.1".to_string(),
             port: 8000,
-            tier: ParseTier::High,
+            tier: ParseTier::Standard,
             concurrency: 1,
             preload_models: true,
             api_key,
@@ -125,6 +279,16 @@ impl MinerULaunchConfig {
             tier_ceiling: MinerUTierCeiling::Standard,
             small_backend: MinerUSmallBackend::Onnx,
             vlm_engine: MinerUVlmEngine::LlamaCpp,
+            offline_lock: false,
+        }
+    }
+
+    /// Effective model source accounting for strict `offline_lock`.
+    pub fn effective_model_source(&self) -> ModelSource {
+        if self.offline_lock {
+            ModelSource::Local
+        } else {
+            self.model_source
         }
     }
 
@@ -167,10 +331,22 @@ pub fn build_mineru_api_args(cfg: &MinerULaunchConfig) -> Vec<String> {
         args.push("--api-key".into());
         args.push(cfg.api_key.clone());
     }
-    if let Some(url) = &cfg.vlm_server_url {
-        if !url.trim().is_empty() {
+    if let Some(url) = cfg
+        .vlm_server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let allowed = if cfg.offline_lock {
+            url::Url::parse(url)
+                .map(|parsed| is_loopback_or_unix_url(&parsed))
+                .unwrap_or(false)
+        } else {
+            true
+        };
+        if allowed {
             args.push("--vlm-server-url".into());
-            args.push(url.clone());
+            args.push(url.to_string());
         }
     }
     if cfg.disable_image_analysis {
@@ -213,8 +389,12 @@ pub fn build_mineru_env(cfg: &MinerULaunchConfig) -> BTreeMap<String, String> {
     env.insert("PYTORCH_MPS_LOW_WATERMARK_RATIO".into(), "0.6".into());
     env.insert("PYTORCH_ENABLE_MPS_FALLBACK".into(), "1".into());
 
-    for (k, v) in mirror_env_vars(cfg.model_source) {
+    for (k, v) in mirror_env_vars(cfg.effective_model_source()) {
         env.insert(k, v);
+    }
+    if cfg.offline_lock {
+        env.insert("MINERU_MODEL_SOURCE".into(), "local".into());
+        env.insert("HF_HUB_OFFLINE".into(), "1".into());
     }
 
     env
@@ -690,16 +870,31 @@ pub fn reclaim_mineru_listener(port: u16) -> Result<(), MinerUError> {
 }
 
 /// Point MinerU at Folio's model directory and reuse packs already downloaded by MinerU.
+///
+/// When `cfg.offline_lock` is enabled, refuses any non-loopback `vlm_server_url` so the
+/// local `mineru-api` subprocess cannot escape strict offline mode.
 pub fn prepare_mineru_runtime(cfg: &MinerULaunchConfig) -> Result<(), MinerUError> {
+    if cfg.offline_lock {
+        if let Some(raw_url) = cfg
+            .vlm_server_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let parsed = url::Url::parse(raw_url).map_err(HttpError::from)?;
+            check_outbound_allowed(&parsed, true)?;
+        }
+    }
     std::fs::create_dir_all(&cfg.mineru_home)?;
     std::fs::create_dir_all(&cfg.model_dir)?;
     sync_mineru_packs(&mineru_models_dir(), &cfg.model_dir)?;
+    ensure_mineru_complete_manifests(&cfg.model_dir)?;
     write_mineru_model_config(cfg)?;
     Ok(())
 }
 
 fn write_mineru_model_config(cfg: &MinerULaunchConfig) -> Result<(), MinerUError> {
-    let source = match cfg.model_source {
+    let source = match cfg.effective_model_source() {
         ModelSource::Modelscope => "modelscope",
         ModelSource::Local => "local",
         ModelSource::Huggingface | ModelSource::HfMirror => "huggingface",
@@ -903,6 +1098,170 @@ mod tests {
         }
         assert!(captured, "stderr tail did not capture mineru crash output");
         mgr.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn offline_lock_forces_local_source_and_hf_hub_offline() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("mineru_offline_{}", uuid::Uuid::new_v4()));
+        let mineru_home = root.join("mineru");
+        let model_dir = root.join("models");
+        let mut cfg = MinerULaunchConfig::default_m1_pro_16gb(mineru_home.clone(), String::new());
+        cfg.model_dir = model_dir.clone();
+        cfg.model_source = ModelSource::HfMirror;
+        cfg.offline_lock = true;
+
+        // Place a complete GGUF pack under model_dir and verify prepare_mineru_runtime
+        // emits MinerU 4.5.6's v1 `.mineru_complete` manifest for `source: local`.
+        let gguf =
+            crate::providers::model_hub::find_model_entry("MinerU2.5-Pro-2605-1.2B-GGUF").unwrap();
+        let gguf_dir = model_dir.join(&gguf.id);
+        std::fs::create_dir_all(&gguf_dir).unwrap();
+        for spec in &gguf.default_files {
+            let f = std::fs::File::create(gguf_dir.join(&spec.filename)).unwrap();
+            f.set_len(spec.size_bytes.unwrap()).unwrap();
+        }
+
+        let env = build_mineru_env(&cfg);
+        assert_eq!(
+            env.get("MINERU_MODEL_SOURCE").map(String::as_str),
+            Some("local")
+        );
+        assert_eq!(env.get("HF_HUB_OFFLINE").map(String::as_str), Some("1"));
+        assert!(!env.contains_key("HF_ENDPOINT"));
+
+        prepare_mineru_runtime(&cfg).unwrap();
+        let yaml = std::fs::read_to_string(mineru_home.join("config.yaml")).unwrap();
+        assert!(yaml.contains("source: local"), "{yaml}");
+        let marker = gguf_dir.join(crate::providers::model_hub::MINERU_COMPLETE_MARKER);
+        assert!(
+            marker.is_file(),
+            "expected .mineru_complete under GGUF pack"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&marker).unwrap()).unwrap();
+        assert_eq!(parsed["version"], 1);
+        assert_eq!(parsed["files"].as_object().unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn offline_lock_blocks_non_loopback_vlm_server_url_and_allows_loopback() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("mineru_vlm_offline_{}", uuid::Uuid::new_v4()));
+        let mineru_home = root.join("mineru");
+        let model_dir = root.join("models");
+
+        let mut cfg = MinerULaunchConfig::default_m1_pro_16gb(mineru_home.clone(), String::new());
+        cfg.model_dir = model_dir.clone();
+        cfg.offline_lock = true;
+        cfg.vlm_server_url = Some("https://remote-vlm.example.com/v1".into());
+
+        // Non-loopback VLM URL must never be passed in CLI args when offline_lock is true.
+        let args = build_mineru_api_args(&cfg);
+        assert!(!args.contains(&"--vlm-server-url".into()));
+        assert!(!args.iter().any(|a| a.contains("remote-vlm.example.com")));
+
+        // prepare_mineru_runtime must fail with BlockedByOfflineLock and not write config.yaml.
+        let err = prepare_mineru_runtime(&cfg).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                MinerUError::Http(HttpError::BlockedByOfflineLock { .. })
+            ),
+            "expected BlockedByOfflineLock, got {err:?}"
+        );
+        assert!(!mineru_home.join("config.yaml").exists());
+
+        // Malformed URL under offline_lock is also rejected.
+        cfg.vlm_server_url = Some("not a valid url".into());
+        assert!(!build_mineru_api_args(&cfg).contains(&"--vlm-server-url".into()));
+        assert!(matches!(
+            prepare_mineru_runtime(&cfg),
+            Err(MinerUError::Http(HttpError::InvalidUrl(_)))
+        ));
+
+        // Loopback URL under offline_lock is permitted.
+        cfg.vlm_server_url = Some("http://127.0.0.1:30000/v1".into());
+        let ok_args = build_mineru_api_args(&cfg);
+        assert!(ok_args.contains(&"--vlm-server-url".into()));
+        assert!(ok_args.contains(&"http://127.0.0.1:30000/v1".into()));
+        prepare_mineru_runtime(&cfg).unwrap();
+        let yaml = std::fs::read_to_string(mineru_home.join("config.yaml")).unwrap();
+        assert!(yaml.contains("source: local"));
+        assert!(!yaml.contains("remote-vlm.example.com"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_mineru_api_binary_prefers_supported_version_and_follows_symlinks_and_shebang() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("mineru_resolve_{}", uuid::Uuid::new_v4()));
+        let old_venv = root.join("old_conda");
+        let new_venv = root.join("mineru-venv");
+        let local_bin = root.join("local_bin");
+        let shim_bin = root.join("shim_bin");
+
+        let make_fake_venv = |venv: &Path, version: &str| {
+            let bin_dir = venv.join("bin");
+            let dist = venv
+                .join("lib/python3.12/site-packages")
+                .join(format!("mineru-{version}.dist-info"));
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            std::fs::create_dir_all(&dist).unwrap();
+            std::fs::write(
+                dist.join("METADATA"),
+                format!("Name: mineru\nVersion: {version}\n"),
+            )
+            .unwrap();
+            let api = bin_dir.join("mineru-api");
+            std::fs::write(&api, format!("#!{}/python3.12\n", bin_dir.display())).unwrap();
+            api
+        };
+
+        let old_api = make_fake_venv(&old_venv, "4.0.12");
+        let new_api = make_fake_venv(&new_venv, "4.5.6");
+
+        // Old binary appears before new binary in candidate dirs -> must pick >= 4.5.0.
+        let picked =
+            resolve_mineru_api_binary_in(None, &[old_venv.join("bin"), new_venv.join("bin")]);
+        assert_eq!(picked, new_api);
+
+        // Only old binary exists -> falls back to first existing so UI can explain why it's unsupported.
+        let fallback = resolve_mineru_api_binary_in(None, &[old_venv.join("bin")]);
+        assert_eq!(fallback, old_api);
+
+        // Symlinked binary in ~/.local/bin -> canonicalize finds 4.5.6.
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let symlink_api = local_bin.join("mineru-api");
+        std::os::unix::fs::symlink(&new_api, &symlink_api).unwrap();
+        assert_eq!(mineru_version_near(&symlink_api).as_deref(), Some("4.5.6"));
+
+        // Non-symlink wrapper script with shebang pointing into new_venv -> shebang fallback finds 4.5.6.
+        std::fs::create_dir_all(&shim_bin).unwrap();
+        let shim_api = shim_bin.join("mineru-api");
+        std::fs::write(
+            &shim_api,
+            format!("#!{}/bin/python3.12\n", new_venv.display()),
+        )
+        .unwrap();
+        assert_eq!(mineru_version_near(&shim_api).as_deref(), Some("4.5.6"));
+
+        // Version gate checks
+        assert!(!mineru_version_supported(None));
+        assert!(!mineru_version_supported(Some("4.0.12")));
+        assert!(!mineru_version_supported(Some("4.4.9")));
+        assert!(mineru_version_supported(Some("4.5.0")));
+        assert!(mineru_version_supported(Some("4.5.6")));
+        assert!(mineru_version_supported(Some("4.5.7.post1")));
+        assert!(mineru_version_supported(Some("5.0.0")));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

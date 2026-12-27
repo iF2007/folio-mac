@@ -36,6 +36,8 @@ shasum -a 256 -c SHA256SUMS.txt
 npm ci
 npm run build
 npx tauri build --bundles app --target aarch64-apple-darwin
+# Or run checks, build, ad-hoc signing, and codesign verification in one step:
+./scripts/verify_local_mac.sh --build-app
 ```
 
 macOS 26.5 and later enforce AMFI page-size checks that can send `SIGKILL` to binaries signed with the default 16 KB page size (`tauri#15801`). Pass `--pagesize=4096` when signing, and sign before creating `.dmg` or `.tar.gz` archives.

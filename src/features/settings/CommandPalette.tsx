@@ -90,23 +90,22 @@ export function CommandPalette({
             </Command.Empty>
 
             <Command.Group heading="导航" className="px-2 py-1 text-[10px] text-ink-muted">
-              <Command.Item onSelect={() => run(() => onNavigate('library'))} className={ITEM_CLASS}>
-                <Library className="h-3.5 w-3.5" aria-hidden="true" />
-                打开书库
-              </Command.Item>
-              <Command.Item onSelect={() => run(() => onNavigate('reader'))} className={ITEM_CLASS}>
-                <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                打开阅读
-              </Command.Item>
-              <Command.Item onSelect={() => run(() => onNavigate('excerpts'))} className={ITEM_CLASS}>
-                <Highlighter className="h-3.5 w-3.5" aria-hidden="true" />
-                打开摘录
-              </Command.Item>
-              <Command.Item onSelect={() => run(() => onNavigate('settings'))} className={ITEM_CLASS}>
-                <Settings className="h-3.5 w-3.5" aria-hidden="true" />
-                打开服务与模型设置
-                <span className="ml-auto text-[10px] text-ink-muted">Cmd+,</span>
-              </Command.Item>
+              {(
+                [
+                  { id: 'library', label: '打开书库', Icon: Library },
+                  { id: 'reader', label: '打开阅读', Icon: BookOpen },
+                  { id: 'excerpts', label: '打开摘录', Icon: Highlighter },
+                  { id: 'settings', label: '打开服务与模型设置', Icon: Settings, shortcut: 'Cmd+,' },
+                ] as const
+              ).map(({ id, label, Icon, ...rest }) => (
+                <Command.Item key={id} onSelect={() => run(() => onNavigate(id))} className={ITEM_CLASS}>
+                  <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                  {label}
+                  {'shortcut' in rest && (
+                    <span className="ml-auto text-[10px] text-ink-muted">{rest.shortcut}</span>
+                  )}
+                </Command.Item>
+              ))}
             </Command.Group>
 
             <Command.Group heading="阅读与操作" className="mt-1 px-2 py-1 text-[10px] text-ink-muted">
@@ -171,20 +170,18 @@ export function CommandPalette({
 
             <Command.Group heading="外观" className="mt-1 px-2 py-1 text-[10px] text-ink-muted">
               {onSetTheme ? (
-                <>
-                  <Command.Item onSelect={() => run(() => onSetTheme('dark'))} className={ITEM_CLASS}>
-                    <Moon className="h-3.5 w-3.5" aria-hidden="true" />
-                    外观：{THEME_LABELS.dark}
+                (
+                  [
+                    ['dark', Moon],
+                    ['light', Sun],
+                    ['system', Monitor],
+                  ] as const
+                ).map(([mode, Icon]) => (
+                  <Command.Item key={mode} onSelect={() => run(() => onSetTheme(mode))} className={ITEM_CLASS}>
+                    <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                    外观：{THEME_LABELS[mode]}
                   </Command.Item>
-                  <Command.Item onSelect={() => run(() => onSetTheme('light'))} className={ITEM_CLASS}>
-                    <Sun className="h-3.5 w-3.5" aria-hidden="true" />
-                    外观：{THEME_LABELS.light}
-                  </Command.Item>
-                  <Command.Item onSelect={() => run(() => onSetTheme('system'))} className={ITEM_CLASS}>
-                    <Monitor className="h-3.5 w-3.5" aria-hidden="true" />
-                    外观：{THEME_LABELS.system}
-                  </Command.Item>
-                </>
+                ))
               ) : (
                 <Command.Item onSelect={() => run(onCycleTheme)} className={ITEM_CLASS}>
                   <Moon className="h-3.5 w-3.5" aria-hidden="true" />

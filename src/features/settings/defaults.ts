@@ -31,7 +31,7 @@ export function createDefaultServiceHubConfig(preset: PresetId = 'hybrid_fast'):
     offline_lock: preset === 'local_offline',
     model_dir: '~/Library/Application Support/Folio/models',
     model_source: 'huggingface',
-    default_parse_tier: 'high',
+    default_parse_tier: 'standard',
     default_parse_mode: 'auto',
     image_analysis_enabled: true,
     citation_validation_enabled: true,
@@ -50,7 +50,7 @@ export function createDefaultServiceHubConfig(preset: PresetId = 'hybrid_fast'):
       auto_upscale: true,
     },
     routes: [
-      route('ocr', true, 'local', 'mineru_local', 'MinerU-4.5-high'),
+      route('ocr', true, 'local', 'mineru_local', 'MinerU-4.5-standard'),
       route('chat', true, 'local', 'omlx', null),
       route('vision_qa', true, 'follow_chat', null, null),
       route('translation', true, 'follow_chat', null, null),
@@ -64,7 +64,7 @@ export function createDefaultServiceHubConfig(preset: PresetId = 'hybrid_fast'):
   if (preset === 'local_offline') {
     base.offline_lock = true
     base.routes = [
-      route('ocr', true, 'local', 'mineru_local', 'MinerU-4.5-high'),
+      route('ocr', true, 'local', 'mineru_local', 'MinerU-4.5-standard'),
       route('chat', true, 'local', 'omlx', null),
       route('vision_qa', true, 'follow_chat', null, null),
       route('translation', true, 'local', 'llama_cpp', 'Hy-MT3-1.8B-Q8_0'),
@@ -162,7 +162,7 @@ function cloudPreset(
 /** Synced 1:1 with `crates/folio-core/src/core/presets.rs` (29 providers). */
 export const FALLBACK_PROVIDERS: ProviderProfile[] = [
   // 8 local Apple Silicon runtimes
-  localPreset('mineru_local', 'MinerU 4.5.6（本地 ONNX）', 'mineru_local_v1', 'http://127.0.0.1:8000/v1', ['ocr'], ['MinerU-4.5-high', 'MinerU-4.5-medium', 'MinerU-4.5-flash', 'MinerU-4.5-xhigh'], 3900, 'ONNX 小模型（433 MB）+ Q8_0 视觉模型，窗口 16 页，空闲 90 秒卸载。', 'mineru_local_api_key'),
+  localPreset('mineru_local', 'MinerU 4.5.6（本地 ONNX）', 'mineru_local_v1', 'http://127.0.0.1:8000/v1', ['ocr'], ['MinerU-4.5-standard', 'MinerU-4.5-basic', 'MinerU-4.5-flash', 'MinerU-4.5-advanced'], 3900, 'ONNX 小模型（433 MB）+ Q8_0 视觉模型，窗口 16 页，空闲 90 秒卸载。', 'mineru_local_api_key'),
   localPreset('omlx', 'oMLX（本地连续批处理）', 'openai_compat', 'http://127.0.0.1:8088/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], ['embeddinggemma-2'], 256, '支持 OpenAI / Anthropic 协议与 SSD KV 前缀缓存。'),
   localPreset('llama_cpp', 'llama.cpp（Metal）', 'openai_compat', 'http://127.0.0.1:30000/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'reranker'], ['Hy-MT3-1.8B-Q8_0', 'Qwen3-Embedding-0.6B-Q8_0', 'Qwen3-Reranker-0.6B-Q8_0'], 1900, 'Metal Q8_0，默认 --parallel 2，兼容标准 GGUF 权重。'),
   localPreset('mlx_lm', 'mlx-lm', 'openai_compat', 'http://127.0.0.1:8081/v1', ['chat', 'translation', 'postprocess'], ['Hy-MT3-1.8B-8bit'], 1900, 'Apple Silicon MLX 8-bit 文本推理服务。'),
@@ -291,17 +291,7 @@ export function filterModelsForProvider(
   return models.filter((m) => allowed.includes(m.entry.purpose))
 }
 
-export function computeActiveCloudCount(config: ServiceHubConfig): number {
-  const chatIsCloud = config.routes.some(
-    (r) => r.capability === 'chat' && r.enabled && r.target === 'cloud',
-  )
-  return config.routes.filter((r) => {
-    if (!r.enabled) return false
-    if (r.target === 'cloud') return true
-    if (r.target === 'follow_chat') return chatIsCloud
-    return false
-  }).length
-}
+export { computeActiveCloudCount } from '@/lib/ipc'
 
 export function computeDynamicMemoryMb(
   config: ServiceHubConfig,

@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::core::types::ParseTier;
+
 pub const ENGINE_CONFIG_FILENAME: &str = "folio.yaml";
 
 const DEFAULT_ENGINE_CONFIG_YAML: &str = "\
@@ -56,25 +58,9 @@ pub enum EngineConfigError {
     Invalid(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum MinerUTierCeiling {
-    Flash,
-    Basic,
-    Standard,
-    Advanced,
-}
-
-impl MinerUTierCeiling {
-    pub fn as_mineru_tier(self) -> &'static str {
-        match self {
-            Self::Flash => "flash",
-            Self::Basic => "basic",
-            Self::Standard => "standard",
-            Self::Advanced => "advanced",
-        }
-    }
-}
+/// Server `--tier` ceiling, unified with [`ParseTier`] (`flash` / `basic` / `standard` / `advanced`)
+/// while accepting legacy names (`medium` / `high` / `xhigh`) on deserialization.
+pub type MinerUTierCeiling = ParseTier;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

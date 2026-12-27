@@ -13,7 +13,7 @@ Alpha tags use `v0.1.0-alpha.N`. GitHub Releases for those tags are pre-releases
 
 ## Version alignment checklist
 
-Update all 6 files to the same version (without the leading `v`, e.g., `0.1.0-alpha.1`) before tagging:
+Update all 6 files to the same version (without the leading `v`, e.g., `0.1.0-alpha.6`) before tagging:
 
 | File | Field |
 | :--- | :--- |
@@ -24,7 +24,7 @@ Update all 6 files to the same version (without the leading `v`, e.g., `0.1.0-al
 | `src-tauri/Cargo.toml` | inherits `version.workspace = true` (verify) |
 | `src-tauri/tauri.conf.json` | `"version"` |
 
-Regenerate `Cargo.lock` (`cargo check -p folio-core`) after editing `Cargo.toml`.
+Regenerate `Cargo.lock` (`cargo check -p folio-core`) after editing `Cargo.toml`, and keep `PROJECT.md` and `docs/HANDOFF.md` in sync.
 
 ---
 
@@ -59,14 +59,14 @@ xattr -cr /Applications/Folio.app
 ## Pre-release gate checklist
 
 - [ ] Working tree is clean (`git status -s` empty; no stray logs, `.part`, `__pycache__`, or scratch files).
-- [ ] All 6 version fields match the release tag (e.g., `0.1.0-alpha.1` for `v0.1.0-alpha.1`).
+- [ ] All 6 version fields match the release tag (e.g., `0.1.0-alpha.6` for `v0.1.0-alpha.6`).
 - [ ] `.github/workflows/ci.yml` is green on `main` (`ubuntu-24.04` + `macos-15`).
-- [ ] Release tag pushed (`git tag v0.1.0-alpha.1 && git push origin v0.1.0-alpha.1`) and `.github/workflows/release.yml` completed green.
+- [ ] Release tag pushed (`git tag v0.1.0-alpha.6 && git push origin v0.1.0-alpha.6`) and `.github/workflows/release.yml` completed green.
 - [ ] Verify release page shows **Pre-release** badge, all 5 downloadable assets, and quarantine commands.
 
 ## Go-public readiness checklist
 
 - [ ] **Root `LICENSE` file:** `Cargo.toml` sets `license = "MIT"`, but no root `LICENSE` file exists yet. Confirm license choice and commit `LICENSE`.
 - [ ] **Developer ID signing & notarization:** Configure `APPLE_SIGNING_IDENTITY` and `xcrun notarytool` secrets so macOS users skip Gatekeeper warnings (see [`docs/PACKAGING_MACOS.md`](PACKAGING_MACOS.md)).
-- [ ] **Physical 16 GB M1 Pro verification:** Run `./scripts/verify_local_mac.sh --build-app --bench-mineru <venv> <mineru_home> [vlm_url]` and record MPS/Metal `high` (`standard`) and `xhigh` (`advanced`) results.
+- [ ] **Apple Silicon full-tier verification:** Run `./scripts/verify_local_mac.sh --build-app --bench-mineru ~/mineru-venv --model-dir "$HOME/Library/Application Support/Folio/models"` (and `--local-vlm --cases 05_img_clean_printed,08_img_bilingual_para` on 16 GB hosts) and update [`docs/OCR_BENCHMARK.md`](OCR_BENCHMARK.md).
 - [ ] **Security & history audit:** Confirm git history contains zero API keys, local personal paths, or copyrighted PDFs (`tests/ocr_cases/` is `CC0-1.0` synthetic).
