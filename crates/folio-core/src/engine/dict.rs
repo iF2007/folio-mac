@@ -1,7 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Mutex;
 
 use flate2::read::ZlibDecoder;
 use memmap2::Mmap;
@@ -9,10 +11,15 @@ use ripemd::{Digest as _, Ripemd128};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::core::decode_html_entities;
+
 /// Maximum depth for following `@@@LINK=` redirect chains (prevents cycles).
 pub const MAX_LINK_DEPTH: usize = 8;
 /// Bounded decompression cap per block (16 MiB) to prevent decompression bombs.
 pub const MAX_DICT_BLOCK_BYTES: usize = 16 * 1024 * 1024;
+/// Bounded LRU cache limits for decompressed record blocks (avoids repeated zlib decompression).
+const MAX_CACHED_RECORD_BLOCKS: usize = 64;
+const MAX_RECORD_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum DictError {
@@ -50,18 +57,66 @@ struct DictHeader {
     encrypted: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct KeyLocation {
     record_offset: u64,
-    next_offset: Option<u64>,
+    record_end: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct RecordBlockMeta {
     comp_size: u64,
     decomp_size: u64,
     file_offset: usize,
     decomp_start: u64,
+}
+
+#[derive(Default)]
+struct RecordBlockCache {
+    bytes_used: usize,
+    order: VecDeque<usize>,
+    blocks: HashMap<usize, Vec<u8>>,
+}
+
+impl RecordBlockCache {
+    fn get(&mut self, block_idx: usize) -> Option<&[u8]> {
+        if !self.blocks.contains_key(&block_idx) {
+            return None;
+        }
+        if self.order.back().copied() != Some(block_idx) {
+            if let Some(pos) = self.order.iter().position(|&idx| idx == block_idx) {
+                self.order.remove(pos);
+            }
+            self.order.push_back(block_idx);
+        }
+        self.blocks.get(&block_idx).map(Vec::as_slice)
+    }
+
+    fn insert(&mut self, block_idx: usize, data: Vec<u8>) {
+        let len = data.len();
+        if len > MAX_RECORD_CACHE_BYTES / 2 {
+            return;
+        }
+        if let Some(prev) = self.blocks.remove(&block_idx) {
+            self.bytes_used = self.bytes_used.saturating_sub(prev.len());
+            if let Some(pos) = self.order.iter().position(|&idx| idx == block_idx) {
+                self.order.remove(pos);
+            }
+        }
+        while self.blocks.len() >= MAX_CACHED_RECORD_BLOCKS
+            || self.bytes_used + len > MAX_RECORD_CACHE_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.blocks.remove(&oldest) {
+                self.bytes_used = self.bytes_used.saturating_sub(evicted.len());
+            }
+        }
+        self.bytes_used += len;
+        self.order.push_back(block_idx);
+        self.blocks.insert(block_idx, data);
+    }
 }
 
 /// Clean-room pure Rust read-only `.mdx` (v1.2 / v2.0) dictionary reader backed by `memmap2`.
@@ -70,6 +125,8 @@ pub struct MdxDictionary {
     header: DictHeader,
     entries: HashMap<String, (String, KeyLocation)>,
     record_blocks: Vec<RecordBlockMeta>,
+    total_decomp: u64,
+    record_cache: Mutex<RecordBlockCache>,
 }
 
 impl MdxDictionary {
@@ -156,25 +213,24 @@ impl MdxDictionary {
             return Err(DictError::InvalidFormat("索引压缩区越界".into()));
         }
         let raw_info = &buf[pos..info_end];
-        let key_block_info = if is_v2 {
-            decode_block(
+        let mut scratch = Vec::new();
+        let key_block_info: &[u8] = if is_v2 {
+            decode_block_into(
                 raw_info,
                 (header.encrypted & 0x02) != 0,
                 key_index_decomp_size as usize,
-            )?
+                &mut scratch,
+            )?;
+            &scratch
         } else {
-            raw_info.to_vec()
+            raw_info
         };
         pos = info_end;
 
-        let block_sizes = parse_key_block_info(
-            &key_block_info,
-            num_key_blocks as usize,
-            is_v2,
-            header.utf16,
-        )?;
+        let block_sizes =
+            parse_key_block_info(key_block_info, num_key_blocks as usize, is_v2, header.utf16)?;
 
-        // Key blocks
+        // Key blocks (reuse `scratch` decompression buffer across all blocks)
         let key_blocks_end = pos
             .checked_add(key_blocks_size as usize)
             .ok_or_else(|| DictError::InvalidFormat("词条块溢出".into()))?;
@@ -192,10 +248,11 @@ impl MdxDictionary {
             if end > key_blocks_end {
                 return Err(DictError::InvalidFormat("词条块越界".into()));
             }
-            let decomp = decode_block(&buf[kb_pos..end], false, decomp_sz as usize)?;
-            parse_key_block_entries(&decomp, num_width, header.utf16, &mut ordered_keys)?;
+            decode_block_into(&buf[kb_pos..end], false, decomp_sz as usize, &mut scratch)?;
+            parse_key_block_entries(&scratch, num_width, header.utf16, &mut ordered_keys)?;
             kb_pos = end;
         }
+        drop(scratch);
         pos = key_blocks_end;
 
         // Record section header
@@ -240,27 +297,29 @@ impl MdxDictionary {
                 .checked_add(decomp_size)
                 .ok_or_else(|| DictError::InvalidFormat("记录解压偏移溢出".into()))?;
         }
+        let total_decomp = decomp_cursor;
 
-        // Build lookup map (Unicode case-insensitive key) computing `next_offset` from
-        // offset-sorted entries so unsorted key blocks and aliases sharing offsets work cleanly.
+        // Compute `record_end` for each key without allocating a HashMap<u64, u64>.
         let mut sorted_offsets: Vec<u64> = ordered_keys.iter().map(|(_, off)| *off).collect();
-        sorted_offsets.sort_unstable();
-        sorted_offsets.dedup();
-        let mut next_offset_map: HashMap<u64, u64> = HashMap::with_capacity(sorted_offsets.len());
-        for pair in sorted_offsets.windows(2) {
-            next_offset_map.insert(pair[0], pair[1]);
+        if !sorted_offsets.windows(2).all(|w| w[0] <= w[1]) {
+            sorted_offsets.sort_unstable();
         }
+        sorted_offsets.dedup();
 
         let mut entries = HashMap::with_capacity(ordered_keys.len());
         for (word, offset) in ordered_keys {
-            let next_offset = next_offset_map.get(&offset).copied();
-            let norm = word.trim().to_lowercase();
-            entries.entry(norm).or_insert_with(|| {
+            let next_idx = sorted_offsets.partition_point(|&o| o <= offset);
+            let record_end = sorted_offsets
+                .get(next_idx)
+                .copied()
+                .unwrap_or(total_decomp)
+                .min(total_decomp);
+            entries.entry(normalize_key(&word)).or_insert_with(|| {
                 (
                     word,
                     KeyLocation {
                         record_offset: offset,
-                        next_offset,
+                        record_end,
                     },
                 )
             });
@@ -271,6 +330,8 @@ impl MdxDictionary {
             header,
             entries,
             record_blocks,
+            total_decomp,
+            record_cache: Mutex::new(RecordBlockCache::default()),
         })
     }
 
@@ -286,25 +347,47 @@ impl MdxDictionary {
         self.entries.len() as u64
     }
 
-    pub fn lookup(&self, word: &str) -> Result<Option<DictEntry>, DictError> {
-        let mut current = word.trim().to_string();
-        let mut visited = HashSet::new();
-        for _ in 0..=MAX_LINK_DEPTH {
-            let norm = current.to_lowercase();
-            if !visited.insert(norm.clone()) {
-                return Err(DictError::LinkCycle(current));
+    fn lookup_entry(&self, trimmed: &str) -> Option<&(String, KeyLocation)> {
+        if trimmed.is_ascii() && trimmed.len() <= 128 {
+            let mut stack = [0u8; 128];
+            for (dst, &src) in stack.iter_mut().zip(trimmed.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
             }
-            let Some((display_word, loc)) = self.entries.get(&norm) else {
+            // SAFETY: ASCII lowercase preserves valid UTF-8.
+            let key = unsafe { std::str::from_utf8_unchecked(&stack[..trimmed.len()]) };
+            self.entries.get(key)
+        } else {
+            let norm = normalize_key(trimmed);
+            self.entries.get(&norm)
+        }
+    }
+
+    pub fn lookup(&self, word: &str) -> Result<Option<DictEntry>, DictError> {
+        let trimmed_word = word.trim();
+        let mut current: Cow<'_, str> = Cow::Borrowed(trimmed_word);
+        let mut visited: Option<HashSet<String>> = None;
+        for step in 0..=MAX_LINK_DEPTH {
+            if step > 0 {
+                let set = visited.get_or_insert_with(|| {
+                    let mut s = HashSet::with_capacity(4);
+                    s.insert(normalize_key(trimmed_word));
+                    s
+                });
+                if !set.insert(normalize_key(&current)) {
+                    return Err(DictError::LinkCycle(current.into_owned()));
+                }
+            }
+            let Some((display_word, loc)) = self.lookup_entry(&current) else {
                 return Ok(None);
             };
-            let html = self.read_record_text(loc)?;
+            let html = self.read_record_text(*loc)?;
             let trimmed = html.trim();
             if let Some(target) = trimmed.strip_prefix("@@@LINK=") {
-                current = target.trim().to_string();
+                current = Cow::Owned(target.trim().to_string());
                 continue;
             }
             return Ok(Some(DictEntry {
-                word: word.trim().to_string(),
+                word: trimmed_word.to_string(),
                 resolved_word: display_word.clone(),
                 html: trimmed.to_string(),
             }));
@@ -312,17 +395,12 @@ impl MdxDictionary {
         Err(DictError::LinkCycle(word.to_string()))
     }
 
-    fn read_record_text(&self, loc: &KeyLocation) -> Result<String, DictError> {
+    fn read_record_text(&self, loc: KeyLocation) -> Result<String, DictError> {
         let target_offset = loc.record_offset;
-        let total_decomp = self
-            .record_blocks
-            .last()
-            .map(|b| b.decomp_start.saturating_add(b.decomp_size))
-            .unwrap_or(0);
-        if target_offset >= total_decomp {
+        if target_offset >= self.total_decomp {
             return Err(DictError::InvalidFormat("记录偏移超出范围".into()));
         }
-        let target_end = loc.next_offset.unwrap_or(total_decomp).min(total_decomp);
+        let target_end = loc.record_end.min(self.total_decomp);
         if target_end < target_offset {
             return Err(DictError::InvalidFormat("记录结束偏移小于起始偏移".into()));
         }
@@ -337,9 +415,32 @@ impl MdxDictionary {
         let mut cursor = target_offset;
 
         while cursor < target_end {
-            let Some(meta) = self.record_blocks.get(idx) else {
+            let Some(&meta) = self.record_blocks.get(idx) else {
                 return Err(DictError::InvalidFormat("记录块索引超出范围".into()));
             };
+            let local_start = cursor.saturating_sub(meta.decomp_start) as usize;
+
+            // Fast path: slice directly from bounded in-memory decompressed block cache.
+            let cached_step = {
+                let mut cache = self.record_cache.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(decomp) = cache.get(idx) {
+                    Some(append_record_slice(
+                        decomp,
+                        meta.decomp_start,
+                        local_start,
+                        target_end,
+                        &mut raw,
+                    )?)
+                } else {
+                    None
+                }
+            };
+            if let Some(next_cursor) = cached_step {
+                cursor = next_cursor;
+                idx += 1;
+                continue;
+            }
+
             let end = meta
                 .file_offset
                 .checked_add(meta.comp_size as usize)
@@ -347,75 +448,119 @@ impl MdxDictionary {
             if end > self.mmap.len() {
                 return Err(DictError::InvalidFormat("记录块越界".into()));
             }
-            let decomp = decode_block(
+            let mut decomp = Vec::new();
+            decode_block_into(
                 &self.mmap[meta.file_offset..end],
                 false,
                 meta.decomp_size as usize,
+                &mut decomp,
             )?;
-            let local_start = cursor.saturating_sub(meta.decomp_start) as usize;
-            if local_start >= decomp.len() {
-                return Err(DictError::InvalidFormat("记录块内偏移越界".into()));
-            }
-            let block_end_global = meta.decomp_start.saturating_add(decomp.len() as u64);
-            let take_until_global = target_end.min(block_end_global);
-            let local_end = (take_until_global - meta.decomp_start) as usize;
-            if raw.len().saturating_add(local_end - local_start) > MAX_DICT_BLOCK_BYTES {
-                return Err(DictError::Decompress("词条内容超过 16 MiB 上限".into()));
-            }
-            raw.extend_from_slice(&decomp[local_start..local_end]);
-            cursor = take_until_global;
+            let next_cursor = append_record_slice(
+                &decomp,
+                meta.decomp_start,
+                local_start,
+                target_end,
+                &mut raw,
+            )?;
+            self.record_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(idx, decomp);
+            cursor = next_cursor;
             idx += 1;
         }
 
         let text = if self.header.utf16 {
             decode_utf16le_lossy(&raw)
         } else {
-            String::from_utf8_lossy(&raw).into_owned()
+            while raw.last() == Some(&0) {
+                raw.pop();
+            }
+            match String::from_utf8(raw) {
+                Ok(s) => return Ok(s),
+                Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+            }
         };
-        Ok(text.trim_end_matches('\0').to_string())
+        Ok(text)
     }
 }
 
-fn decode_block(
+#[inline]
+fn normalize_key(word: &str) -> String {
+    let trimmed = word.trim();
+    if trimmed.is_ascii() {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_lowercase()
+    }
+}
+
+fn append_record_slice(
+    decomp: &[u8],
+    decomp_start: u64,
+    local_start: usize,
+    target_end: u64,
+    raw: &mut Vec<u8>,
+) -> Result<u64, DictError> {
+    if local_start >= decomp.len() {
+        return Err(DictError::InvalidFormat("记录块内偏移越界".into()));
+    }
+    let block_end_global = decomp_start.saturating_add(decomp.len() as u64);
+    let take_until_global = target_end.min(block_end_global);
+    let local_end = (take_until_global - decomp_start) as usize;
+    if raw.len().saturating_add(local_end - local_start) > MAX_DICT_BLOCK_BYTES {
+        return Err(DictError::Decompress("词条内容超过 16 MiB 上限".into()));
+    }
+    raw.extend_from_slice(&decomp[local_start..local_end]);
+    Ok(take_until_global)
+}
+
+fn decode_block_into(
     raw: &[u8],
     encrypted_0x02: bool,
     expected_decomp: usize,
-) -> Result<Vec<u8>, DictError> {
+    out: &mut Vec<u8>,
+) -> Result<(), DictError> {
+    out.clear();
     if raw.len() < 8 {
         return Err(DictError::InvalidFormat("压缩块头部不足 8 字节".into()));
     }
     let comp_type = read_u32_le(raw, 0)?;
     let expected_adler = read_u32_be(raw, 4)?;
-    let mut payload = raw[8..].to_vec();
-    if encrypted_0x02 {
-        decrypt_mdx_key_index(&mut payload, &raw[4..8]);
-    }
-    let decomp = match comp_type {
+    let payload: Cow<'_, [u8]> = if encrypted_0x02 {
+        let mut decrypted = raw[8..].to_vec();
+        decrypt_mdx_key_index(&mut decrypted, &raw[4..8]);
+        Cow::Owned(decrypted)
+    } else {
+        Cow::Borrowed(&raw[8..])
+    };
+    match comp_type {
         0 => {
             if payload.len() > MAX_DICT_BLOCK_BYTES {
                 return Err(DictError::Decompress("块大小超过 16 MiB 上限".into()));
             }
-            payload
+            out.extend_from_slice(&payload);
         }
         2 => {
             let cap = expected_decomp.clamp(64, MAX_DICT_BLOCK_BYTES);
-            let mut decoder = ZlibDecoder::new(payload.as_slice());
-            let mut out = Vec::with_capacity(cap);
+            if out.capacity() < cap {
+                out.reserve(cap - out.capacity());
+            }
+            let mut decoder = ZlibDecoder::new(payload.as_ref());
             let mut limited = (&mut decoder).take((MAX_DICT_BLOCK_BYTES as u64) + 1);
             limited
-                .read_to_end(&mut out)
+                .read_to_end(out)
                 .map_err(|e| DictError::Decompress(e.to_string()))?;
             if out.len() > MAX_DICT_BLOCK_BYTES {
                 return Err(DictError::Decompress("解压结果超过 16 MiB 上限".into()));
             }
-            out
         }
         other => return Err(DictError::UnsupportedCompression(other)),
-    };
-    if adler32(&decomp) != expected_adler {
+    }
+    if adler32(out) != expected_adler {
         return Err(DictError::ChecksumMismatch);
     }
-    Ok(decomp)
+    Ok(())
 }
 
 /// MDict `0x02` key-index decryption using RIPEMD-128(`checksum_be || 0x95360000`).
@@ -554,48 +699,13 @@ fn extract_attr(xml: &str, attr: &str) -> Option<String> {
                 if quote == '"' || quote == '\'' {
                     let inner = &val_rest[quote.len_utf8()..];
                     let end = inner.find(quote)?;
-                    return Some(decode_xml_entities(&inner[..end]));
+                    return Some(decode_html_entities(&inner[..end]).into_owned());
                 }
             }
         }
         search = after;
     }
     None
-}
-
-fn decode_xml_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after_amp = &rest[amp + 1..];
-        if let Some(semi) = after_amp.find(';') {
-            let ent = &after_amp[..semi];
-            let decoded = match ent {
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                "amp" => Some('&'),
-                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                    u32::from_str_radix(&ent[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                }
-                _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
-                _ => None,
-            };
-            if let Some(ch) = decoded {
-                out.push(ch);
-                rest = &after_amp[semi + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-        rest = after_amp;
-    }
-    out.push_str(rest);
-    out
 }
 
 fn decode_utf16le_lossy(bytes: &[u8]) -> String {
@@ -642,14 +752,20 @@ fn read_num(buf: &[u8], pos: usize, width: usize) -> Result<u64, DictError> {
     }
 }
 
-/// Compact standard Adler-32 checksum (zero extra dependencies).
+/// Standard chunked Adler-32 checksum (mod once per 5552 bytes, zero extra dependencies).
 pub fn adler32(data: &[u8]) -> u32 {
     const MOD: u32 = 65_521;
+    // Largest N such that 255 * N * (N + 1) / 2 + (N + 1) * (MOD - 1) <= u32::MAX.
+    const NMAX: usize = 5552;
     let mut a = 1_u32;
     let mut b = 0_u32;
-    for &byte in data {
-        a = (a + byte as u32) % MOD;
-        b = (b + a) % MOD;
+    for chunk in data.chunks(NMAX) {
+        for &byte in chunk {
+            a += u32::from(byte);
+            b += a;
+        }
+        a %= MOD;
+        b %= MOD;
     }
     (b << 16) | a
 }
@@ -789,6 +905,22 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunked_adler32_matches_bytewise_reference_across_nmax_boundary() {
+        let reference = |data: &[u8]| -> u32 {
+            let (mut a, mut b) = (1_u32, 0_u32);
+            for &byte in data {
+                a = (a + u32::from(byte)) % 65_521;
+                b = (b + a) % 65_521;
+            }
+            (b << 16) | a
+        };
+        for len in [0usize, 1, 5551, 5552, 5553, 12_000] {
+            let data = vec![0xFFu8; len];
+            assert_eq!(adler32(&data), reference(&data), "len={len}");
+        }
     }
 
     #[test]

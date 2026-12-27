@@ -423,6 +423,10 @@ pub trait NativePdfBackend: Send + Sync {
         file_path: &std::path::Path,
     ) -> Result<u32, PdfNativeError>;
     fn close_document(&self, doc_id: &str);
+    /// Close every open native PDF handle (used before backup restore swaps library files).
+    fn close_all_documents(&self) -> Result<(), String> {
+        Ok(())
+    }
     fn page_count(&self, doc_id: &str) -> Result<u32, PdfNativeError>;
     fn page_info(&self, doc_id: &str, page_idx: u32) -> Result<PdfPageInfo, PdfNativeError>;
     fn render_tile(&self, req: &TileRequest) -> Result<TileResult, PdfNativeError>;
@@ -478,132 +482,170 @@ pub fn normalize_pdf_rect_to_top_left(
     Ok(NormalizedRect::clamped(rx0, ry0, rx1, ry1)?)
 }
 
+const DARK_LUT: [[u8; 3]; 256] = {
+    let mut lut = [[0u8; 3]; 256];
+    let mut luma = 0usize;
+    while luma < 256 {
+        let inv = 255 - luma;
+        lut[luma] = [
+            (15 + (inv * 217 + 127) / 255) as u8,
+            (16 + (inv * 214 + 127) / 255) as u8,
+            (18 + (inv * 206 + 127) / 255) as u8,
+        ];
+        luma += 1;
+    }
+    lut
+};
+
+const WHITE_DARK_STRIP: [u8; 32] = [
+    15, 16, 18, 255, 15, 16, 18, 255, 15, 16, 18, 255, 15, 16, 18, 255, 15, 16, 18, 255, 15, 16,
+    18, 255, 15, 16, 18, 255, 15, 16, 18, 255,
+];
+
+#[inline]
+fn is_all_white_strip(chunk: &[u8]) -> bool {
+    if chunk.len() != 32 {
+        return false;
+    }
+    let lo = u128::from_ne_bytes(chunk[0..16].try_into().unwrap());
+    let hi = u128::from_ne_bytes(chunk[16..32].try_into().unwrap());
+    (lo & hi) == u128::MAX
+}
+
+#[derive(Clone, Copy, Default)]
+struct BlockAcc {
+    count: u16,
+    colorful: u16,
+    midtone: u16,
+    sum: u32,
+    sq_sum: u32,
+}
+
 /// Luminance- and chroma-aware dark-mode filter that converts white paper and
 /// monochrome ink to Obsidian Dark (`#0F1012` background, `#E8E6E0` ink) while
 /// leaving colorful/photo/high-variance image blocks untouched.
 ///
-/// Operates in-place on tightly packed RGBA8 pixels (`rgba.len() == width * height * 4`).
+/// Operates in-place on tightly packed RGBA8 pixels (`rgba.len() == width * height * 4`)
+/// using fixed-point integer luminance `(77*r + 150*g + 29*b) >> 8` and linear row streaming.
 pub fn dark_filter_preserve_images(rgba: &mut [u8], width: usize, height: usize) {
-    if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+    let Some(expected) = width.checked_mul(height).and_then(|p| p.checked_mul(4)) else {
+        return;
+    };
+    if width == 0 || height == 0 || rgba.len() < expected {
         return;
     }
 
     const BLOCK: usize = 8;
+    const STRIP_BYTES: usize = BLOCK * 4;
+    let row_bytes = width * 4;
     let blocks_x = width.div_ceil(BLOCK);
     let blocks_y = height.div_ceil(BLOCK);
-    let mut preserve_block = vec![false; blocks_x * blocks_y];
+    let mut preserve = vec![0u8; blocks_x * blocks_y];
+    let mut strip_acc = vec![BlockAcc::default(); blocks_x];
 
-    for by in 0..blocks_y {
-        for bx in 0..blocks_x {
-            let x_start = bx * BLOCK;
-            let y_start = by * BLOCK;
-            let x_end = (x_start + BLOCK).min(width);
-            let y_end = (y_start + BLOCK).min(height);
-
-            let mut count = 0_usize;
-            let mut colorful = 0_usize;
-            let mut midtone = 0_usize;
-            let mut luma_sum = 0.0_f32;
-            let mut luma_sq_sum = 0.0_f32;
-
-            for py in y_start..y_end {
-                for px in x_start..x_end {
-                    let idx = (py * width + px) * 4;
-                    let r = rgba[idx];
-                    let g = rgba[idx + 1];
-                    let b = rgba[idx + 2];
-                    let a = rgba[idx + 3];
-                    if a < 16 {
+    // Pass 1: stream linearly row-by-row into an L1-resident strip of 8x8 block accumulators.
+    for (by, band) in rgba[..expected].chunks(row_bytes * BLOCK).enumerate() {
+        strip_acc.fill(BlockAcc::default());
+        for row in band.chunks_exact(row_bytes) {
+            for (bx, chunk) in row.chunks(STRIP_BYTES).enumerate() {
+                let acc = &mut strip_acc[bx];
+                if is_all_white_strip(chunk) {
+                    acc.count += 8;
+                    acc.sum += 8 * 255;
+                    acc.sq_sum += 8 * 255 * 255;
+                    continue;
+                }
+                for px in chunk.as_chunks::<4>().0 {
+                    if px[3] < 16 {
                         continue;
                     }
-                    let max_c = r.max(g).max(b);
-                    let min_c = r.min(g).min(b);
-                    let chroma = max_c - min_c;
-                    let luma = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) / 255.0;
-
-                    if chroma > 24 {
-                        colorful += 1;
-                    }
-                    if luma > 0.22 && luma < 0.78 {
-                        midtone += 1;
-                    }
-                    luma_sum += luma;
-                    luma_sq_sum += luma * luma;
-                    count += 1;
+                    let r = px[0];
+                    let g = px[1];
+                    let b = px[2];
+                    let chroma = r.max(g).max(b) - r.min(g).min(b);
+                    let luma = (77 * u32::from(r) + 150 * u32::from(g) + 29 * u32::from(b)) >> 8;
+                    acc.colorful += u16::from(chroma > 24);
+                    acc.midtone += u16::from(luma > 56 && luma < 199);
+                    acc.sum += luma;
+                    acc.sq_sum += luma * luma;
+                    acc.count += 1;
                 }
             }
-
+        }
+        let row_out = &mut preserve[by * blocks_x..(by + 1) * blocks_x];
+        for (bx, acc) in strip_acc.iter().enumerate() {
+            let count = u64::from(acc.count);
             if count == 0 {
                 continue;
             }
-            let mean = luma_sum / count as f32;
-            let variance = (luma_sq_sum / count as f32 - mean * mean).max(0.0);
-            let colorful_ratio = colorful as f32 / count as f32;
-            let midtone_ratio = midtone as f32 / count as f32;
-
-            // Preserve blocks containing color imagery or continuous-tone grayscale photos.
-            if colorful_ratio >= 0.08 || (midtone_ratio >= 0.45 && variance >= 0.008) {
-                preserve_block[by * blocks_x + bx] = true;
+            let colorful_ok = u64::from(acc.colorful) * 25 >= count * 2;
+            let midtone_photo = if !colorful_ok && u64::from(acc.midtone) * 20 >= count * 9 {
+                let var_num = (u64::from(acc.sq_sum) * count)
+                    .saturating_sub(u64::from(acc.sum) * u64::from(acc.sum));
+                var_num * 10 >= 5202 * count * count
+            } else {
+                false
+            };
+            if colorful_ok || midtone_photo {
+                row_out[bx] = 1;
             }
         }
     }
 
-    // Dilate preservation mask by 1 block to avoid harsh halo seams around photo edges.
-    let mut dilated = preserve_block.clone();
+    // Pass 2: dilate preservation mask by 1 block to avoid halo seams around photo edges.
+    let mut dilated = preserve.clone();
     for by in 0..blocks_y {
-        for bx in 0..blocks_x {
-            if !preserve_block[by * blocks_x + bx] {
+        let src_row = &preserve[by * blocks_x..(by + 1) * blocks_x];
+        for (bx, &flag) in src_row.iter().enumerate() {
+            if flag == 0 {
                 continue;
             }
-            for dy in -1_isize..=1 {
-                for dx in -1_isize..=1 {
-                    let nx = bx as isize + dx;
-                    let ny = by as isize + dy;
-                    if nx >= 0 && ny >= 0 && (nx as usize) < blocks_x && (ny as usize) < blocks_y {
-                        dilated[ny as usize * blocks_x + nx as usize] = true;
+            let y0 = by.saturating_sub(1);
+            let y1 = (by + 1).min(blocks_y - 1);
+            let x0 = bx.saturating_sub(1);
+            let x1 = (bx + 1).min(blocks_x - 1);
+            for ny in y0..=y1 {
+                dilated[ny * blocks_x + x0..=ny * blocks_x + x1].fill(1);
+            }
+        }
+    }
+
+    // Pass 3: remap non-preserved strips in-place via compile-time RGB LUT.
+    for (by, band) in rgba[..expected].chunks_mut(row_bytes * BLOCK).enumerate() {
+        let mask_row = &dilated[by * blocks_x..(by + 1) * blocks_x];
+        for row in band.chunks_exact_mut(row_bytes) {
+            for (bx, chunk) in row.chunks_mut(STRIP_BYTES).enumerate() {
+                if mask_row[bx] != 0 {
+                    continue;
+                }
+                if is_all_white_strip(chunk) {
+                    chunk.copy_from_slice(&WHITE_DARK_STRIP);
+                    continue;
+                }
+                for px in chunk.as_chunks_mut::<4>().0 {
+                    if px[3] < 16 {
+                        continue;
                     }
+                    let r = px[0];
+                    let g = px[1];
+                    let b = px[2];
+                    if r.max(g).max(b) - r.min(g).min(b) > 40 {
+                        continue;
+                    }
+                    let luma = ((77 * u32::from(r) + 150 * u32::from(g) + 29 * u32::from(b)) >> 8)
+                        as usize;
+                    let [nr, ng, nb] = DARK_LUT[luma];
+                    px[0] = nr;
+                    px[1] = ng;
+                    px[2] = nb;
                 }
             }
-        }
-    }
-
-    // Obsidian Dark mapping endpoints: white (1.0) -> #0F1012, black (0.0) -> #E8E6E0.
-    const BG_R: f32 = 15.0;
-    const BG_G: f32 = 16.0;
-    const BG_B: f32 = 18.0;
-    const FG_R: f32 = 232.0;
-    const FG_G: f32 = 230.0;
-    const FG_B: f32 = 224.0;
-
-    for py in 0..height {
-        let by = py / BLOCK;
-        for px in 0..width {
-            let bx = px / BLOCK;
-            if dilated[by * blocks_x + bx] {
-                continue;
-            }
-            let idx = (py * width + px) * 4;
-            let r = rgba[idx];
-            let g = rgba[idx + 1];
-            let b = rgba[idx + 2];
-            let a = rgba[idx + 3];
-            if a < 16 {
-                continue;
-            }
-            // Also guard any isolated highly saturated accent pixel (e.g., red annotation/chart line).
-            if r.max(g).max(b) - r.min(g).min(b) > 40 {
-                continue;
-            }
-            let luma = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) / 255.0;
-            let inv = 1.0 - luma;
-            rgba[idx] = (BG_R + inv * (FG_R - BG_R)).round().clamp(0.0, 255.0) as u8;
-            rgba[idx + 1] = (BG_G + inv * (FG_G - BG_G)).round().clamp(0.0, 255.0) as u8;
-            rgba[idx + 2] = (BG_B + inv * (FG_B - BG_B)).round().clamp(0.0, 255.0) as u8;
         }
     }
 }
 
-/// Encode tightly packed RGBA8 pixels as a standard PNG byte stream using `flate2` + `crc32fast`.
+/// Encode tightly packed RGBA8 pixels as a standard PNG byte stream using streaming
+/// row-by-row `flate2` compression directly into the output PNG buffer (zero full-frame copy).
 pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, PdfNativeError> {
     let expected = (width as usize)
         .checked_mul(height as usize)
@@ -616,22 +658,9 @@ pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, 
     }
 
     let row_bytes = width as usize * 4;
-    let mut raw = Vec::with_capacity((row_bytes + 1) * height as usize);
-    for y in 0..height as usize {
-        raw.push(0); // PNG filter type 0 (None)
-        let start = y * row_bytes;
-        raw.extend_from_slice(&rgba[start..start + row_bytes]);
-    }
-
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-    encoder
-        .write_all(&raw)
-        .map_err(|e| PdfNativeError::RenderFailed(format!("PNG 压缩失败: {e}")))?;
-    let idat = encoder
-        .finish()
-        .map_err(|e| PdfNativeError::RenderFailed(format!("PNG 结束失败: {e}")))?;
-
-    let mut out = Vec::with_capacity(8 + 25 + 12 + idat.len() + 12);
+    // Reserve modest initial capacity (~expected/16, capped at 512 KiB) so compressed
+    // document tiles avoid allocating a full 12-16 MiB raw staging buffer.
+    let mut out = Vec::with_capacity(64 + (expected / 16).min(512 * 1024));
     out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
 
     let mut ihdr = [0u8; 13];
@@ -639,12 +668,35 @@ pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, 
     ihdr[4..8].copy_from_slice(&height.to_be_bytes());
     ihdr[8] = 8; // bit depth
     ihdr[9] = 6; // RGBA color type
-    ihdr[10] = 0; // compression
-    ihdr[11] = 0; // filter
-    ihdr[12] = 0; // interlace
     write_png_chunk(&mut out, b"IHDR", &ihdr);
-    write_png_chunk(&mut out, b"IDAT", &idat);
-    write_png_chunk(&mut out, b"IEND", &[]);
+
+    let idat_len_pos = out.len();
+    out.extend_from_slice(&[0u8; 4]);
+    out.extend_from_slice(b"IDAT");
+    let idat_data_start = out.len();
+
+    let mut encoder = ZlibEncoder::new(out, Compression::fast());
+    for row in rgba[..expected].chunks_exact(row_bytes) {
+        encoder
+            .write_all(&[0])
+            .map_err(|e| PdfNativeError::RenderFailed(format!("PNG 过滤字节写入失败: {e}")))?;
+        encoder
+            .write_all(row)
+            .map_err(|e| PdfNativeError::RenderFailed(format!("PNG 压缩失败: {e}")))?;
+    }
+    let mut out = encoder
+        .finish()
+        .map_err(|e| PdfNativeError::RenderFailed(format!("PNG 结束失败: {e}")))?;
+
+    let idat_len = out.len() - idat_data_start;
+    let idat_len_u32 = u32::try_from(idat_len)
+        .map_err(|_| PdfNativeError::RenderFailed("PNG IDAT 长度溢出".to_string()))?;
+    out[idat_len_pos..idat_len_pos + 4].copy_from_slice(&idat_len_u32.to_be_bytes());
+    let idat_crc = crc32fast::hash(&out[idat_len_pos + 4..]);
+    out.extend_from_slice(&idat_crc.to_be_bytes());
+
+    // Static IEND chunk (length=0, type="IEND", CRC32=0xAE426082).
+    out.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]);
     Ok(out)
 }
 
@@ -942,5 +994,14 @@ mod tests {
         assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(&png[12..16], b"IHDR");
         assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+    }
+
+    #[test]
+    fn dark_filter_preserve_images_handles_dimension_overflow_safely() {
+        let mut buf = [255_u8; 16];
+        dark_filter_preserve_images(&mut buf, usize::MAX, 2);
+        dark_filter_preserve_images(&mut buf, usize::MAX / 4 + 1, 1);
+        dark_filter_preserve_images(&mut buf, 1 << (usize::BITS / 2), 1 << (usize::BITS / 2));
+        assert_eq!(buf, [255_u8; 16]);
     }
 }

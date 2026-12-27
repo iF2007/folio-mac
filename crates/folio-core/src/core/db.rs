@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 pub const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024; // 64 MiB decompression cap
 const MMAP_SIZE_BYTES: i64 = 268_435_456; // 256 MB
 const CACHE_SIZE_KIB: i64 = -65_536; // 64 MB (negative = KiB)
@@ -186,13 +186,18 @@ pub struct SearchHit {
 
 type DbTask = Box<dyn FnOnce(&mut Connection) + Send + 'static>;
 
+enum DbCommand {
+    Run(DbTask),
+    Close(oneshot::Sender<()>),
+}
+
 /// Single-writer Tokio actor wrapping bundled SQLite 3 (WAL + FTS5 + mmap).
 ///
 /// All mutations and queries are serialized on a dedicated blocking thread,
 /// eliminating `SQLITE_BUSY` contention under concurrent async tasks.
 #[derive(Clone)]
 pub struct DbHandle {
-    tx: mpsc::Sender<DbTask>,
+    tx: mpsc::Sender<DbCommand>,
 }
 
 impl DbHandle {
@@ -218,16 +223,34 @@ impl DbHandle {
         configure_pragmas(&conn)?;
         run_migrations(&mut conn)?;
 
-        let (tx, mut rx) = mpsc::channel::<DbTask>(256);
+        let (tx, mut rx) = mpsc::channel::<DbCommand>(256);
         std::thread::Builder::new()
             .name("folio-db-writer".to_string())
             .spawn(move || {
-                while let Some(task) = rx.blocking_recv() {
-                    task(&mut conn);
+                while let Some(cmd) = rx.blocking_recv() {
+                    match cmd {
+                        DbCommand::Run(task) => task(&mut conn),
+                        DbCommand::Close(ack) => {
+                            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                            drop(conn);
+                            let _ = ack.send(());
+                            break;
+                        }
+                    }
                 }
             })?;
 
         Ok(Self { tx })
+    }
+
+    /// Deterministically checkpoint WAL, drop the SQLite connection, and terminate
+    /// the writer actor thread. When `close().await` returns, all SQLite file
+    /// descriptors are guaranteed closed even if cloned `DbHandle`s still exist.
+    pub async fn close(&self) {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self.tx.send(DbCommand::Close(ack_tx)).await.is_ok() {
+            let _ = ack_rx.await;
+        }
     }
 
     /// Execute a closure on the dedicated SQLite actor thread and await its result.
@@ -252,7 +275,7 @@ impl DbHandle {
             let _ = reply_tx.send(res);
         });
         self.tx
-            .send(task)
+            .send(DbCommand::Run(task))
             .await
             .map_err(|_| DbError::ChannelClosed)?;
         reply_rx.await.map_err(|_| DbError::ChannelClosed)?
@@ -288,11 +311,7 @@ impl DbHandle {
                     applied_at: row.get(2)?,
                 })
             })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
         })
         .await
     }
@@ -300,12 +319,12 @@ impl DbHandle {
     pub async fn set_setting(&self, key: String, value_json: String) -> Result<(), DbError> {
         let now = unix_now_ms();
         self.call(move |conn| {
-            conn.execute(
+            let mut stmt = conn.prepare_cached(
                 "INSERT INTO settings (key, value_json, updated_at)
                  VALUES (?1, ?2, ?3)
                  ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
-                params![key, value_json, now],
             )?;
+            stmt.execute(params![key, value_json, now])?;
             Ok(())
         })
         .await
@@ -313,13 +332,8 @@ impl DbHandle {
 
     pub async fn get_setting(&self, key: String) -> Result<Option<String>, DbError> {
         self.call(move |conn| {
-            let val = conn
-                .query_row(
-                    "SELECT value_json FROM settings WHERE key = ?1",
-                    params![key],
-                    |r| r.get(0),
-                )
-                .optional()?;
+            let mut stmt = conn.prepare_cached("SELECT value_json FROM settings WHERE key = ?1")?;
+            let val = stmt.query_row(params![key], |r| r.get(0)).optional()?;
             Ok(val)
         })
         .await
@@ -374,11 +388,7 @@ impl DbHandle {
         self.call(|conn| {
             let mut stmt = conn.prepare("SELECT key_id FROM secrets ORDER BY key_id ASC")?;
             let rows = stmt.query_map([], |r| r.get(0))?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
         })
         .await
     }
@@ -388,29 +398,33 @@ impl DbHandle {
         let compressed = compress_zstd(&record.payload_json)?;
         let comp_len = compressed.len();
         self.call(move |conn| {
-            conn.execute(
+            let mut stmt = conn.prepare_cached(
                 "INSERT INTO parse_snapshots (book_id, page_idx, tier, engine_id, schema_version, payload_zstd, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(book_id, page_idx, tier, engine_id) DO UPDATE SET
                    schema_version = excluded.schema_version,
                    payload_zstd = excluded.payload_zstd,
                    updated_at = excluded.updated_at",
-                params![
-                    record.book_id,
-                    record.page_idx,
-                    record.tier,
-                    record.engine_id,
-                    record.schema_version,
-                    compressed,
-                    record.updated_at,
-                ],
             )?;
+            stmt.execute(params![
+                record.book_id,
+                record.page_idx,
+                record.tier,
+                record.engine_id,
+                record.schema_version,
+                compressed,
+                record.updated_at,
+            ])?;
             Ok(comp_len)
         })
         .await
     }
 
     /// Load and decompress a `middle_json` snapshot.
+    ///
+    /// For backwards compatibility with snapshots saved before P0-2, querying
+    /// `engine_id == "mistral"` transparently falls back to `"mistral_ocr"` if no
+    /// `"mistral"` snapshot exists for the requested `(book_id, page_idx, tier)`.
     pub async fn get_parse_snapshot(
         &self,
         book_id: String,
@@ -420,27 +434,39 @@ impl DbHandle {
     ) -> Result<Option<ParseSnapshotRecord>, DbError> {
         let row = self
             .call(move |conn| {
-                let res = conn
-                    .query_row(
-                        "SELECT schema_version, payload_zstd, updated_at
+                let query_one =
+                    |eng: &str| -> Result<Option<(String, Vec<u8>, i64)>, rusqlite::Error> {
+                        conn.query_row(
+                            "SELECT schema_version, payload_zstd, updated_at
                          FROM parse_snapshots
                          WHERE book_id = ?1 AND page_idx = ?2 AND tier = ?3 AND engine_id = ?4",
-                        params![book_id, page_idx, tier, engine_id],
-                        |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, Vec<u8>>(1)?,
-                                r.get::<_, i64>(2)?,
-                            ))
-                        },
-                    )
-                    .optional()?;
+                            params![book_id, page_idx, tier, eng],
+                            |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, Vec<u8>>(1)?,
+                                    r.get::<_, i64>(2)?,
+                                ))
+                            },
+                        )
+                        .optional()
+                    };
+
+                let (resolved_engine, res) = match query_one(&engine_id)? {
+                    Some(found) => (engine_id, Some(found)),
+                    None if engine_id == "mistral" => match query_one("mistral_ocr")? {
+                        Some(found) => ("mistral_ocr".to_string(), Some(found)),
+                        None => (engine_id, None),
+                    },
+                    None => (engine_id, None),
+                };
+
                 Ok(res.map(|(schema_version, compressed, updated_at)| {
                     (
                         book_id,
                         page_idx,
                         tier,
-                        engine_id,
+                        resolved_engine,
                         schema_version,
                         compressed,
                         updated_at,
@@ -508,30 +534,25 @@ impl DbHandle {
 
     pub async fn list_books(&self) -> Result<Vec<BookRecord>, DbError> {
         self.call(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, title, authors_json, file_path, file_sha256, file_format, page_count, last_page_idx, parse_tier, parse_mode, engine_id, added_at, updated_at
                  FROM books ORDER BY updated_at DESC",
             )?;
             let rows = stmt.query_map([], map_book_row)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
         })
         .await
     }
 
     pub async fn get_book(&self, book_id: String) -> Result<Option<BookRecord>, DbError> {
         self.call(move |conn| {
-            conn.query_row(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, title, authors_json, file_path, file_sha256, file_format, page_count, last_page_idx, parse_tier, parse_mode, engine_id, added_at, updated_at
                  FROM books WHERE id = ?1",
-                params![book_id],
-                map_book_row,
-            )
-            .optional()
-            .map_err(DbError::from)
+            )?;
+            stmt.query_row(params![book_id], map_book_row)
+                .optional()
+                .map_err(DbError::from)
         })
         .await
     }
@@ -624,11 +645,7 @@ impl DbHandle {
                     updated_at: r.get(5)?,
                 })
             })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
         })
         .await
     }
@@ -641,23 +658,33 @@ impl DbHandle {
     ) -> Result<(), DbError> {
         self.call(move |conn| {
             let tx = conn.transaction()?;
-            tx.execute(
-                "DELETE FROM blocks_fts WHERE book_id = ?1 AND page_idx = ?2",
-                params![book_id, page_idx],
-            )?;
-            tx.execute(
-                "DELETE FROM blocks_trigram WHERE book_id = ?1 AND page_idx = ?2",
-                params![book_id, page_idx],
-            )?;
-            tx.execute(
-                "DELETE FROM blocks WHERE book_id = ?1 AND page_idx = ?2",
-                params![book_id, page_idx],
-            )?;
-            for b in blocks {
-                tx.execute(
+            {
+                let mut del_fts = tx.prepare_cached(
+                    "DELETE FROM blocks_fts WHERE book_id = ?1 AND page_idx = ?2",
+                )?;
+                let mut del_tri = tx.prepare_cached(
+                    "DELETE FROM blocks_trigram WHERE book_id = ?1 AND page_idx = ?2",
+                )?;
+                let mut del_blk = tx.prepare_cached(
+                    "DELETE FROM blocks WHERE book_id = ?1 AND page_idx = ?2",
+                )?;
+                let mut ins_blk = tx.prepare_cached(
                     "INSERT INTO blocks (id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path, level, rotation_deg)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                    params![
+                )?;
+                let mut ins_fts = tx.prepare_cached(
+                    "INSERT INTO blocks_fts (block_id, book_id, page_idx, content) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                let mut ins_tri = tx.prepare_cached(
+                    "INSERT INTO blocks_trigram (block_id, book_id, page_idx, content) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+
+                del_fts.execute(params![book_id, page_idx])?;
+                del_tri.execute(params![book_id, page_idx])?;
+                del_blk.execute(params![book_id, page_idx])?;
+
+                for b in blocks {
+                    ins_blk.execute(params![
                         b.id,
                         b.book_id,
                         b.page_idx,
@@ -671,19 +698,13 @@ impl DbHandle {
                         b.image_path,
                         b.level.map(i64::from),
                         b.rotation_deg,
-                    ],
-                )?;
-                if !b.tokenized_text.trim().is_empty() {
-                    tx.execute(
-                        "INSERT INTO blocks_fts (block_id, book_id, page_idx, content) VALUES (?1, ?2, ?3, ?4)",
-                        params![b.id, b.book_id, b.page_idx, b.tokenized_text],
-                    )?;
-                }
-                if !b.text.trim().is_empty() {
-                    tx.execute(
-                        "INSERT INTO blocks_trigram (block_id, book_id, page_idx, content) VALUES (?1, ?2, ?3, ?4)",
-                        params![b.id, b.book_id, b.page_idx, b.text],
-                    )?;
+                    ])?;
+                    if !b.tokenized_text.trim().is_empty() {
+                        ins_fts.execute(params![b.id, b.book_id, b.page_idx, b.tokenized_text])?;
+                    }
+                    if !b.text.trim().is_empty() {
+                        ins_tri.execute(params![b.id, b.book_id, b.page_idx, b.text])?;
+                    }
                 }
             }
             tx.commit()?;
@@ -695,18 +716,14 @@ impl DbHandle {
     /// Page indexes that already have blocks or a parse snapshot.
     pub async fn list_indexed_pages(&self, book_id: String) -> Result<Vec<u32>, DbError> {
         self.call(move |conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT page_idx FROM blocks WHERE book_id = ?1
                  UNION
                  SELECT page_idx FROM parse_snapshots WHERE book_id = ?1
                  ORDER BY 1 ASC",
             )?;
             let rows = stmt.query_map(params![book_id], |r| r.get::<_, u32>(0))?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
         })
         .await
     }
@@ -717,27 +734,21 @@ impl DbHandle {
         page_idx: Option<u32>,
     ) -> Result<Vec<ParsedBlockRow>, DbError> {
         self.call(move |conn| {
-            let mut out = Vec::new();
             if let Some(p) = page_idx {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path, level, rotation_deg
                      FROM blocks WHERE book_id = ?1 AND page_idx = ?2 ORDER BY block_index ASC",
                 )?;
                 let rows = stmt.query_map(params![book_id, p], map_block_row)?;
-                for r in rows {
-                    out.push(r?);
-                }
+                rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
             } else {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path, level, rotation_deg
                      FROM blocks WHERE book_id = ?1 ORDER BY page_idx ASC, block_index ASC",
                 )?;
                 let rows = stmt.query_map(params![book_id], map_block_row)?;
-                for r in rows {
-                    out.push(r?);
-                }
+                rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
             }
-            Ok(out)
         })
         .await
     }
@@ -749,26 +760,8 @@ impl DbHandle {
         if block_ids.is_empty() {
             return Ok(Vec::new());
         }
-        const CHUNK_SIZE: usize = 500;
-        self.call(move |conn| {
-            let mut out = Vec::with_capacity(block_ids.len());
-            for chunk in block_ids.chunks(CHUNK_SIZE) {
-                let placeholders = vec!["?"; chunk.len()].join(",");
-                let sql = format!(
-                    "SELECT id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path, level, rotation_deg
-                     FROM blocks WHERE id IN ({placeholders})"
-                );
-                let mut stmt = conn.prepare(&sql)?;
-                let params_refs: Vec<&dyn rusqlite::ToSql> =
-                    chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
-                let rows = stmt.query_map(params_refs.as_slice(), map_block_row)?;
-                for r in rows {
-                    out.push(r?);
-                }
-            }
-            Ok(out)
-        })
-        .await
+        self.call(move |conn| get_blocks_by_ids_conn(conn, &block_ids))
+            .await
     }
 
     // ---- Search (FTS5 + Trigram) & Embeddings ----
@@ -779,7 +772,7 @@ impl DbHandle {
         query: String,
         limit: usize,
     ) -> Result<Vec<SearchHit>, DbError> {
-        self.search_fts_table("blocks_fts", book_id, query, limit)
+        self.call(move |conn| query_fts_conn(conn, true, book_id.as_deref(), &query, limit))
             .await
     }
 
@@ -789,71 +782,25 @@ impl DbHandle {
         query: String,
         limit: usize,
     ) -> Result<Vec<SearchHit>, DbError> {
-        self.search_fts_table("blocks_trigram", book_id, query, limit)
+        self.call(move |conn| query_fts_conn(conn, false, book_id.as_deref(), &query, limit))
             .await
-    }
-
-    async fn search_fts_table(
-        &self,
-        table: &'static str,
-        book_id: Option<String>,
-        query: String,
-        limit: usize,
-    ) -> Result<Vec<SearchHit>, DbError> {
-        let limit_i = limit.clamp(1, 200) as i64;
-        self.call(move |conn| {
-            let (sql, params_vec): (String, Vec<Box<dyn rusqlite::ToSql>>) =
-                if let Some(bid) = book_id {
-                    (
-                        format!(
-                            "SELECT block_id, book_id, page_idx, bm25({table}) AS rank
-                         FROM {table} WHERE {table} MATCH ?1 AND book_id = ?2
-                         ORDER BY rank ASC LIMIT ?3"
-                        ),
-                        vec![Box::new(query), Box::new(bid), Box::new(limit_i)],
-                    )
-                } else {
-                    (
-                        format!(
-                            "SELECT block_id, book_id, page_idx, bm25({table}) AS rank
-                         FROM {table} WHERE {table} MATCH ?1
-                         ORDER BY rank ASC LIMIT ?2"
-                        ),
-                        vec![Box::new(query), Box::new(limit_i)],
-                    )
-                };
-            let mut stmt = conn.prepare(&sql)?;
-            let refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|b| b.as_ref()).collect();
-            let rows = stmt.query_map(refs.as_slice(), |r| {
-                Ok(SearchHit {
-                    block_id: r.get(0)?,
-                    book_id: r.get(1)?,
-                    page_idx: r.get(2)?,
-                    score: -r.get::<_, f64>(3)?,
-                })
-            })?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r?);
-            }
-            Ok(out)
-        })
-        .await
     }
 
     pub async fn put_embeddings(&self, records: Vec<EmbeddingRecord>) -> Result<(), DbError> {
         let now = unix_now_ms();
         self.call(move |conn| {
             let tx = conn.transaction()?;
-            for r in records {
-                tx.execute(
+            {
+                let mut stmt = tx.prepare_cached(
                     "INSERT INTO embeddings (block_id, embedding_model_id, dim, space_version, f16_blob, bin_blob, created_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                      ON CONFLICT(block_id, embedding_model_id, dim, space_version) DO UPDATE SET
                        f16_blob = excluded.f16_blob,
                        bin_blob = excluded.bin_blob,
                        created_at = excluded.created_at",
-                    params![
+                )?;
+                for r in records {
+                    stmt.execute(params![
                         r.block_id,
                         r.embedding_model_id,
                         r.dim,
@@ -861,8 +808,8 @@ impl DbHandle {
                         r.f16_blob,
                         r.bin_blob,
                         now,
-                    ],
-                )?;
+                    ])?;
+                }
             }
             tx.commit()?;
             Ok(())
@@ -878,29 +825,23 @@ impl DbHandle {
         space_version: u32,
     ) -> Result<Vec<(EmbeddingRecord, String, u32)>, DbError> {
         self.call(move |conn| {
-            let mut out = Vec::new();
             if let Some(bid) = book_id {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT e.block_id, e.embedding_model_id, e.dim, e.space_version, e.f16_blob, e.bin_blob, b.book_id, b.page_idx
                      FROM embeddings e JOIN blocks b ON b.id = e.block_id
                      WHERE b.book_id = ?1 AND e.embedding_model_id = ?2 AND e.dim = ?3 AND e.space_version = ?4",
                 )?;
                 let rows = stmt.query_map(params![bid, embedding_model_id, dim, space_version], map_embedding_join)?;
-                for r in rows {
-                    out.push(r?);
-                }
+                rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
             } else {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT e.block_id, e.embedding_model_id, e.dim, e.space_version, e.f16_blob, e.bin_blob, b.book_id, b.page_idx
                      FROM embeddings e JOIN blocks b ON b.id = e.block_id
                      WHERE e.embedding_model_id = ?1 AND e.dim = ?2 AND e.space_version = ?3",
                 )?;
                 let rows = stmt.query_map(params![embedding_model_id, dim, space_version], map_embedding_join)?;
-                for r in rows {
-                    out.push(r?);
-                }
+                rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
             }
-            Ok(out)
         })
         .await
     }
@@ -919,11 +860,7 @@ impl DbHandle {
                     r.get::<_, i64>(3)?.max(0) as u64,
                 ))
             })?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r?);
-            }
-            Ok(out)
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
         })
         .await
     }
@@ -960,27 +897,21 @@ impl DbHandle {
         book_id: Option<String>,
     ) -> Result<Vec<ConversationRecord>, DbError> {
         self.call(move |conn| {
-            let mut out = Vec::new();
             if let Some(bid) = book_id {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT id, book_id, title, provider_id, model_id, created_at, updated_at
                      FROM conversations WHERE book_id = ?1 ORDER BY updated_at DESC",
                 )?;
                 let rows = stmt.query_map(params![bid], map_conversation_row)?;
-                for r in rows {
-                    out.push(r?);
-                }
+                rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
             } else {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT id, book_id, title, provider_id, model_id, created_at, updated_at
                      FROM conversations ORDER BY updated_at DESC",
                 )?;
                 let rows = stmt.query_map([], map_conversation_row)?;
-                for r in rows {
-                    out.push(r?);
-                }
+                rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
             }
-            Ok(out)
         })
         .await
     }
@@ -1055,11 +986,7 @@ impl DbHandle {
                     created_at: r.get(6)?,
                 })
             })?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r?);
-            }
-            Ok(out)
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
         })
         .await
     }
@@ -1071,27 +998,26 @@ impl DbHandle {
         cache_key: String,
     ) -> Result<Option<TranslationCacheRecord>, DbError> {
         self.call(move |conn| {
-            conn.query_row(
+            let mut stmt = conn.prepare_cached(
                 "SELECT cache_key, book_id, page_idx, block_id, model_id, source_lang, target_lang, glossary_hash, source_text, translated_text, shield_fallback, updated_at
                  FROM translations WHERE cache_key = ?1",
-                params![cache_key],
-                |r| {
-                    Ok(TranslationCacheRecord {
-                        cache_key: r.get(0)?,
-                        book_id: r.get(1)?,
-                        page_idx: r.get(2)?,
-                        block_id: r.get(3)?,
-                        model_id: r.get(4)?,
-                        source_lang: r.get(5)?,
-                        target_lang: r.get(6)?,
-                        glossary_hash: r.get(7)?,
-                        source_text: r.get(8)?,
-                        translated_text: r.get(9)?,
-                        shield_fallback: r.get::<_, i64>(10)? != 0,
-                        updated_at: r.get(11)?,
-                    })
-                },
-            )
+            )?;
+            stmt.query_row(params![cache_key], |r| {
+                Ok(TranslationCacheRecord {
+                    cache_key: r.get(0)?,
+                    book_id: r.get(1)?,
+                    page_idx: r.get(2)?,
+                    block_id: r.get(3)?,
+                    model_id: r.get(4)?,
+                    source_lang: r.get(5)?,
+                    target_lang: r.get(6)?,
+                    glossary_hash: r.get(7)?,
+                    source_text: r.get(8)?,
+                    translated_text: r.get(9)?,
+                    shield_fallback: r.get::<_, i64>(10)? != 0,
+                    updated_at: r.get(11)?,
+                })
+            })
             .optional()
             .map_err(DbError::from)
         })
@@ -1100,28 +1026,28 @@ impl DbHandle {
 
     pub async fn put_translation(&self, rec: TranslationCacheRecord) -> Result<(), DbError> {
         self.call(move |conn| {
-            conn.execute(
+            let mut stmt = conn.prepare_cached(
                 "INSERT INTO translations (cache_key, book_id, page_idx, block_id, model_id, source_lang, target_lang, glossary_hash, source_text, translated_text, shield_fallback, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT(cache_key) DO UPDATE SET
                    translated_text = excluded.translated_text,
                    shield_fallback = excluded.shield_fallback,
                    updated_at = excluded.updated_at",
-                params![
-                    rec.cache_key,
-                    rec.book_id,
-                    rec.page_idx,
-                    rec.block_id,
-                    rec.model_id,
-                    rec.source_lang,
-                    rec.target_lang,
-                    rec.glossary_hash,
-                    rec.source_text,
-                    rec.translated_text,
-                    if rec.shield_fallback { 1_i64 } else { 0_i64 },
-                    rec.updated_at,
-                ],
             )?;
+            stmt.execute(params![
+                rec.cache_key,
+                rec.book_id,
+                rec.page_idx,
+                rec.block_id,
+                rec.model_id,
+                rec.source_lang,
+                rec.target_lang,
+                rec.glossary_hash,
+                rec.source_text,
+                rec.translated_text,
+                if rec.shield_fallback { 1_i64 } else { 0_i64 },
+                rec.updated_at,
+            ])?;
             Ok(())
         })
         .await
@@ -1162,27 +1088,21 @@ impl DbHandle {
         book_id: Option<String>,
     ) -> Result<Vec<ExcerptRecord>, DbError> {
         self.call(move |conn| {
-            let mut out = Vec::new();
             if let Some(bid) = book_id {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT id, book_id, page_idx, block_id, bbox_json, quote_text, note_text, color, created_at, updated_at
                      FROM excerpts WHERE book_id = ?1 ORDER BY page_idx ASC, created_at DESC",
                 )?;
                 let rows = stmt.query_map(params![bid], map_excerpt_row)?;
-                for r in rows {
-                    out.push(r?);
-                }
+                rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
             } else {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT id, book_id, page_idx, block_id, bbox_json, quote_text, note_text, color, created_at, updated_at
                      FROM excerpts ORDER BY updated_at DESC",
                 )?;
                 let rows = stmt.query_map([], map_excerpt_row)?;
-                for r in rows {
-                    out.push(r?);
-                }
+                rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
             }
-            Ok(out)
         })
         .await
     }
@@ -1243,11 +1163,7 @@ impl DbHandle {
                     added_at: r.get(7)?,
                 })
             })?;
-            let mut out = Vec::new();
-            for r in rows {
-                out.push(r?);
-            }
-            Ok(out)
+            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
         })
         .await
     }
@@ -1312,6 +1228,155 @@ fn map_embedding_join(r: &rusqlite::Row<'_>) -> rusqlite::Result<(EmbeddingRecor
         r.get(6)?,
         r.get(7)?,
     ))
+}
+
+fn push_in_placeholders(sql: &mut String, count: usize) {
+    for i in 0..count {
+        if i > 0 {
+            sql.push(',');
+        }
+        sql.push('?');
+    }
+}
+
+pub(crate) fn query_fts_conn(
+    conn: &Connection,
+    is_fts: bool,
+    book_id: Option<&str>,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>, DbError> {
+    let limit_i = limit.clamp(1, 200) as i64;
+    let sql = match (is_fts, book_id.is_some()) {
+        (true, true) => "SELECT block_id, book_id, page_idx, bm25(blocks_fts) AS rank FROM blocks_fts WHERE blocks_fts MATCH ?1 AND book_id = ?2 ORDER BY rank ASC LIMIT ?3",
+        (true, false) => "SELECT block_id, book_id, page_idx, bm25(blocks_fts) AS rank FROM blocks_fts WHERE blocks_fts MATCH ?1 ORDER BY rank ASC LIMIT ?2",
+        (false, true) => "SELECT block_id, book_id, page_idx, bm25(blocks_trigram) AS rank FROM blocks_trigram WHERE blocks_trigram MATCH ?1 AND book_id = ?2 ORDER BY rank ASC LIMIT ?3",
+        (false, false) => "SELECT block_id, book_id, page_idx, bm25(blocks_trigram) AS rank FROM blocks_trigram WHERE blocks_trigram MATCH ?1 ORDER BY rank ASC LIMIT ?2",
+    };
+    let map_hit = |r: &rusqlite::Row<'_>| {
+        Ok(SearchHit {
+            block_id: r.get(0)?,
+            book_id: r.get(1)?,
+            page_idx: r.get(2)?,
+            score: -r.get::<_, f64>(3)?,
+        })
+    };
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = match book_id {
+        Some(bid) => stmt.query_map(params![query, bid, limit_i], map_hit)?,
+        None => stmt.query_map(params![query, limit_i], map_hit)?,
+    };
+    rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+}
+
+pub(crate) fn get_blocks_by_ids_conn(
+    conn: &Connection,
+    block_ids: &[String],
+) -> Result<Vec<ParsedBlockRow>, DbError> {
+    if block_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    const CHUNK_SIZE: usize = 500;
+    let mut out = Vec::with_capacity(block_ids.len());
+    for chunk in block_ids.chunks(CHUNK_SIZE) {
+        let mut sql = String::with_capacity(192 + chunk.len() * 2);
+        sql.push_str(
+            "SELECT id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path, level, rotation_deg
+             FROM blocks WHERE id IN (",
+        );
+        push_in_placeholders(&mut sql, chunk.len());
+        sql.push(')');
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let params_refs: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+        for r in stmt.query_map(params_refs.as_slice(), map_block_row)? {
+            out.push(r?);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) type EmbeddingBinRow = (String, Vec<u8>, String, u32);
+
+/// Stage-1 compact binary-only embedding scan (`bin_blob` is 16x smaller than `f16_blob`).
+pub(crate) fn list_embedding_bins_conn(
+    conn: &Connection,
+    book_id: Option<&str>,
+    embedding_model_id: &str,
+    dim: u32,
+    space_version: u32,
+) -> Result<Vec<EmbeddingBinRow>, DbError> {
+    let map_bin = |r: &rusqlite::Row<'_>| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Vec<u8>>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, u32>(3)?,
+        ))
+    };
+    let mut out = Vec::new();
+    if let Some(bid) = book_id {
+        let mut stmt = conn.prepare_cached(
+            "SELECT e.block_id, e.bin_blob, b.book_id, b.page_idx
+             FROM embeddings e JOIN blocks b ON b.id = e.block_id
+             WHERE b.book_id = ?1 AND e.embedding_model_id = ?2 AND e.dim = ?3 AND e.space_version = ?4",
+        )?;
+        for r in stmt.query_map(
+            params![bid, embedding_model_id, dim, space_version],
+            map_bin,
+        )? {
+            out.push(r?);
+        }
+    } else {
+        let mut stmt = conn.prepare_cached(
+            "SELECT e.block_id, e.bin_blob, b.book_id, b.page_idx
+             FROM embeddings e JOIN blocks b ON b.id = e.block_id
+             WHERE e.embedding_model_id = ?1 AND e.dim = ?2 AND e.space_version = ?3",
+        )?;
+        for r in stmt.query_map(params![embedding_model_id, dim, space_version], map_bin)? {
+            out.push(r?);
+        }
+    }
+    Ok(out)
+}
+
+/// Stage-2 on-demand `f16_blob` fetch for only the coarse top-K candidates.
+pub(crate) fn get_embedding_f16_by_ids_conn(
+    conn: &Connection,
+    block_ids: &[&str],
+    embedding_model_id: &str,
+    dim: u32,
+    space_version: u32,
+) -> Result<std::collections::HashMap<String, Vec<u8>>, DbError> {
+    let mut out = std::collections::HashMap::with_capacity(block_ids.len());
+    if block_ids.is_empty() {
+        return Ok(out);
+    }
+    const CHUNK_SIZE: usize = 500;
+    for chunk in block_ids.chunks(CHUNK_SIZE) {
+        let mut sql = String::with_capacity(160 + chunk.len() * 2);
+        sql.push_str(
+            "SELECT block_id, f16_blob FROM embeddings
+             WHERE embedding_model_id = ? AND dim = ? AND space_version = ? AND block_id IN (",
+        );
+        push_in_placeholders(&mut sql, chunk.len());
+        sql.push(')');
+        let mut stmt = conn.prepare_cached(&sql)?;
+        let mut param_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(3 + chunk.len());
+        param_vals.push(&embedding_model_id);
+        param_vals.push(&dim);
+        param_vals.push(&space_version);
+        for id in chunk {
+            param_vals.push(id);
+        }
+        for r in stmt.query_map(param_vals.as_slice(), |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })? {
+            let (id, blob) = r?;
+            out.insert(id, blob);
+        }
+    }
+    Ok(out)
 }
 
 fn map_conversation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationRecord> {
@@ -1429,6 +1494,81 @@ fn run_migrations(conn: &mut Connection) -> Result<(), DbError> {
         tx.commit()?;
     }
 
+    if current < 2 {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "UPDATE books
+             SET parse_tier = CASE LOWER(TRIM(parse_tier))
+                 WHEN 'flash' THEN 'flash'
+                 WHEN 'basic' THEN 'basic'
+                 WHEN 'medium' THEN 'basic'
+                 WHEN 'standard' THEN 'standard'
+                 WHEN 'high' THEN 'standard'
+                 WHEN 'advanced' THEN 'advanced'
+                 WHEN 'xhigh' THEN 'advanced'
+                 ELSE parse_tier
+             END
+             WHERE LOWER(TRIM(parse_tier)) IN ('flash', 'basic', 'medium', 'standard', 'high', 'advanced', 'xhigh');",
+        )?;
+
+        // Deduplicate any multi-variant rows (e.g. `'High'`, `'high'`, `' high '`, `'standard'`)
+        // that map to the same canonical composite PK `(book_id, page_idx, tier, engine_id)` by
+        // keeping the single winner ordered by `updated_at DESC`, canonical lowercase first, `rowid DESC`.
+        tx.execute_batch(
+            "DELETE FROM parse_snapshots
+             WHERE rowid IN (
+                 SELECT rowid FROM (
+                     SELECT rowid,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY book_id, page_idx, engine_id,
+                                    CASE LOWER(TRIM(tier))
+                                        WHEN 'flash' THEN 'flash'
+                                        WHEN 'basic' THEN 'basic'
+                                        WHEN 'medium' THEN 'basic'
+                                        WHEN 'standard' THEN 'standard'
+                                        WHEN 'high' THEN 'standard'
+                                        WHEN 'advanced' THEN 'advanced'
+                                        WHEN 'xhigh' THEN 'advanced'
+                                        ELSE tier
+                                    END
+                                ORDER BY updated_at DESC,
+                                    CASE WHEN tier = CASE LOWER(TRIM(tier))
+                                        WHEN 'flash' THEN 'flash'
+                                        WHEN 'basic' THEN 'basic'
+                                        WHEN 'medium' THEN 'basic'
+                                        WHEN 'standard' THEN 'standard'
+                                        WHEN 'high' THEN 'standard'
+                                        WHEN 'advanced' THEN 'advanced'
+                                        WHEN 'xhigh' THEN 'advanced'
+                                        ELSE tier
+                                    END THEN 1 ELSE 0 END DESC,
+                                    rowid DESC
+                            ) AS rn
+                     FROM parse_snapshots
+                 )
+                 WHERE rn > 1
+             );
+             UPDATE parse_snapshots
+             SET tier = CASE LOWER(TRIM(tier))
+                 WHEN 'flash' THEN 'flash'
+                 WHEN 'basic' THEN 'basic'
+                 WHEN 'medium' THEN 'basic'
+                 WHEN 'standard' THEN 'standard'
+                 WHEN 'high' THEN 'standard'
+                 WHEN 'advanced' THEN 'advanced'
+                 WHEN 'xhigh' THEN 'advanced'
+                 ELSE tier
+             END
+             WHERE LOWER(TRIM(tier)) IN ('flash', 'basic', 'medium', 'standard', 'high', 'advanced', 'xhigh');",
+        )?;
+
+        tx.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+            params![2_i64, "normalize_parse_tiers_v2", unix_now_ms()],
+        )?;
+        tx.commit()?;
+    }
+
     ensure_block_column(conn, "level", "INTEGER")?;
     ensure_block_column(conn, "rotation_deg", "REAL NOT NULL DEFAULT 0.0")?;
 
@@ -1460,7 +1600,7 @@ CREATE TABLE IF NOT EXISTS books (
     file_format TEXT NOT NULL DEFAULT 'pdf',
     page_count INTEGER NOT NULL DEFAULT 0,
     last_page_idx INTEGER NOT NULL DEFAULT 0,
-    parse_tier TEXT NOT NULL DEFAULT 'high',
+    parse_tier TEXT NOT NULL DEFAULT 'standard',
     parse_mode TEXT NOT NULL DEFAULT 'auto',
     engine_id TEXT,
     added_at INTEGER NOT NULL,
@@ -1644,8 +1784,8 @@ mod tests {
         assert_eq!(pragmas.busy_timeout, BUSY_TIMEOUT_MS);
 
         let migrations = db.applied_migrations().await.unwrap();
-        assert_eq!(migrations.len(), 1);
-        assert_eq!(migrations[0].version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(migrations.len(), 2);
+        assert_eq!(migrations.last().unwrap().version, CURRENT_SCHEMA_VERSION);
 
         // Verify all 14 core tables exist
         let tables: Vec<String> = db
@@ -1748,7 +1888,7 @@ mod tests {
             .put_parse_snapshot(ParseSnapshotRecord {
                 book_id: "bk1".into(),
                 page_idx: 0,
-                tier: "high".into(),
+                tier: "standard".into(),
                 engine_id: "mineru_local".into(),
                 schema_version: "2.0".into(),
                 payload_json: raw_bytes.clone(),
@@ -1762,7 +1902,7 @@ mod tests {
         );
 
         let loaded = db
-            .get_parse_snapshot("bk1".into(), 0, "high".into(), "mineru_local".into())
+            .get_parse_snapshot("bk1".into(), 0, "standard".into(), "mineru_local".into())
             .await
             .unwrap()
             .unwrap();
@@ -1870,7 +2010,7 @@ mod tests {
             file_format: "pdf".into(),
             page_count: 1,
             last_page_idx: 0,
-            parse_tier: "high".into(),
+            parse_tier: "standard".into(),
             parse_mode: "auto".into(),
             engine_id: Some("mineru_local".into()),
             added_at: 1,
@@ -1956,5 +2096,327 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((tr_cnt, task_cnt), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn migration_v2_normalizes_legacy_tiers_and_resolves_snapshot_conflicts_by_updated_at() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("db_mig_v2_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy.db");
+
+        // Build a v1 database containing legacy tier strings and PK conflicts.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            configure_pragmas(&conn).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+            conn.execute_batch(MIGRATION_V1_SQL).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, 'initial_schema_v1', 1)",
+                [],
+            )
+            .unwrap();
+            for (id, tier) in [("b1", "medium"), ("b2", "high"), ("b3", "xhigh")] {
+                conn.execute(
+                    "INSERT INTO books (id, title, file_path, file_sha256, parse_tier, added_at, updated_at)
+                     VALUES (?1, ?1, '/tmp/a.pdf', 'abc', ?2, 1, 1)",
+                    params![id, tier],
+                )
+                .unwrap();
+            }
+            let z_old_win = compress_zstd(br#"{"winner":"old_high_newer"}"#).unwrap();
+            let z_new_lose = compress_zstd(br#"{"winner":"existing_standard_older"}"#).unwrap();
+            let z_old_lose = compress_zstd(br#"{"winner":"old_medium_older"}"#).unwrap();
+            let z_new_win = compress_zstd(br#"{"winner":"existing_basic_newer"}"#).unwrap();
+            let z_mistral = compress_zstd(br#"{"winner":"legacy_mistral_ocr"}"#).unwrap();
+
+            // Conflict 1: legacy `high` (updated_at=200) beats existing `standard` (updated_at=100)
+            conn.execute(
+                "INSERT INTO parse_snapshots (book_id, page_idx, tier, engine_id, schema_version, payload_zstd, updated_at)
+                 VALUES ('b2', 0, 'high', 'mineru_local', '2.0', ?1, 200)",
+                params![z_old_win],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO parse_snapshots (book_id, page_idx, tier, engine_id, schema_version, payload_zstd, updated_at)
+                 VALUES ('b2', 0, 'standard', 'mineru_local', '2.0', ?1, 100)",
+                params![z_new_lose],
+            )
+            .unwrap();
+
+            // Conflict 2: existing `basic` (updated_at=300) beats legacy `medium` (updated_at=150)
+            conn.execute(
+                "INSERT INTO parse_snapshots (book_id, page_idx, tier, engine_id, schema_version, payload_zstd, updated_at)
+                 VALUES ('b1', 0, 'medium', 'mineru_local', '2.0', ?1, 150)",
+                params![z_old_lose],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO parse_snapshots (book_id, page_idx, tier, engine_id, schema_version, payload_zstd, updated_at)
+                 VALUES ('b1', 0, 'basic', 'mineru_local', '2.0', ?1, 300)",
+                params![z_new_win],
+            )
+            .unwrap();
+
+            // Legacy `xhigh` + legacy `mistral_ocr` engine_id
+            conn.execute(
+                "INSERT INTO parse_snapshots (book_id, page_idx, tier, engine_id, schema_version, payload_zstd, updated_at)
+                 VALUES ('b3', 0, 'xhigh', 'mistral_ocr', 'mistral-ocr-4-1', ?1, 50)",
+                params![z_mistral],
+            )
+            .unwrap();
+        }
+
+        // Opening via DbHandle triggers v2 migration.
+        let db = DbHandle::open(&db_path).unwrap();
+        assert_eq!(
+            db.get_book("b1".into()).await.unwrap().unwrap().parse_tier,
+            "basic"
+        );
+        assert_eq!(
+            db.get_book("b2".into()).await.unwrap().unwrap().parse_tier,
+            "standard"
+        );
+        assert_eq!(
+            db.get_book("b3".into()).await.unwrap().unwrap().parse_tier,
+            "advanced"
+        );
+
+        let s_b2 = db
+            .get_parse_snapshot("b2".into(), 0, "standard".into(), "mineru_local".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s_b2.updated_at, 200);
+        assert_eq!(s_b2.payload_json, br#"{"winner":"old_high_newer"}"#);
+
+        let s_b1 = db
+            .get_parse_snapshot("b1".into(), 0, "basic".into(), "mineru_local".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s_b1.updated_at, 300);
+        assert_eq!(s_b1.payload_json, br#"{"winner":"existing_basic_newer"}"#);
+
+        // Querying engine_id="mistral" transparently reads legacy "mistral_ocr" snapshot.
+        let s_b3 = db
+            .get_parse_snapshot("b3".into(), 0, "advanced".into(), "mistral".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s_b3.payload_json, br#"{"winner":"legacy_mistral_ocr"}"#);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn db_handle_close_releases_file_for_replacement_and_rejects_further_calls() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("db_close_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("folio.db");
+        let replacement_path = dir.join("replacement.db");
+
+        // Build a clean replacement database file.
+        {
+            let rep = DbHandle::open(&replacement_path).unwrap();
+            rep.set_setting("origin".into(), "\"restored\"".into())
+                .await
+                .unwrap();
+            rep.close().await;
+        }
+
+        let db = DbHandle::open(&db_path).unwrap();
+        let cloned = db.clone();
+        db.set_setting("origin".into(), "\"old\"".into())
+            .await
+            .unwrap();
+
+        // Deterministically close even while `cloned` is still alive.
+        db.close().await;
+        // Second close must be idempotent and return immediately.
+        cloned.close().await;
+
+        assert!(matches!(
+            db.get_setting("origin".into()).await,
+            Err(DbError::ChannelClosed)
+        ));
+        assert!(matches!(
+            cloned.get_setting("origin".into()).await,
+            Err(DbError::ChannelClosed)
+        ));
+
+        // Safely replace the DB file (and remove any sidecars) without WAL corruption.
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = dir.join(format!("folio.db{suffix}"));
+            if sidecar.exists() {
+                let _ = std::fs::remove_file(&sidecar);
+            }
+        }
+        std::fs::rename(&replacement_path, &db_path).unwrap();
+
+        let reopened = DbHandle::open(&db_path).unwrap();
+        assert_eq!(
+            reopened
+                .get_setting("origin".into())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("\"restored\"")
+        );
+        reopened.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn migration_v2_handles_case_whitespace_variants_and_multi_variant_pk_collisions() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("db_mig_v2_case_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("legacy_case.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            configure_pragmas(&conn).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+            conn.execute_batch(MIGRATION_V1_SQL).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, 'initial_schema_v1', 1)",
+                [],
+            )
+            .unwrap();
+
+            for (id, tier) in [
+                ("b_high", "High"),
+                ("b_upper", "HIGH"),
+                ("b_med", "Medium"),
+                ("b_xhigh", "XHigh"),
+                ("b_ws", " high "),
+                ("b_flash", " FLASH "),
+            ] {
+                conn.execute(
+                    "INSERT INTO books (id, title, file_path, file_sha256, parse_tier, added_at, updated_at)
+                     VALUES (?1, ?1, '/tmp/a.pdf', 'abc', ?2, 1, 1)",
+                    params![id, tier],
+                )
+                .unwrap();
+            }
+
+            // Multi-variant PK collision on same (book_id, page_idx, engine_id):
+            // Case A: `'High'` (updated_at=500) beats `'high'` (300), `' high '` (400), and `'standard'` (200).
+            for (tier, ts, tag) in [
+                ("standard", 200_i64, "standard_200"),
+                ("high", 300_i64, "high_300"),
+                (" high ", 400_i64, "high_ws_400"),
+                ("High", 500_i64, "High_500"),
+            ] {
+                let payload = compress_zstd(format!(r#"{{"tag":"{tag}"}}"#).as_bytes()).unwrap();
+                conn.execute(
+                    "INSERT INTO parse_snapshots (book_id, page_idx, tier, engine_id, schema_version, payload_zstd, updated_at)
+                     VALUES ('b_high', 0, ?1, 'mineru_local', '2.0', ?2, ?3)",
+                    params![tier, payload, ts],
+                )
+                .unwrap();
+            }
+
+            // Case B: tie on `updated_at=600` -> canonical lowercase `'standard'` wins over `'HIGH'` and `'High'`.
+            for (tier, tag) in [
+                ("High", "High_tie"),
+                ("standard", "canonical_tie"),
+                ("HIGH", "HIGH_tie"),
+            ] {
+                let payload = compress_zstd(format!(r#"{{"tag":"{tag}"}}"#).as_bytes()).unwrap();
+                conn.execute(
+                    "INSERT INTO parse_snapshots (book_id, page_idx, tier, engine_id, schema_version, payload_zstd, updated_at)
+                     VALUES ('b_upper', 0, ?1, 'mineru_local', '2.0', ?2, 600)",
+                    params![tier, payload],
+                )
+                .unwrap();
+            }
+        }
+
+        let db = DbHandle::open(&db_path).unwrap();
+        assert_eq!(
+            db.get_book("b_high".into())
+                .await
+                .unwrap()
+                .unwrap()
+                .parse_tier,
+            "standard"
+        );
+        assert_eq!(
+            db.get_book("b_upper".into())
+                .await
+                .unwrap()
+                .unwrap()
+                .parse_tier,
+            "standard"
+        );
+        assert_eq!(
+            db.get_book("b_med".into())
+                .await
+                .unwrap()
+                .unwrap()
+                .parse_tier,
+            "basic"
+        );
+        assert_eq!(
+            db.get_book("b_xhigh".into())
+                .await
+                .unwrap()
+                .unwrap()
+                .parse_tier,
+            "advanced"
+        );
+        assert_eq!(
+            db.get_book("b_ws".into())
+                .await
+                .unwrap()
+                .unwrap()
+                .parse_tier,
+            "standard"
+        );
+        assert_eq!(
+            db.get_book("b_flash".into())
+                .await
+                .unwrap()
+                .unwrap()
+                .parse_tier,
+            "flash"
+        );
+
+        let s_a = db
+            .get_parse_snapshot("b_high".into(), 0, "standard".into(), "mineru_local".into())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s_a.updated_at, 500);
+        assert_eq!(s_a.payload_json, br#"{"tag":"High_500"}"#);
+
+        let s_b = db
+            .get_parse_snapshot(
+                "b_upper".into(),
+                0,
+                "standard".into(),
+                "mineru_local".into(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(s_b.updated_at, 600);
+        assert_eq!(s_b.payload_json, br#"{"tag":"canonical_tie"}"#);
+
+        db.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

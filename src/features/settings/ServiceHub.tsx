@@ -30,9 +30,15 @@ import {
   type ServiceHubTab,
 } from '@/lib/copy'
 import {
+  DEFAULT_TYPOGRAPHY,
   ipc,
   ipcErrorMessage,
+  isMineruModelId,
   isTauriRuntime,
+  migrateLegacyModelId,
+  normalizeParseTier,
+  PARSE_TIERS,
+  restartMineruIfRunning,
   type AppSettings,
   type CapabilityId,
   type CapabilityRoute,
@@ -42,7 +48,6 @@ import {
   type ModelCatalogStatus,
   type ModelSource,
   type ParseMode,
-  type ParseTier,
   type PresetBundle,
   type PresetId,
   type ProviderOverride,
@@ -73,16 +78,6 @@ const DEDICATED_OCR_IDS = new Set([
   'azure_doc_intel',
 ])
 
-const DEFAULT_TYPOGRAPHY: ReaderTypography = {
-  font_family: 'sans',
-  font_size_px: 16,
-  line_height: 1.75,
-  measure_ch: 68,
-  preload_pages: 2,
-  original_dark_invert: false,
-  view_mode: 'split',
-}
-
 export interface ServiceHubProps {
   offlineLock: boolean
   initialTab?: ServiceHubTab
@@ -102,6 +97,57 @@ export interface ServiceHubProps {
 
 export function modelSourceHost(source: ModelSource): string {
   return MODEL_SOURCE_META.find((s) => s.id === source)?.endpoint ?? 'huggingface.co'
+}
+
+const RERANK_MODEL_RE = /rerank/i
+const EMBEDDING_MODEL_RE = /embed|bge-m3/i
+const OCR_ONLY_MODEL_RE =
+  /(?:^|[-_/])ocr(?:$|[-_/])|mineru-4\.5|paddleocr|prebuilt-layout|^(?:vlm|pipeline|auto|scan|parse|agentic|r-1|r-1-mini)$/i
+
+export function filterModelsForCapability(
+  models: ReadonlyArray<string>,
+  capability: CapabilityId,
+): string[] {
+  if (capability === 'dictionary') return []
+  if (capability === 'reranker') {
+    return models.filter((m) => RERANK_MODEL_RE.test(m))
+  }
+  if (capability === 'embedding') {
+    return models.filter((m) => EMBEDDING_MODEL_RE.test(m) && !RERANK_MODEL_RE.test(m))
+  }
+  if (capability === 'ocr') {
+    const ocrSpecific = models.filter((m) => OCR_ONLY_MODEL_RE.test(m))
+    if (ocrSpecific.length > 0) return ocrSpecific
+    return models.filter((m) => !EMBEDDING_MODEL_RE.test(m) && !RERANK_MODEL_RE.test(m))
+  }
+  return models.filter(
+    (m) => !EMBEDDING_MODEL_RE.test(m) && !RERANK_MODEL_RE.test(m) && !OCR_ONLY_MODEL_RE.test(m),
+  )
+}
+
+export function pickDefaultModelForCapability(
+  provider: ProviderProfile | undefined,
+  capability: CapabilityId,
+): string | null {
+  if (!provider || provider.default_models.length === 0) return null
+  const matched = filterModelsForCapability(provider.default_models, capability)
+  return matched[0] ?? null
+}
+
+function clampBudgetInt(raw: string, min: number, max: number, fallback: number): number {
+  const parsed = Number.parseInt(raw, 10)
+  if (!Number.isFinite(parsed)) return fallback
+  return Math.min(max, Math.max(min, parsed))
+}
+
+function normalizeServiceHubConfig(cfg: ServiceHubConfig): ServiceHubConfig {
+  return {
+    ...cfg,
+    default_parse_tier: normalizeParseTier(cfg.default_parse_tier),
+    routes: cfg.routes.map((r) =>
+      r.model_id ? { ...r, model_id: migrateLegacyModelId(r.model_id) } : r,
+    ),
+  }
 }
 
 function groupLabelFor(p: ProviderProfile): 'local' | 'cn' | 'us' | 'ocr' {
@@ -196,33 +242,41 @@ export function ServiceHub({
     ])
       .then(async ([settings, presetBundle, providerList, catalog, budget]) => {
         if (cancelled) return
-        appSettingsRef.current = settings
-        configRef.current = settings.service_hub
-        setAppSettings(settings)
-        setConfig(settings.service_hub)
-        setLocalTypography(settings.typography)
-        setPresets(presetBundle)
+        const normalizedSettings: AppSettings = {
+          ...settings,
+          service_hub: normalizeServiceHubConfig(settings.service_hub),
+        }
+        appSettingsRef.current = normalizedSettings
+        configRef.current = normalizedSettings.service_hub
+        setAppSettings(normalizedSettings)
+        setConfig(normalizedSettings.service_hub)
+        setLocalTypography(normalizedSettings.typography)
+        setPresets({
+          local_offline: normalizeServiceHubConfig(presetBundle.local_offline),
+          hybrid_fast: normalizeServiceHubConfig(presetBundle.hybrid_fast),
+          cloud_lite: normalizeServiceHubConfig(presetBundle.cloud_lite),
+        })
         setProviders(providerList)
         setModels(catalog)
         setMemoryReport(budget)
-        onOfflineLockSync?.(settings.service_hub.offline_lock)
-        onSettingsLoaded?.(settings)
+        onOfflineLockSync?.(normalizedSettings.service_hub.offline_lock)
+        onSettingsLoaded?.(normalizedSettings)
 
         const keyIds = providerList
           .map((p) => p.secret_key_id)
           .filter((id): id is string => Boolean(id))
-        if (keyIds.length > 0) {
-          const statuses = await ipc.getSecretStatus(keyIds)
-          if (cancelled) return
+        const [statusesRes, healthRes] = await Promise.allSettled([
+          keyIds.length > 0 ? ipc.getSecretStatus(keyIds) : Promise.resolve([]),
+          ipc.checkMineruHealth(),
+        ])
+        if (cancelled) return
+        if (statusesRes.status === 'fulfilled' && statusesRes.value.length > 0) {
           const map: Record<string, boolean> = {}
-          for (const st of statuses) map[st.key_id] = st.configured
+          for (const st of statusesRes.value) map[st.key_id] = st.configured
           setKeyStatusMap(map)
         }
-        try {
-          const health = await ipc.checkMineruHealth()
-          if (!cancelled) setMineruHealth(health)
-        } catch {
-          // non-fatal health probe
+        if (healthRes.status === 'fulfilled') {
+          setMineruHealth(healthRes.value)
         }
       })
       .catch((err: unknown) => {
@@ -374,7 +428,7 @@ export function ServiceHub({
       enabled: true,
       target,
       provider_id: firstMatch?.id ?? null,
-      model_id: firstMatch?.default_models[0] ?? null,
+      model_id: pickDefaultModelForCapability(firstMatch, capability),
     })
   }
 
@@ -437,11 +491,22 @@ export function ServiceHub({
     }
   }
 
-  async function handleDownloadModel(modelId: string, filename: string): Promise<boolean> {
-    if (!filename.trim()) {
-      notify('暂无预置文件清单，请在本地目录放置权重。', 'info')
-      return false
+  async function handleRestartMineruAfterDownload() {
+    try {
+      const health = await restartMineruIfRunning()
+      if (health) setMineruHealth(health)
+    } catch (err: unknown) {
+      notify(ipcErrorMessage(err, '模型已下载，但重启 MinerU 失败，请手动重启。'), 'error')
     }
+  }
+
+  async function runTrackedDownload(
+    dlKey: string,
+    catalogModelId: string,
+    filename: string,
+    task: () => Promise<{ bytes_written: number }>,
+    skipRestart = false,
+  ): Promise<boolean> {
     if (config.model_source === 'local') {
       notify(SERVICE_HUB_COPY.localModeNoRemote, 'info')
       return false
@@ -454,12 +519,14 @@ export function ServiceHub({
       notify(SERVICE_HUB_COPY.previewModeHint, 'info')
       return false
     }
-    const dlKey = `${modelId}::${filename}`
     setActiveDownloads((prev) => ({ ...prev, [dlKey]: true }))
     try {
-      const out = await ipc.downloadModel(modelId, filename)
+      const out = await task()
       notify(`下载完成：${filename}（${(out.bytes_written / 1_000_000).toFixed(1)} MB）。`, 'ok')
       setModels(await ipc.listModelCatalog())
+      if (!skipRestart && isMineruModelId(catalogModelId)) {
+        await handleRestartMineruAfterDownload()
+      }
       return true
     } catch (err: unknown) {
       notify(ipcErrorMessage(err, '下载模型失败。'), 'error')
@@ -471,6 +538,24 @@ export function ServiceHub({
         return next
       })
     }
+  }
+
+  async function handleDownloadModel(
+    modelId: string,
+    filename: string,
+    options?: { skipRestart?: boolean },
+  ): Promise<boolean> {
+    if (!filename.trim()) {
+      notify('暂无预置文件清单，请在本地目录放置权重。', 'info')
+      return false
+    }
+    return runTrackedDownload(
+      `${modelId}::${filename}`,
+      modelId,
+      filename,
+      () => ipc.downloadModel(modelId, filename),
+      options?.skipRestart,
+    )
   }
 
   async function handleCancelDownload(modelId: string, filename: string) {
@@ -605,6 +690,11 @@ export function ServiceHub({
     }
   }
 
+  const providerById = useMemo(
+    () => new Map(providers.map((p) => [p.id, p])),
+    [providers],
+  )
+
   const filteredProviders = useMemo(() => {
     const q = providerQuery.trim().toLowerCase()
     if (!q) return providers
@@ -623,13 +713,29 @@ export function ServiceHub({
     })).filter((g) => g.items.length > 0)
   }, [filteredProviders])
 
-  const flatFilteredIds = useMemo(
-    () => groupedProviders.flatMap((g) => g.items.map((p) => p.id)),
-    [groupedProviders],
-  )
+  const { flatFilteredIds, flatIdxById } = useMemo(() => {
+    const ids = groupedProviders.flatMap((g) => g.items.map((p) => p.id))
+    return { flatFilteredIds: ids, flatIdxById: new Map(ids.map((id, i) => [id, i])) }
+  }, [groupedProviders])
+
+  const localProviderInstalled = useMemo(() => {
+    const installedPurposes = new Set(models.filter((m) => m.installed).map((m) => m.entry.purpose))
+    const map = new Map<string, boolean>()
+    for (const p of providers) {
+      if (p.kind !== 'local') continue
+      map.set(
+        p.id,
+        filterModelsForProvider(p.id, models).some((m) => installedPurposes.has(m.entry.purpose)),
+      )
+    }
+    return map
+  }, [providers, models])
 
   // Dynamic memory calculation
-  const dynamicMem = computeDynamicMemoryMb(config, providers)
+  const dynamicMem = useMemo(
+    () => computeDynamicMemoryMb(config, providers),
+    [config, providers],
+  )
   const totalMb = memoryReport?.total_unified_memory_mb ?? config.memory_budget.total_unified_memory_mb
   const safeMb = memoryReport?.app_safe_limit_mb ?? config.memory_budget.app_safe_limit_mb
   const peakMb = desktopConnected && memoryReport ? memoryReport.peak_active_mb : dynamicMem.peakMb
@@ -640,11 +746,15 @@ export function ServiceHub({
   const safePct = Math.min(100, Math.round((safeMb / Math.max(1, totalMb)) * 100))
   const usedPct = Math.min(100, Math.round((peakMb / Math.max(1, totalMb)) * 100))
 
-  const selectedProvider =
-    providers.find((p) => p.id === selectedProviderId) ?? providers[0]
-  const cloudCount = computeActiveCloudCount(config)
-  const scopedModels =
-    selectedProvider.kind === 'local' ? filterModelsForProvider(selectedProvider.id, models) : []
+  const selectedProvider = providerById.get(selectedProviderId) ?? providers[0]
+  const cloudCount = useMemo(() => computeActiveCloudCount(config), [config])
+  const scopedModels = useMemo(
+    () =>
+      selectedProvider.kind === 'local'
+        ? filterModelsForProvider(selectedProvider.id, models)
+        : [],
+    [selectedProvider, models],
+  )
 
   function handleProviderKeyDown(e: React.KeyboardEvent, idx: number) {
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') return
@@ -919,7 +1029,7 @@ export function ServiceHub({
                     p.kind === r.target &&
                     p.capabilities.includes(r.capability),
                 )
-                const activeProvider = providers.find((p) => p.id === r.provider_id)
+                const activeProvider = r.provider_id ? providerById.get(r.provider_id) : undefined
                 const draftKey = r.capability
                 const modelValue =
                   draftKey in modelDrafts ? modelDrafts[draftKey] : r.model_id ?? ''
@@ -977,7 +1087,7 @@ export function ServiceHub({
                             })
                             handleUpdateRoute(r.capability, {
                               provider_id: pid || null,
-                              model_id: matched?.default_models[0] ?? null,
+                              model_id: pickDefaultModelForCapability(matched, r.capability),
                             })
                           }}
                         />
@@ -1016,7 +1126,7 @@ export function ServiceHub({
                             className="h-7 w-full rounded-md border border-hairline bg-surface-elevated px-2 font-mono text-[11px] text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
                           />
                           <datalist id={`models-${r.capability}`}>
-                            {activeProvider.default_models.map((m) => (
+                            {filterModelsForCapability(activeProvider.default_models, r.capability).map((m) => (
                               <option key={m} value={m} />
                             ))}
                           </datalist>
@@ -1082,14 +1192,14 @@ export function ServiceHub({
                     <div className="space-y-0.5">
                       {group.items.map((p) => {
                         const active = p.id === selectedProvider.id
-                        const flatIdx = flatFilteredIds.indexOf(p.id)
+                        const flatIdx = flatIdxById.get(p.id) ?? 0
                         const configured =
                           p.id === 'custom_local'
                             ? Boolean(
                                 (config.provider_overrides?.[p.id]?.base_url ?? p.base_url).trim(),
                               )
                             : p.kind === 'local'
-                              ? filterModelsForProvider(p.id, models).some((m) => m.installed) ||
+                              ? Boolean(localProviderInstalled.get(p.id)) ||
                                 (p.id === 'mineru_local' && Boolean(mineruHealth?.reachable))
                               : Boolean(p.secret_key_id && keyStatusMap[p.secret_key_id])
 
@@ -1176,6 +1286,11 @@ export function ServiceHub({
                 onDeleteKey={handleDeleteKey}
                 onSaveConfig={handleSaveProviderConfig}
                 onDownloadModel={handleDownloadModel}
+                onAfterModelBatchDownload={async (modelId) => {
+                  if (isMineruModelId(modelId)) {
+                    await handleRestartMineruAfterDownload()
+                  }
+                }}
                 onCancelDownload={handleCancelDownload}
                 onPreviewHfVariant={async (catalogModelId, repo) => {
                   if (!desktopConnected) {
@@ -1187,38 +1302,12 @@ export function ServiceHub({
                   return ipc.previewHfModelVariant(catalogModelId, repo)
                 }}
                 onDownloadHfFile={async (catalogModelId, repo, filename, confirmed) => {
-                  if (config.model_source === 'local') {
-                    notify(SERVICE_HUB_COPY.localModeNoRemote, 'info')
-                    return
-                  }
-                  if (offlineLock) {
-                    notify(STATUS_COPY.offlineBlocked(modelSourceHost(config.model_source)), 'error')
-                    return
-                  }
-                  if (!desktopConnected) {
-                    notify(SERVICE_HUB_COPY.previewModeHint, 'info')
-                    return
-                  }
-                  const dlKey = `${repo}::${filename}`
-                  setActiveDownloads((prev) => ({ ...prev, [dlKey]: true }))
-                  try {
-                    const out = await ipc.downloadHfModelFile(
-                      catalogModelId,
-                      repo,
-                      filename,
-                      confirmed,
-                    )
-                    notify(`下载完成：${filename}（${(out.bytes_written / 1_000_000).toFixed(1)} MB）。`, 'ok')
-                    setModels(await ipc.listModelCatalog())
-                  } catch (err: unknown) {
-                    notify(ipcErrorMessage(err, '下载模型失败。'), 'error')
-                  } finally {
-                    setActiveDownloads((prev) => {
-                      const next = { ...prev }
-                      delete next[dlKey]
-                      return next
-                    })
-                  }
+                  await runTrackedDownload(
+                    `${repo}::${filename}`,
+                    catalogModelId,
+                    filename,
+                    () => ipc.downloadHfModelFile(catalogModelId, repo, filename, confirmed),
+                  )
                 }}
                 onTestConnection={handleTestConnection}
               />
@@ -1262,69 +1351,30 @@ export function ServiceHub({
                 />
               </div>
 
-              <label className="space-y-1.5 text-xs">
-                <span className="flex justify-between text-ink-secondary tabular-nums">
-                  <span>字号</span>
-                  <span>{typography.font_size_px} px</span>
-                </span>
-                <input
-                  type="range"
-                  min={13}
-                  max={22}
-                  step={1}
-                  value={typography.font_size_px}
-                  onChange={(e) => handleTypographyPatch({ font_size_px: Number(e.target.value) })}
-                  className="w-full"
-                />
-              </label>
-
-              <label className="space-y-1.5 text-xs">
-                <span className="flex justify-between text-ink-secondary tabular-nums">
-                  <span>行高</span>
-                  <span>{typography.line_height.toFixed(2)}</span>
-                </span>
-                <input
-                  type="range"
-                  min={1.4}
-                  max={2.1}
-                  step={0.05}
-                  value={typography.line_height}
-                  onChange={(e) => handleTypographyPatch({ line_height: Number(e.target.value) })}
-                  className="w-full"
-                />
-              </label>
-
-              <label className="space-y-1.5 text-xs">
-                <span className="flex justify-between text-ink-secondary tabular-nums">
-                  <span>栏宽</span>
-                  <span>{typography.measure_ch} ch</span>
-                </span>
-                <input
-                  type="range"
-                  min={52}
-                  max={88}
-                  step={2}
-                  value={typography.measure_ch}
-                  onChange={(e) => handleTypographyPatch({ measure_ch: Number(e.target.value) })}
-                  className="w-full"
-                />
-              </label>
-
-              <label className="space-y-1.5 text-xs">
-                <span className="flex justify-between text-ink-secondary tabular-nums">
-                  <span>预载页数</span>
-                  <span>前后 {typography.preload_pages} 页</span>
-                </span>
-                <input
-                  type="range"
-                  min={0}
-                  max={5}
-                  step={1}
-                  value={typography.preload_pages}
-                  onChange={(e) => handleTypographyPatch({ preload_pages: Number(e.target.value) })}
-                  className="w-full"
-                />
-              </label>
+              {(
+                [
+                  { key: 'font_size_px', label: '字号', min: 13, max: 22, step: 1, display: `${typography.font_size_px} px` },
+                  { key: 'line_height', label: '行高', min: 1.4, max: 2.1, step: 0.05, display: typography.line_height.toFixed(2) },
+                  { key: 'measure_ch', label: '栏宽', min: 52, max: 88, step: 2, display: `${typography.measure_ch} ch` },
+                  { key: 'preload_pages', label: '预载页数', min: 0, max: 5, step: 1, display: `前后 ${typography.preload_pages} 页` },
+                ] as const
+              ).map((s) => (
+                <label key={s.key} className="space-y-1.5 text-xs">
+                  <span className="flex justify-between text-ink-secondary tabular-nums">
+                    <span>{s.label}</span>
+                    <span>{s.display}</span>
+                  </span>
+                  <input
+                    type="range"
+                    min={s.min}
+                    max={s.max}
+                    step={s.step}
+                    value={typography[s.key]}
+                    onChange={(e) => handleTypographyPatch({ [s.key]: Number(e.target.value) })}
+                    className="w-full"
+                  />
+                </label>
+              ))}
             </div>
 
             <div className="flex items-center justify-between border-t border-hairline pt-3 text-xs">
@@ -1349,9 +1399,9 @@ export function ServiceHub({
                 <span className="text-ink-secondary">默认解析档位</span>
                 <Select
                   ariaLabel="默认解析档位"
-                  value={config.default_parse_tier}
+                  value={normalizeParseTier(config.default_parse_tier)}
                   className="w-full"
-                  options={(['flash', 'medium', 'high', 'xhigh'] as ParseTier[]).map((t) => ({
+                  options={PARSE_TIERS.map((t) => ({
                     value: t,
                     label: TIER_META[t].label,
                   }))}
@@ -1442,71 +1492,32 @@ export function ServiceHub({
               <span>MinerU / M1 Pro 16GB 性能调参</span>
             </summary>
             <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3 text-xs">
-              <label className="space-y-1">
-                <span className="text-ink-secondary">滑动窗口页数</span>
-                <input
-                  type="number"
-                  min={4}
-                  max={64}
-                  value={config.memory_budget.processing_window_size}
-                  onChange={(e) =>
-                    updateBudgetField('processing_window_size', Math.max(4, Number(e.target.value) || 16))
-                  }
-                  className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-ink"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-ink-secondary">并发窗口数</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={4}
-                  value={config.memory_budget.max_concurrent_windows}
-                  onChange={(e) =>
-                    updateBudgetField('max_concurrent_windows', Math.max(1, Number(e.target.value) || 1))
-                  }
-                  className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-ink"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-ink-secondary">llama.cpp --parallel</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={8}
-                  value={config.memory_budget.llama_parallel}
-                  onChange={(e) =>
-                    updateBudgetField('llama_parallel', Math.max(1, Number(e.target.value) || 2))
-                  }
-                  className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-ink"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-ink-secondary">PDF 渲染 DPI</span>
-                <input
-                  type="number"
-                  min={72}
-                  max={300}
-                  value={config.memory_budget.pdf_render_dpi}
-                  onChange={(e) =>
-                    updateBudgetField('pdf_render_dpi', Math.max(72, Number(e.target.value) || 168))
-                  }
-                  className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-ink"
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="text-ink-secondary">VLM 空闲卸载（秒）</span>
-                <input
-                  type="number"
-                  min={15}
-                  max={600}
-                  value={config.memory_budget.vlm_idle_unload_secs}
-                  onChange={(e) =>
-                    updateBudgetField('vlm_idle_unload_secs', Math.max(15, Number(e.target.value) || 90))
-                  }
-                  className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-ink"
-                />
-              </label>
+              {(
+                [
+                  { key: 'processing_window_size', label: '滑动窗口页数', min: 4, max: 64, fallback: 16 },
+                  { key: 'max_concurrent_windows', label: '并发窗口数', min: 1, max: 2, fallback: 1 },
+                  { key: 'llama_parallel', label: 'llama.cpp --parallel', min: 1, max: 8, fallback: 2 },
+                  { key: 'pdf_render_dpi', label: 'PDF 渲染 DPI', min: 72, max: 300, fallback: 168 },
+                  { key: 'vlm_idle_unload_secs', label: 'VLM 空闲卸载（秒）', min: 15, max: 600, fallback: 90 },
+                ] as const
+              ).map((f) => (
+                <label key={f.key} className="space-y-1">
+                  <span className="text-ink-secondary">{f.label}</span>
+                  <input
+                    type="number"
+                    min={f.min}
+                    max={f.max}
+                    value={config.memory_budget[f.key]}
+                    onChange={(e) =>
+                      updateBudgetField(
+                        f.key,
+                        clampBudgetInt(e.target.value, f.min, f.max, f.fallback),
+                      )
+                    }
+                    className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-ink"
+                  />
+                </label>
+              ))}
               <div className="flex items-center justify-between gap-2 pt-4">
                 <span className="text-ink-secondary">低分扫描页自动超分</span>
                 <Switch

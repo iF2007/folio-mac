@@ -8,6 +8,7 @@ pub use core::db::{
     ParsedBlockRow, SchemaMigration, SearchHit, SnapshotMeta, TranslationCacheRecord,
     CURRENT_SCHEMA_VERSION, MAX_SNAPSHOT_BYTES,
 };
+pub use core::decode_html_entities;
 pub use core::engine_config::{
     default_engine_config_yaml, engine_config_path, load_or_create_engine_config,
     parse_engine_config, save_engine_config, EngineConfigError, FolioEngineConfig,
@@ -50,16 +51,19 @@ pub use engine::bench::{
     BenchError, BenchmarkComparison, StageTiming,
 };
 pub use engine::dict::{adler32, DictEntry, DictError, MdxDictionary, MAX_LINK_DEPTH};
-pub use engine::epub::{extract_epub_chapters, EpubChapter, EpubError};
+pub use engine::epub::{
+    extract_epub_chapter_at, extract_epub_chapters, EpubChapter, EpubError, MAX_EPUB_CHAPTER_BYTES,
+};
 pub use engine::mcp::{
     handle_mcp_jsonrpc, is_loopback_bind_addr, mcp_tools_list, start_mcp_http_server,
     McpServerConfig, McpServerHandle, DEFAULT_MCP_BIND_ADDR, MCP_PROTOCOL_VERSION,
 };
 pub use engine::memory_guard::{
-    classify_pressure, parse_vm_stat, sample_system_pressure, ActivationPlan, EvictionAction,
-    LoadedModel, MemoryBudgetReport, MemoryGuard, MemoryPressureLevel, ModelRole, VmStatSnapshot,
-    DEFAULT_APP_SAFE_LIMIT_MB, DEFAULT_TOTAL_UNIFIED_MEMORY_MB,
-    DEFAULT_TRANSLATOR_IDLE_UNLOAD_SECS, DEFAULT_VLM_IDLE_UNLOAD_SECS,
+    classify_pressure, parse_vm_stat, recommended_app_safe_limit_mb, sample_system_pressure,
+    ActivationPlan, EvictionAction, LoadedModel, MemoryBudgetReport, MemoryGuard,
+    MemoryPressureLevel, ModelRole, VmStatSnapshot, DEFAULT_APP_SAFE_LIMIT_MB,
+    DEFAULT_TOTAL_UNIFIED_MEMORY_MB, DEFAULT_TRANSLATOR_IDLE_UNLOAD_SECS,
+    DEFAULT_VLM_IDLE_UNLOAD_SECS,
 };
 pub use engine::pdf_native::{
     dark_filter_preserve_images, encode_png_rgba, normalize_pdf_rect_to_top_left, parse_tile_query,
@@ -89,18 +93,20 @@ pub use providers::llm::{
     OverrideLlmGateway, RerankItem, StreamEvent, ThinkingMode, VisionLlmOcrDriver,
 };
 pub use providers::mineru::{
-    build_llama_vlm_args, build_mineru_api_args, build_mineru_env, prepare_mineru_runtime,
-    reclaim_mineru_listener, resolve_mineru_api_binary, BlueGreenEnvManager, EnvSlot,
-    LlamaCppVlmConfig, MinerUError, MinerUHealthStatus, MinerULaunchConfig, MinerUManager,
+    build_llama_vlm_args, build_mineru_api_args, build_mineru_env, mineru_version_near,
+    mineru_version_supported, prepare_mineru_runtime, reclaim_mineru_listener,
+    resolve_mineru_api_binary, BlueGreenEnvManager, EnvSlot, LlamaCppVlmConfig, MinerUError,
+    MinerUHealthStatus, MinerULaunchConfig, MinerUManager,
 };
 pub use providers::model_hub::{
-    default_folio_model_dir, download_verified_file, existing_download_outcome, expand_user_path,
-    find_model_entry, is_mineru_pack, is_model_installed, is_safe_gguf_quant, list_hf_repo_files,
+    default_folio_model_dir, download_verified_file, ensure_mineru_complete_manifests,
+    existing_download_outcome, expand_user_path, find_model_entry, is_mineru_manifest_pack,
+    is_mineru_pack, is_model_installed, is_safe_gguf_quant, list_hf_repo_files,
     list_model_catalog_status, list_model_catalog_status_with_mineru, loose_series_match,
     mineru_home_dir, mineru_models_dir, mirror_env_vars, model_registry, normalize_hf_repo,
     resolve_download_url, resolve_hf_repo_file_url, resolve_model_target_path, safe_model_dir_name,
     sync_mineru_packs, validate_model_filename, DownloadOutcome, HfModelPreview, HfRepoFile,
-    ModelCatalogStatus, ModelEntry, ModelFileSpec, ModelHubError,
+    ModelCatalogStatus, ModelEntry, ModelFileSpec, ModelHubError, MINERU_COMPLETE_MARKER,
 };
 pub use providers::ocr::{
     apply_source_transform_bbox, extract_mineru_zip, normalize_azure_v4, normalize_llamaparse_bbox,

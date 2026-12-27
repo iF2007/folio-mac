@@ -12,11 +12,37 @@ import { formatModelBytes } from '@/lib/format'
 import {
   ipc,
   ipcErrorMessage,
+  normalizeParseTier,
+  restartMineruIfRunning,
   type AppSettings,
   type MinerUPackChoice,
   type ModelSource,
   type SetupStatus,
 } from '@/lib/ipc'
+
+const MIN_COMPATIBLE_MINERU: readonly [number, number, number] = [4, 5, 0]
+const RECOMMENDED_MINERU: readonly [number, number, number] = [4, 5, 6]
+
+export function parseSemver(version: string | null | undefined): [number, number, number] | null {
+  if (!version) return null
+  const match = version.trim().match(/^v?(\d+)\.(\d+)(?:\.(\d+))?/)
+  if (!match) return null
+  return [
+    Number.parseInt(match[1], 10),
+    Number.parseInt(match[2], 10),
+    match[3] ? Number.parseInt(match[3], 10) : 0,
+  ]
+}
+
+export function compareSemver(
+  a: readonly [number, number, number],
+  b: readonly [number, number, number],
+): number {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i]
+  }
+  return 0
+}
 
 interface SetupDialogProps {
   open: boolean
@@ -58,8 +84,22 @@ export function SetupDialog({
   )
   const pendingSize = formatModelBytes(pendingBytes(status))
   const mineruVersion = status.runtime.mineru_version
+  const parsedMineruVersion = parseSemver(mineruVersion)
+  const mineruVersionOk =
+    typeof status.runtime.mineru_version_ok === 'boolean'
+      ? status.runtime.mineru_version_ok
+      : parsedMineruVersion !== null && compareSemver(parsedMineruVersion, MIN_COMPATIBLE_MINERU) >= 0
+  const mineruIncompatible = Boolean(
+    status.runtime.mineru_api_found &&
+      (!mineruVersionOk ||
+        (parsedMineruVersion !== null &&
+          compareSemver(parsedMineruVersion, MIN_COMPATIBLE_MINERU) < 0)),
+  )
   const mineruNeedsUpgrade = Boolean(
-    status.runtime.mineru_api_found && mineruVersion && mineruVersion !== '4.5.6',
+    status.runtime.mineru_api_found &&
+      !mineruIncompatible &&
+      parsedMineruVersion !== null &&
+      compareSemver(parsedMineruVersion, RECOMMENDED_MINERU) < 0,
   )
 
   async function persist(next: AppSettings) {
@@ -93,31 +133,31 @@ export function SetupDialog({
     }
   }
 
-  async function handleSourceChange(source: ModelSource) {
+  async function runBusy(fallback: string, task: () => Promise<void>) {
     setBusy(true)
     setError(null)
     try {
-      await persist({
-        ...settings,
-        service_hub: { ...settings.service_hub, model_source: source },
-      })
+      await task()
     } catch (err: unknown) {
-      setError(ipcErrorMessage(err, '保存下载源失败。'))
+      setError(ipcErrorMessage(err, fallback))
     } finally {
       setBusy(false)
     }
   }
 
-  async function handleRecheck() {
-    setBusy(true)
-    setError(null)
-    try {
+  function handleSourceChange(source: ModelSource) {
+    return runBusy('保存下载源失败。', async () => {
+      await persist({
+        ...settings,
+        service_hub: { ...settings.service_hub, model_source: source },
+      })
+    })
+  }
+
+  function handleRecheck() {
+    return runBusy('重新检查失败。', async () => {
       await refresh()
-    } catch (err: unknown) {
-      setError(ipcErrorMessage(err, '重新检查失败。'))
-    } finally {
-      setBusy(false)
-    }
+    })
   }
 
   async function handleDownload() {
@@ -125,62 +165,65 @@ export function SetupDialog({
       setError(SETUP_COPY.offline)
       return
     }
-    setBusy(true)
-    setError(null)
     try {
-      const latest = await persist({
-        ...settings,
-        service_hub: {
-          ...settings.service_hub,
-          default_parse_tier:
-            packChoice === 'small_only' ? 'medium' : settings.service_hub.default_parse_tier,
-        },
-        setup: {
-          completed: false,
-          deferred: false,
-          auto_start_mineru: true,
-          mineru_choice: 'local',
-          pack_choice: packChoice,
-        },
-      })
-      const current = await refresh()
-      const files = current.runtime.downloads.filter((item) => !item.installed && item.filename)
-      let finished = 0
-      setProgress(SETUP_COPY.downloadingCount(0, files.length))
-      await mapPool(files, SETUP_DOWNLOAD_CONCURRENCY, async (item) => {
-        await ipc.downloadModel(item.model_id, item.filename)
-        finished += 1
-        setProgress(SETUP_COPY.downloadingCount(finished, files.length))
-      })
-      const after = await refresh()
-      if (after.runtime.runtime_ready) {
-        await ipc.startMineru()
-        await persist({
-          ...latest,
+      await runBusy('下载或启动失败。', async () => {
+        const latest = await persist({
+          ...settings,
+          service_hub: {
+            ...settings.service_hub,
+            default_parse_tier:
+              packChoice === 'small_only'
+                ? 'basic'
+                : normalizeParseTier(settings.service_hub.default_parse_tier),
+          },
           setup: {
-            completed: true,
+            completed: false,
             deferred: false,
             auto_start_mineru: true,
             mineru_choice: 'local',
             pack_choice: packChoice,
           },
         })
-        onOpenChange(false)
-      } else {
-        setError(SETUP_COPY.stillMissing)
-      }
-    } catch (err: unknown) {
-      setError(ipcErrorMessage(err, '下载或启动失败。'))
+        const current = await refresh()
+        const files = current.runtime.downloads.filter((item) => !item.installed && item.filename)
+        let finished = 0
+        setProgress(SETUP_COPY.downloadingCount(0, files.length))
+        await mapPool(files, SETUP_DOWNLOAD_CONCURRENCY, async (item) => {
+          await ipc.downloadModel(item.model_id, item.filename)
+          finished += 1
+          setProgress(SETUP_COPY.downloadingCount(finished, files.length))
+        })
+        const after = await refresh()
+        if (after.runtime.runtime_ready) {
+          const restarted = await restartMineruIfRunning()
+          if (!restarted?.reachable) {
+            await ipc.startMineru()
+          }
+          await persist({
+            ...latest,
+            setup: {
+              completed: true,
+              deferred: false,
+              auto_start_mineru: true,
+              mineru_choice: 'local',
+              pack_choice: packChoice,
+            },
+          })
+          onOpenChange(false)
+        } else {
+          if (files.length > 0) {
+            await restartMineruIfRunning()
+          }
+          setError(SETUP_COPY.stillMissing)
+        }
+      })
     } finally {
       setProgress(null)
-      setBusy(false)
     }
   }
 
-  async function handleLater() {
-    setBusy(true)
-    setError(null)
-    try {
+  function handleLater() {
+    return runBusy('保存设置失败。', async () => {
       await persist({
         ...settings,
         setup: {
@@ -192,17 +235,11 @@ export function SetupDialog({
         },
       })
       onOpenChange(false)
-    } catch (err: unknown) {
-      setError(ipcErrorMessage(err, '保存设置失败。'))
-    } finally {
-      setBusy(false)
-    }
+    })
   }
 
-  async function handleStart() {
-    setBusy(true)
-    setError(null)
-    try {
+  function handleStart() {
+    return runBusy('启动 MinerU 失败。', async () => {
       await ipc.startMineru()
       await persist({
         ...settings,
@@ -215,11 +252,7 @@ export function SetupDialog({
         },
       })
       onOpenChange(false)
-    } catch (err: unknown) {
-      setError(ipcErrorMessage(err, '启动 MinerU 失败。'))
-    } finally {
-      setBusy(false)
-    }
+    })
   }
 
   return (
@@ -252,10 +285,15 @@ export function SetupDialog({
             {status.runtime.mineru_api_path ? ` · ${status.runtime.mineru_api_path}` : ''}
             {mineruVersion ? ` · ${SETUP_COPY.mineruVersion(mineruVersion)}` : ''}
           </p>
+          {mineruIncompatible && (
+            <p role="alert" className="text-[11px] text-status-warn">
+              {SETUP_COPY.mineruIncompatible}
+            </p>
+          )}
           {mineruNeedsUpgrade && (
             <p className="text-[11px] text-status-warn">{SETUP_COPY.mineruUpgrade}</p>
           )}
-          {(!status.runtime.mineru_api_found || mineruNeedsUpgrade) && (
+          {(!status.runtime.mineru_api_found || mineruIncompatible || mineruNeedsUpgrade) && (
             <div className="rounded-md border border-hairline bg-surface px-3 py-2">
               <div className="text-[11px] text-ink-muted">{SETUP_COPY.installHintLabel}</div>
               <code className="mt-1 block break-all text-[11px] text-ink">
@@ -326,9 +364,11 @@ export function SetupDialog({
             {SETUP_COPY.pendingFiles(pending.length, pendingSize)}
           </p>
         )}
-        {!status.runtime.mineru_api_found && (
+        {!status.runtime.mineru_api_found ? (
           <p className="mt-2 text-[11px] text-ink-muted">{SETUP_COPY.downloadBlocked}</p>
-        )}
+        ) : !mineruVersionOk ? (
+          <p className="mt-2 text-[11px] text-status-warn">{SETUP_COPY.downloadBlockedVersion}</p>
+        ) : null}
         {progress && <p className="mt-2 text-[11px] text-accent-blue">{progress}</p>}
         {error && (
           <p role="alert" className="mt-2 text-[11px] text-status-warn">
@@ -351,7 +391,7 @@ export function SetupDialog({
             <Button
               type="button"
               size="sm"
-              disabled={busy || !status.runtime.mineru_api_found}
+              disabled={busy || !status.runtime.mineru_api_found || !mineruVersionOk}
               onClick={() => void handleDownload()}
             >
               {SETUP_COPY.download}

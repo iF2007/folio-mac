@@ -6,12 +6,13 @@ import { ConfirmDialog } from '@/components/ui/dialog'
 import { EmptyState } from '@/components/ui/empty-state'
 import { Select } from '@/components/ui/select'
 import {
+  PRESET_LABELS,
   PREVIEW_MODE_NOTICE,
   SECTION_EMPTY_STATES,
   TIER_META,
   type ServiceHubTab,
 } from '@/lib/copy'
-import { ipc, type BookRecord, type JobSnapshot, type ParseTier, type PresetId } from '@/lib/ipc'
+import { ipc, normalizeParseTier, type BookRecord, type JobSnapshot, type PresetId } from '@/lib/ipc'
 import { cn } from '@/lib/utils'
 
 type FormatFilter = 'all' | 'pdf' | 'epub' | 'image' | 'flash'
@@ -34,13 +35,6 @@ interface LibraryViewProps {
   onDeleteBook: (bookId: string) => void
   onOpenSettings: (tab?: ServiceHubTab) => void
   onDragDropNotice?: (msg: string) => void
-}
-
-const PRESET_LABEL: Record<PresetId, string> = {
-  local_offline: '全本地离线',
-  hybrid_fast: '混合极速',
-  cloud_lite: '全云端轻装',
-  custom: '自定义组合',
 }
 
 export function LibraryView({
@@ -140,13 +134,14 @@ export function LibraryView({
         !['png', 'jpg', 'jpeg', 'webp'].includes(b.file_format.toLowerCase())
       )
         return false
-      if (formatFilter === 'flash' && (b.parse_tier !== 'flash' || b.file_format.toLowerCase() === 'epub'))
+      const normalizedTier = normalizeParseTier(b.parse_tier)
+      if (formatFilter === 'flash' && (normalizedTier !== 'flash' || b.file_format.toLowerCase() === 'epub'))
         return false
       if (!q) return true
       return (
         b.title.toLowerCase().includes(q) ||
         b.file_format.toLowerCase().includes(q) ||
-        b.parse_tier.toLowerCase().includes(q)
+        normalizedTier.includes(q)
       )
     })
     if (sortOrder === 'title') {
@@ -254,7 +249,7 @@ export function LibraryView({
             onClick={() => onOpenSettings('overview')}
             className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-surface-elevated px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary hover:border-ink-muted hover:text-ink cursor-pointer"
           >
-            预设：{PRESET_LABEL[activePreset]}
+            预设：{PRESET_LABELS[activePreset]}
           </button>
         </div>
 
@@ -374,7 +369,8 @@ export function LibraryView({
             const progress = hasPages
               ? Math.min(100, Math.round(((book.last_page_idx + 1) / book.page_count) * 100))
               : 0
-            const tierInfo = TIER_META[book.parse_tier as ParseTier]
+            const normalizedTier = normalizeParseTier(book.parse_tier)
+            const tierInfo = TIER_META[normalizedTier]
             const isEpub = book.file_format.toLowerCase() === 'epub'
             return (
               <article
@@ -393,12 +389,12 @@ export function LibraryView({
                     <Badge tone="neutral">{book.file_format.toUpperCase()}</Badge>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge tone={!isEpub && book.parse_tier === 'flash' ? 'amber' : 'neutral'}>
+                    <Badge tone={!isEpub && normalizedTier === 'flash' ? 'amber' : 'neutral'}>
                       {isEpub
                         ? '已索引'
-                        : book.parse_tier === 'flash'
+                        : normalizedTier === 'flash'
                           ? '预览·待精排'
-                          : tierInfo?.short ?? book.parse_tier}
+                          : tierInfo.short}
                     </Badge>
                     {!isEpub && <Badge tone="neutral">{book.parse_mode}</Badge>}
                     {!isEpub && book.engine_id && <Badge tone="neutral">{book.engine_id}</Badge>}

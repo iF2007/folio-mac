@@ -162,6 +162,41 @@ pub enum BlockType {
 }
 
 impl BlockType {
+    /// Canonical `snake_case` wire/DB name matching `#[serde(rename_all = "snake_case")]`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Table => "table",
+            Self::Chart => "chart",
+            Self::Text => "text",
+            Self::Equation => "equation",
+            Self::List => "list",
+            Self::Index => "index",
+            Self::Code => "code",
+            Self::RefText => "ref_text",
+            Self::Header => "header",
+            Self::Footer => "footer",
+            Self::PageNumber => "page_number",
+            Self::AsideText => "aside_text",
+            Self::PageFootnote => "page_footnote",
+            Self::DocTitle => "doc_title",
+            Self::ParagraphTitle => "paragraph_title",
+            Self::ImageBody => "image_body",
+            Self::ImageCaption => "image_caption",
+            Self::ImageFootnote => "image_footnote",
+            Self::TableBody => "table_body",
+            Self::TableCaption => "table_caption",
+            Self::TableFootnote => "table_footnote",
+            Self::ChartBody => "chart_body",
+            Self::ChartCaption => "chart_caption",
+            Self::ChartFootnote => "chart_footnote",
+            Self::CodeBody => "code_body",
+            Self::AlgorithmBody => "algorithm_body",
+            Self::CodeCaption => "code_caption",
+            Self::CodeFootnote => "code_footnote",
+        }
+    }
+
     /// Returns true if this is one of the 16 top-level DocVortex block types.
     pub fn is_top_level(self) -> bool {
         matches!(
@@ -240,13 +275,13 @@ pub struct ParsedPage {
     pub blocks: Vec<DocumentBlock>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ParseTier {
     Flash,
-    Medium,
-    High,
-    Xhigh,
+    Basic,
+    Standard,
+    Advanced,
 }
 
 impl<'de> Deserialize<'de> for ParseTier {
@@ -257,41 +292,49 @@ impl<'de> Deserialize<'de> for ParseTier {
         let raw = String::deserialize(deserializer)?;
         Self::from_mineru_wire(&raw).ok_or_else(|| {
             serde::de::Error::custom(format!(
-                "unknown parse tier `{raw}` (expected flash/medium/high/xhigh)"
+                "unknown parse tier `{raw}` (expected flash/basic/standard/advanced)"
             ))
         })
     }
 }
 
 impl ParseTier {
-    /// Canonical effort parameter name (`flash` / `medium` / `high` / `xhigh`).
+    /// Canonical MinerU 4.5.6 tier name (`flash` / `basic` / `standard` / `advanced`).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Flash => "flash",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::Xhigh => "xhigh",
+            Self::Basic => "basic",
+            Self::Standard => "standard",
+            Self::Advanced => "advanced",
         }
     }
 
     /// Corresponding MinerU API/CLI `--tier` value (`flash` / `basic` / `standard` / `advanced`).
     pub const fn mineru_tier(self) -> &'static str {
-        match self {
-            Self::Flash => "flash",
-            Self::Medium => "basic",
-            Self::High => "standard",
-            Self::Xhigh => "advanced",
-        }
+        self.as_str()
     }
 
-    /// Map MinerU wire metadata (`extensions.mineru.effort` or `extensions.mineru.tier`) to `ParseTier`.
+    /// Alias for [`Self::mineru_tier`], preserved for [`crate::MinerUTierCeiling`] compatibility.
+    pub const fn as_mineru_tier(self) -> &'static str {
+        self.as_str()
+    }
+
+    /// Map MinerU wire metadata (`extensions.mineru.effort` or `extensions.mineru.tier`)
+    /// and legacy tier names (`medium` / `high` / `xhigh`) to [`ParseTier`]
+    /// (case-insensitive, surrounding whitespace ignored).
     pub fn from_mineru_wire(val: &str) -> Option<Self> {
-        match val {
-            "flash" => Some(Self::Flash),
-            "medium" | "basic" => Some(Self::Medium),
-            "high" | "standard" => Some(Self::High),
-            "xhigh" | "advanced" => Some(Self::Xhigh),
-            _ => None,
+        let trimmed = val.trim();
+        if trimmed.eq_ignore_ascii_case("flash") {
+            Some(Self::Flash)
+        } else if trimmed.eq_ignore_ascii_case("basic") || trimmed.eq_ignore_ascii_case("medium") {
+            Some(Self::Basic)
+        } else if trimmed.eq_ignore_ascii_case("standard") || trimmed.eq_ignore_ascii_case("high") {
+            Some(Self::Standard)
+        } else if trimmed.eq_ignore_ascii_case("advanced") || trimmed.eq_ignore_ascii_case("xhigh")
+        {
+            Some(Self::Advanced)
+        } else {
+            None
         }
     }
 }
@@ -559,10 +602,10 @@ pub enum MinerUSetupChoice {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MinerUPackChoice {
-    /// ONNX small models plus the GGUF VLM pack used by the default `high` tier.
+    /// ONNX small models plus the GGUF VLM pack used by the default `standard` tier.
     #[default]
     Recommended,
-    /// ONNX small models only. Enough for `flash` and `medium`.
+    /// ONNX small models only. Enough for `flash` and `basic`.
     SmallOnly,
     Later,
 }
@@ -658,6 +701,69 @@ mod tests {
         assert!(!settings.setup.completed);
         assert!(settings.setup.auto_start_mineru);
         assert_eq!(settings.setup.pack_choice, MinerUPackChoice::Recommended);
+        assert_eq!(settings.service_hub.default_parse_tier, ParseTier::Standard);
+    }
+
+    #[test]
+    fn parse_tier_serializes_canonical_names_and_accepts_legacy_aliases() {
+        assert_eq!(
+            serde_json::to_string(&ParseTier::Flash).unwrap(),
+            "\"flash\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ParseTier::Basic).unwrap(),
+            "\"basic\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ParseTier::Standard).unwrap(),
+            "\"standard\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ParseTier::Advanced).unwrap(),
+            "\"advanced\""
+        );
+
+        assert_eq!(
+            serde_json::from_str::<ParseTier>("\"medium\"").unwrap(),
+            ParseTier::Basic
+        );
+        assert_eq!(
+            serde_json::from_str::<ParseTier>("\"high\"").unwrap(),
+            ParseTier::Standard
+        );
+        assert_eq!(
+            serde_json::from_str::<ParseTier>("\"xhigh\"").unwrap(),
+            ParseTier::Advanced
+        );
+        // Case-insensitive and whitespace-trimmed parsing for legacy and canonical names
+        for (raw, expected) in [
+            ("High", ParseTier::Standard),
+            ("HIGH", ParseTier::Standard),
+            (" high ", ParseTier::Standard),
+            ("Medium", ParseTier::Basic),
+            ("MEDIUM", ParseTier::Basic),
+            ("XHigh", ParseTier::Advanced),
+            ("  xHigh\t", ParseTier::Advanced),
+            ("FLASH", ParseTier::Flash),
+            (" Basic ", ParseTier::Basic),
+            ("Standard", ParseTier::Standard),
+            ("ADVANCED", ParseTier::Advanced),
+        ] {
+            assert_eq!(
+                ParseTier::from_mineru_wire(raw),
+                Some(expected),
+                "from_mineru_wire({raw:?})"
+            );
+            let json = serde_json::to_string(raw).unwrap();
+            assert_eq!(
+                serde_json::from_str::<ParseTier>(&json).unwrap(),
+                expected,
+                "serde deserialize({raw:?})"
+            );
+        }
+        assert!(ParseTier::Flash < ParseTier::Basic);
+        assert!(ParseTier::Basic < ParseTier::Standard);
+        assert!(ParseTier::Standard < ParseTier::Advanced);
     }
 
     #[test]

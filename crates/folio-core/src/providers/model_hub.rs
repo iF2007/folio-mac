@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use futures_util::StreamExt;
@@ -286,7 +288,7 @@ pub fn model_registry() -> Vec<ModelEntry> {
             hf_repo: "jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF".into(),
             modelscope_repo: Some("jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF".into()),
             file_count: Some(2),
-            total_size_bytes: None,
+            total_size_bytes: Some(1_240_476_096),
             default_files: vec![
                 ModelFileSpec {
                     filename: "MinerU2.5-Pro-2605-1.2B-Q8_0.gguf".into(),
@@ -391,6 +393,16 @@ pub fn is_mineru_pack(model_id: &str) -> bool {
     )
 }
 
+/// MinerU packs without a built-in release manifest (`has_release_manifest = False` in
+/// MinerU 4.5.6 `mineru/model/registry.py`), which require a v1 `.mineru_complete`
+/// JSON manifest when `model.source == "local"` (strict offline mode).
+pub fn is_mineru_manifest_pack(model_id: &str) -> bool {
+    matches!(
+        model_id,
+        "MinerU2.5-Pro-2605-1.2B" | "MinerU2.5-Pro-2605-1.2B-GGUF"
+    )
+}
+
 /// Expand a leading `~/` against `$HOME`. Other paths are returned unchanged.
 pub fn expand_user_path(raw: &str) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("~/") {
@@ -424,23 +436,431 @@ pub fn mineru_models_dir() -> PathBuf {
 
 /// Hard-link or copy MinerU packs from `source_root` into `dest_root` when the
 /// destination file is missing. Existing destination files are left untouched.
+///
+/// Also ensures non-release-manifest MinerU packs (such as GGUF and MLX VLM packs)
+/// have a valid v1 `.mineru_complete` manifest under `dest_root` once all expected
+/// files are verified complete, so `source: local` strict offline mode succeeds.
 pub fn sync_mineru_packs(source_root: &Path, dest_root: &Path) -> std::io::Result<()> {
-    if source_root == dest_root || !source_root.is_dir() {
-        return Ok(());
+    if source_root != dest_root && source_root.is_dir() {
+        std::fs::create_dir_all(dest_root)?;
+        for entry in model_registry() {
+            if !is_mineru_pack(&entry.id) {
+                continue;
+            }
+            let src_dir = source_root.join(&entry.id);
+            if !src_dir.is_dir() {
+                continue;
+            }
+            let dest_dir = dest_root.join(&entry.id);
+            sync_model_tree(&src_dir, &dest_dir)?;
+        }
     }
-    std::fs::create_dir_all(dest_root)?;
-    for entry in model_registry() {
-        if !is_mineru_pack(&entry.id) {
-            continue;
-        }
-        let src_dir = source_root.join(&entry.id);
-        if !src_dir.is_dir() {
-            continue;
-        }
-        let dest_dir = dest_root.join(&entry.id);
-        sync_model_tree(&src_dir, &dest_dir)?;
+    if dest_root.is_dir() {
+        ensure_mineru_complete_manifests(dest_root)?;
     }
     Ok(())
+}
+
+/// MinerU 4.5.6 completion marker filename (`mineru/model/_download_manifest.py`).
+pub const MINERU_COMPLETE_MARKER: &str = ".mineru_complete";
+const MINERU_MANIFEST_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct MinerUCompleteManifest {
+    version: u32,
+    files: BTreeMap<String, u64>,
+}
+
+/// Ensure every complete non-release-manifest MinerU pack under `model_root`
+/// (`MinerU2.5-Pro-2605-1.2B-GGUF`, `MinerU2.5-Pro-2605-1.2B`) has a valid v1
+/// `.mineru_complete` JSON manifest matching MinerU 4.5.6's `_download_manifest.py`.
+///
+/// Never writes `.mineru_complete` when any expected file is missing, has an invalid
+/// size, or a `.part` temp file is present.
+pub fn ensure_mineru_complete_manifests(model_root: &Path) -> std::io::Result<()> {
+    if !model_root.is_dir() {
+        return Ok(());
+    }
+    for entry in model_registry() {
+        if !is_mineru_manifest_pack(&entry.id) {
+            continue;
+        }
+        let _ = ensure_mineru_complete_manifest_for_entry(model_root, &entry)?;
+    }
+    Ok(())
+}
+
+fn remove_stale_mineru_marker(marker_path: &Path) {
+    if std::fs::symlink_metadata(marker_path).is_ok() {
+        let _ = std::fs::remove_file(marker_path);
+    }
+}
+
+fn ensure_mineru_complete_manifest_for_entry(
+    model_root: &Path,
+    entry: &ModelEntry,
+) -> std::io::Result<bool> {
+    let pack_dir = model_root.join(&entry.id);
+    let Ok(pack_meta) = std::fs::symlink_metadata(&pack_dir) else {
+        return Ok(false);
+    };
+    if pack_meta.file_type().is_symlink() || !pack_meta.is_dir() {
+        return Ok(false);
+    }
+
+    let marker_path = pack_dir.join(MINERU_COMPLETE_MARKER);
+    if dir_contains_part_file(&pack_dir)? {
+        remove_stale_mineru_marker(&marker_path);
+        return Ok(false);
+    }
+
+    let files = if !entry.default_files.is_empty() {
+        let Some(verified) = verified_pinned_manifest_files(&pack_dir, &entry.default_files) else {
+            remove_stale_mineru_marker(&marker_path);
+            return Ok(false);
+        };
+        verified
+    } else {
+        let Some(verified) = verified_full_repo_manifest_files(&pack_dir)? else {
+            remove_stale_mineru_marker(&marker_path);
+            return Ok(false);
+        };
+        verified
+    };
+
+    if files.is_empty() {
+        remove_stale_mineru_marker(&marker_path);
+        return Ok(false);
+    }
+
+    let manifest = MinerUCompleteManifest {
+        version: MINERU_MANIFEST_VERSION,
+        files,
+    };
+    if read_valid_mineru_manifest(&pack_dir, &marker_path).as_ref() == Some(&manifest) {
+        return Ok(false);
+    }
+
+    write_mineru_manifest_atomic(&marker_path, &manifest)?;
+    Ok(true)
+}
+
+fn verify_regular_file_within(
+    pack_dir: &Path,
+    canonical_pack_dir: &Path,
+    rel_path: &str,
+) -> Option<u64> {
+    if !is_mineru_payload_path(rel_path) {
+        return None;
+    }
+    let mut cur = pack_dir.to_path_buf();
+    for seg in rel_path.split('/') {
+        cur.push(seg);
+        let meta = std::fs::symlink_metadata(&cur).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+    }
+    let leaf_meta = std::fs::symlink_metadata(&cur).ok()?;
+    if leaf_meta.file_type().is_symlink() || !leaf_meta.is_file() {
+        return None;
+    }
+    let canonical_leaf = std::fs::canonicalize(&cur).ok()?;
+    if !canonical_leaf.starts_with(canonical_pack_dir) {
+        return None;
+    }
+    Some(leaf_meta.len())
+}
+
+fn read_valid_mineru_manifest(
+    pack_dir: &Path,
+    marker_path: &Path,
+) -> Option<MinerUCompleteManifest> {
+    let pack_meta = std::fs::symlink_metadata(pack_dir).ok()?;
+    if pack_meta.file_type().is_symlink() || !pack_meta.is_dir() {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(marker_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let canonical_pack = std::fs::canonicalize(pack_dir).ok()?;
+    let canonical_marker = std::fs::canonicalize(marker_path).ok()?;
+    if !canonical_marker.starts_with(&canonical_pack) {
+        return None;
+    }
+    let raw = std::fs::read_to_string(marker_path).ok()?;
+    let parsed: MinerUCompleteManifest = serde_json::from_str(&raw).ok()?;
+    if parsed.version != MINERU_MANIFEST_VERSION || parsed.files.is_empty() {
+        return None;
+    }
+    if parsed
+        .files
+        .keys()
+        .any(|name| !is_mineru_payload_path(name))
+    {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn verify_mineru_complete_manifest(pack_dir: &Path) -> Option<MinerUCompleteManifest> {
+    let marker_path = pack_dir.join(MINERU_COMPLETE_MARKER);
+    let manifest = read_valid_mineru_manifest(pack_dir, &marker_path)?;
+    let canonical_pack = std::fs::canonicalize(pack_dir).ok()?;
+    for (rel, &expected_len) in &manifest.files {
+        let actual_len = verify_regular_file_within(pack_dir, &canonical_pack, rel)?;
+        if actual_len != expected_len {
+            return None;
+        }
+    }
+    Some(manifest)
+}
+
+fn write_mineru_manifest_atomic(
+    marker_path: &Path,
+    manifest: &MinerUCompleteManifest,
+) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static MANIFEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = marker_path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("manifest path missing parent directory"))?;
+    let seq = MANIFEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_path = parent.join(format!("{MINERU_COMPLETE_MARKER}.{pid}.{seq}.tmp"));
+
+    let mut json = serde_json::to_string(manifest)
+        .map_err(|e| std::io::Error::other(format!("serialize .mineru_complete failed: {e}")))?;
+    json.push('\n');
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp_path)?;
+        f.write_all(json.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&tmp_path, marker_path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn is_mineru_payload_path(rel: &str) -> bool {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains('\\')
+        || rel.bytes().any(|b| b < 32)
+    {
+        return false;
+    }
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == ".." || matches!(*p, ".cache" | "._____temp"))
+    {
+        return false;
+    }
+    let Some(&file_name) = parts.last() else {
+        return false;
+    };
+    !(matches!(
+        file_name,
+        ".mineru_complete" | ".mineru_files.json" | ".msc" | ".mdl" | ".mv"
+    ) || file_name.starts_with(".mineru_complete.")
+        || file_name.ends_with(".part"))
+}
+
+fn is_weight_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        ".safetensors",
+        ".bin",
+        ".pth",
+        ".pt",
+        ".onnx",
+        ".gguf",
+        ".pdiparams",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn dir_contains_part_file(root: &Path) -> std::io::Result<bool> {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for ent in std::fs::read_dir(&dir)? {
+            let ent = ent?;
+            let path = ent.path();
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let name = ent.file_name().to_string_lossy().to_string();
+            if meta.is_dir() {
+                if !matches!(name.as_str(), ".cache" | "._____temp") {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if name.ends_with(".part") {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn verified_pinned_manifest_files(
+    pack_dir: &Path,
+    default_files: &[ModelFileSpec],
+) -> Option<BTreeMap<String, u64>> {
+    let pack_meta = std::fs::symlink_metadata(pack_dir).ok()?;
+    if pack_meta.file_type().is_symlink() || !pack_meta.is_dir() {
+        return None;
+    }
+    let canonical_pack = std::fs::canonicalize(pack_dir).ok()?;
+    let mut out = BTreeMap::new();
+    for spec in default_files {
+        let len = verify_regular_file_within(pack_dir, &canonical_pack, &spec.filename)?;
+        let size_ok = match spec.size_bytes {
+            Some(expected) => len == expected,
+            None => len >= 1024,
+        };
+        if !size_ok {
+            return None;
+        }
+        out.insert(spec.filename.clone(), len);
+    }
+    Some(out)
+}
+
+fn verified_full_repo_manifest_files(
+    pack_dir: &Path,
+) -> std::io::Result<Option<BTreeMap<String, u64>>> {
+    let Ok(pack_meta) = std::fs::symlink_metadata(pack_dir) else {
+        return Ok(None);
+    };
+    if pack_meta.file_type().is_symlink() || !pack_meta.is_dir() {
+        return Ok(None);
+    }
+    let canonical_pack = std::fs::canonicalize(pack_dir)?;
+
+    let mut files = BTreeMap::new();
+    let mut has_weight = false;
+    let mut has_config_json = false;
+    let mut index_paths = Vec::new();
+    let mut stack = vec![pack_dir.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        for ent in std::fs::read_dir(&dir)? {
+            let ent = ent?;
+            let path = ent.path();
+            let sym_meta = std::fs::symlink_metadata(&path)?;
+            let name = ent.file_name().to_string_lossy().to_string();
+            if sym_meta.file_type().is_symlink() {
+                // Reject any symlink inside the model pack tree to prevent escaping `model_dir`.
+                return Ok(None);
+            }
+            if sym_meta.is_dir() {
+                if !matches!(name.as_str(), ".cache" | "._____temp") && !name.starts_with('.') {
+                    let canonical_sub = std::fs::canonicalize(&path)?;
+                    if !canonical_sub.starts_with(&canonical_pack) {
+                        return Ok(None);
+                    }
+                    stack.push(path);
+                }
+                continue;
+            }
+            if !sym_meta.is_file() {
+                continue;
+            }
+            let Ok(rel_path) = path.strip_prefix(pack_dir) else {
+                continue;
+            };
+            let rel = rel_path
+                .components()
+                .filter_map(|c| c.as_os_str().to_str())
+                .collect::<Vec<_>>()
+                .join("/");
+            if !is_mineru_payload_path(&rel) {
+                continue;
+            }
+            let canonical_file = std::fs::canonicalize(&path)?;
+            if !canonical_file.starts_with(&canonical_pack) {
+                return Ok(None);
+            }
+            let len = sym_meta.len();
+            if is_weight_filename(&name) {
+                if len == 0 {
+                    return Ok(None);
+                }
+                has_weight = true;
+            }
+            if rel == "config.json" {
+                if len == 0 {
+                    return Ok(None);
+                }
+                let Ok(raw_cfg) = std::fs::read_to_string(&path) else {
+                    return Ok(None);
+                };
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_cfg) else {
+                    return Ok(None);
+                };
+                if !val.is_object() {
+                    return Ok(None);
+                }
+                has_config_json = true;
+            }
+            if name.ends_with(".safetensors.index.json") || name.ends_with(".bin.index.json") {
+                index_paths.push(path);
+            }
+            files.insert(rel, len);
+        }
+    }
+
+    if !has_weight || !has_config_json {
+        return Ok(None);
+    }
+
+    // Verify every shard referenced by weight index JSONs is a regular non-symlink file inside `pack_dir`.
+    for index_path in index_paths {
+        let Ok(raw) = std::fs::read_to_string(&index_path) else {
+            return Ok(None);
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return Ok(None);
+        };
+        let Some(weight_map) = val.get("weight_map").and_then(|v| v.as_object()) else {
+            return Ok(None);
+        };
+        if weight_map.is_empty() {
+            return Ok(None);
+        }
+        let index_dir = index_path.parent().unwrap_or(pack_dir);
+        let canonical_index_dir = std::fs::canonicalize(index_dir)?;
+        if !canonical_index_dir.starts_with(&canonical_pack) {
+            return Ok(None);
+        }
+        for shard_val in weight_map.values() {
+            let Some(shard_name) = shard_val.as_str() else {
+                return Ok(None);
+            };
+            let Some(shard_len) =
+                verify_regular_file_within(index_dir, &canonical_pack, shard_name)
+            else {
+                return Ok(None);
+            };
+            if shard_len == 0 {
+                return Ok(None);
+            }
+        }
+    }
+
+    Ok(Some(files))
 }
 
 fn sync_model_tree(src_dir: &Path, dest_dir: &Path) -> std::io::Result<()> {
@@ -462,6 +882,9 @@ fn sync_model_tree(src_dir: &Path, dest_dir: &Path) -> std::io::Result<()> {
                 continue;
             }
             if !meta.is_file() || dest.exists() {
+                continue;
+            }
+            if ent.file_name().to_string_lossy().ends_with(".part") {
                 continue;
             }
             if let Some(parent) = dest.parent() {
@@ -956,32 +1379,37 @@ pub fn mirror_env_vars(source: ModelSource) -> Vec<(String, String)> {
 }
 
 /// Check if a model directory appears genuinely installed (ignores empty subdirs,
-/// `.part` temp files, and tiny stub files).
+/// `.part` temp files, forged `.mineru_complete` markers, symlinks, and tiny stub files).
 pub fn is_model_installed(model_dir: &Path, entry: &ModelEntry) -> bool {
     let dir_name = entry.id.replace('/', "--");
     let candidate_a = model_dir.join(&entry.id);
     let candidate_b = model_dir.join(&dir_name);
     for dir in [candidate_a, candidate_b] {
-        if !dir.is_dir() {
+        let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
             continue;
         }
-        if dir.join(".mineru_complete").is_file() {
-            return true;
-        }
         if !entry.default_files.is_empty() {
-            let all_present = entry.default_files.iter().all(|spec| {
-                let p = dir.join(&spec.filename);
-                std::fs::metadata(&p)
-                    .map(|m| {
-                        m.is_file()
-                            && match spec.size_bytes {
-                                Some(expected) => m.len() == expected,
-                                None => m.len() >= 1024,
-                            }
-                    })
-                    .unwrap_or(false)
-            });
-            if all_present {
+            if dir_contains_part_file(&dir).unwrap_or(true) {
+                continue;
+            }
+            if verified_pinned_manifest_files(&dir, &entry.default_files).is_some() {
+                return true;
+            }
+            continue;
+        }
+        if is_mineru_manifest_pack(&entry.id) {
+            if dir_contains_part_file(&dir).unwrap_or(true) {
+                continue;
+            }
+            if verify_mineru_complete_manifest(&dir).is_some()
+                && verified_full_repo_manifest_files(&dir)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
                 return true;
             }
             continue;
@@ -1776,6 +2204,246 @@ mod tests {
 
         sync_mineru_packs(&mineru_models, &folio_models).unwrap();
         assert!(is_model_installed(&folio_models, &torch));
+        // Release-manifest packs (torch/onnx) do not need `.mineru_complete` written.
+        assert!(!folio_models
+            .join(&torch.id)
+            .join(MINERU_COMPLETE_MARKER)
+            .exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_mineru_complete_writes_v1_manifest_for_complete_gguf_and_mlx_and_refuses_partial() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("mhub_complete_{}", uuid::Uuid::new_v4()));
+        let folio_models = root.join("folio-models");
+        let gguf = find_model_entry("MinerU2.5-Pro-2605-1.2B-GGUF").unwrap();
+        let gguf_dir = folio_models.join(&gguf.id);
+        std::fs::create_dir_all(&gguf_dir).unwrap();
+
+        let main_spec = &gguf.default_files[0];
+        let mmproj_spec = &gguf.default_files[1];
+        let main_path = gguf_dir.join(&main_spec.filename);
+        let mmproj_path = gguf_dir.join(&mmproj_spec.filename);
+        let marker_path = gguf_dir.join(MINERU_COMPLETE_MARKER);
+
+        // 1. Partial download (only 1 of 2 files): must NOT forge `.mineru_complete`.
+        let f1 = std::fs::File::create(&main_path).unwrap();
+        f1.set_len(main_spec.size_bytes.unwrap()).unwrap();
+        ensure_mineru_complete_manifests(&folio_models).unwrap();
+        assert!(!marker_path.exists());
+
+        // 2. Second file present but truncated (wrong size): still must NOT write `.mineru_complete`.
+        let f2 = std::fs::File::create(&mmproj_path).unwrap();
+        f2.set_len(1024).unwrap();
+        ensure_mineru_complete_manifests(&folio_models).unwrap();
+        assert!(!marker_path.exists());
+
+        // 3. Both files match exact sizes, but an in-flight `.part` file exists: must NOT write.
+        f2.set_len(mmproj_spec.size_bytes.unwrap()).unwrap();
+        let part_path = gguf_dir.join("downloading.gguf.part");
+        std::fs::write(&part_path, b"partial").unwrap();
+        ensure_mineru_complete_manifests(&folio_models).unwrap();
+        assert!(!marker_path.exists());
+        std::fs::remove_file(&part_path).unwrap();
+
+        // 4. Clean complete pack -> `sync_mineru_packs` (even with missing source_root) writes valid v1 JSON.
+        sync_mineru_packs(&root.join("nonexistent-mineru"), &folio_models).unwrap();
+        assert!(marker_path.is_file());
+        let raw = std::fs::read_to_string(&marker_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["version"], 1);
+        assert_eq!(
+            parsed["files"][&main_spec.filename],
+            serde_json::json!(main_spec.size_bytes.unwrap())
+        );
+        assert_eq!(
+            parsed["files"][&mmproj_spec.filename],
+            serde_json::json!(mmproj_spec.size_bytes.unwrap())
+        );
+
+        // 5. Idempotent re-run keeps manifest intact without rewriting.
+        assert!(!ensure_mineru_complete_manifest_for_entry(&folio_models, &gguf).unwrap());
+
+        // 6. Legacy 0-byte marker gets upgraded once verified complete.
+        std::fs::write(&marker_path, b"").unwrap();
+        assert!(ensure_mineru_complete_manifest_for_entry(&folio_models, &gguf).unwrap());
+        let upgraded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&marker_path).unwrap()).unwrap();
+        assert_eq!(upgraded["version"], 1);
+
+        // 7. MLX full-repo pack: requires config.json + weight + all index shards.
+        let mlx = find_model_entry("MinerU2.5-Pro-2605-1.2B").unwrap();
+        let mlx_dir = folio_models.join(&mlx.id);
+        std::fs::create_dir_all(&mlx_dir).unwrap();
+        let mlx_marker = mlx_dir.join(MINERU_COMPLETE_MARKER);
+        std::fs::write(mlx_dir.join("config.json"), b"{\"model_type\":\"vlm\"}").unwrap();
+        std::fs::write(
+            mlx_dir.join("model.safetensors.index.json"),
+            br#"{"weight_map":{"a":"shard-1.safetensors","b":"shard-2.safetensors"}}"#,
+        )
+        .unwrap();
+        std::fs::write(mlx_dir.join("shard-1.safetensors"), vec![1u8; 64]).unwrap();
+        // Missing shard-2 -> must NOT write `.mineru_complete`.
+        ensure_mineru_complete_manifests(&folio_models).unwrap();
+        assert!(!mlx_marker.exists());
+
+        std::fs::write(mlx_dir.join("shard-2.safetensors"), vec![2u8; 128]).unwrap();
+        ensure_mineru_complete_manifests(&folio_models).unwrap();
+        assert!(mlx_marker.is_file());
+        let mlx_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mlx_marker).unwrap()).unwrap();
+        assert_eq!(mlx_json["version"], 1);
+        assert_eq!(mlx_json["files"]["shard-1.safetensors"], 64);
+        assert_eq!(mlx_json["files"]["shard-2.safetensors"], 128);
+        assert_eq!(mlx_json["files"]["config.json"], 20);
+        assert!(is_model_installed(&folio_models, &mlx));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mineru_complete_anti_forgery_and_symlink_escape_guards() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("mhub_forgery_{}", uuid::Uuid::new_v4()));
+        let models = root.join("models");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let gguf = find_model_entry("MinerU2.5-Pro-2605-1.2B-GGUF").unwrap();
+        let gguf_dir = models.join(&gguf.id);
+        std::fs::create_dir_all(&gguf_dir).unwrap();
+        let gguf_marker = gguf_dir.join(MINERU_COMPLETE_MARKER);
+
+        // Attack 1: Corrupted JSON `.mineru_complete` with no weights
+        std::fs::write(&gguf_marker, b"{not-valid-json").unwrap();
+        assert!(!is_model_installed(&models, &gguf));
+        ensure_mineru_complete_manifests(&models).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&gguf_marker).is_err(),
+            "corrupted marker must be deleted on validation failure"
+        );
+
+        // Attack 2: 0-byte `.mineru_complete`
+        std::fs::write(&gguf_marker, b"").unwrap();
+        assert!(!is_model_installed(&models, &gguf));
+        ensure_mineru_complete_manifests(&models).unwrap();
+        assert!(std::fs::symlink_metadata(&gguf_marker).is_err());
+
+        // Attack 3: Symlink `.mineru_complete` -> /etc/hosts
+        std::os::unix::fs::symlink("/etc/hosts", &gguf_marker).unwrap();
+        assert!(!is_model_installed(&models, &gguf));
+        ensure_mineru_complete_manifests(&models).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&gguf_marker).is_err(),
+            "symlink marker must be unlinked when pack is invalid"
+        );
+
+        // Attack 4: Truncated weight + previously valid `.mineru_complete`
+        let main_spec = &gguf.default_files[0];
+        let mmproj_spec = &gguf.default_files[1];
+        let main_path = gguf_dir.join(&main_spec.filename);
+        let mmproj_path = gguf_dir.join(&mmproj_spec.filename);
+        std::fs::File::create(&main_path)
+            .unwrap()
+            .set_len(main_spec.size_bytes.unwrap())
+            .unwrap();
+        std::fs::File::create(&mmproj_path)
+            .unwrap()
+            .set_len(mmproj_spec.size_bytes.unwrap())
+            .unwrap();
+        ensure_mineru_complete_manifests(&models).unwrap();
+        assert!(gguf_marker.is_file());
+        assert!(is_model_installed(&models, &gguf));
+
+        // Now truncate mmproj while keeping the old `.mineru_complete`
+        std::fs::File::create(&mmproj_path)
+            .unwrap()
+            .set_len(4096)
+            .unwrap();
+        assert!(
+            !is_model_installed(&models, &gguf),
+            "truncated weight with stale marker must NOT report installed"
+        );
+        ensure_mineru_complete_manifests(&models).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&gguf_marker).is_err(),
+            "stale marker must be removed after weight truncation"
+        );
+
+        // Attack 5: Weight symlink escaping `model_dir` (pinned GGUF pack)
+        let outside_weight = outside.join("fake_mmproj.gguf");
+        std::fs::File::create(&outside_weight)
+            .unwrap()
+            .set_len(mmproj_spec.size_bytes.unwrap())
+            .unwrap();
+        std::fs::remove_file(&mmproj_path).unwrap();
+        std::os::unix::fs::symlink(&outside_weight, &mmproj_path).unwrap();
+        assert!(
+            !is_model_installed(&models, &gguf),
+            "pinned weight symlink escaping model_dir must be rejected"
+        );
+        ensure_mineru_complete_manifests(&models).unwrap();
+        assert!(std::fs::symlink_metadata(&gguf_marker).is_err());
+
+        // Attack 5b + Attack 6: MLX full-repo pack with non-JSON `config.json` and symlinked weight
+        let mlx = find_model_entry("MinerU2.5-Pro-2605-1.2B").unwrap();
+        let mlx_dir = models.join(&mlx.id);
+        std::fs::create_dir_all(&mlx_dir).unwrap();
+        let mlx_marker = mlx_dir.join(MINERU_COMPLETE_MARKER);
+        std::fs::write(mlx_dir.join("model.safetensors"), vec![1u8; 64]).unwrap();
+
+        // Non-JSON `config.json`
+        std::fs::write(mlx_dir.join("config.json"), b"not json at all").unwrap();
+        std::fs::write(
+            &mlx_marker,
+            r#"{"version":1,"files":{"config.json":15,"model.safetensors":64}}"#,
+        )
+        .unwrap();
+        assert!(
+            !is_model_installed(&models, &mlx),
+            "non-JSON config.json must be rejected even with matching manifest"
+        );
+        ensure_mineru_complete_manifests(&models).unwrap();
+        assert!(std::fs::symlink_metadata(&mlx_marker).is_err());
+
+        // JSON array (non-object) `config.json`
+        std::fs::write(mlx_dir.join("config.json"), b"[1, 2, 3]").unwrap();
+        assert!(!is_model_installed(&models, &mlx));
+        ensure_mineru_complete_manifests(&models).unwrap();
+        assert!(std::fs::symlink_metadata(&mlx_marker).is_err());
+
+        // Valid JSON object `config.json`, but weight is a symlink escaping `model_dir`
+        std::fs::write(mlx_dir.join("config.json"), br#"{"model_type":"vlm"}"#).unwrap();
+        std::fs::remove_file(mlx_dir.join("model.safetensors")).unwrap();
+        let outside_mlx = outside.join("escaped.safetensors");
+        std::fs::write(&outside_mlx, vec![9u8; 64]).unwrap();
+        std::os::unix::fs::symlink(&outside_mlx, mlx_dir.join("model.safetensors")).unwrap();
+        std::fs::write(
+            &mlx_marker,
+            r#"{"version":1,"files":{"config.json":20,"model.safetensors":64}}"#,
+        )
+        .unwrap();
+        assert!(
+            !is_model_installed(&models, &mlx),
+            "MLX weight symlink escaping model_dir must be rejected"
+        );
+        ensure_mineru_complete_manifests(&models).unwrap();
+        assert!(std::fs::symlink_metadata(&mlx_marker).is_err());
+
+        // Symlinked `.mineru_complete` on otherwise valid MLX pack must also fail `is_model_installed`
+        std::fs::remove_file(mlx_dir.join("model.safetensors")).unwrap();
+        std::fs::write(mlx_dir.join("model.safetensors"), vec![9u8; 64]).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", &mlx_marker).unwrap();
+        assert!(
+            !is_model_installed(&models, &mlx),
+            "symlinked .mineru_complete must not satisfy MLX install check"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

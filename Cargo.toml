@@ -3,7 +3,10 @@ members = ["crates/folio-core", "src-tauri"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0-alpha.5"
+version = "0.1.0-alpha.6"
 edition = "2021"
 license = "MIT"
 rust-version = "1.94"
+
+[profile.release.build-override]
+strip = "none"

@@ -5,8 +5,9 @@ import { ExcerptsView } from '@/features/excerpts/ExcerptsView'
 import { LibraryView } from '@/features/library/LibraryView'
 import { DictPopover } from '@/features/reader/DictPopover'
 import { EpubSandbox } from '@/features/reader/EpubSandbox'
+import { OriginalPdfPane } from '@/features/reader/OriginalPdfPane'
 import { ReaderView } from '@/features/reader/ReaderView'
-import { resolveBlockImageUrl } from '@/features/reader/ReflowPane'
+import { ReflowPane, resolveBlockImageUrl } from '@/features/reader/ReflowPane'
 import { BANNED_COPY_WORDS, EXCLUDED_SCOPE_TERMS } from '@/lib/copy'
 import type { BookRecord, ExcerptRecord, ReaderTypography } from '@/lib/ipc'
 
@@ -19,7 +20,7 @@ const sampleBook: BookRecord = {
   file_format: 'pdf',
   page_count: 15,
   last_page_idx: 2,
-  parse_tier: 'high',
+  parse_tier: 'standard',
   parse_mode: 'auto',
   engine_id: 'mineru_local',
   added_at: 1,
@@ -306,5 +307,165 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     expect(screen.getByText('确认删除摘录？')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '删除摘录' }))
     expect(onDelete).toHaveBeenCalledWith('e1')
+  })
+
+  it('renders flash-tier equation blocks with image_path and no latex using original image + upgrade button (P0-5)', () => {
+    const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { configurable: true, value: 800 })
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, value: 800 })
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      width: 640,
+      height: 800,
+      top: 0,
+      left: 0,
+      bottom: 800,
+      right: 640,
+      toJSON: () => {},
+    })
+    const onUpgrade = vi.fn()
+    try {
+      render(
+        <ReflowPane
+          bookId="bk_1"
+          blocks={[
+            {
+              id: 'eq_flash_1',
+              book_id: 'bk_1',
+              page_idx: 2,
+              block_index: 0,
+              block_type: 'equation',
+              bbox_json: '{"x0":0.1,"y0":0.2,"x1":0.9,"y1":0.35}',
+              text: '',
+              tokenized_text: '',
+              latex: null,
+              image_path: 'images/page_2_eq_0.webp',
+            },
+          ]}
+          activeBlockId={null}
+          bilingualEnabled={false}
+          translations={{}}
+          fontFamily="sans"
+          fontSizePx={16}
+          lineHeight={1.75}
+          measureCh={68}
+          onSelectBlock={vi.fn()}
+          onUpgradeAdvanced={onUpgrade}
+        />,
+      )
+      expect(screen.getByTestId('formula-image-only')).toBeInTheDocument()
+      expect(screen.getByText('预览档仅保留公式原图，点击升档重排识别 LaTeX')).toBeInTheDocument()
+      expect(screen.queryByText(/解析失败/)).not.toBeInTheDocument()
+      const img = screen.getByRole('img', { name: '第 3 页公式原图' })
+      expect(img.getAttribute('src')).toBe('folio://localhost/bk_1/images/page_2_eq_0.webp')
+      fireEvent.click(screen.getByRole('button', { name: '升档重排' }))
+      expect(onUpgrade).toHaveBeenCalledWith(2)
+    } finally {
+      if (origOffsetHeight) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).offsetHeight
+      if (origClientHeight) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight
+      rectSpy.mockRestore()
+    }
+  })
+
+  it('renders a single EpubSandbox in split and pip modes without double rendering (P1-3)', () => {
+    const epubBook: BookRecord = {
+      ...sampleBook,
+      id: 'bk_epub_split',
+      title: 'Split EPUB',
+      file_format: 'epub',
+      page_count: 3,
+      parse_tier: 'flash',
+    }
+    const baseProps = {
+      book: epubBook,
+      pageIdx: 0,
+      blocks: [],
+      toc: [],
+      excerpts: [],
+      snapshots: [],
+      nativePdfAvailable: false,
+      fileUrl: null,
+      epubHtml: '<h1>Chapter 1</h1><p>EPUB body</p>',
+      translations: {},
+      bilingualEnabled: false,
+      companionOpen: false,
+      activeBlockId: null,
+      dictState: { open: false, query: '', loading: false, result: null, error: null },
+      onChangePage: vi.fn(),
+      onSelectBlock: vi.fn(),
+      onToggleBilingual: vi.fn(),
+      onTypographyChange: vi.fn(),
+      onToggleCompanion: vi.fn(),
+      onReparsePage: vi.fn(),
+      onRequestTranslateVisible: vi.fn(),
+      onAskSelection: vi.fn(),
+      onSaveExcerptSelection: vi.fn(),
+      onLookupWord: vi.fn(),
+      onCloseDict: vi.fn(),
+      onExplainWordWithCompanion: vi.fn(),
+      onJumpToExcerpt: vi.fn(),
+      onBackToLibrary: vi.fn(),
+    }
+
+    const { rerender } = render(
+      <ReaderView {...baseProps} typography={{ ...defaultTypography, view_mode: 'split' }} />,
+    )
+    expect(screen.getAllByTestId('epub-sandbox-iframe')).toHaveLength(1)
+
+    rerender(<ReaderView {...baseProps} typography={{ ...defaultTypography, view_mode: 'pip' }} />)
+    expect(screen.getAllByTestId('epub-sandbox-iframe')).toHaveLength(1)
+  })
+
+  it('normalizes legacy medium/high/xhigh tiers in LibraryView and ReaderView (P0-8)', () => {
+    const legacyBook: BookRecord = { ...sampleBook, id: 'bk_legacy', parse_tier: 'xhigh' }
+    render(
+      <LibraryView
+        books={[legacyBook]}
+        activeBookId={null}
+        desktopConnected={false}
+        onImport={vi.fn()}
+        onOpenBook={vi.fn()}
+        onDeleteBook={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />,
+    )
+    expect(screen.getByText('advanced')).toBeInTheDocument()
+    expect(screen.queryByText('xhigh')).not.toBeInTheDocument()
+  })
+
+  it('OriginalPdfPane native macOS hot path renders folio://tile image and bbox overlays without canvas fallback', () => {
+    const onSelect = vi.fn()
+    const block = {
+      id: 'b_native_0',
+      book_id: 'bk_1',
+      page_idx: 1,
+      block_index: 0,
+      block_type: 'text',
+      bbox_json: '{"x0":0.1,"y0":0.2,"x1":0.8,"y1":0.3}',
+      text: 'Native PDF block',
+      tokenized_text: 'Native PDF block',
+    }
+    const { container } = render(
+      <OriginalPdfPane
+        bookId="bk_1"
+        pageIdx={1}
+        scale={1.4}
+        darkInvert={false}
+        nativePdfAvailable
+        fileUrl="folio://localhost/bk_1/source.pdf"
+        blocks={[block]}
+        activeBlockId="b_native_0"
+        onSelectBlock={onSelect}
+      />,
+    )
+    const img = screen.getByRole('img', { name: '第 2 页原版' })
+    expect(img.getAttribute('src')).toContain('folio://tile/bk_1/1?scale=1.4&dark=0')
+    expect(container.querySelector('canvas')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '定位块 1' }))
+    expect(onSelect).toHaveBeenCalledWith(block)
   })
 })

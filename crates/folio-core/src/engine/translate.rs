@@ -170,23 +170,31 @@ fn find_closing_single_dollar(input: &str, start: usize) -> Option<usize> {
     None
 }
 
-/// Strictly verify 1-to-1 preservation of all `⟪M{i}⟫` placeholders and restore original LaTeX.
+/// Strictly verify 1-to-1 preservation of all `⟪M{i}⟫` placeholders and restore original LaTeX
+/// in a single scan so placeholder-like text inside restored formulas is never re-expanded.
 pub fn restore_latex(translated: &str, slots: &[String]) -> Result<String, ShieldError> {
     if slots.is_empty() {
         return Ok(translated.to_string());
     }
 
     let mut counts: HashMap<usize, usize> = HashMap::new();
-    let mut cursor = translated;
-    while let Some(start) = cursor.find("⟪M") {
-        let after = &cursor[start + "⟪M".len()..];
-        let Some(end) = after.find('⟫') else {
+    let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(slots.len());
+    let mut offset = 0_usize;
+    let open_len = "⟪M".len();
+    let close_len = '⟫'.len_utf8();
+
+    while let Some(rel_start) = translated[offset..].find("⟪M") {
+        let start = offset + rel_start;
+        let after_open = start + open_len;
+        let Some(rel_end) = translated[after_open..].find('⟫') else {
             break;
         };
-        if let Ok(idx) = after[..end].parse::<usize>() {
+        let end = after_open + rel_end + close_len;
+        if let Ok(idx) = translated[after_open..after_open + rel_end].parse::<usize>() {
             *counts.entry(idx).or_insert(0) += 1;
+            spans.push((start, end, idx));
         }
-        cursor = &after[end + '⟫'.len_utf8()..];
+        offset = end;
     }
 
     let total_found: usize = counts.values().sum();
@@ -197,15 +205,23 @@ pub fn restore_latex(translated: &str, slots: &[String]) -> Result<String, Shiel
         });
     }
 
-    let mut restored = translated.to_string();
-    for (idx, orig) in slots.iter().enumerate() {
+    for idx in 0..slots.len() {
         let token = format!("⟪M{idx}⟫");
         match counts.get(&idx).copied().unwrap_or(0) {
             0 => return Err(ShieldError::MissingPlaceholder { token }),
-            1 => restored = restored.replace(&token, orig),
+            1 => {}
             _ => return Err(ShieldError::DuplicatePlaceholder { token }),
         }
     }
+
+    let mut restored = String::with_capacity(translated.len());
+    let mut last = 0_usize;
+    for (start, end, idx) in spans {
+        restored.push_str(&translated[last..start]);
+        restored.push_str(&slots[idx]);
+        last = end;
+    }
+    restored.push_str(&translated[last..]);
 
     Ok(restored)
 }
@@ -262,14 +278,16 @@ pub async fn translate_blocks_cached(
         let cache_key =
             translation_cache_key(trimmed, model_id, source_lang, target_lang, glossary_hash);
         if let Some(hit) = db.get_translation(cache_key.clone()).await? {
-            results.push(TranslateBlockResult {
-                block_id: blk.block_id,
-                source_text: blk.text,
-                translated_text: hit.translated_text,
-                from_cache: true,
-                shield_fallback: hit.shield_fallback,
-            });
-            continue;
+            if !hit.shield_fallback {
+                results.push(TranslateBlockResult {
+                    block_id: blk.block_id,
+                    source_text: blk.text,
+                    translated_text: hit.translated_text,
+                    from_cache: true,
+                    shield_fallback: false,
+                });
+                continue;
+            }
         }
 
         let (payload_text, slots) = if latex_shield {
@@ -297,21 +315,23 @@ pub async fn translate_blocks_cached(
             (resp.content.trim().to_string(), false)
         };
 
-        db.put_translation(TranslationCacheRecord {
-            cache_key,
-            book_id: book_id.map(str::to_string),
-            page_idx: Some(blk.page_idx),
-            block_id: Some(blk.block_id.clone()),
-            model_id: model_id.to_string(),
-            source_lang: source_lang.to_string(),
-            target_lang: target_lang.to_string(),
-            glossary_hash: glossary_hash.to_string(),
-            source_text: trimmed.to_string(),
-            translated_text: final_text.clone(),
-            shield_fallback,
-            updated_at: unix_now_ms(),
-        })
-        .await?;
+        if !shield_fallback {
+            db.put_translation(TranslationCacheRecord {
+                cache_key,
+                book_id: book_id.map(str::to_string),
+                page_idx: Some(blk.page_idx),
+                block_id: Some(blk.block_id.clone()),
+                model_id: model_id.to_string(),
+                source_lang: source_lang.to_string(),
+                target_lang: target_lang.to_string(),
+                glossary_hash: glossary_hash.to_string(),
+                source_text: trimmed.to_string(),
+                translated_text: final_text.clone(),
+                shield_fallback: false,
+                updated_at: unix_now_ms(),
+            })
+            .await?;
+        }
 
         results.push(TranslateBlockResult {
             block_id: blk.block_id,
@@ -382,5 +402,283 @@ mod tests {
         assert!(shielded.contains("$5.50–$12.00"));
         assert!(shielded.contains("⟪M0⟫"));
         assert!(shielded.contains("⟪M1⟫"));
+    }
+
+    #[test]
+    fn restore_latex_single_pass_prevents_placeholder_pollution() {
+        let slots = vec!["$f(⟪M1⟫)$".to_string(), "$y$".to_string()];
+        let restored = restore_latex("译文 ⟪M0⟫ 与 ⟪M1⟫", &slots).unwrap();
+        assert_eq!(restored, "译文 $f(⟪M1⟫)$ 与 $y$");
+    }
+
+    #[tokio::test]
+    async fn translate_blocks_cached_does_not_cache_shield_fallback() {
+        use crate::providers::llm::{ChatResponse, StreamEvent};
+        use async_trait::async_trait;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct BadThenGoodGateway {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl LlmGateway for BadThenGoodGateway {
+            fn provider_id(&self) -> &str {
+                "mock"
+            }
+
+            async fn complete(
+                &self,
+                _req: ChatRequest,
+                _http: &HttpClient,
+                _cancel: CancellationToken,
+            ) -> Result<ChatResponse, LlmError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let content = if n == 0 {
+                    // Drops placeholder ⟪M0⟫ -> triggers shield_fallback
+                    "丢失占位符的译文".to_string()
+                } else {
+                    "正确的译文 ⟪M0⟫".to_string()
+                };
+                Ok(ChatResponse {
+                    content,
+                    reasoning_content: None,
+                    model: "mock-model".to_string(),
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                })
+            }
+
+            async fn stream_chat(
+                &self,
+                req: ChatRequest,
+                http: &HttpClient,
+                _tx: tokio::sync::mpsc::Sender<StreamEvent>,
+                cancel: CancellationToken,
+            ) -> Result<ChatResponse, LlmError> {
+                self.complete(req, http, cancel).await
+            }
+
+            async fn list_models(&self, _http: &HttpClient) -> Result<Vec<String>, LlmError> {
+                Ok(vec!["mock-model".to_string()])
+            }
+
+            async fn embed(
+                &self,
+                _model: &str,
+                _inputs: &[String],
+                _http: &HttpClient,
+            ) -> Result<Vec<Vec<f32>>, LlmError> {
+                Ok(Vec::new())
+            }
+
+            async fn rerank(
+                &self,
+                _model: &str,
+                _query: &str,
+                _documents: &[String],
+                _top_n: usize,
+                _http: &HttpClient,
+            ) -> Result<Vec<crate::providers::llm::RerankItem>, LlmError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let db = DbHandle::open_in_memory().unwrap();
+        let http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
+        let gw = BadThenGoodGateway {
+            calls: AtomicUsize::new(0),
+        };
+        let input = vec![TranslateBlockInput {
+            block_id: "b1".into(),
+            page_idx: 0,
+            text: "Energy is $E=mc^2$".into(),
+        }];
+
+        // First call falls back and must NOT poison cache.
+        let r1 = translate_blocks_cached(
+            &db,
+            &gw,
+            &http,
+            None,
+            "mock-model",
+            "en",
+            "zh",
+            "",
+            true,
+            input.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(r1[0].shield_fallback);
+        assert!(!r1[0].from_cache);
+        assert_eq!(r1[0].translated_text, "Energy is $E=mc^2$");
+
+        // Second call hits gateway again and caches the valid translation.
+        let r2 = translate_blocks_cached(
+            &db,
+            &gw,
+            &http,
+            None,
+            "mock-model",
+            "en",
+            "zh",
+            "",
+            true,
+            input.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(!r2[0].shield_fallback);
+        assert!(!r2[0].from_cache);
+        assert_eq!(r2[0].translated_text, "正确的译文 $E=mc^2$");
+        assert_eq!(gw.calls.load(Ordering::SeqCst), 2);
+
+        // Third call serves from cache.
+        let r3 = translate_blocks_cached(
+            &db,
+            &gw,
+            &http,
+            None,
+            "mock-model",
+            "en",
+            "zh",
+            "",
+            true,
+            input,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(r3[0].from_cache);
+        assert_eq!(r3[0].translated_text, "正确的译文 $E=mc^2$");
+        assert_eq!(gw.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn translate_blocks_cached_skips_legacy_poisoned_shield_fallback_rows() {
+        use crate::providers::llm::{ChatResponse, StreamEvent};
+        use async_trait::async_trait;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct GoodGateway {
+            calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl LlmGateway for GoodGateway {
+            fn provider_id(&self) -> &str {
+                "mock"
+            }
+
+            async fn complete(
+                &self,
+                _req: ChatRequest,
+                _http: &HttpClient,
+                _cancel: CancellationToken,
+            ) -> Result<ChatResponse, LlmError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(ChatResponse {
+                    content: "修复后的译文 ⟪M0⟫".to_string(),
+                    reasoning_content: None,
+                    model: "mock-model".to_string(),
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                })
+            }
+
+            async fn stream_chat(
+                &self,
+                req: ChatRequest,
+                http: &HttpClient,
+                _tx: tokio::sync::mpsc::Sender<StreamEvent>,
+                cancel: CancellationToken,
+            ) -> Result<ChatResponse, LlmError> {
+                self.complete(req, http, cancel).await
+            }
+
+            async fn list_models(&self, _http: &HttpClient) -> Result<Vec<String>, LlmError> {
+                Ok(vec!["mock-model".to_string()])
+            }
+
+            async fn embed(
+                &self,
+                _model: &str,
+                _inputs: &[String],
+                _http: &HttpClient,
+            ) -> Result<Vec<Vec<f32>>, LlmError> {
+                Ok(Vec::new())
+            }
+
+            async fn rerank(
+                &self,
+                _model: &str,
+                _query: &str,
+                _documents: &[String],
+                _top_n: usize,
+                _http: &HttpClient,
+            ) -> Result<Vec<crate::providers::llm::RerankItem>, LlmError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let db = DbHandle::open_in_memory().unwrap();
+        let src = "Formula $x+y=z$";
+        let key = translation_cache_key(src, "mock-model", "en", "zh", "");
+        // Seed legacy poisoned row where `shield_fallback == true`.
+        db.put_translation(TranslationCacheRecord {
+            cache_key: key.clone(),
+            book_id: None,
+            page_idx: Some(0),
+            block_id: Some("b_legacy".into()),
+            model_id: "mock-model".into(),
+            source_lang: "en".into(),
+            target_lang: "zh".into(),
+            glossary_hash: "".into(),
+            source_text: src.into(),
+            translated_text: src.into(),
+            shield_fallback: true,
+            updated_at: 1,
+        })
+        .await
+        .unwrap();
+
+        let http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
+        let gw = GoodGateway {
+            calls: AtomicUsize::new(0),
+        };
+        let res = translate_blocks_cached(
+            &db,
+            &gw,
+            &http,
+            None,
+            "mock-model",
+            "en",
+            "zh",
+            "",
+            true,
+            vec![TranslateBlockInput {
+                block_id: "b_legacy".into(),
+                page_idx: 0,
+                text: src.into(),
+            }],
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(gw.calls.load(Ordering::SeqCst), 1);
+        assert!(!res[0].from_cache);
+        assert!(!res[0].shield_fallback);
+        assert_eq!(res[0].translated_text, "修复后的译文 $x+y=z$");
+
+        // Poisoned row is now healed in DB with `shield_fallback == false`.
+        let cached = db.get_translation(key).await.unwrap().unwrap();
+        assert!(!cached.shield_fallback);
+        assert_eq!(cached.translated_text, "修复后的译文 $x+y=z$");
     }
 }

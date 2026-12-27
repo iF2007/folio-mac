@@ -6,12 +6,14 @@ import { Switch } from '@/components/ui/switch'
 import { MODEL_SOURCE_META, SERVICE_HUB_COPY } from '@/lib/copy'
 import { mapPool, SETUP_DOWNLOAD_CONCURRENCY } from '@/lib/downloadPool'
 import { formatModelBytes } from '@/lib/format'
-import type {
-  HfModelPreview,
-  ModelCatalogStatus,
-  ModelSource,
-  ProviderOverride,
-  ProviderProfile,
+import {
+  isMineruModelId,
+  restartMineruIfRunning,
+  type HfModelPreview,
+  type ModelCatalogStatus,
+  type ModelSource,
+  type ProviderOverride,
+  type ProviderProfile,
 } from '@/lib/ipc'
 
 export interface ConnectionTestResult {
@@ -42,7 +44,12 @@ export interface ProviderEditorProps {
     baseUrl: string,
     flags: { clearThinking: boolean; providerPin: string },
   ) => void | Promise<void>
-  onDownloadModel: (modelId: string, filename: string) => void | boolean | Promise<void | boolean>
+  onDownloadModel: (
+    modelId: string,
+    filename: string,
+    options?: { skipRestart?: boolean },
+  ) => void | boolean | Promise<void | boolean>
+  onAfterModelBatchDownload?: (modelId: string) => void | Promise<void>
   onCancelDownload?: (modelId: string, filename: string) => void | Promise<void>
   onPreviewHfVariant?: (catalogModelId: string, repo: string) => Promise<HfModelPreview>
   onDownloadHfFile?: (
@@ -178,6 +185,7 @@ export function ProviderEditor({
   onDeleteKey,
   onSaveConfig,
   onDownloadModel,
+  onAfterModelBatchDownload,
   onCancelDownload,
   onPreviewHfVariant,
   onDownloadHfFile,
@@ -191,6 +199,7 @@ export function ProviderEditor({
   const [apiKeyDraft, setApiKeyDraft] = useState('')
   const [clearThinking, setClearThinking] = useState(defaultClearThinking)
   const [providerPin, setProviderPin] = useState(defaultProviderPin)
+  const [downloadingAll, setDownloadingAll] = useState<Record<string, boolean>>({})
 
   useEffect(() => {
     setBaseUrl(defaultBaseUrl)
@@ -443,25 +452,56 @@ export function ProviderEditor({
                         <Button
                           size="sm"
                           variant="secondary"
-                          disabled={modelSource === 'local' || offlineLock}
+                          disabled={
+                            modelSource === 'local' ||
+                            offlineLock ||
+                            Boolean(downloadingAll[item.entry.id])
+                          }
                           aria-label={`下载全部 ${item.entry.display_name}`}
                           data-testid={`download-all-${item.entry.id}`}
                           onClick={() => {
+                            if (downloadingAll[item.entry.id]) return
+                            setDownloadingAll((prev) => ({ ...prev, [item.entry.id]: true }))
                             void (async () => {
+                              let anySucceeded = false
                               try {
                                 await mapPool(files, SETUP_DOWNLOAD_CONCURRENCY, async (file) => {
-                                  const ok = await onDownloadModel(item.entry.id, file.filename)
+                                  const ok = await onDownloadModel(item.entry.id, file.filename, {
+                                    skipRestart: true,
+                                  })
                                   if (ok === false) {
                                     throw new Error(`下载失败：${file.filename}`)
                                   }
+                                  anySucceeded = true
                                 })
                               } catch {
                                 // Individual download errors are already toasted by onDownloadModel.
+                              } finally {
+                                if (anySucceeded && isMineruModelId(item.entry.id)) {
+                                  try {
+                                    if (onAfterModelBatchDownload) {
+                                      await onAfterModelBatchDownload(item.entry.id)
+                                    } else {
+                                      await restartMineruIfRunning()
+                                    }
+                                  } catch {
+                                    // Non-fatal: models are already saved on disk.
+                                  }
+                                }
+                                setDownloadingAll((prev) => {
+                                  const next = { ...prev }
+                                  delete next[item.entry.id]
+                                  return next
+                                })
                               }
                             })()
                           }}
                         >
-                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                          {downloadingAll[item.entry.id] ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
                           <span>{SERVICE_HUB_COPY.downloadAll}</span>
                         </Button>
                       )}

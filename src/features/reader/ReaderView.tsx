@@ -28,14 +28,18 @@ import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs'
 import {
   FONT_LABELS,
+  getTierMeta,
   SECTION_EMPTY_STATES,
   TIER_META,
   VIEW_MODE_LABELS,
 } from '@/lib/copy'
 import {
+  cleanLookupPhrase,
   ipc,
   ipcErrorMessage,
   isTauriRuntime,
+  normalizeParseTier,
+  PARSE_TIERS,
   type BookRecord,
   type ExcerptRecord,
   type NormalizedRect,
@@ -94,15 +98,6 @@ interface ReaderViewProps {
   onJumpToExcerpt: (exc: ExcerptRecord) => void
   onBackToLibrary: () => void
   companionSlot?: React.ReactNode
-}
-
-function cleanLookupPhrase(raw: string): string {
-  const trimmed = raw
-    .trim()
-    .replace(/^[^A-Za-z0-9\u4e00-\u9fa5]+|[^A-Za-z0-9\u4e00-\u9fa5]+$/g, '')
-  const words = trimmed.split(/\s+/).filter(Boolean)
-  if (words.length <= 3) return trimmed
-  return words.slice(0, 3).join(' ')
 }
 
 function TocTree({
@@ -183,7 +178,7 @@ export function ReaderView({
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [drawerTab, setDrawerTab] = useState<'toc' | 'excerpts'>('toc')
   const [scale, setScale] = useState(1.4)
-  const [selectedTier, setSelectedTier] = useState<ParseTier>('high')
+  const [selectedTier, setSelectedTier] = useState<ParseTier>('standard')
   const [pageInput, setPageInput] = useState(String(pageIdx + 1))
   const [regionSelectMode, setRegionSelectMode] = useState(false)
   const [pipExpanded, setPipExpanded] = useState(false)
@@ -250,11 +245,24 @@ export function ReaderView({
     }
   }, [selectionBar])
 
+  const inferredPages = useMemo(
+    () => blocks.reduce((m, b) => Math.max(m, b.page_idx + 1), 0),
+    [blocks],
+  )
+  // Strict per-page filter: never dump all pages when the current page has 0 parsed blocks.
+  const pageBlocks = useMemo(
+    () => blocks.filter((b) => b.page_idx === pageIdx),
+    [blocks, pageIdx],
+  )
+
   const searchHits = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
     if (!q) return []
-    return blocks.filter((b) =>
-      [b.text, b.latex ?? '', b.content_html ?? ''].join(' ').toLowerCase().includes(q),
+    return blocks.filter(
+      (b) =>
+        b.text.toLowerCase().includes(q) ||
+        (b.latex?.toLowerCase().includes(q) ?? false) ||
+        (b.content_html?.toLowerCase().includes(q) ?? false),
     )
   }, [blocks, searchQuery])
 
@@ -281,14 +289,12 @@ export function ReaderView({
     )
   }
 
-  const inferredPages = blocks.reduce((m, b) => Math.max(m, b.page_idx + 1), 0)
   const totalPages = Math.max(1, book.page_count, inferredPages)
-  // Strict per-page filter: never dump all pages when the current page has 0 parsed blocks.
-  const pageBlocks = blocks.filter((b) => b.page_idx === pageIdx)
   const format = book.file_format.toLowerCase()
   const isEpub = format === 'epub'
   const isImage = ['png', 'jpg', 'jpeg', 'webp'].includes(format)
-  const tierInfo = TIER_META[book.parse_tier as ParseTier]
+  const normalizedTier = normalizeParseTier(book.parse_tier)
+  const tierInfo = TIER_META[normalizedTier]
 
   function jumpToSearchHit(delta: number) {
     if (searchHits.length === 0) return
@@ -334,38 +340,26 @@ export function ReaderView({
     }
   }
 
-  const renderReflow = () =>
-    isEpub ? (
-      <EpubSandbox
-        title={book.title}
-        chapterHtml={epubHtml ?? '<p>正在载入 EPUB 章节…</p>'}
-        theme={effectiveTheme}
-        fontFamily={fontFamily}
-        fontSizePx={typography.font_size_px}
-        lineHeight={typography.line_height}
-        measureCh={typography.measure_ch}
-        onSelectText={(text) => onAskSelection(text)}
-      />
-    ) : (
-      <ReflowPane
-        bookId={book.id}
-        blocks={pageBlocks}
-        activeBlockId={activeBlockId}
-        bilingualEnabled={bilingualEnabled}
-        translations={translations}
-        fontFamily={fontFamily}
-        fontSizePx={typography.font_size_px}
-        lineHeight={typography.line_height}
-        measureCh={typography.measure_ch}
-        onSelectBlock={onSelectBlock}
-        onUpgradeAdvanced={(p) => {
-          onChangePage(p)
-          onReparsePage('xhigh')
-        }}
-        onTextSelection={(text, block) => setSelectionBar({ text, block })}
-        onRequestTranslateVisible={onRequestTranslateVisible}
-      />
-    )
+  const renderReflow = () => (
+    <ReflowPane
+      bookId={book.id}
+      blocks={pageBlocks}
+      activeBlockId={activeBlockId}
+      bilingualEnabled={bilingualEnabled}
+      translations={translations}
+      fontFamily={fontFamily}
+      fontSizePx={typography.font_size_px}
+      lineHeight={typography.line_height}
+      measureCh={typography.measure_ch}
+      onSelectBlock={onSelectBlock}
+      onUpgradeAdvanced={(p) => {
+        onChangePage(p)
+        onReparsePage('advanced')
+      }}
+      onTextSelection={(text, block) => setSelectionBar({ text, block })}
+      onRequestTranslateVisible={onRequestTranslateVisible}
+    />
+  )
 
   const renderOriginal = () =>
     isEpub ? (
@@ -399,7 +393,7 @@ export function ReaderView({
         darkInvert={darkInvert}
         nativePdfAvailable={nativePdfAvailable}
         fileUrl={fileUrl}
-        blocks={blocks}
+        blocks={pageBlocks}
         activeBlockId={activeBlockId}
         regionSelectMode={regionSelectMode}
         onExitRegionSelect={() => setRegionSelectMode(false)}
@@ -426,8 +420,8 @@ export function ReaderView({
           <span className="max-w-[140px] truncate text-xs font-medium text-ink lg:max-w-[220px]" title={book.title}>
             {book.title}
           </span>
-          <Badge tone={!isEpub && book.parse_tier === 'flash' ? 'amber' : 'neutral'} className="hidden sm:inline-flex">
-            {isEpub ? '已索引' : (tierInfo?.short ?? book.parse_tier)}
+          <Badge tone={!isEpub && normalizedTier === 'flash' ? 'amber' : 'neutral'} className="hidden sm:inline-flex">
+            {isEpub ? '已索引' : tierInfo.short}
           </Badge>
         </div>
 
@@ -538,7 +532,7 @@ export function ReaderView({
                     size="sm"
                     value={selectedTier}
                     className="flex-1"
-                    options={(['flash', 'medium', 'high', 'xhigh'] as ParseTier[]).map((t) => ({
+                    options={PARSE_TIERS.map((t) => ({
                       value: t,
                       label: TIER_META[t].label,
                     }))}
@@ -633,53 +627,29 @@ export function ReaderView({
                   </div>
                 </div>
 
-                <label className="block space-y-1">
-                  <span className="flex justify-between text-ink-secondary tabular-nums">
-                    <span>字号</span>
-                    <span>{typography.font_size_px} px</span>
-                  </span>
-                  <input
-                    type="range"
-                    min={13}
-                    max={22}
-                    step={1}
-                    value={typography.font_size_px}
-                    onChange={(e) => onTypographyChange({ font_size_px: Number(e.target.value) })}
-                    className="w-full"
-                  />
-                </label>
-
-                <label className="block space-y-1">
-                  <span className="flex justify-between text-ink-secondary tabular-nums">
-                    <span>行高</span>
-                    <span>{typography.line_height.toFixed(2)}</span>
-                  </span>
-                  <input
-                    type="range"
-                    min={1.4}
-                    max={2.1}
-                    step={0.05}
-                    value={typography.line_height}
-                    onChange={(e) => onTypographyChange({ line_height: Number(e.target.value) })}
-                    className="w-full"
-                  />
-                </label>
-
-                <label className="block space-y-1">
-                  <span className="flex justify-between text-ink-secondary tabular-nums">
-                    <span>栏宽</span>
-                    <span>{typography.measure_ch} ch</span>
-                  </span>
-                  <input
-                    type="range"
-                    min={52}
-                    max={88}
-                    step={2}
-                    value={typography.measure_ch}
-                    onChange={(e) => onTypographyChange({ measure_ch: Number(e.target.value) })}
-                    className="w-full"
-                  />
-                </label>
+                {(
+                  [
+                    { key: 'font_size_px', label: '字号', min: 13, max: 22, step: 1, display: `${typography.font_size_px} px` },
+                    { key: 'line_height', label: '行高', min: 1.4, max: 2.1, step: 0.05, display: typography.line_height.toFixed(2) },
+                    { key: 'measure_ch', label: '栏宽', min: 52, max: 88, step: 2, display: `${typography.measure_ch} ch` },
+                  ] as const
+                ).map((s) => (
+                  <label key={s.key} className="block space-y-1">
+                    <span className="flex justify-between text-ink-secondary tabular-nums">
+                      <span>{s.label}</span>
+                      <span>{s.display}</span>
+                    </span>
+                    <input
+                      type="range"
+                      min={s.min}
+                      max={s.max}
+                      step={s.step}
+                      value={typography[s.key]}
+                      onChange={(e) => onTypographyChange({ [s.key]: Number(e.target.value) })}
+                      className="w-full"
+                    />
+                  </label>
+                ))}
               </div>
             </PopoverContent>
           </Popover>
@@ -697,7 +667,7 @@ export function ReaderView({
               onClick={() => void handleInspectSnapshot(s)}
               className="rounded-full border border-hairline bg-surface px-2 py-0.5 text-[11px] text-ink-secondary hover:border-accent-blue hover:text-accent-blue cursor-pointer"
             >
-              {TIER_META[s.tier as ParseTier]?.short ?? s.tier} · {s.engine_id}
+              {getTierMeta(s.tier).short} · {s.engine_id}
             </button>
           ))}
         </div>
@@ -814,7 +784,9 @@ export function ReaderView({
 
         {/* Main Split / Single / PiP Area */}
         <div className="relative min-w-0 flex-1">
-          {viewMode === 'split' && !isEpub ? (
+          {isEpub ? (
+            renderOriginal()
+          ) : viewMode === 'split' ? (
             <Group orientation="horizontal" className="h-full w-full">
               <Panel defaultSize={50} minSize={25}>
                 {renderOriginal()}
@@ -824,7 +796,7 @@ export function ReaderView({
                 {renderReflow()}
               </Panel>
             </Group>
-          ) : viewMode === 'original' || (viewMode === 'split' && isEpub) ? (
+          ) : viewMode === 'original' ? (
             renderOriginal()
           ) : (
             <div className="relative h-full w-full">
@@ -902,7 +874,7 @@ export function ReaderView({
                 size="sm"
                 variant="ghost"
                 onClick={() => {
-                  onLookupWord(cleanLookupPhrase(selectionBar.text))
+                  onLookupWord(cleanLookupPhrase(selectionBar.text, 3))
                   setSelectionBar(null)
                 }}
               >

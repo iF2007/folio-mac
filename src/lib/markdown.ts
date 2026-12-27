@@ -1,5 +1,6 @@
 import DOMPurify from 'dompurify'
 import katex from 'katex'
+import 'katex/dist/katex.min.css'
 
 const SAFE_URL_RE = /^(?:(?:https?|folio):\/\/|mailto:|#|[^a-z]|[a-z0-9+.\-]+(?:[^a-z0-9+.\-:]|$))/i
 
@@ -24,6 +25,15 @@ export interface RenderedMath {
 
 const MATH_CACHE_LIMIT = 512
 const mainThreadMathCache = new Map<string, RenderedMath>()
+
+function cacheMathResult(key: string, result: RenderedMath): RenderedMath {
+  if (mainThreadMathCache.size >= MATH_CACHE_LIMIT) {
+    const oldest = mainThreadMathCache.keys().next().value
+    if (oldest !== undefined) mainThreadMathCache.delete(oldest)
+  }
+  mainThreadMathCache.set(key, result)
+  return result
+}
 
 /** Render LaTeX synchronously with a bounded LRU cache. */
 export function renderLatexCached(latex: string, displayMode: boolean): RenderedMath {
@@ -52,12 +62,7 @@ export function renderLatexCached(latex: string, displayMode: boolean): Rendered
     }
   }
 
-  if (mainThreadMathCache.size >= MATH_CACHE_LIMIT) {
-    const oldest = mainThreadMathCache.keys().next().value
-    if (oldest !== undefined) mainThreadMathCache.delete(oldest)
-  }
-  mainThreadMathCache.set(key, result)
-  return result
+  return cacheMathResult(key, result)
 }
 
 /**
@@ -138,6 +143,15 @@ export function extractAndValidateCitations(
   return parts
 }
 
+function isCodeIndexPrefix(prefix: string): boolean {
+  if (!prefix) return false
+  // Mirrors Rust `rag.rs::is_code_index_prefix`: preserve lowercase/underscore-led identifiers
+  // (`arr[0]`, `myArr[1]`, `_buf[0]`) and identifiers containing digits or underscores
+  // (`v2[0]`, `V2[0]`, `foo_bar[2]`, `Foo_Bar[2]`), while treating standalone or TitleCase
+  // prose prefixes (`Theorem[99]`) as citations.
+  return /^[a-z_]/.test(prefix) || /[_0-9]/.test(prefix)
+}
+
 /**
  * Transform validated `[n]` citations outside code fences, inline code, and math spans
  * into safe anchor links `#folio-cite-<n>` for cohesive rendering inside `react-markdown`.
@@ -151,8 +165,8 @@ export function prepareMarkdownWithCitations(
   return segments
     .map((seg, idx) => {
       if (idx % 2 === 1) return seg
-      return seg.replace(/([A-Za-z_][A-Za-z0-9_]*)?\[(\d+)\]/g, (full, prefix: string | undefined, num: string) => {
-        if (prefix && /^[a-z_][a-z0-9_]*$/.test(prefix)) {
+      return seg.replace(/([A-Za-z0-9_]+)?\[(\d+)\]/g, (full, prefix: string | undefined, num: string) => {
+        if (prefix && isCodeIndexPrefix(prefix)) {
           return full
         }
         const id = Number.parseInt(num, 10)
@@ -258,12 +272,7 @@ export async function renderLatexAsync(latex: string, displayMode: boolean): Pro
       displayMode,
       reject,
       resolve: (res) => {
-        if (mainThreadMathCache.size >= MATH_CACHE_LIMIT) {
-          const oldest = mainThreadMathCache.keys().next().value
-          if (oldest !== undefined) mainThreadMathCache.delete(oldest)
-        }
-        mainThreadMathCache.set(key, res)
-        resolve(res)
+        resolve(cacheMathResult(key, res))
       },
     })
     try {

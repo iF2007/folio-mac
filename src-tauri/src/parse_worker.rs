@@ -46,11 +46,16 @@ async fn auto_start_mineru_if_ready(app: &AppHandle) {
     }
     let model_dir = folio_core::expand_user_path(&settings.service_hub.model_dir);
     let engine = folio_core::load_or_create_engine_config(&state.data_dir).unwrap_or_default();
-    let status = folio_core::inspect_local_runtime(
+    {
+        let _sync = state.pack_sync.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = folio_core::sync_mineru_packs(&folio_core::mineru_models_dir(), &model_dir);
+    }
+    let status = folio_core::inspect_local_runtime_with_sync(
         &model_dir,
         &engine,
         settings.service_hub.default_parse_tier,
         settings.setup.pack_choice,
+        false,
     );
     if !status.runtime_ready {
         return;
@@ -80,7 +85,7 @@ pub async fn refresh_library_runtime(app: &AppHandle) {
     let default_tier = settings
         .as_ref()
         .map(|s| s.service_hub.default_parse_tier)
-        .unwrap_or(ParseTier::High);
+        .unwrap_or(ParseTier::Standard);
     let ocr_provider = settings
         .as_ref()
         .and_then(|s| {
@@ -206,6 +211,8 @@ async fn run_parse_worker(app: AppHandle) {
             tier,
             None,
             Some(engine_id),
+            lease.cancel_token.clone(),
+            false,
         )
         .await
         {
@@ -220,6 +227,18 @@ async fn run_parse_worker(app: AppHandle) {
                     },
                 );
                 lease.mark_completed();
+            }
+            Err(_) if lease.cancel_token.is_cancelled() => {
+                let _ = app.emit(
+                    "parse-job-updated",
+                    ParseJobEvent {
+                        book_id,
+                        page_idx: Some(page_idx),
+                        status: "canceled".into(),
+                        error: None,
+                    },
+                );
+                lease.release();
             }
             Err(err) => {
                 let _ = app.emit(
@@ -260,23 +279,12 @@ async fn ensure_mineru_ready(state: &AppState) -> Result<(), String> {
         }
     }
     let mut mgr = state.mineru.lock().await;
-    mgr.start().map_err(|e| {
-        let msg = e.to_string();
-        if msg.contains("No such file") || msg.contains("not found") || msg.contains("os error 2") {
-            "未找到 mineru-api。请先安装 MinerU 4.5.6，并确认 mineru-api 在 PATH 中。".to_string()
-        } else {
-            format!("MinerU 启动失败：{msg}")
-        }
-    })?;
-    mgr.wait_ready(&state.http, std::time::Duration::from_secs(120))
-        .await
-        .map(|_| ())
-        .map_err(|e| {
-            let tail = mgr.last_stderr_tail();
-            if tail.is_empty() {
-                format!("MinerU 健康检查未通过：{e}")
-            } else {
-                format!("MinerU 健康检查未通过：{e}；{}", tail.join(" | "))
-            }
-        })
+    crate::commands::start_mineru_and_wait(
+        state,
+        &mut mgr,
+        std::time::Duration::from_secs(120),
+        "MinerU 健康检查未通过",
+    )
+    .await
+    .map(|_| ())
 }

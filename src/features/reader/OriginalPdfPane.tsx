@@ -1,8 +1,21 @@
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { parseBbox } from '@/lib/bbox'
 import { ipcErrorMessage, type NormalizedRect, type ParsedBlockRow } from '@/lib/ipc'
 import { cn } from '@/lib/utils'
+
+function clientToNormalized(
+  el: HTMLElement | null,
+  clientX: number,
+  clientY: number,
+): { x: number; y: number } | null {
+  if (!el) return null
+  const rect = el.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return null
+  return {
+    x: Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)),
+    y: Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)),
+  }
+}
 
 interface OriginalPdfPaneProps {
   bookId: string
@@ -83,7 +96,35 @@ export function OriginalPdfPane({
   const dragRectRef = useRef<NormalizedRect | null>(null)
   dragRectRef.current = dragRect
 
-  const pageBlocks = blocks.filter((b) => b.page_idx === pageIdx)
+  const pageBlockOverlays = useMemo(() => {
+    const out: Array<{ block: ParsedBlockRow; rect: NormalizedRect }> = []
+    for (const block of blocks) {
+      if (block.page_idx !== pageIdx) continue
+      const rect = parseBbox(block.bbox_json)
+      if (rect) out.push({ block, rect })
+    }
+    return out
+  }, [blocks, pageIdx])
+
+  const cropCanvasRegionBase64 = useCallback((r: NormalizedRect): string | undefined => {
+    const canvas = canvasRef.current
+    if (!canvas || canvas.width <= 0 || canvas.height <= 0) return undefined
+    try {
+      const sx = Math.floor(r.x0 * canvas.width)
+      const sy = Math.floor(r.y0 * canvas.height)
+      const sw = Math.max(1, Math.ceil((r.x1 - r.x0) * canvas.width))
+      const sh = Math.max(1, Math.ceil((r.y1 - r.y0) * canvas.height))
+      const off = document.createElement('canvas')
+      off.width = sw
+      off.height = sh
+      const ctx = off.getContext('2d')
+      if (!ctx) return undefined
+      ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh)
+      return off.toDataURL('image/png').split(',')[1]
+    } catch {
+      return undefined
+    }
+  }, [])
 
   useEffect(() => {
     tileRetriesRef.current = 0
@@ -124,20 +165,10 @@ export function OriginalPdfPane({
   // Global mouse tracking while dragging so releasing outside the page never leaves dragStart stuck
   useEffect(() => {
     if (!dragStart) return
-    const toNorm = (clientX: number, clientY: number): { x: number; y: number } | null => {
-      const el = containerRef.current
-      if (!el) return null
-      const rect = el.getBoundingClientRect()
-      if (rect.width <= 0 || rect.height <= 0) return null
-      return {
-        x: Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)),
-        y: Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)),
-      }
-    }
 
     function onMove(e: MouseEvent) {
       if (!dragStart) return
-      const pt = toNorm(e.clientX, e.clientY)
+      const pt = clientToNormalized(containerRef.current, e.clientX, e.clientY)
       if (!pt) return
       setDragRect({
         x0: Math.min(dragStart.x, pt.x),
@@ -176,9 +207,18 @@ export function OriginalPdfPane({
       window.removeEventListener('mousemove', onMove)
       window.removeEventListener('mouseup', onUp)
     }
-  }, [dragStart, nativePdfAvailable, bookId, pageIdx, onRegionSelect, onExitRegionSelect])
+  }, [
+    dragStart,
+    nativePdfAvailable,
+    bookId,
+    pageIdx,
+    onRegionSelect,
+    onExitRegionSelect,
+    cropCanvasRegionBase64,
+  ])
 
-  // Linux / non-macOS `pdfjs-dist` fallback renderer with explicit Vite-bundled workerSrc
+  // Linux / non-macOS `pdfjs-dist` fallback renderer: lazy-loads both pdfjs-dist and its worker URL
+  // so macOS native PDFKit/CoreGraphics never loads pdfjs-dist on the hot path.
   useEffect(() => {
     if (nativePdfAvailable || !fileUrl) return
     let cancelled = false
@@ -188,8 +228,12 @@ export function OriginalPdfPane({
     setPdfLoading(true)
     ;(async () => {
       try {
-        const pdfjs = await import('pdfjs-dist')
-        pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl
+        const [pdfjs, workerMod] = await Promise.all([
+          import('pdfjs-dist'),
+          import('pdfjs-dist/build/pdf.worker.min.mjs?url'),
+        ])
+        if (cancelled) return
+        pdfjs.GlobalWorkerOptions.workerSrc = workerMod.default
         loadingTask = pdfjs.getDocument({ url: fileUrl })
         const doc = await loadingTask.promise
         if (cancelled) return
@@ -227,27 +271,6 @@ export function OriginalPdfPane({
     }
   }, [nativePdfAvailable, fileUrl, pageIdx, scale])
 
-  function cropCanvasRegionBase64(r: NormalizedRect): string | undefined {
-    const canvas = canvasRef.current
-    if (!canvas || canvas.width <= 0 || canvas.height <= 0) return undefined
-    try {
-      const sx = Math.floor(r.x0 * canvas.width)
-      const sy = Math.floor(r.y0 * canvas.height)
-      const sw = Math.max(1, Math.ceil((r.x1 - r.x0) * canvas.width))
-      const sh = Math.max(1, Math.ceil((r.y1 - r.y0) * canvas.height))
-      const off = document.createElement('canvas')
-      off.width = sw
-      off.height = sh
-      const ctx = off.getContext('2d')
-      if (!ctx) return undefined
-      ctx.drawImage(canvas, sx, sy, sw, sh, 0, 0, sw, sh)
-      const dataUrl = off.toDataURL('image/png')
-      return dataUrl.split(',')[1]
-    } catch {
-      return undefined
-    }
-  }
-
   return (
     <div className="folio-scroll relative flex h-full w-full items-start justify-center overflow-auto bg-canvas p-5">
       {crosshairActive && (
@@ -264,13 +287,10 @@ export function OriginalPdfPane({
         data-testid="original-pdf-surface"
         onMouseDown={(e) => {
           if (!onRegionSelect || e.button !== 0 || !(regionSelectMode || e.altKey)) return
-          const rect = e.currentTarget.getBoundingClientRect()
-          if (rect.width <= 0 || rect.height <= 0) return
+          const pt = clientToNormalized(e.currentTarget, e.clientX, e.clientY)
+          if (!pt) return
           e.preventDefault()
-          setDragStart({
-            x: Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
-            y: Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)),
-          })
+          setDragStart(pt)
           setDragRect(null)
         }}
         className={cn(
@@ -334,11 +354,9 @@ export function OriginalPdfPane({
           </div>
         )}
 
-        {/* Normalized amber bbox bidirectional overlay */}
+        {/* Normalized amber bbox bidirectional overlay (pre-parsed via useMemo) */}
         {!crosshairActive &&
-          pageBlocks.map((block) => {
-            const rect = parseBbox(block.bbox_json)
-            if (!rect) return null
+          pageBlockOverlays.map(({ block, rect }) => {
             const isActive = block.id === activeBlockId
             return (
               <button

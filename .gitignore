@@ -25,6 +25,7 @@ Thumbs.db
 __pycache__/
 *.py[cod]
 coverage/
+.vitest/
 
 # Agent metadata & scratch
 .agents/

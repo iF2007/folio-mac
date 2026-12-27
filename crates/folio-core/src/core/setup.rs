@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::engine_config::{FolioEngineConfig, MinerUSmallBackend, MinerUVlmEngine};
 use crate::core::types::{MinerUPackChoice, ParseTier};
-use crate::providers::mineru::resolve_mineru_api_binary;
+use crate::providers::mineru::{
+    mineru_version_near, mineru_version_supported, resolve_mineru_api_binary,
+};
 use crate::providers::model_hub::{
     find_model_entry, is_model_installed, mineru_models_dir, sync_mineru_packs,
 };
@@ -32,6 +34,7 @@ pub struct LocalRuntimeStatus {
     pub mineru_api_found: bool,
     pub mineru_api_path: Option<String>,
     pub mineru_version: Option<String>,
+    pub mineru_version_ok: bool,
     pub python_found: bool,
     pub python_version: Option<String>,
     pub python_ok: bool,
@@ -93,11 +96,10 @@ fn vlm_pack_id(engine: MinerUVlmEngine) -> &'static str {
 }
 
 fn needs_vlm(engine: &FolioEngineConfig, default_tier: ParseTier) -> bool {
-    matches!(default_tier, ParseTier::High | ParseTier::Xhigh)
+    matches!(default_tier, ParseTier::Standard | ParseTier::Advanced)
         || matches!(
             engine.mineru.tier_ceiling,
-            crate::core::engine_config::MinerUTierCeiling::Standard
-                | crate::core::engine_config::MinerUTierCeiling::Advanced
+            ParseTier::Standard | ParseTier::Advanced
         )
 }
 
@@ -167,12 +169,14 @@ pub fn inspect_local_runtime_with_sync(
     let mineru_version = mineru_api_found
         .then(|| mineru_version_near(&binary))
         .flatten();
+    let mineru_version_ok = mineru_api_found && mineru_version_supported(mineru_version.as_deref());
 
-    let runtime_ready = mineru_api_found && missing.is_empty();
+    let runtime_ready = mineru_api_found && mineru_version_ok && missing.is_empty();
     LocalRuntimeStatus {
         mineru_api_found,
         mineru_api_path: mineru_api_found.then(|| binary.display().to_string()),
         mineru_version,
+        mineru_version_ok,
         python_found,
         python_version,
         python_ok,
@@ -191,12 +195,7 @@ pub fn inspect_local_runtime_with_sync(
             MinerUVlmEngine::Mlx => "mlx".into(),
             MinerUVlmEngine::Auto => "auto".into(),
         },
-        default_tier: match default_tier {
-            ParseTier::Flash => "flash".into(),
-            ParseTier::Medium => "medium".into(),
-            ParseTier::High => "high".into(),
-            ParseTier::Xhigh => "xhigh".into(),
-        },
+        default_tier: default_tier.as_str().to_string(),
         required_models: required.iter().map(|id| (*id).to_string()).collect(),
         missing_models: missing,
         downloads,
@@ -298,47 +297,12 @@ fn read_python_version(bin: &Path) -> Option<String> {
 
 fn python_version_supported(version: Option<&str>) -> bool {
     let Some(version) = version else {
-        return true;
+        return false;
     };
     let mut parts = version.split('.');
     let major = parts.next().and_then(|part| part.parse::<u32>().ok());
     let minor = parts.next().and_then(|part| part.parse::<u32>().ok());
     matches!((major, minor), (Some(3), Some(minor)) if (11..15).contains(&minor))
-}
-
-fn mineru_version_near(api_bin: &Path) -> Option<String> {
-    let venv = api_bin.parent()?.parent()?;
-    let lib = venv.join("lib");
-    let entries = std::fs::read_dir(&lib).ok()?;
-    for entry in entries.flatten() {
-        let site = entry.path().join("site-packages");
-        let Ok(packages) = std::fs::read_dir(&site) else {
-            continue;
-        };
-        for package in packages.flatten() {
-            let name = package.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with("mineru-") && name.ends_with(".dist-info") {
-                if let Some(version) = read_dist_version(&package.path().join("METADATA")) {
-                    return Some(version);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn read_dist_version(metadata: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(metadata).ok()?;
-    for line in text.lines() {
-        if let Some(version) = line.strip_prefix("Version: ") {
-            let version = version.trim();
-            if !version.is_empty() {
-                return Some(version.to_string());
-            }
-        }
-    }
-    None
 }
 
 fn install_hint(uv_found: bool) -> String {
@@ -367,10 +331,10 @@ mod tests {
     }
 
     #[test]
-    fn recommended_high_needs_onnx_and_gguf() {
+    fn recommended_standard_needs_onnx_and_gguf() {
         let ids = required_mineru_model_ids(
             &default_engine(),
-            ParseTier::High,
+            ParseTier::Standard,
             MinerUPackChoice::Recommended,
         );
         assert_eq!(ids, vec![ONNX_PACK, GGUF_PACK]);
@@ -380,7 +344,7 @@ mod tests {
     fn small_only_skips_vlm_pack() {
         let ids = required_mineru_model_ids(
             &default_engine(),
-            ParseTier::High,
+            ParseTier::Standard,
             MinerUPackChoice::SmallOnly,
         );
         assert_eq!(ids, vec![ONNX_PACK]);
@@ -388,8 +352,11 @@ mod tests {
 
     #[test]
     fn later_pack_choice_still_requires_recommended_models() {
-        let ids =
-            required_mineru_model_ids(&default_engine(), ParseTier::High, MinerUPackChoice::Later);
+        let ids = required_mineru_model_ids(
+            &default_engine(),
+            ParseTier::Standard,
+            MinerUPackChoice::Later,
+        );
         assert_eq!(ids, vec![ONNX_PACK, GGUF_PACK]);
     }
 
@@ -407,6 +374,7 @@ mod tests {
 
     #[test]
     fn python_version_gate_accepts_mineru_range() {
+        assert!(!python_version_supported(None));
         assert!(python_version_supported(Some("3.12")));
         assert!(python_version_supported(Some("3.11")));
         assert!(!python_version_supported(Some("3.9")));

@@ -8,15 +8,16 @@ use std::sync::{Arc, Mutex};
 use folio_core::{
     active_cloud_count, default_app_settings, download_verified_file, existing_download_outcome,
     expand_user_path, find_model_entry, inspect_local_runtime_with_sync, is_mineru_pack,
-    is_model_installed, list_hf_repo_files, list_model_catalog_status_with_mineru,
-    load_or_create_engine_config, loose_series_match, migrate_legacy_model_id, mineru_models_dir,
-    normalize_hf_repo, provider_presets, resolve_download_url, resolve_hf_repo_file_url,
-    resolve_model_target_path, sample_system_pressure, save_engine_config, scene_preset_config,
-    sync_mineru_packs, validate_model_filename, AppSettings, DbHandle, DownloadOutcome,
-    HfModelPreview, HttpClient, JobSnapshot, KeyStatus, LocalRuntimeStatus, McpServerConfig,
-    McpServerHandle, MdxDictionary, MemoryBudgetReport, MemoryGuard, MinerUHealthStatus,
-    MinerUManager, MinerUPackChoice, ModelCatalogStatus, ModelSource, NativePdfBackend, PresetId,
-    PriorityScheduler, ProviderProfile, SecretVault, ServiceHubConfig, TileCache,
+    list_hf_repo_files, list_model_catalog_status_with_mineru, load_or_create_engine_config,
+    loose_series_match, migrate_legacy_model_id, mineru_models_dir, normalize_hf_repo,
+    provider_presets, recommended_app_safe_limit_mb, resolve_download_url,
+    resolve_hf_repo_file_url, resolve_model_target_path, sample_system_pressure,
+    save_engine_config, scene_preset_config, sync_mineru_packs, validate_model_filename,
+    AppSettings, DbHandle, DownloadOutcome, HfModelPreview, HttpClient, JobSnapshot, KeyStatus,
+    LocalRuntimeStatus, McpServerConfig, McpServerHandle, MdxDictionary, MemoryBudgetReport,
+    MemoryGuard, MinerUHealthStatus, MinerUManager, MinerUPackChoice, ModelCatalogStatus,
+    ModelSource, NativePdfBackend, PresetId, PriorityScheduler, ProviderProfile, SecretVault,
+    ServiceHubConfig, TileCache,
 };
 use serde::Serialize;
 use tauri::State;
@@ -117,97 +118,67 @@ pub struct PresetBundle {
     pub cloud_lite: ServiceHubConfig,
 }
 
-fn expand_model_dir(raw: &str) -> PathBuf {
-    expand_user_path(raw)
-}
-
 #[tauri::command]
 pub async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
-    let db = state.db_handle().await?;
-    match db
-        .get_setting(SETTINGS_DB_KEY.to_string())
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        Some(raw) => match serde_json::from_str::<AppSettings>(&raw) {
-            Ok(mut settings) => {
-                if migrate_legacy_route_models(&mut settings) {
-                    let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
-                    db.set_setting(SETTINGS_DB_KEY.to_string(), json)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-                overlay_live_memory_budget(&mut settings);
-                overlay_engine_config(&state, &mut settings);
-                Ok(settings)
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "设置 JSON 损坏，回退到默认设置以免阻塞书库加载");
-                let mut settings = default_app_settings();
-                overlay_live_memory_budget(&mut settings);
-                overlay_engine_config(&state, &mut settings);
-                Ok(settings)
-            }
-        },
-        None => {
-            let mut settings = default_app_settings();
-            overlay_live_memory_budget(&mut settings);
-            overlay_engine_config(&state, &mut settings);
-            Ok(settings)
-        }
-    }
+    load_app_settings(&state).await
 }
 
 pub async fn load_app_settings(state: &AppState) -> Result<AppSettings, String> {
     let db = state.db_handle().await?;
-    match db
+    let mut settings = match db
         .get_setting(SETTINGS_DB_KEY.to_string())
         .await
         .map_err(|e| e.to_string())?
     {
         Some(raw) => match serde_json::from_str::<AppSettings>(&raw) {
-            Ok(mut settings) => {
-                if migrate_legacy_route_models(&mut settings) {
-                    let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
+            Ok(mut parsed) => {
+                if migrate_legacy_route_models(&mut parsed) {
+                    let json = serde_json::to_string(&parsed).map_err(|e| e.to_string())?;
                     db.set_setting(SETTINGS_DB_KEY.to_string(), json)
                         .await
                         .map_err(|e| e.to_string())?;
                 }
-                overlay_live_memory_budget(&mut settings);
-                overlay_engine_config(state, &mut settings);
-                Ok(settings)
+                parsed
             }
-            Err(_) => {
-                let mut settings = default_app_settings();
-                overlay_live_memory_budget(&mut settings);
-                overlay_engine_config(state, &mut settings);
-                Ok(settings)
+            Err(err) => {
+                tracing::warn!(error = %err, "设置 JSON 损坏，回退到默认设置以免阻塞书库加载");
+                default_app_settings()
             }
         },
-        None => {
-            let mut settings = default_app_settings();
-            overlay_live_memory_budget(&mut settings);
-            overlay_engine_config(state, &mut settings);
-            Ok(settings)
-        }
-    }
+        None => default_app_settings(),
+    };
+    overlay_live_memory_budget(&mut settings);
+    overlay_engine_config(state, &mut settings);
+    Ok(settings)
 }
 
 fn overlay_live_memory_budget(settings: &mut AppSettings) {
     let Some(total) = host_memory_mb() else {
         return;
     };
-    let budget = &mut settings.service_hub.memory_budget;
-    let previous_total = budget.total_unified_memory_mb;
-    budget.total_unified_memory_mb = total;
-    if previous_total != total || budget.app_safe_limit_mb > total {
-        budget.app_safe_limit_mb = (((total as u64) * 85 / 100) as u32).max(2_048);
-    }
-    budget.device_profile = if (15_000..=17_500).contains(&total) {
+    overlay_memory_budget_for_host(settings, total);
+}
+
+pub(crate) fn device_profile_for_host_mb(total_mb: u32) -> String {
+    if (15_000..=17_500).contains(&total_mb) {
         "M1 Pro 16GB".to_string()
     } else {
-        format!("{:.0} GB", (total as f64) / 1024.0)
-    };
+        format!("{:.0} GB", (total_mb as f64) / 1024.0)
+    }
+}
+
+fn overlay_memory_budget_for_host(settings: &mut AppSettings, total: u32) {
+    let budget = &mut settings.service_hub.memory_budget;
+    let previous_total = budget.total_unified_memory_mb;
+    let legacy_85pct = (((total as u64) * 85 / 100) as u32).max(2_048);
+    budget.total_unified_memory_mb = total;
+    if previous_total != total
+        || budget.app_safe_limit_mb > total
+        || budget.app_safe_limit_mb == legacy_85pct
+    {
+        budget.app_safe_limit_mb = recommended_app_safe_limit_mb(total);
+    }
+    budget.device_profile = device_profile_for_host_mb(total);
 }
 
 #[tauri::command]
@@ -215,20 +186,37 @@ pub async fn save_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
+    save_settings_inner(&state, settings).await
+}
+
+pub(crate) async fn save_settings_inner(
+    state: &AppState,
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
     let db = state.db_handle().await?;
+    let was_locked = state.http.is_offline_locked();
+    let prev_tier_ceiling = { state.mineru.lock().await.config().tier_ceiling };
     let target_lock = settings.service_hub.offline_lock;
+    let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
+    // Validate and persist engine fields BEFORE mutating SQLite or offline-lock state so
+    // out-of-range values fail atomically without polluting `app_settings_v1`.
+    persist_engine_fields_from_settings(state, &settings)?;
     if target_lock {
         state.http.set_offline_lock(true);
     }
-    let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
-    db.set_setting(SETTINGS_DB_KEY.to_string(), json)
-        .await
-        .map_err(|e| e.to_string())?;
+    if let Err(err) = db.set_setting(SETTINGS_DB_KEY.to_string(), json).await {
+        state.http.set_offline_lock(was_locked);
+        return Err(err.to_string());
+    }
     if !target_lock {
         state.http.set_offline_lock(false);
     }
-    persist_engine_fields_from_settings(&state, &settings)?;
-    apply_runtime_settings(&state, &settings).await;
+    apply_runtime_settings(state, &settings).await;
+    let locked_now = !was_locked && target_lock;
+    let tier_upgraded = settings.service_hub.default_parse_tier > prev_tier_ceiling;
+    if locked_now || tier_upgraded {
+        restart_running_mineru_if_active(state).await;
+    }
     Ok(settings)
 }
 
@@ -240,6 +228,21 @@ pub async fn apply_runtime_settings(state: &AppState, settings: &AppSettings) {
     let cfg = mineru_launch_config(mineru_home, settings, &state.data_dir);
     let mut mgr = state.mineru.lock().await;
     mgr.set_config(cfg);
+}
+
+pub(crate) async fn restart_running_mineru_if_active(state: &AppState) {
+    let mut mgr = state.mineru.lock().await;
+    if !mgr.is_running() {
+        return;
+    }
+    mgr.stop().await;
+    let start_res = {
+        let _sync = state.pack_sync.lock().unwrap_or_else(|e| e.into_inner());
+        mgr.start()
+    };
+    if let Err(err) = start_res {
+        tracing::warn!(error = %err, "配置变更后重启本地 MinerU 失败");
+    }
 }
 
 fn overlay_engine_config(state: &AppState, settings: &mut AppSettings) {
@@ -260,6 +263,10 @@ fn persist_engine_fields_from_settings(
     settings: &AppSettings,
 ) -> Result<(), String> {
     let mut engine = load_or_create_engine_config(&state.data_dir).map_err(|e| e.to_string())?;
+    engine.mineru.tier_ceiling = engine
+        .mineru
+        .tier_ceiling
+        .max(settings.service_hub.default_parse_tier);
     engine.mineru.image_analysis = settings.service_hub.image_analysis_enabled;
     engine.mineru.pdf_render_dpi = settings.service_hub.memory_budget.pdf_render_dpi;
     engine.mineru.auto_upscale = settings.service_hub.memory_budget.auto_upscale;
@@ -278,8 +285,9 @@ pub fn mineru_launch_config(
     let mut cfg = folio_core::MinerULaunchConfig::default_m1_pro_16gb(mineru_home, String::new());
     cfg.binary_path = folio_core::resolve_mineru_api_binary();
     cfg.tier = settings.service_hub.default_parse_tier;
-    cfg.model_dir = expand_model_dir(&settings.service_hub.model_dir);
+    cfg.model_dir = expand_user_path(&settings.service_hub.model_dir);
     cfg.model_source = settings.service_hub.model_source;
+    cfg.offline_lock = settings.service_hub.offline_lock;
     cfg.disable_image_analysis = !settings.service_hub.image_analysis_enabled;
     cfg.pdf_render_dpi = settings.service_hub.memory_budget.pdf_render_dpi;
     cfg.auto_upscale = settings.service_hub.memory_budget.auto_upscale;
@@ -289,16 +297,20 @@ pub fn mineru_launch_config(
         Ok(engine) => cfg.apply_engine_config(&engine),
         Err(err) => tracing::warn!(error = %err, "folio.yaml 无效，继续使用内置 MinerU 默认值"),
     }
+    cfg.tier_ceiling = cfg
+        .tier_ceiling
+        .max(settings.service_hub.default_parse_tier);
     cfg
 }
 
 #[tauri::command]
 pub async fn set_offline_lock(state: State<'_, AppState>, locked: bool) -> Result<bool, String> {
     let db = state.db_handle().await?;
+    let mut settings = load_app_settings(&state).await?;
+    let was_locked = state.http.is_offline_locked() || settings.service_hub.offline_lock;
     if locked {
         state.http.set_offline_lock(true);
     }
-    let mut settings = get_settings(state.clone()).await?;
     settings.service_hub.offline_lock = locked;
     let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
     db.set_setting(SETTINGS_DB_KEY.to_string(), json)
@@ -306,6 +318,10 @@ pub async fn set_offline_lock(state: State<'_, AppState>, locked: bool) -> Resul
         .map_err(|e| e.to_string())?;
     if !locked {
         state.http.set_offline_lock(false);
+    }
+    apply_runtime_settings(&state, &settings).await;
+    if !was_locked && locked {
+        restart_running_mineru_if_active(&state).await;
     }
     Ok(locked)
 }
@@ -371,7 +387,7 @@ pub async fn delete_secret(state: State<'_, AppState>, key_id: String) -> Result
 
 #[tauri::command]
 pub async fn get_app_info(state: State<'_, AppState>) -> Result<AppInfo, String> {
-    let settings = get_settings(state.clone()).await?;
+    let settings = load_app_settings(&state).await?;
     Ok(AppInfo {
         name: "Folio".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -385,7 +401,7 @@ pub async fn get_app_info(state: State<'_, AppState>) -> Result<AppInfo, String>
 
 #[tauri::command]
 pub async fn get_memory_budget(state: State<'_, AppState>) -> Result<MemoryBudgetReport, String> {
-    let settings = get_settings(state.clone()).await?;
+    let settings = load_app_settings(&state).await?;
     let providers = provider_presets();
     let host_mb =
         host_memory_mb().unwrap_or(settings.service_hub.memory_budget.total_unified_memory_mb);
@@ -416,8 +432,8 @@ pub fn host_memory_mb() -> Option<u32> {
 pub async fn list_model_catalog(
     state: State<'_, AppState>,
 ) -> Result<Vec<ModelCatalogStatus>, String> {
-    let settings = get_settings(state.clone()).await?;
-    let dir = expand_model_dir(&settings.service_hub.model_dir);
+    let settings = load_app_settings(&state).await?;
+    let dir = expand_user_path(&settings.service_hub.model_dir);
     let mineru_models = mineru_models_dir();
     {
         let _sync = state.pack_sync.lock().unwrap_or_else(|e| e.into_inner());
@@ -435,7 +451,7 @@ pub async fn set_model_source(
     state: State<'_, AppState>,
     source: ModelSource,
 ) -> Result<ServiceHubConfig, String> {
-    let mut settings = get_settings(state.clone()).await?;
+    let mut settings = load_app_settings(&state).await?;
     settings.service_hub.model_source = source;
     let saved = save_settings(state, settings).await?;
     Ok(saved.service_hub)
@@ -448,13 +464,13 @@ pub async fn download_model(
     filename: String,
 ) -> Result<DownloadOutcome, String> {
     let _validated = validate_model_filename(&filename).map_err(|e| e.to_string())?;
-    let settings = get_settings(state.clone()).await?;
+    let settings = load_app_settings(&state).await?;
     let entry = find_model_entry(&model_id).ok_or_else(|| format!("未知模型标识：{model_id}。"))?;
     let url = resolve_download_url(&entry, &filename, settings.service_hub.model_source)
         .map_err(|e| e.to_string())?;
 
     let spec = entry.default_files.iter().find(|f| f.filename == filename);
-    let model_dir = expand_model_dir(&settings.service_hub.model_dir);
+    let model_dir = expand_user_path(&settings.service_hub.model_dir);
     if is_mineru_pack(&entry.id) {
         let _sync = state.pack_sync.lock().unwrap_or_else(|e| e.into_inner());
         let _ = sync_mineru_packs(&mineru_models_dir(), &model_dir);
@@ -493,13 +509,6 @@ pub async fn download_model(
     .await
     .map_err(|e| e.to_string())?;
 
-    if is_mineru_pack(&model_id) && is_model_installed(&model_dir, &entry) {
-        let mut mgr = state.mineru.lock().await;
-        if mgr.is_running() {
-            mgr.stop().await;
-            let _ = mgr.start();
-        }
-    }
     Ok(outcome)
 }
 
@@ -509,7 +518,7 @@ pub async fn preview_hf_model_variant(
     catalog_model_id: String,
     repo: String,
 ) -> Result<HfModelPreview, String> {
-    let settings = get_settings(state.clone()).await?;
+    let settings = load_app_settings(&state).await?;
     let repo = normalize_hf_repo(&repo).map_err(|e| e.to_string())?;
     let files = list_hf_repo_files(&state.http, settings.service_hub.model_source, &repo)
         .await
@@ -530,14 +539,14 @@ pub async fn download_hf_model_file(
     confirmed: bool,
 ) -> Result<DownloadOutcome, String> {
     let _validated = validate_model_filename(&filename).map_err(|e| e.to_string())?;
-    let settings = get_settings(state.clone()).await?;
+    let settings = load_app_settings(&state).await?;
     let repo = normalize_hf_repo(&repo).map_err(|e| e.to_string())?;
     if !confirmed && !loose_series_match(&catalog_model_id, &repo) {
         return Err(folio_core::ModelHubError::SeriesNeedsConfirm.to_string());
     }
     let url = resolve_hf_repo_file_url(settings.service_hub.model_source, &repo, &filename)
         .map_err(|e| e.to_string())?;
-    let model_dir = expand_model_dir(&settings.service_hub.model_dir);
+    let model_dir = expand_user_path(&settings.service_hub.model_dir);
     let target =
         resolve_model_target_path(&model_dir, &repo, &filename).map_err(|e| e.to_string())?;
     if let Some(existing) = existing_download_outcome(&target, None) {
@@ -625,9 +634,9 @@ pub async fn get_setup_status(
     state: State<'_, AppState>,
     pack_choice: Option<MinerUPackChoice>,
 ) -> Result<SetupStatus, String> {
-    let settings = get_settings(state.clone()).await?;
+    let settings = load_app_settings(&state).await?;
     let engine = load_or_create_engine_config(&state.data_dir).unwrap_or_default();
-    let model_dir = expand_model_dir(&settings.service_hub.model_dir);
+    let model_dir = expand_user_path(&settings.service_hub.model_dir);
     {
         let _sync = state.pack_sync.lock().unwrap_or_else(|e| e.into_inner());
         let _ = sync_mineru_packs(&mineru_models_dir(), &model_dir);
@@ -671,50 +680,66 @@ pub async fn check_mineru_health(state: State<'_, AppState>) -> Result<MinerUHea
     Ok(health)
 }
 
-#[tauri::command]
-pub async fn start_mineru(state: State<'_, AppState>) -> Result<MinerUHealthStatus, String> {
-    let mut mgr = state.mineru.lock().await;
-    mgr.start().map_err(|e| {
-        let msg = e.to_string();
-        if msg.contains("No such file") || msg.contains("not found") || msg.contains("os error 2") {
-            "未找到 mineru-api。请先安装 MinerU 4.5.6，并确认 mineru-api 在 PATH 中。".to_string()
-        } else {
-            format!("MinerU 启动失败：{msg}")
-        }
-    })?;
-    match mgr
-        .wait_ready(&state.http, std::time::Duration::from_secs(90))
-        .await
-    {
-        Ok(health) => Ok(health),
-        Err(err) => {
-            let health = mgr.check_health(&state.http).await;
-            if health.reachable {
-                Ok(health)
-            } else {
-                let tail = mgr.last_stderr_tail();
-                let stderr_note = if tail.is_empty() {
-                    String::new()
-                } else {
-                    format!("；{}", tail.join(" | "))
-                };
-                Err(format!(
-                    "MinerU 已尝试启动，但健康检查未通过：{}{}（{}）",
-                    localize_mineru_status(&health.status),
-                    stderr_note,
-                    err
-                ))
-            }
-        }
+pub(crate) fn format_mineru_start_error(err: &folio_core::MinerUError) -> String {
+    let msg = err.to_string();
+    if msg.contains("No such file") || msg.contains("not found") || msg.contains("os error 2") {
+        "未找到 mineru-api。请先安装 MinerU 4.5.6，并确认 mineru-api 在 PATH 中。".to_string()
+    } else {
+        format!("MinerU 启动失败：{msg}")
     }
 }
 
-fn localize_mineru_status(status: &str) -> String {
+pub(crate) fn localize_mineru_status(status: &str) -> String {
     if status.contains("error sending request") || status.contains("Connection refused") {
         "本地服务未响应，请确认 MinerU 已安装并成功启动。".to_string()
     } else {
         status.to_string()
     }
+}
+
+pub(crate) async fn start_mineru_and_wait(
+    state: &AppState,
+    mgr: &mut MinerUManager,
+    timeout: std::time::Duration,
+    fail_prefix: &str,
+) -> Result<MinerUHealthStatus, String> {
+    {
+        let _sync = state.pack_sync.lock().unwrap_or_else(|e| e.into_inner());
+        mgr.start().map_err(|e| format_mineru_start_error(&e))?;
+    }
+    match mgr.wait_ready(&state.http, timeout).await {
+        Ok(health) => Ok(health),
+        Err(err) => {
+            let health = mgr.check_health(&state.http).await;
+            if health.reachable {
+                return Ok(health);
+            }
+            let tail = mgr.last_stderr_tail();
+            let stderr_note = if tail.is_empty() {
+                String::new()
+            } else {
+                format!("；{}", tail.join(" | "))
+            };
+            Err(format!(
+                "{fail_prefix}：{}{}（{}）",
+                localize_mineru_status(&health.status),
+                stderr_note,
+                err
+            ))
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn start_mineru(state: State<'_, AppState>) -> Result<MinerUHealthStatus, String> {
+    let mut mgr = state.mineru.lock().await;
+    start_mineru_and_wait(
+        &state,
+        &mut mgr,
+        std::time::Duration::from_secs(90),
+        "MinerU 已尝试启动，但健康检查未通过",
+    )
+    .await
 }
 
 #[tauri::command]
@@ -730,7 +755,7 @@ mod tests {
 
     #[test]
     fn expand_model_dir_expands_tilde_prefix_only() {
-        let expanded = expand_model_dir("~/Library/Application Support/Folio/models");
+        let expanded = expand_user_path("~/Library/Application Support/Folio/models");
         if let Some(home) = std::env::var_os("HOME") {
             assert_eq!(
                 expanded,
@@ -738,11 +763,11 @@ mod tests {
             );
         }
         assert_eq!(
-            expand_model_dir("/opt/models"),
+            expand_user_path("/opt/models"),
             PathBuf::from("/opt/models")
         );
         assert_eq!(
-            expand_model_dir("~other/models"),
+            expand_user_path("~other/models"),
             PathBuf::from("~other/models")
         );
     }
@@ -754,5 +779,131 @@ mod tests {
             "[\"MinerU-4.5_models_onnx\",\"Table/unet.onnx\"]"
         );
         assert_ne!(download_key("a", "b::c"), download_key("a::b", "c"));
+    }
+
+    #[test]
+    fn overlay_memory_budget_uses_recommended_8704_mb_for_16gb_and_heals_legacy_85pct() {
+        let mut settings = default_app_settings();
+        settings.service_hub.memory_budget.total_unified_memory_mb = 16_384;
+        settings.service_hub.memory_budget.app_safe_limit_mb = 13_926; // legacy buggy 85%
+        overlay_memory_budget_for_host(&mut settings, 16_384);
+        assert_eq!(settings.service_hub.memory_budget.app_safe_limit_mb, 8_704);
+
+        // Preserve intentional custom limit below host total.
+        settings.service_hub.memory_budget.app_safe_limit_mb = 7_168;
+        overlay_memory_budget_for_host(&mut settings, 16_384);
+        assert_eq!(settings.service_hub.memory_budget.app_safe_limit_mb, 7_168);
+
+        // Host change recalculates via recommended_app_safe_limit_mb.
+        overlay_memory_budget_for_host(&mut settings, 32_768);
+        assert_eq!(
+            settings.service_hub.memory_budget.app_safe_limit_mb,
+            recommended_app_safe_limit_mb(32_768)
+        );
+    }
+
+    #[test]
+    fn mineru_launch_config_links_tier_ceiling_and_strict_offline_lock() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("mineru_cfg_{}", folio_core::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut engine = folio_core::FolioEngineConfig::default();
+        engine.mineru.tier_ceiling = folio_core::ParseTier::Basic;
+        save_engine_config(&dir, &engine).unwrap();
+
+        let mut settings = default_app_settings();
+        settings.service_hub.default_parse_tier = folio_core::ParseTier::Advanced;
+        settings.service_hub.model_source = ModelSource::Huggingface;
+        settings.service_hub.offline_lock = true;
+
+        let cfg = mineru_launch_config(dir.join("mineru"), &settings, &dir);
+        assert_eq!(cfg.tier_ceiling, folio_core::ParseTier::Advanced);
+        assert!(cfg.offline_lock);
+        assert_eq!(cfg.effective_model_source(), ModelSource::Local);
+
+        let env = folio_core::build_mineru_env(&cfg);
+        assert_eq!(
+            env.get("MINERU_MODEL_SOURCE").map(String::as_str),
+            Some("local")
+        );
+        assert_eq!(env.get("HF_HUB_OFFLINE").map(String::as_str), Some("1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_settings_rejects_invalid_engine_fields_before_touching_sqlite_or_offline_lock() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("save_settings_atomic_{}", folio_core::new_uuid()));
+        let asset_root = dir.join("library");
+        std::fs::create_dir_all(&asset_root).unwrap();
+
+        let db = DbHandle::open(dir.join("folio.db")).unwrap();
+        let http = HttpClient::new(Arc::new(std::sync::atomic::AtomicBool::new(false))).unwrap();
+        let secrets =
+            SecretVault::open(db.clone(), &folio_core::InMemoryDekStore::new_random()).unwrap();
+        let mineru_cfg =
+            folio_core::MinerULaunchConfig::default_m1_pro_16gb(dir.join("mineru"), String::new());
+        let state = AppState {
+            db: Arc::new(tokio::sync::RwLock::new(Some(db))),
+            http,
+            secrets: Arc::new(secrets),
+            data_dir: dir.clone(),
+            asset_root,
+            memory_guard: Arc::new(Mutex::new(MemoryGuard::new_m1_pro_16gb())),
+            scheduler: PriorityScheduler::default(),
+            mineru: Arc::new(tokio::sync::Mutex::new(MinerUManager::new(mineru_cfg))),
+            pdf_backend: Arc::new(folio_core::FallbackPdfBackend),
+            tile_cache: Arc::new(TileCache::default()),
+            dict_cache: Arc::new(Mutex::new(HashMap::new())),
+            mcp_config: Arc::new(Mutex::new(McpServerConfig::default())),
+            mcp_server: Arc::new(tokio::sync::Mutex::new(None)),
+            download_tokens: Arc::new(Mutex::new(HashMap::new())),
+            pack_sync: Arc::new(Mutex::new(())),
+            book_paths: Arc::new(Mutex::new(HashMap::new())),
+            source_bytes: Mutex::new(None),
+        };
+
+        // Seed valid baseline settings first.
+        let mut baseline = default_app_settings();
+        baseline.service_hub.offline_lock = false;
+        baseline.service_hub.memory_budget.pdf_render_dpi = 168;
+        save_settings_inner(&state, baseline.clone()).await.unwrap();
+
+        // Attempt to save invalid DPI + toggled offline_lock: must fail BEFORE writing SQLite.
+        let mut invalid = baseline.clone();
+        invalid.service_hub.offline_lock = true;
+        invalid.service_hub.memory_budget.pdf_render_dpi = 999;
+        let err = save_settings_inner(&state, invalid).await.unwrap_err();
+        assert!(err.contains("pdf_render_dpi"), "unexpected err: {err}");
+
+        assert!(!state.http.is_offline_locked());
+        let persisted: AppSettings = serde_json::from_str(
+            &state
+                .db_handle()
+                .await
+                .unwrap()
+                .get_setting(SETTINGS_DB_KEY.to_string())
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted.service_hub.memory_budget.pdf_render_dpi, 168);
+        assert!(!persisted.service_hub.offline_lock);
+
+        // Saving a higher default_parse_tier updates mineru config ceiling.
+        let mut upgraded = baseline;
+        upgraded.service_hub.default_parse_tier = folio_core::ParseTier::Advanced;
+        save_settings_inner(&state, upgraded).await.unwrap();
+        assert_eq!(
+            state.mineru.lock().await.config().tier_ceiling,
+            folio_core::ParseTier::Advanced
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,12 +12,12 @@ const MODES: [(&str, &str, ParseTier); 3] = [
     (
         "mineru_4_5_3_basic_auto",
         "mineru_basic_auto",
-        ParseTier::Medium,
+        ParseTier::Basic,
     ),
     (
         "mineru_4_5_3_basic_ocr",
         "mineru_basic_ocr",
-        ParseTier::Medium,
+        ParseTier::Basic,
     ),
 ];
 

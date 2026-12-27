@@ -29,6 +29,13 @@ pub enum BackupError {
     SizeLimitExceeded,
     #[error("备份缺少 manifest.json 或版本不兼容")]
     InvalidManifest,
+    #[error("备份缺少有效的 folio.db 数据库文件")]
+    MissingDatabase,
+}
+
+fn is_excluded_backup_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "master.dek" || lower.ends_with(".dek") || lower.ends_with(".part")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,10 +122,7 @@ pub fn export_library_backup(
                     continue;
                 }
                 let file_name = entry.file_name().to_string_lossy().to_string();
-                if file_name == "master.dek"
-                    || file_name.ends_with(".dek")
-                    || file_name.ends_with(".part")
-                {
+                if is_excluded_backup_filename(&file_name) {
                     continue;
                 }
                 let rel = path
@@ -199,10 +203,21 @@ pub fn restore_library_backup_staged(
         if name == "manifest.json" || name.ends_with('/') {
             continue;
         }
-        if name.ends_with(".dek") || name == "master.dek" {
+        let lower_name = name.to_ascii_lowercase();
+        if lower_name == "master.dek"
+            || lower_name.ends_with(".dek")
+            || lower_name.ends_with(".part")
+        {
             continue;
         }
         let rel = validate_relative_backup_path(&name)?;
+        if rel
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_excluded_backup_filename)
+        {
+            continue;
+        }
         if name != "folio.db" && !rel.starts_with("library") {
             continue;
         }
@@ -228,11 +243,14 @@ pub fn restore_library_backup_staged(
     }
 
     let restored_db = stage_dir.join("folio.db");
-    if restored_db.is_file() {
-        let conn = Connection::open(&restored_db)?;
-        conn.execute("DELETE FROM secrets;", [])?;
-        conn.execute_batch("VACUUM;")?;
+    let db_meta =
+        std::fs::symlink_metadata(&restored_db).map_err(|_| BackupError::MissingDatabase)?;
+    if !db_meta.is_file() || db_meta.len() == 0 {
+        return Err(BackupError::MissingDatabase);
     }
+    let conn = Connection::open(&restored_db)?;
+    conn.execute("DELETE FROM secrets;", [])?;
+    conn.execute_batch("VACUUM;")?;
 
     Ok(manifest)
 }
@@ -419,6 +437,93 @@ mod tests {
             export_library_backup(&bad_db, &root.join("assets"), &root.join("bad.zip"))
                 .unwrap_err();
         assert!(matches!(export_err, BackupError::Sqlite(_)));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn backup_and_restore_filter_uppercase_dek_and_require_folio_db() {
+        use std::io::Cursor;
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("backup_case_db_{}", uuid::Uuid::new_v4()));
+        let db_path = root.join("folio.db");
+        let assets = root.join("library");
+        std::fs::create_dir_all(assets.join("sub")).unwrap();
+        std::fs::write(assets.join("MASTER.DEK"), b"UPPER-DEK").unwrap();
+        std::fs::write(assets.join("sub/nested.DeK"), b"MIXED-DEK").unwrap();
+        std::fs::write(assets.join("sub/temp.PART"), b"UPPER-PART").unwrap();
+        std::fs::write(assets.join("sub/doc.pdf"), b"%PDF-1.7 ok").unwrap();
+
+        let db = DbHandle::open(&db_path).unwrap();
+        db.set_setting("k".into(), "\"v\"".into()).await.unwrap();
+        db.close().await;
+
+        let zip_path = root.join("case_backup.zip");
+        export_library_backup(&db_path, &assets, &zip_path).unwrap();
+
+        let restore_dir = root.join("restored");
+        restore_library_backup(&zip_path, &restore_dir).unwrap();
+        assert!(restore_dir.join("library/sub/doc.pdf").is_file());
+        assert!(!restore_dir.join("library/MASTER.DEK").exists());
+        assert!(!restore_dir.join("library/sub/nested.DeK").exists());
+        assert!(!restore_dir.join("library/sub/temp.PART").exists());
+
+        // Hand-crafted ZIP containing uppercase `.DEK` entries must also be skipped during restore.
+        let manifest = BackupManifest {
+            schema_version: 1,
+            app: "folio-mac".into(),
+            created_at_ms: 1,
+            secrets_stripped: true,
+            file_count: 3,
+        };
+        let db_bytes = std::fs::read(&db_path).unwrap();
+        let mut crafted = Vec::new();
+        {
+            let mut zw = ZipWriter::new(Cursor::new(&mut crafted));
+            zw.start_file("manifest.json", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(&serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+            zw.start_file("folio.db", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(&db_bytes).unwrap();
+            zw.start_file("library/MASTER.DEK", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"SHOULD-NOT-EXTRACT").unwrap();
+            zw.start_file("library/sub/key.DEK", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"SHOULD-NOT-EXTRACT").unwrap();
+            zw.finish().unwrap();
+        }
+        let crafted_zip = root.join("crafted_dek.zip");
+        std::fs::write(&crafted_zip, &crafted).unwrap();
+        let stage_dek = root.join("stage_dek");
+        restore_library_backup_staged(&crafted_zip, &stage_dek).unwrap();
+        assert!(stage_dek.join("folio.db").is_file());
+        assert!(!stage_dek.join("library/MASTER.DEK").exists());
+        assert!(!stage_dek.join("library/sub/key.DEK").exists());
+
+        // Backup missing `folio.db` must fail with `BackupError::MissingDatabase`.
+        let mut no_db = Vec::new();
+        {
+            let mut zw = ZipWriter::new(Cursor::new(&mut no_db));
+            zw.start_file("manifest.json", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(&serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+            zw.start_file("library/only_asset.pdf", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"%PDF").unwrap();
+            zw.finish().unwrap();
+        }
+        let no_db_zip = root.join("no_db.zip");
+        std::fs::write(&no_db_zip, &no_db).unwrap();
+        let err = restore_library_backup_staged(&no_db_zip, &root.join("stage_no_db")).unwrap_err();
+        assert!(
+            matches!(err, BackupError::MissingDatabase),
+            "expected MissingDatabase, got {err:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
