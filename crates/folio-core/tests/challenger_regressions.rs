@@ -129,7 +129,10 @@ fn probe_setup_finder_path_spaces_quotes_broken_symlinks_and_mirrors() {
     write_exec_script(&venv_bin.join("python3.12"), "#!/bin/sh\necho '3.12.9'\n");
     write_exec_script(&local_bin.join("uv"), "#!/bin/sh\nexit 0\n");
 
-    // 1) Pure Finder PATH: must discover host 3.12 in $HOME/miniforge3/bin and uv in $HOME/.local/bin
+    // 1) Pure Finder PATH: must discover a host Python 3.12 (either a higher-priority
+    //    system 3.12 such as `/usr/local/bin/python3.12` on CI runners, or our simulated
+    //    `$HOME/miniforge3/bin/python3.12`) and `uv` (system or `$HOME/.local/bin/uv`),
+    //    while never picking `~/mineru-venv`.
     write_exec_script(
         &miniforge_bin.join("python3.12"),
         "#!/bin/sh\necho '3.12.12'\n",
@@ -142,17 +145,86 @@ fn probe_setup_finder_path_spaces_quotes_broken_symlinks_and_mirrors() {
     _env.set("MINERU_HOME", tmp.path().join("mineru_home"));
     _env.set("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
 
+    let higher_priority_sys_dirs = [
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+        Path::new("/usr/sbin"),
+        Path::new("/sbin"),
+        Path::new("/opt/homebrew/bin"),
+        Path::new("/usr/local/bin"),
+    ];
+    let is_exec = |p: &Path| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+    };
+    let expected_sys_py312 = higher_priority_sys_dirs.iter().find_map(|dir| {
+        let cand = dir.join("python3.12");
+        if !is_exec(&cand) {
+            return None;
+        }
+        let out = Command::new(&cand)
+            .args([
+                "-c",
+                "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')",
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let ver = String::from_utf8(out.stdout).ok()?;
+        ver.trim().starts_with("3.12.").then_some(cand)
+    });
+    let expected_sys_uv = higher_priority_sys_dirs
+        .iter()
+        .map(|dir| dir.join("uv"))
+        .find(|cand| is_exec(cand));
+
     let finder_plan = resolve_install_command_spec(PypiMirror::Aliyun);
     assert!(finder_plan.python_ok, "Finder PATH must find host 3.12");
-    assert_eq!(
-        finder_plan.python_bin.as_deref(),
-        Some(miniforge_bin.join("python3.12").as_path())
+    let found_py = finder_plan
+        .python_bin
+        .as_deref()
+        .expect("Finder PATH must resolve python_bin");
+    assert!(
+        found_py.is_absolute(),
+        "python_bin must be absolute: {found_py:?}"
     );
-    assert_eq!(finder_plan.python_version.as_deref(), Some("3.12.12"));
-    assert_eq!(
-        finder_plan.uv_bin.as_deref(),
-        Some(local_bin.join("uv").as_path())
+    assert!(
+        !found_py.starts_with(fake_home.join("mineru-venv")),
+        "python_bin must never reside inside target mineru-venv: {found_py:?}"
     );
+    assert!(
+        finder_plan
+            .python_version
+            .as_deref()
+            .is_some_and(|v| v.starts_with("3.12.")),
+        "Finder PATH must select Python 3.12.*, got {:?}",
+        finder_plan.python_version
+    );
+    match expected_sys_py312 {
+        Some(sys_py) => assert_eq!(found_py, sys_py.as_path()),
+        None => {
+            assert_eq!(found_py, miniforge_bin.join("python3.12").as_path());
+            assert_eq!(finder_plan.python_version.as_deref(), Some("3.12.12"));
+        }
+    }
+
+    let found_uv = finder_plan
+        .uv_bin
+        .as_deref()
+        .expect("Finder PATH must resolve uv_bin");
+    assert!(
+        found_uv.is_absolute(),
+        "uv_bin must be absolute: {found_uv:?}"
+    );
+    assert!(
+        !found_uv.starts_with(fake_home.join("mineru-venv")),
+        "uv_bin must never reside inside target mineru-venv: {found_uv:?}"
+    );
+    match expected_sys_uv {
+        Some(sys_uv) => assert_eq!(found_uv, sys_uv.as_path()),
+        None => assert_eq!(found_uv, local_bin.join("uv").as_path()),
+    }
 
     // 2) Path with spaces, single quote, and shell metacharacters `$(...)` ahead in PATH:
     let tricky_py = tricky_bin.join("python3.12");
