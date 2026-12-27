@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::process::{Child, Command};
 
+use crate::core::engine_config::{MinerUSmallBackend, MinerUTierCeiling, MinerUVlmEngine};
 use crate::core::http::{HttpClient, HttpError};
 use crate::core::types::{ModelSource, ParseTier};
 use crate::providers::model_hub::{
@@ -57,6 +58,10 @@ pub struct MinerULaunchConfig {
     pub auto_upscale: bool,
     pub processing_window_size: u32,
     pub max_concurrent_windows: u32,
+    /// Server `--tier` ceiling. `standard` keeps flash, basic, and standard available.
+    pub tier_ceiling: MinerUTierCeiling,
+    pub small_backend: MinerUSmallBackend,
+    pub vlm_engine: MinerUVlmEngine,
 }
 
 /// Locate `mineru-api` from `MINERU_API_BIN`, `PATH`, or common user install dirs.
@@ -111,7 +116,23 @@ impl MinerULaunchConfig {
             auto_upscale: true,
             processing_window_size: 16,
             max_concurrent_windows: 1,
+            tier_ceiling: MinerUTierCeiling::Standard,
+            small_backend: MinerUSmallBackend::Onnx,
+            vlm_engine: MinerUVlmEngine::LlamaCpp,
         }
+    }
+
+    pub fn apply_engine_config(&mut self, engine: &crate::core::engine_config::FolioEngineConfig) {
+        let mineru = &engine.mineru;
+        self.tier_ceiling = mineru.tier_ceiling;
+        self.small_backend = mineru.small_backend;
+        self.vlm_engine = mineru.vlm_engine;
+        self.preload_models = mineru.preload_models;
+        self.disable_image_analysis = !mineru.image_analysis;
+        self.pdf_render_dpi = mineru.pdf_render_dpi;
+        self.auto_upscale = mineru.auto_upscale;
+        self.processing_window_size = mineru.processing_window_size;
+        self.max_concurrent_windows = mineru.max_concurrent_windows;
     }
 
     pub fn base_url(&self) -> String {
@@ -126,9 +147,10 @@ pub fn build_mineru_api_args(cfg: &MinerULaunchConfig) -> Vec<String> {
         cfg.host.clone(),
         "--port".into(),
         cfg.port.to_string(),
-        // `--tier` is a server ceiling. `auto` lets each request pick flash/basic/standard/advanced.
+        // `--tier` is a server ceiling. The default `standard` keeps flash, basic,
+        // and standard available. `auto` can hide standard on this host.
         "--tier".into(),
-        "auto".into(),
+        cfg.tier_ceiling.as_mineru_tier().into(),
         "--concurrency".into(),
         cfg.concurrency.max(1).to_string(),
     ];
@@ -682,10 +704,11 @@ fn write_mineru_model_config(cfg: &MinerULaunchConfig) -> Result<(), MinerUError
         .to_string()
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
-    // ONNX is the small-model backend that returns searchable text for scanned PDFs
-    // and page images on this Apple Silicon host.
-    let body =
-        format!("model:\n  base_dir: \"{base_dir}\"\n  source: {source}\n  small_backend: onnx\n");
+    let body = format!(
+        "model:\n  base_dir: \"{base_dir}\"\n  source: {source}\n  small_backend: {}\n  vlm:\n    engine: {}\n",
+        cfg.small_backend.as_mineru_value(),
+        cfg.vlm_engine.as_mineru_value(),
+    );
     std::fs::write(cfg.mineru_home.join("config.yaml"), body)?;
     Ok(())
 }
@@ -710,8 +733,8 @@ mod tests {
         assert!(args.contains(&"--port".into()));
         assert!(args.contains(&"8000".into()));
         assert!(args.contains(&"--tier".into()));
-        assert!(args.contains(&"auto".into()));
-        assert!(!args.contains(&"standard".into()));
+        assert!(args.contains(&"standard".into()));
+        assert!(!args.contains(&"auto".into()));
         assert!(args.contains(&"--concurrency".into()));
         assert!(args.contains(&"1".into()));
         assert!(args.contains(&"--preload-models".into()));
@@ -783,6 +806,7 @@ mod tests {
         prepare_mineru_runtime(&cfg).unwrap();
         let yaml = std::fs::read_to_string(mineru_home.join("config.yaml")).unwrap();
         assert!(yaml.contains("small_backend: onnx"));
+        assert!(yaml.contains("engine: llama-cpp"));
         assert!(yaml.contains(&model_dir.display().to_string()));
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -33,7 +33,7 @@ All 8 capabilities route independently inside `设置 -> 服务与模型` across
 | **Postprocessing (`postprocess`)** | Reuses local LLM | Reuses cloud LLM | Disabled |
 
 - **Presets:** `local_offline` (all local + strict offline lock), `hybrid_fast` (local OCR/embeddings/`.mdx`, cloud Q&A/translation), `cloud_lite` (zero heavy local models, keeps `.mdx`), `custom`.
-- **Model downloads:** stored in `~/Library/Application Support/Folio/models` (`huggingface` default; switchable to `hf-mirror`, `ModelScope`, `local`). MinerU packs already present in `~/.mineru/models` are detected and linked into that directory. Folio starts `mineru-api` with `--tier auto` and writes `model.base_dir` plus `model.small_backend: onnx` so downloads are the files MinerU actually loads. If a previous session left `mineru-api` listening on the local port, Folio replaces that leftover process before OCR, because a surviving health check can still fail parsing with a broken worker pipe. The ONNX small-model backend is the path that OCRs scanned PDFs and page images on this Apple Silicon host. Downloads write to `.part`, verify SHA-256 and byte length, and rename atomically.
+- **Model downloads:** stored in `~/Library/Application Support/Folio/models` (`huggingface` default; switchable to `hf-mirror`, `ModelScope`, `local`). MinerU packs already present in `~/.mineru/models` are detected and linked into that directory. Folio starts `mineru-api` from `folio.yaml` in the app data directory. The default ceiling is `--tier standard`, the small-model backend is `onnx`, and the VLM engine is `llama-cpp`. Edit that file and restart Folio to change those values. `--tier auto` can hide `standard` on Apple Silicon when ONNX runs on CPU and the host has fewer than 12 cores. If a previous session left `mineru-api` listening on the local port, Folio replaces that leftover process before OCR, because a surviving health check can still fail parsing with a broken worker pipe. The ONNX small-model backend is the path that OCRs scanned PDFs and page images on this Apple Silicon host. Downloads write to `.part`, verify SHA-256 and byte length, and rename atomically.
 - **Shortcuts:** `Cmd+K` palette · `Cmd+O` import PDF/EPUB/images · `Cmd+F` search blocks · `Cmd+\` split/PiP · `Cmd+L` companion panel · `Option` + drag region crop.
 
 ---
@@ -169,4 +169,5 @@ npm ci
 | [`docs/REVIEW_REPORT.md`](docs/REVIEW_REPORT.md) | Detailed engineering review, verification matrix, and optimization roadmap |
 | [`docs/PACKAGING_MACOS.md`](docs/PACKAGING_MACOS.md) | macOS signing, notarization, quarantine commands, Linux bundles |
 | [`docs/RELEASE.md`](docs/RELEASE.md) | Release tag convention, workflow, and pre-release checklist |
+| [`config/folio.yaml`](config/folio.yaml) | Default MinerU engine config copied to the app data directory |
 | [`tests/ocr_cases/README.md`](tests/ocr_cases/README.md) | Deterministic `CC0-1.0` OCR dataset layout and regeneration |

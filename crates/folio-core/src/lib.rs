@@ -8,6 +8,12 @@ pub use core::db::{
     ParsedBlockRow, SchemaMigration, SearchHit, SnapshotMeta, TranslationCacheRecord,
     CURRENT_SCHEMA_VERSION, MAX_SNAPSHOT_BYTES,
 };
+pub use core::engine_config::{
+    default_engine_config_yaml, engine_config_path, load_or_create_engine_config,
+    parse_engine_config, save_engine_config, EngineConfigError, FolioEngineConfig,
+    MinerUEngineConfig, MinerUSmallBackend, MinerUTierCeiling, MinerUVlmEngine,
+    ENGINE_CONFIG_FILENAME,
+};
 pub use core::http::{
     check_outbound_allowed, is_loopback_or_unix_url, HttpClient, HttpError, HttpRequest,
 };
