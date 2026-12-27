@@ -94,6 +94,7 @@ export interface ServiceHubProps {
   onActiveCloudCountChange: (count: number) => void
   onTypographyChange?: (next: ReaderTypography) => void
   onSettingsLoaded?: (settings: AppSettings) => void
+  onSecretsChanged?: () => void
   onLibraryRestored?: () => void
   setupNeeded?: boolean
   onOpenSetup?: () => void
@@ -126,6 +127,7 @@ export function ServiceHub({
   onActiveCloudCountChange,
   onTypographyChange,
   onSettingsLoaded,
+  onSecretsChanged,
   onLibraryRestored,
   setupNeeded = false,
   onOpenSetup,
@@ -414,6 +416,7 @@ export function ServiceHub({
     try {
       const status = await ipc.setSecret(keyId, value)
       setKeyStatusMap((prev) => ({ ...prev, [keyId]: status.configured }))
+      onSecretsChanged?.()
       notify(`已加密保存密钥：${keyId}。`, 'ok')
     } catch (err: unknown) {
       notify(ipcErrorMessage(err, '保存密钥失败。'), 'error')
@@ -426,6 +429,7 @@ export function ServiceHub({
     if (!desktopConnected) return
     try {
       await ipc.deleteSecret(keyId)
+      onSecretsChanged?.()
       notify(`已删除密钥：${keyId}。`, 'ok')
     } catch (err: unknown) {
       setKeyStatusMap((prev) => ({ ...prev, [keyId]: prevVal }))
@@ -433,22 +437,22 @@ export function ServiceHub({
     }
   }
 
-  async function handleDownloadModel(modelId: string, filename: string) {
+  async function handleDownloadModel(modelId: string, filename: string): Promise<boolean> {
     if (!filename.trim()) {
       notify('暂无预置文件清单，请在本地目录放置权重。', 'info')
-      return
+      return false
     }
     if (config.model_source === 'local') {
       notify(SERVICE_HUB_COPY.localModeNoRemote, 'info')
-      return
+      return false
     }
     if (offlineLock) {
       notify(STATUS_COPY.offlineBlocked(modelSourceHost(config.model_source)), 'error')
-      return
+      return false
     }
     if (!desktopConnected) {
       notify(SERVICE_HUB_COPY.previewModeHint, 'info')
-      return
+      return false
     }
     const dlKey = `${modelId}::${filename}`
     setActiveDownloads((prev) => ({ ...prev, [dlKey]: true }))
@@ -456,8 +460,10 @@ export function ServiceHub({
       const out = await ipc.downloadModel(modelId, filename)
       notify(`下载完成：${filename}（${(out.bytes_written / 1_000_000).toFixed(1)} MB）。`, 'ok')
       setModels(await ipc.listModelCatalog())
+      return true
     } catch (err: unknown) {
       notify(ipcErrorMessage(err, '下载模型失败。'), 'error')
+      return false
     } finally {
       setActiveDownloads((prev) => {
         const next = { ...prev }

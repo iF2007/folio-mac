@@ -263,35 +263,21 @@ export function App() {
     )
   }, [])
 
-  const refreshChatModelConfigured = useCallback(async (settings: AppSettings) => {
-    const chatRoute = settings.service_hub.routes.find((r) => r.capability === 'chat')
-    if (!chatRoute?.enabled || chatRoute.target === 'disabled' || !chatRoute.provider_id) {
-      setChatModelConfigured(false)
-      return
-    }
+  const refreshChatModelConfigured = useCallback(async (settings?: AppSettings) => {
     try {
-      const providers = await ipc.listProviders()
-      const profile = providers.find((p) => p.id === chatRoute.provider_id)
-      const usableModel =
-        chatRoute.model_id ||
-        profile?.default_models.find((id) => !/embed/i.test(id)) ||
-        null
-      if (!usableModel) {
-        setChatModelConfigured(false)
-        return
+      const readiness = await ipc.checkChatReadiness()
+      setChatModelConfigured(readiness.configured)
+      setHasConfiguredCloudKey(readiness.has_cloud_key)
+      if (readiness.configured && readiness.provider_id && readiness.model_id) {
+        setChatModelLabel(`${readiness.provider_id} · ${readiness.model_id}`)
+      } else if (settings) {
+        const chatRoute = settings.service_hub.routes.find((r) => r.capability === 'chat')
+        setChatModelLabel(
+          chatRoute?.enabled
+            ? `${chatRoute.provider_id ?? '未指定'} · ${chatRoute.model_id ?? '默认'}`
+            : '未启用',
+        )
       }
-      if (chatRoute.target === 'cloud') {
-        const keyId = profile?.secret_key_id ?? chatRoute.provider_id
-        const statuses = await ipc.getSecretStatus([keyId])
-        const configured = Boolean(statuses[0]?.configured)
-        setHasConfiguredCloudKey(configured)
-        setChatModelConfigured(profile?.requires_api_key === false ? true : configured)
-        return
-      }
-      if (chatRoute.target === 'local') {
-        await ipc.testProviderConnection(chatRoute.provider_id)
-      }
-      setChatModelConfigured(true)
     } catch {
       setChatModelConfigured(false)
     }
@@ -340,31 +326,8 @@ export function App() {
         if (!cancelled) setIpcNotice(ipcErrorMessage(err, '读取设置失败。'))
       }
 
-      if (settings) {
-        const chatRoute = settings.service_hub.routes.find((r) => r.capability === 'chat')
-        try {
-          const providers = await ipc.listProviders()
-          if (!cancelled) await refreshChatModelConfigured(settings)
-          if (chatRoute?.target === 'cloud' && chatRoute.provider_id) {
-            const profile = providers.find((p) => p.id === chatRoute.provider_id)
-            const keyId = profile?.secret_key_id ?? chatRoute.provider_id
-            const statuses = await ipc.getSecretStatus([keyId])
-            if (!cancelled) {
-              const configured = Boolean(statuses[0]?.configured)
-              setHasConfiguredCloudKey(configured)
-            }
-          } else {
-            const keyIds = providers
-              .filter((p) => p.kind === 'cloud' && p.secret_key_id)
-              .map((p) => p.secret_key_id as string)
-            if (keyIds.length > 0) {
-              const statuses = await ipc.getSecretStatus(keyIds)
-              if (!cancelled) setHasConfiguredCloudKey(statuses.some((s) => s.configured))
-            }
-          }
-        } catch {
-          // non-fatal key check
-        }
+      if (settings && !cancelled) {
+        await refreshChatModelConfigured(settings)
       }
 
       try {
@@ -1213,6 +1176,9 @@ export function App() {
                 onSettingsLoaded={(settings) => {
                   syncSettingsSummary(settings)
                   void refreshChatModelConfigured(settings)
+                }}
+                onSecretsChanged={() => {
+                  void refreshChatModelConfigured(appSettingsRef.current ?? undefined)
                 }}
                 onLibraryRestored={() => void refreshWorkspaceAfterRestore()}
                 setupNeeded={Boolean(

@@ -144,6 +144,7 @@ pub fn run() {
             commands::workspace::get_epub_chapter,
             commands::workspace::index_page_blocks,
             commands::workspace::test_provider_connection,
+            commands::workspace::check_chat_readiness,
             commands::workspace::list_conversations,
             commands::workspace::list_messages,
             commands::workspace::delete_conversation,

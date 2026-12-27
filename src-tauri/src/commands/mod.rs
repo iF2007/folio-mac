@@ -7,16 +7,16 @@ use std::sync::{Arc, Mutex};
 
 use folio_core::{
     active_cloud_count, default_app_settings, download_verified_file, existing_download_outcome,
-    expand_user_path, find_model_entry, inspect_local_runtime, is_mineru_pack, is_model_installed,
-    list_hf_repo_files, list_model_catalog_status_with_mineru, load_or_create_engine_config,
-    loose_series_match, migrate_legacy_model_id, mineru_models_dir, normalize_hf_repo,
-    provider_presets, resolve_download_url, resolve_hf_repo_file_url, resolve_model_target_path,
-    sample_system_pressure, save_engine_config, scene_preset_config, sync_mineru_packs,
-    validate_model_filename, AppSettings, DbHandle, DownloadOutcome, HfModelPreview, HttpClient,
-    JobSnapshot, KeyStatus, LocalRuntimeStatus, McpServerConfig, McpServerHandle, MdxDictionary,
-    MemoryBudgetReport, MemoryGuard, MinerUHealthStatus, MinerUManager, MinerUPackChoice,
-    ModelCatalogStatus, ModelSource, NativePdfBackend, PresetId, PriorityScheduler,
-    ProviderProfile, SecretVault, ServiceHubConfig, TileCache,
+    expand_user_path, find_model_entry, inspect_local_runtime_with_sync, is_mineru_pack,
+    is_model_installed, list_hf_repo_files, list_model_catalog_status_with_mineru,
+    load_or_create_engine_config, loose_series_match, migrate_legacy_model_id, mineru_models_dir,
+    normalize_hf_repo, provider_presets, resolve_download_url, resolve_hf_repo_file_url,
+    resolve_model_target_path, sample_system_pressure, save_engine_config, scene_preset_config,
+    sync_mineru_packs, validate_model_filename, AppSettings, DbHandle, DownloadOutcome,
+    HfModelPreview, HttpClient, JobSnapshot, KeyStatus, LocalRuntimeStatus, McpServerConfig,
+    McpServerHandle, MdxDictionary, MemoryBudgetReport, MemoryGuard, MinerUHealthStatus,
+    MinerUManager, MinerUPackChoice, ModelCatalogStatus, ModelSource, NativePdfBackend, PresetId,
+    PriorityScheduler, ProviderProfile, SecretVault, ServiceHubConfig, TileCache,
 };
 use serde::Serialize;
 use tauri::State;
@@ -419,7 +419,10 @@ pub async fn list_model_catalog(
     let settings = get_settings(state.clone()).await?;
     let dir = expand_model_dir(&settings.service_hub.model_dir);
     let mineru_models = mineru_models_dir();
-    let _ = sync_mineru_packs(&mineru_models, &dir);
+    {
+        let _sync = state.pack_sync.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = sync_mineru_packs(&mineru_models, &dir);
+    }
     Ok(list_model_catalog_status_with_mineru(
         &dir,
         &mineru_models,
@@ -625,11 +628,16 @@ pub async fn get_setup_status(
     let settings = get_settings(state.clone()).await?;
     let engine = load_or_create_engine_config(&state.data_dir).unwrap_or_default();
     let model_dir = expand_model_dir(&settings.service_hub.model_dir);
-    let runtime = inspect_local_runtime(
+    {
+        let _sync = state.pack_sync.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = sync_mineru_packs(&mineru_models_dir(), &model_dir);
+    }
+    let runtime = inspect_local_runtime_with_sync(
         &model_dir,
         &engine,
         settings.service_hub.default_parse_tier,
         pack_choice.unwrap_or(settings.setup.pack_choice),
+        false,
     );
     let mineru_reachable = {
         let mgr = state.mineru.lock().await;
