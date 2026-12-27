@@ -4,6 +4,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { MODEL_SOURCE_META, SERVICE_HUB_COPY } from '@/lib/copy'
+import { mapPool, SETUP_DOWNLOAD_CONCURRENCY } from '@/lib/downloadPool'
 import { formatModelBytes } from '@/lib/format'
 import type {
   HfModelPreview,
@@ -447,9 +448,9 @@ export function ProviderEditor({
                           data-testid={`download-all-${item.entry.id}`}
                           onClick={() => {
                             void (async () => {
-                              for (const file of files) {
+                              await mapPool(files, SETUP_DOWNLOAD_CONCURRENCY, async (file) => {
                                 await onDownloadModel(item.entry.id, file.filename)
-                              }
+                              })
                             })()
                           }}
                         >

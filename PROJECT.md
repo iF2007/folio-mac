@@ -21,7 +21,7 @@ Current version: `0.1.0-alpha.4`.
 
 Folio reads `folio.yaml`, writes MinerU `config.yaml`, and starts `mineru-api` with the configured ceiling. Defaults: ceiling `standard`, small backend `onnx`, VLM engine `llama-cpp`.
 
-On startup Folio inspects Python, `mineru-api`, and the packs required by the saved choice. A deferred choice still requires those packs before Folio treats the runtime as ready. If the local runtime is ready and auto-start is on, Folio starts MinerU. If the runtime is incomplete and the user has not deferred setup, Folio opens the first-run sheet. The sheet installs MinerU into `~/mineru-venv`, which Folio searches even when the GUI `PATH` is short.
+On startup Folio inspects Python, `mineru-api`, and the packs required by the saved choice. A deferred choice still requires those packs before Folio treats the runtime as ready. If the local runtime is ready and auto-start is on, Folio starts MinerU. If the runtime is incomplete and the user has not deferred setup, Folio opens the first-run sheet. The sheet installs MinerU into `~/mineru-venv`, which Folio searches even when the GUI `PATH` is short. After the user picks a pack and download source, Folio downloads the missing files of that pack together, up to four at a time.
 
 A leftover `mineru-api` on the local port is replaced before OCR.
 

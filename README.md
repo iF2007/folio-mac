@@ -30,7 +30,7 @@ On startup Folio checks Python, `mineru-api`, and the models required by the sav
 1. If Python 3.11 to 3.14, MinerU, and the selected packs are present, Folio starts `mineru-api` and opens the library.
 2. If something is missing, Folio opens **准备本地解析**. The sheet shows three steps: check Python, install MinerU 4.5.6 into `~/mineru-venv`, then choose a pack and download it.
 3. Copy the install command from the sheet. After the command finishes, click **重新检查**.
-4. Choose the download source before the first model download. Hugging Face is the default. Use HF-Mirror when Hugging Face is slow.
+4. Choose the download source before the first model download. Hugging Face is the default. Use HF-Mirror when Hugging Face is slow. Folio downloads the files of the selected pack together, up to four at a time.
 5. **稍后配置** closes the sheet and leaves **完成本地解析设置** on the library strip. Folio does not reopen the sheet on every launch.
 6. Later launches reuse the saved pack and start MinerU when that pack is ready.
 

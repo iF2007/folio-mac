@@ -234,6 +234,7 @@ export const SETUP_COPY = {
   start: '启动 MinerU',
   continue: '开始使用',
   downloading: '正在下载',
+  downloadingCount: (done: number, total: number) => `正在下载 ${done} / ${total}`,
   pendingFiles: (count: number, size: string) =>
     size ? `待下载 ${count} 个文件，合计 ${size}` : `待下载 ${count} 个文件`,
   offline: '离线锁已开启，无法下载模型。',

@@ -7,6 +7,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { MODEL_SOURCE_META, SETUP_COPY } from '@/lib/copy'
+import { mapPool, SETUP_DOWNLOAD_CONCURRENCY } from '@/lib/downloadPool'
 import { formatModelBytes } from '@/lib/format'
 import {
   ipc,
@@ -144,10 +145,13 @@ export function SetupDialog({
       })
       const current = await refresh()
       const files = current.runtime.downloads.filter((item) => !item.installed && item.filename)
-      for (const item of files) {
-        setProgress(`${SETUP_COPY.downloading} ${item.filename}`)
+      let finished = 0
+      setProgress(SETUP_COPY.downloadingCount(0, files.length))
+      await mapPool(files, SETUP_DOWNLOAD_CONCURRENCY, async (item) => {
         await ipc.downloadModel(item.model_id, item.filename)
-      }
+        finished += 1
+        setProgress(SETUP_COPY.downloadingCount(finished, files.length))
+      })
       const after = await refresh()
       if (after.runtime.runtime_ready) {
         await ipc.startMineru()
