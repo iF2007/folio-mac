@@ -100,6 +100,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 parse_worker::bootstrap_runtime(handle).await;
             });
+            fit_main_window_to_work_area(app);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -170,6 +171,49 @@ pub fn run() {
                 });
             }
         });
+}
+
+fn fit_main_window_to_work_area(app: &tauri::App) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    let Ok(Some(monitor)) = window.current_monitor() else {
+        return;
+    };
+    let scale = monitor.scale_factor().max(1.0);
+    let work = monitor.work_area();
+    let work_w = f64::from(work.size.width) / scale;
+    let work_h = f64::from(work.size.height) / scale;
+    if work_w < 320.0 || work_h < 240.0 {
+        return;
+    }
+    let Ok(outer) = window.outer_size() else {
+        return;
+    };
+    let Ok(pos) = window.outer_position() else {
+        return;
+    };
+    let next_w = (f64::from(outer.width) / scale).min(work_w);
+    let next_h = (f64::from(outer.height) / scale).min(work_h);
+    let _ = window.set_size(tauri::LogicalSize::new(next_w, next_h));
+
+    let work_x = f64::from(work.position.x) / scale;
+    let work_y = f64::from(work.position.y) / scale;
+    let mut x = f64::from(pos.x) / scale;
+    let mut y = f64::from(pos.y) / scale;
+    if x < work_x {
+        x = work_x;
+    }
+    if y < work_y {
+        y = work_y;
+    }
+    if x + next_w > work_x + work_w {
+        x = (work_x + work_w - next_w).max(work_x);
+    }
+    if y + next_h > work_y + work_h {
+        y = (work_y + work_h - next_h).max(work_y);
+    }
+    let _ = window.set_position(tauri::LogicalPosition::new(x, y));
 }
 
 fn detect_memory_guard() -> MemoryGuard {

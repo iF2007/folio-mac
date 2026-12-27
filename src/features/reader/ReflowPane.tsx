@@ -106,7 +106,7 @@ function FormulaBlock({
           <img
             src={resolveBlockImageUrl(bookId, imagePath)}
             alt={`第 ${pageIdx + 1} 页公式原图`}
-            className="max-h-40 rounded border border-hairline bg-white object-contain p-1"
+            className="max-h-40 max-w-full rounded border border-hairline bg-white object-contain p-1"
           />
         ) : (
           <pre className="overflow-x-auto rounded bg-canvas/80 p-2 font-mono text-[11px] text-ink-secondary">
@@ -309,7 +309,7 @@ export function ReflowPane({
                     <img
                       src={resolveBlockImageUrl(bookId, block.image_path)}
                       alt={block.text || `第 ${block.page_idx + 1} 页插图`}
-                      className="max-h-96 rounded border border-hairline object-contain"
+                      className="max-h-96 max-w-full rounded border border-hairline object-contain"
                     />
                     {block.text && (
                       <figcaption className="text-xs text-ink-muted">{block.text}</figcaption>

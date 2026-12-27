@@ -328,6 +328,29 @@ fn parse_block_type(raw: &str) -> BlockType {
     }
 }
 
+fn append_extracted_text(text: &mut String, piece: &str, separate_block: bool) {
+    if piece.is_empty() {
+        return;
+    }
+    if separate_block && !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(piece);
+}
+
+fn parse_content_value(val: &Value) -> (Vec<InlineSpan>, String) {
+    if let Some(content) = val.as_str() {
+        return (
+            vec![InlineSpan::Text {
+                content: content.to_string(),
+                styles: Vec::new(),
+            }],
+            content.to_string(),
+        );
+    }
+    parse_spans(val)
+}
+
 fn parse_spans(val: &Value) -> (Vec<InlineSpan>, String) {
     let Some(arr) = val.as_array() else {
         return (Vec::new(), String::new());
@@ -338,22 +361,25 @@ fn parse_spans(val: &Value) -> (Vec<InlineSpan>, String) {
         let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("text");
         match ty {
             "text" => {
-                let content = item
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let styles = item
-                    .get("styles")
-                    .and_then(|v| v.as_array())
-                    .map(|s| {
-                        s.iter()
-                            .filter_map(|x| x.as_str().map(str::to_string))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                text.push_str(&content);
-                spans.push(InlineSpan::Text { content, styles });
+                if let Some(content) = item.get("content").and_then(|v| v.as_str()) {
+                    let content = content.to_string();
+                    let styles = item
+                        .get("styles")
+                        .and_then(|v| v.as_array())
+                        .map(|s| {
+                            s.iter()
+                                .filter_map(|x| x.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    text.push_str(&content);
+                    spans.push(InlineSpan::Text { content, styles });
+                } else if let Some(nested) = item.get("content") {
+                    // MinerU list items are blocks whose `content` is another span array.
+                    let (child_spans, child_txt) = parse_content_value(nested);
+                    append_extracted_text(&mut text, &child_txt, true);
+                    spans.extend(child_spans);
+                }
             }
             "equation_inline" => {
                 let content = item
@@ -381,15 +407,23 @@ fn parse_spans(val: &Value) -> (Vec<InlineSpan>, String) {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let (children, child_txt) =
-                    item.get("content").map(parse_spans).unwrap_or_default();
+                let (children, child_txt) = item
+                    .get("content")
+                    .map(parse_content_value)
+                    .unwrap_or_default();
                 text.push_str(&child_txt);
                 spans.push(InlineSpan::Hyperlink {
                     url,
                     content: children,
                 });
             }
-            _ => {}
+            _ => {
+                if let Some(nested) = item.get("content") {
+                    let (child_spans, child_txt) = parse_content_value(nested);
+                    append_extracted_text(&mut text, &child_txt, true);
+                    spans.extend(child_spans);
+                }
+            }
         }
     }
     (spans, text)
@@ -2548,6 +2582,43 @@ mod tests {
             zw.finish().unwrap();
         }
         buf
+    }
+
+    #[test]
+    fn nested_list_items_keep_searchable_text() {
+        let middle = r#"{
+          "schema": "docvortex.middle",
+          "schema_version": "2.0",
+          "extensions": { "mineru": { "tier": "flash", "parse_mode": "txt" } },
+          "pages": [{
+            "page_idx": 0,
+            "blocks": [{
+              "type": "list",
+              "index": 0,
+              "bbox": [0.1, 0.2, 0.8, 0.4],
+              "content": [
+                {
+                  "type": "text",
+                  "index": 0,
+                  "bbox": [0.1, 0.2, 0.7, 0.28],
+                  "content": [{ "type": "text", "content": "预览档（flash）：调用 DocVortex 快速提取原生文本层与表格框架。" }]
+                },
+                {
+                  "type": "text",
+                  "index": 1,
+                  "bbox": [0.1, 0.3, 0.7, 0.38],
+                  "content": [{ "type": "text", "content": "基础档（basic）：通过 ONNX Runtime 依次执行版面检测、OCR 与公式识别。" }]
+                }
+              ]
+            }]
+          }]
+        }"#;
+        let doc = parse_docvortex_middle_json("d-list", "mineru_local", middle.as_bytes()).unwrap();
+        let list = &doc.pages[0].blocks[0];
+        assert_eq!(list.block_type, BlockType::List);
+        assert!(list.text.contains("DocVortex"));
+        assert!(list.text.contains("ONNX Runtime"));
+        assert!(list.text.contains('\n'));
     }
 
     #[test]
