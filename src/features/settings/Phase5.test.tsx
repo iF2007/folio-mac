@@ -36,7 +36,7 @@ describe('Phase 5 CommandPalette and SystemToolsSection', () => {
     expect(onNavigate).toHaveBeenCalledWith('settings')
   })
 
-  it('SystemToolsSection shows live MCP badge and real MinerU 4.5.5 stage placeholder', () => {
+  it('SystemToolsSection shows live MCP badge and real MinerU stage placeholder', () => {
     render(<SystemToolsSection onNotice={vi.fn()} />)
     const mcpSwitch = screen.getByRole('switch', { name: '切换本机只读 MCP 服务' })
     expect(mcpSwitch).toHaveAttribute('aria-checked', 'false')

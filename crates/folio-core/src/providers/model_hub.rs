@@ -269,7 +269,7 @@ pub fn model_registry() -> Vec<ModelEntry> {
             file_count: None,
             total_size_bytes: None,
             default_files: Vec::new(),
-            notes: "完整 safetensors 权重，用于进阶 mlx-vlm 8-bit 后端。".into(),
+            notes: "MinerU 4.5 使用的最新视觉权重（2605）。完整 safetensors，用于进阶 mlx-vlm 8-bit 后端。".into(),
         },
         ModelEntry {
             id: "MinerU2.5-Pro-2605-1.2B-GGUF".into(),
@@ -291,7 +291,7 @@ pub fn model_registry() -> Vec<ModelEntry> {
                     sha256: None,
                 },
             ],
-            notes: "llama.cpp Metal 默认视觉权重（主模型 + mmproj，--parallel 2）。".into(),
+            notes: "MinerU 4.5 默认 llama.cpp 视觉权重（主模型 + mmproj，--parallel 2）。".into(),
         },
         ModelEntry {
             id: "google/embeddinggemma-2".into(),
@@ -327,15 +327,21 @@ pub fn model_registry() -> Vec<ModelEntry> {
             notes: "0.6B 可选重排模型，默认关闭（优先 RRF 融合）。".into(),
         },
         ModelEntry {
-            id: "tencent/Hy-MT2-1.8B-GGUF".into(),
-            display_name: "Hy-MT2 1.8B 翻译（GGUF）".into(),
+            id: "tencent/Hy-MT3-1.8B-GGUF".into(),
+            display_name: "Hy-MT3 1.8B 翻译（GGUF）".into(),
             purpose: "translation".into(),
-            hf_repo: "tencent/Hy-MT2-1.8B-GGUF".into(),
-            modelscope_repo: None,
-            file_count: None,
-            total_size_bytes: None,
-            default_files: Vec::new(),
-            notes: "仅使用标准 Q8_0 / Q4_K_M 量化；禁用 1.25Bit / 2Bit STQ 权重（标准 llama.cpp 会崩溃）。".into(),
+            hf_repo: "tencent/Hy-MT3-1.8B-GGUF".into(),
+            modelscope_repo: Some("Tencent-Hunyuan/Hy-MT3-1.8B-GGUF".into()),
+            file_count: Some(1),
+            total_size_bytes: Some(1_908_528_448),
+            default_files: vec![ModelFileSpec {
+                filename: "Hy-MT3-1.8B-Q8_0.gguf".into(),
+                size_bytes: Some(1_908_528_448),
+                sha256: Some(
+                    "03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8".into(),
+                ),
+            }],
+            notes: "Hy-MT3 是当前翻译系列。默认下载 Q8_0；同一仓库也提供 Q4_K_M。".into(),
         },
         ModelEntry {
             id: "ggml-org/GLM-OCR-GGUF".into(),
@@ -1083,14 +1089,21 @@ mod tests {
         ));
 
         // Reject STQ 1.25Bit / 2Bit quants
-        let hymt = find_model_entry("tencent/Hy-MT2-1.8B-GGUF").unwrap();
-        assert!(hymt.modelscope_repo.is_none());
+        let hymt = find_model_entry("tencent/Hy-MT3-1.8B-GGUF").unwrap();
+        assert_eq!(
+            hymt.modelscope_repo.as_deref(),
+            Some("Tencent-Hunyuan/Hy-MT3-1.8B-GGUF")
+        );
         assert!(matches!(
-            resolve_download_url(&hymt, "Hy-MT2-1.8B-1.25Bit.gguf", ModelSource::Huggingface),
+            resolve_download_url(&hymt, "Hy-MT3-1.8B-1.25Bit.gguf", ModelSource::Huggingface),
             Err(ModelHubError::UnsafeQuantization(_))
         ));
         assert!(
-            resolve_download_url(&hymt, "Hy-MT2-1.8B-Q8_0.gguf", ModelSource::Huggingface).is_ok()
+            resolve_download_url(&hymt, "Hy-MT3-1.8B-Q8_0.gguf", ModelSource::Huggingface).is_ok()
+        );
+        assert_eq!(
+            resolve_download_url(&hymt, "Hy-MT3-1.8B-Q8_0.gguf", ModelSource::Modelscope).unwrap(),
+            "https://modelscope.cn/models/Tencent-Hunyuan/Hy-MT3-1.8B-GGUF/resolve/master/Hy-MT3-1.8B-Q8_0.gguf"
         );
     }
 
@@ -1470,8 +1483,8 @@ mod tests {
         let safe_names = [
             "Model-12Bit.gguf",
             "Model-32bit.gguf",
-            "Hy-MT2-1.8B-Q8_0.gguf",
-            "Hy-MT2-1.8B-Q4_K_M.gguf",
+            "Hy-MT3-1.8B-Q8_0.gguf",
+            "Hy-MT3-1.8B-Q4_K_M.gguf",
             "MinerU2.5-Pro-2605-1.2B-Q8_0.gguf",
             "GLM-OCR-Q8_0.gguf",
         ];

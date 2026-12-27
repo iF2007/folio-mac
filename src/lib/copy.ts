@@ -72,7 +72,7 @@ export const SECTION_EMPTY_STATES: Record<
     description: '尚未导入文档。拖入 PDF / EPUB / 图片或点击导入；导入后先以预览档建索引，再精排当前页。',
     actionLabel: '导入文档',
     details: [
-      '默认解析档：MinerU 4.5.5（high / standard）',
+      '默认解析档：MinerU 4.5.6（high / standard）',
       '滑动窗口：16 页 · 并发窗口：1',
       '默认下载源：Hugging Face（支持切换 HF-Mirror / ModelScope / 本地）',
     ],
@@ -174,7 +174,7 @@ export const MODEL_SOURCE_META: ReadonlyArray<{
 ]
 
 export const CAPABILITY_META: Record<CapabilityId, { label: string; note: string }> = {
-  ocr: { label: 'OCR / 文档解析', note: '本地 MinerU 4.5.5 与中美结构化解析服务。' },
+  ocr: { label: 'OCR / 文档解析', note: '本地 MinerU 4.5.6 与中美结构化解析服务。' },
   chat: { label: '伴读主问答', note: '默认不自动回退云端，引用编号执行硬校验。' },
   vision_qa: { label: '视觉框选问答', note: '可跟随主问答模型，或指定多模态模型。' },
   translation: { label: '交错双语翻译', note: '默认开启 LaTeX 占位符保护，预取后 1 页。' },
@@ -201,7 +201,7 @@ export const SETUP_COPY = {
   pythonMissing: '未找到 python3',
   modelsReady: '默认模型已就绪',
   modelsMissing: '还缺默认模型',
-  installHintLabel: '安装 MinerU 4.5.5',
+  installHintLabel: '安装 MinerU 4.5.6',
   recheck: '重新检查',
   recommended: '推荐：ONNX 小模型 + GGUF 视觉模型',
   recommendedNote: '对应默认 high 档，适合论文、扫描件和公式。',

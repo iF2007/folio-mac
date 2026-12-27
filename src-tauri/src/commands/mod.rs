@@ -8,13 +8,14 @@ use std::sync::{Arc, Mutex};
 use folio_core::{
     active_cloud_count, default_app_settings, download_verified_file, existing_download_outcome,
     expand_user_path, find_model_entry, inspect_local_runtime, is_mineru_pack, is_model_installed,
-    list_model_catalog_status_with_mineru, load_or_create_engine_config, mineru_models_dir,
-    provider_presets, resolve_download_url, resolve_model_target_path, sample_system_pressure,
-    save_engine_config, scene_preset_config, sync_mineru_packs, validate_model_filename,
-    AppSettings, DbHandle, DownloadOutcome, HttpClient, JobSnapshot, KeyStatus, LocalRuntimeStatus,
-    McpServerConfig, McpServerHandle, MdxDictionary, MemoryBudgetReport, MemoryGuard,
-    MinerUHealthStatus, MinerUManager, ModelCatalogStatus, ModelSource, NativePdfBackend, PresetId,
-    PriorityScheduler, ProviderProfile, SecretVault, ServiceHubConfig, TileCache,
+    list_model_catalog_status_with_mineru, load_or_create_engine_config, migrate_legacy_model_id,
+    mineru_models_dir, provider_presets, resolve_download_url, resolve_model_target_path,
+    sample_system_pressure, save_engine_config, scene_preset_config, sync_mineru_packs,
+    validate_model_filename, AppSettings, DbHandle, DownloadOutcome, HttpClient, JobSnapshot,
+    KeyStatus, LocalRuntimeStatus, McpServerConfig, McpServerHandle, MdxDictionary,
+    MemoryBudgetReport, MemoryGuard, MinerUHealthStatus, MinerUManager, ModelCatalogStatus,
+    ModelSource, NativePdfBackend, PresetId, PriorityScheduler, ProviderProfile, SecretVault,
+    ServiceHubConfig, TileCache,
 };
 use serde::Serialize;
 use tauri::State;
@@ -73,12 +74,7 @@ fn migrate_legacy_route_models(settings: &mut AppSettings) -> bool {
         let Some(model_id) = route.model_id.as_deref() else {
             continue;
         };
-        let mapped = match model_id {
-            "MinerU-4.5-basic" => Some("MinerU-4.5-medium"),
-            "MinerU-4.5-standard" => Some("MinerU-4.5-high"),
-            "MinerU-4.5-advanced" => Some("MinerU-4.5-xhigh"),
-            _ => None,
-        };
+        let mapped = migrate_legacy_model_id(model_id);
         if let Some(next) = mapped {
             route.model_id = Some(next.to_string());
             changed = true;
@@ -596,7 +592,7 @@ pub async fn start_mineru(state: State<'_, AppState>) -> Result<MinerUHealthStat
     mgr.start().map_err(|e| {
         let msg = e.to_string();
         if msg.contains("No such file") || msg.contains("not found") || msg.contains("os error 2") {
-            "未找到 mineru-api。请先安装 MinerU 4.5.5，并确认 mineru-api 在 PATH 中。".to_string()
+            "未找到 mineru-api。请先安装 MinerU 4.5.6，并确认 mineru-api 在 PATH 中。".to_string()
         } else {
             format!("MinerU 启动失败：{msg}")
         }

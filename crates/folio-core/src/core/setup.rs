@@ -15,6 +15,7 @@ const ONNX_PACK: &str = "MinerU-4.5_models_onnx";
 const TORCH_PACK: &str = "MinerU-4.5_models_torch";
 const GGUF_PACK: &str = "MinerU2.5-Pro-2605-1.2B-GGUF";
 const MLX_PACK: &str = "MinerU2.5-Pro-2605-1.2B";
+const MINERU_VERSION: &str = "4.5.6";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupDownloadItem {
@@ -210,9 +211,9 @@ fn command_on_path(name: &str) -> bool {
 
 fn install_hint() -> String {
     if command_on_path("uv") {
-        "uv pip install -U mineru==4.5.5".into()
+        format!("uv pip install -U mineru=={MINERU_VERSION}")
     } else {
-        "python3 -m pip install -U mineru==4.5.5".into()
+        format!("python3 -m pip install -U mineru=={MINERU_VERSION}")
     }
 }
 

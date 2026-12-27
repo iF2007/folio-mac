@@ -643,10 +643,10 @@ pub fn parse_docvortex_middle_json(
                     .get("index")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(pos as u64) as u32;
-                let raw_bbox = rect_from_norm_array(
-                    rb.get("bbox")
-                        .ok_or_else(|| OcrError::Bbox("block 缺少 bbox 字段".into()))?,
-                )?;
+                let bbox_value = visual_body_bbox(rb, schema_ver)
+                    .or_else(|| rb.get("bbox"))
+                    .ok_or_else(|| OcrError::Bbox("block 缺少 bbox 字段".into()))?;
+                let raw_bbox = rect_from_norm_array(bbox_value)?;
                 let bbox = page_transform
                     .and_then(|mat| apply_source_transform_bbox(raw_bbox, mat))
                     .unwrap_or(raw_bbox);
@@ -770,6 +770,27 @@ pub fn parse_docvortex_middle_json(
         engine_id: engine_id.to_string(),
         pages,
     })
+}
+
+/// Middle JSON 2.1 stores the body-plus-caption union on the parent block.
+/// Folio overlays and crops keep the body box when the body carries its own bbox.
+fn visual_body_bbox<'a>(block: &'a Value, schema_ver: &str) -> Option<&'a Value> {
+    if schema_ver != "2.1" {
+        return None;
+    }
+    let content = block.get("content")?.as_array()?;
+    for sub in content {
+        let sub_ty = sub.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if matches!(
+            sub_ty,
+            "table_body" | "image_body" | "chart_body" | "code_body" | "algorithm_body"
+        ) {
+            if let Some(bbox) = sub.get("bbox") {
+                return Some(bbox);
+            }
+        }
+    }
+    None
 }
 
 fn strip_html_tags(html: &str) -> String {
@@ -3043,6 +3064,31 @@ mod tests {
             doc.pages[0].blocks[0].image_path.as_deref(),
             Some("images/p0_3.webp")
         );
+    }
+
+    #[test]
+    fn mineru_middle_2_1_keeps_visual_body_bbox() {
+        let raw = br#"{
+          "schema": "docvortex.middle",
+          "schema_version": "2.1",
+          "pages": [{
+            "page_idx": 0,
+            "blocks": [{
+              "type": "image",
+              "index": 1,
+              "bbox": [0.10, 0.20, 0.90, 0.80],
+              "content": [
+                { "type": "image_caption", "content": [{ "type": "text", "content": "Figure 1" }] },
+                { "type": "image_body", "index": 1, "bbox": [0.10, 0.20, 0.90, 0.70], "image_path": "images/p0_1.webp" }
+              ]
+            }]
+          }]
+        }"#;
+        let doc = parse_docvortex_middle_json("r21", "mineru_local", raw).unwrap();
+        assert_eq!(doc.schema_version, "docvortex.middle 2.1");
+        let bbox = doc.pages[0].blocks[0].bbox;
+        assert!((bbox.y1 - 0.70).abs() < 1e-6);
+        assert!((bbox.y0 - 0.20).abs() < 1e-6);
     }
 
     #[test]

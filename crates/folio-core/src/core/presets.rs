@@ -76,7 +76,7 @@ pub fn scene_preset_config(preset: PresetId) -> ServiceHubConfig {
                     true,
                     RouteTargetKind::Local,
                     Some("llama_cpp"),
-                    Some("Hy-MT2-1.8B-Q8_0"),
+                    Some("Hy-MT3-1.8B-Q8_0"),
                 ),
                 route(
                     CapabilityId::Embedding,
@@ -148,7 +148,7 @@ pub fn scene_preset_config(preset: PresetId) -> ServiceHubConfig {
                     true,
                     RouteTargetKind::Cloud,
                     Some("deepseek"),
-                    Some("deepseek-v4-flash"),
+                    Some("deepseek-flash"),
                 ),
                 route(
                     CapabilityId::Embedding,
@@ -307,7 +307,7 @@ pub fn local_runtime_presets() -> Vec<ProviderProfile> {
     vec![
         ProviderProfile {
             id: "mineru_local".into(),
-            name: "MinerU 4.5.5（本地 ONNX）".into(),
+            name: "MinerU 4.5.6（本地 ONNX）".into(),
             kind: ProviderKind::Local,
             region: ProviderRegion::Local,
             protocol: ProviderProtocol::MineruLocalV1,
@@ -368,7 +368,7 @@ pub fn local_runtime_presets() -> Vec<ProviderProfile> {
                 CapabilityId::Reranker,
             ],
             default_models: vec![
-                "Hy-MT2-1.8B-Q8_0".into(),
+                "Hy-MT3-1.8B-Q8_0".into(),
                 "Qwen3-Embedding-0.6B-Q8_0".into(),
                 "Qwen3-Reranker-0.6B-Q8_0".into(),
             ],
@@ -544,9 +544,11 @@ pub fn provider_presets() -> Vec<ProviderProfile> {
             Postprocess,
         ],
         &[
+            "qwen3.5-ocr",
             "qwen-vl-ocr-2025-11-20",
             "qwen3.7-text-embedding",
             "text-embedding-v4",
+            "qwen3.7-text-rerank",
             "qwen3-rerank",
         ],
         "重排接口使用复数路径 /compatible-api/v1/reranks。",
@@ -560,8 +562,8 @@ pub fn provider_presets() -> Vec<ProviderProfile> {
         OpenaiCompat,
         "https://open.bigmodel.cn/api/paas/v4",
         &[Ocr, Chat, VisionQa, Translation, Postprocess],
-        &["glm-5.3", "glm-5.3-flash", "zai-org/glm-ocr"],
-        "支持 clear_thinking 裁剪；GLM-5.3/5.4 不接受 thinking.type=disabled。",
+        &["glm-5.4", "glm-5.3-flash", "zai-org/glm-ocr"],
+        "支持 clear_thinking 裁剪；GLM-5.4 不接受 thinking.type=disabled。",
     );
     zhipu_glm.supports_clear_thinking = true;
     zhipu_glm.rejects_thinking_disabled = true;
@@ -618,7 +620,7 @@ pub fn provider_presets() -> Vec<ProviderProfile> {
             OpenaiCompat,
             "https://api.deepseek.com/v1",
             &[Chat, Translation, Postprocess],
-            &["deepseek-v4-pro", "deepseek-v4-flash"],
+            &["deepseek-v4-pro", "deepseek-flash"],
             "支持 reasoning_content 思考流；工作日高峰计费为离峰 2 倍。",
         ),
         dashscope,
@@ -630,7 +632,7 @@ pub fn provider_presets() -> Vec<ProviderProfile> {
             OpenaiCompat,
             "https://api.moonshot.cn/v1",
             &[Chat, Translation, Postprocess],
-            &["kimi-k3", "kimi-k2.6"],
+            &["kimi-k3.1-pro", "kimi-k3"],
             "长上下文对话与推理，支持 stream_options.include_usage。",
         ),
         cloud_profile(
@@ -661,7 +663,7 @@ pub fn provider_presets() -> Vec<ProviderProfile> {
             OpenaiCompat,
             "https://api.openai.com/v1",
             &[Chat, VisionQa, Translation, Embedding, Postprocess],
-            &["gpt-5", "text-embedding-3-small"],
+            &["gpt-6.3-astra", "gpt-6.2-sol", "text-embedding-3-small"],
             "支持对话、视觉、reasoning_effort 与向量接口。",
         ),
         cloud_profile(
@@ -671,7 +673,7 @@ pub fn provider_presets() -> Vec<ProviderProfile> {
             AnthropicMessages,
             "https://api.anthropic.com",
             &[Chat, VisionQa, Translation, Postprocess],
-            &["claude-sonnet-4-5"],
+            &["claude-sonnet-5-6", "claude-opus-5-6"],
             "原生 Messages API（x-api-key，anthropic-version: 2023-06-01）。",
         ),
         cloud_profile(
@@ -681,7 +683,7 @@ pub fn provider_presets() -> Vec<ProviderProfile> {
             OpenaiCompat,
             "https://generativelanguage.googleapis.com/v1beta/openai/",
             &[Chat, VisionQa, Translation, Postprocess],
-            &["gemini-2.5-flash", "gemini-2.5-pro"],
+            &["gemini-helium", "gemini-3.8-flash"],
             "Base URL 需保留末尾 /v1beta/openai/；部分 OpenAI 参数兼容。",
         ),
         cloud_profile(
@@ -689,9 +691,9 @@ pub fn provider_presets() -> Vec<ProviderProfile> {
             "xAI Grok",
             Us,
             OpenaiCompat,
-            "https://api.x.ai/v1",
+            "https://api.grok.com/v1",
             &[Chat, VisionQa, Translation, Postprocess],
-            &["grok-3"],
+            &["grok-4.7"],
             "OpenAI 兼容接口，支持视觉与推理。",
         ),
         openrouter,
@@ -742,8 +744,8 @@ pub fn provider_presets() -> Vec<ProviderProfile> {
             StructuredOcrApi,
             "https://paddleocr.aistudio-app.com/api/v2/ocr",
             &[Ocr],
-            &["PaddleOCR-VL-1.6", "PaddleOCR-VL-1.5"],
-            "自建服务 /layout-parsing 支持 1.8；托管 API 当前列表最高 1.6。",
+            &["PaddleOCR-VL-1.8", "PaddleOCR-VL-1.6"],
+            "托管 API 与自建 /layout-parsing 均使用 PaddleOCR-VL-1.8。",
         ),
         textin,
         cloud_profile(
@@ -779,6 +781,26 @@ pub fn provider_presets() -> Vec<ProviderProfile> {
     ]);
 
     providers
+}
+
+/// Map a saved route model id onto the current default when the old id is retired or superseded.
+pub fn migrate_legacy_model_id(model_id: &str) -> Option<&'static str> {
+    match model_id {
+        "MinerU-4.5-basic" => Some("MinerU-4.5-medium"),
+        "MinerU-4.5-standard" => Some("MinerU-4.5-high"),
+        "MinerU-4.5-advanced" => Some("MinerU-4.5-xhigh"),
+        "Hy-MT2-1.8B-Q8_0" | "Hy-MT2-1.8B" => Some("Hy-MT3-1.8B-Q8_0"),
+        "gpt-5" => Some("gpt-6.2-sol"),
+        "claude-sonnet-4-5" => Some("claude-sonnet-5-6"),
+        "gemini-2.5-flash" => Some("gemini-3.5-flash-lite"),
+        "gemini-2.5-pro" => Some("gemini-3.8-flash"),
+        "grok-3" => Some("grok-4.7"),
+        "deepseek-v4-flash" => Some("deepseek-flash"),
+        "kimi-k2.6" => Some("kimi-k3.1-pro"),
+        "qwen3-rerank" => Some("qwen3.7-text-rerank"),
+        "glm-5.3" => Some("glm-5.4"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -863,6 +885,17 @@ mod tests {
             by_id("gemini").base_url,
             "https://generativelanguage.googleapis.com/v1beta/openai/"
         );
+        assert_eq!(by_id("openai").default_models[0], "gpt-6.3-astra");
+        assert_eq!(by_id("anthropic").default_models[0], "claude-sonnet-5-6");
+        assert_eq!(by_id("gemini").default_models[0], "gemini-helium");
+        assert_eq!(by_id("xai").default_models[0], "grok-4.7");
+        assert_eq!(by_id("xai").base_url, "https://api.grok.com/v1");
+        assert_eq!(by_id("llama_cpp").default_models[0], "Hy-MT3-1.8B-Q8_0");
+        assert_eq!(
+            migrate_legacy_model_id("Hy-MT2-1.8B-Q8_0"),
+            Some("Hy-MT3-1.8B-Q8_0")
+        );
+        assert_eq!(migrate_legacy_model_id("gpt-5"), Some("gpt-6.2-sol"));
 
         for us_id in [
             "openai",

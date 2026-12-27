@@ -50,7 +50,7 @@ const missingStatus: SetupStatus = {
       },
     ],
     runtime_ready: false,
-    install_hint: 'uv pip install -U mineru==4.5.5',
+    install_hint: 'uv pip install -U mineru==4.5.6',
   },
   setup: settings.setup!,
   mineru_reachable: false,
@@ -74,7 +74,7 @@ describe('SetupDialog', () => {
     expect(screen.getByTestId('setup-dialog')).toBeInTheDocument()
     expect(screen.getByText('准备本地解析')).toBeInTheDocument()
     expect(screen.getByText('未找到 mineru-api')).toBeInTheDocument()
-    expect(screen.getByText('uv pip install -U mineru==4.5.5')).toBeInTheDocument()
+    expect(screen.getByText('uv pip install -U mineru==4.5.6')).toBeInTheDocument()
     expect(screen.getByText('推荐：ONNX 小模型 + GGUF 视觉模型')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '下载所选模型' })).toBeDisabled()
   })

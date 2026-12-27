@@ -582,7 +582,7 @@ pub async fn reparse_page_inner(
                     || msg.contains("not found")
                     || msg.contains("os error 2")
                 {
-                    "未找到 mineru-api。请先安装 MinerU 4.5.5，并确认 mineru-api 在 PATH 中。"
+                    "未找到 mineru-api。请先安装 MinerU 4.5.6，并确认 mineru-api 在 PATH 中。"
                         .to_string()
                 } else {
                     format!("MinerU 启动失败：{msg}")

@@ -12,10 +12,10 @@ Eight capabilities route independently in **设置 -> 服务与模型**:
 
 | Capability | Local runtime | Default |
 | :--- | :--- | :--- |
-| OCR and layout | MinerU 4.5.5 | Local MinerU, `high` |
+| OCR and layout | MinerU 4.5.6 | Local MinerU, `high` |
 | Chat | oMLX, llama.cpp, mlx-lm, Ollama, custom local gateway | Unset until a key or local runtime is ready |
 | Region vision Q&A | Same local runtimes as chat | Follows chat |
-| Translation | Hy-MT2, Hy-MT3, PLaMo 3, or the chat model | Follows chat |
+| Translation | Hy-MT3 or the chat model | Follows chat |
 | Embeddings | EmbeddingGemma 2, Qwen3-Embedding-0.6B | On demand, FTS5 fallback |
 | Reranker | Qwen3-Reranker-0.6B | Off, RRF fusion |
 | Dictionary | Read-only `.mdx` | Local `.mdx` only |
@@ -32,7 +32,7 @@ On startup Folio checks whether `mineru-api` is installed and whether the defaul
 - After you choose **稍后配置**, Folio does not reopen the sheet on every launch. The library strip keeps **完成本地解析设置**.
 - Later launches reuse the saved choice and start MinerU when the local runtime is ready.
 
-Recommended pack: `MinerU-4.5_models_onnx` and `MinerU2.5-Pro-2605-1.2B-GGUF`.
+Recommended pack: MinerU 4.5 `MinerU-4.5_models_onnx` and the MinerU 4.5 VLM `MinerU2.5-Pro-2605-1.2B-GGUF`.
 Small-model pack: `MinerU-4.5_models_onnx` only. Folio then defaults to `medium`.
 
 Engine defaults live in `folio.yaml` in the app data directory. The template is [`config/folio.yaml`](config/folio.yaml). Default ceiling is `--tier standard`, small backend is `onnx`, VLM engine is `llama-cpp`.

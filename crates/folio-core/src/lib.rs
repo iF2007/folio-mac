@@ -19,7 +19,7 @@ pub use core::http::{
 };
 pub use core::presets::{
     active_cloud_count, default_app_settings, default_service_hub_config, local_runtime_presets,
-    provider_presets, scene_preset_config,
+    migrate_legacy_model_id, provider_presets, scene_preset_config,
 };
 pub use core::protocol_util::{
     guess_mime_type, parse_range_header, plan_protocol_response, resolve_safe_path, ByteRange,
