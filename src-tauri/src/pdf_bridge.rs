@@ -636,16 +636,15 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let bridge = MacOsPdfBridge::default();
-        let cases = [
+        let overflow_cases = [
             ("mb_1e20", "0 0 100000000000000000000 100000000000000000000"),
             (
                 "mb_1e30",
                 "0 0 1000000000000000000000000000000.0 1000000000000000000000000000000.0",
             ),
-            ("mb_zero", "0 0 0 0"),
         ];
 
-        for (doc_id, box_spec) in cases {
+        for (doc_id, box_spec) in overflow_cases {
             let pdf_path = dir.join(format!("{doc_id}.pdf"));
             std::fs::write(&pdf_path, build_single_page_pdf_with_mediabox(box_spec)).unwrap();
             if bridge.open_document(doc_id, &pdf_path).is_ok() {
@@ -661,6 +660,32 @@ mod tests {
                 let _ = bridge.extract_toc(doc_id);
                 bridge.close_document(doc_id);
             }
+        }
+
+        // Empty `/MediaBox [0 0 0 0]`: macOS 27 preserves 0x0 and returns `RenderFailed`,
+        // whereas macOS 15 Sequoia PDFKit defaults empty rects to US Letter (612x792).
+        // Both outcomes are safe as long as rendering never traps and produces valid RGBA/PNG.
+        let zero_path = dir.join("mb_zero.pdf");
+        std::fs::write(&zero_path, build_single_page_pdf_with_mediabox("0 0 0 0")).unwrap();
+        if bridge.open_document("mb_zero", &zero_path).is_ok() {
+            let req = TileRequest::full_page("mb_zero", 0, 1.0, false);
+            match bridge.render_tile_rgba(&req) {
+                Err(PdfNativeError::RenderFailed(_)) => {}
+                Ok((w, h, rgba)) => {
+                    assert!(
+                        w > 0 && h > 0,
+                        "fallback tile must have positive dimensions"
+                    );
+                    assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+                    let tile = bridge.render_tile(&req).unwrap();
+                    assert_eq!((tile.width, tile.height), (w, h));
+                    assert!(!tile.png_bytes.is_empty());
+                }
+                Err(other) => panic!("unexpected error for mb_zero: {other:?}"),
+            }
+            let _ = bridge.extract_line_rects("mb_zero", 0);
+            let _ = bridge.extract_toc("mb_zero");
+            bridge.close_document("mb_zero");
         }
 
         let _ = std::fs::remove_dir_all(&dir);
