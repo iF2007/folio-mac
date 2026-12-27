@@ -93,4 +93,5 @@ CI runs on `ubuntu-24.04` and `macos-15`. Tag `v*` builds the release assets.
 | [`docs/RELEASE.md`](docs/RELEASE.md) | Tag and pre-release checklist |
 | [`docs/UI_UX_PLAN.md`](docs/UI_UX_PLAN.md) | Quiet Atelier design record |
 | [`docs/REVIEW_REPORT.md`](docs/REVIEW_REPORT.md) | alpha.1 review record |
+| [`docs/HANDOFF.md`](docs/HANDOFF.md) | Current handoff after `v0.1.0-alpha.4` |
 | [`tests/ocr_cases/README.md`](tests/ocr_cases/README.md) | CC0 OCR fixtures |

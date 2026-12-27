@@ -4,6 +4,8 @@ Target: Apple Silicon macOS, 16 GB M1 Pro baseline. Linux x86_64 is the fallback
 
 Current version: `0.1.0-alpha.4`.
 
+Handoff for the next session: [`docs/HANDOFF.md`](docs/HANDOFF.md).
+
 ## Layout
 
 - `crates/folio-core/`: domain logic. No Tauri or webkit2gtk dependency.
