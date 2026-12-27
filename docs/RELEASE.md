@@ -1,4 +1,4 @@
-# 🏷️ Release Policy & Runbook
+# Release Policy & Runbook
 
 ![Convention](https://img.shields.io/badge/tag-v0.1.0--alpha.N-orange)
 ![Channel](https://img.shields.io/badge/channel-pre--release-yellow)

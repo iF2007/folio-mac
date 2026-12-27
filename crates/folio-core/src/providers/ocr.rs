@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use std::path::Component;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -121,7 +122,7 @@ pub enum OcrError {
 pub struct OcrRequest {
     pub doc_id: String,
     pub file_name: String,
-    pub file_bytes: Vec<u8>,
+    pub file_bytes: Arc<Vec<u8>>,
     pub mime_type: String,
     pub tier: ParseTier,
     pub parse_mode: ParseMode,
@@ -140,7 +141,7 @@ impl OcrRequest {
         Self {
             doc_id: doc_id.into(),
             file_name: file_name.into(),
-            file_bytes,
+            file_bytes: Arc::new(file_bytes),
             mime_type: "application/pdf".to_string(),
             tier: ParseTier::High,
             parse_mode: ParseMode::Auto,
@@ -1008,7 +1009,7 @@ impl MinerUV1Driver {
             &upload_url,
             http.request(Method::PUT, &upload_url)?
                 .try_header("Content-Type", "application/octet-stream")?
-                .body(req.file_bytes),
+                .body(req.file_bytes.as_ref().clone()),
         );
         let put_resp = send_cancellable(put_req, &cancel).await?;
         read_ok_bytes(put_resp, MAX_HTTP_JSON_BYTES, &cancel).await?;
@@ -1160,7 +1161,7 @@ impl MinerUV1Driver {
         // Presigned PUT MUST omit Authorization header
         let put_resp = send_cancellable(
             http.request(Method::PUT, &presigned_url)?
-                .body(req.file_bytes),
+                .body(req.file_bytes.as_ref().clone()),
             &cancel,
         )
         .await?;
@@ -2068,7 +2069,8 @@ impl DocumentParser for StructuredDocApiDriver {
         match self.kind {
             StructuredOcrKind::PaddleOcrVl => {
                 let url = format!("{}/layout-parsing", self.base_url);
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&req.file_bytes);
+                let b64 =
+                    base64::engine::general_purpose::STANDARD.encode(req.file_bytes.as_slice());
                 let body = json!({
                     "file": b64,
                     "fileType": if req.mime_type.contains("pdf") { 0 } else { 1 },
@@ -2099,7 +2101,7 @@ impl DocumentParser for StructuredDocApiDriver {
                 let mut builder = http
                     .request(Method::POST, &url)?
                     .try_header("Content-Type", "application/octet-stream")?
-                    .body(req.file_bytes);
+                    .body(req.file_bytes.as_ref().clone());
                 if let Some(app_id) = &self.app_id {
                     builder = builder.try_header("x-ti-app-id", app_id)?;
                 }
@@ -2118,7 +2120,8 @@ impl DocumentParser for StructuredDocApiDriver {
                     .api_key
                     .as_deref()
                     .ok_or_else(|| OcrError::InvalidInput("缺少 LlamaParse API Key".into()))?;
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&req.file_bytes);
+                let b64 =
+                    base64::engine::general_purpose::STANDARD.encode(req.file_bytes.as_slice());
                 let submit_url = format!("{}/api/v2/parse", self.base_url);
                 let resp = send_cancellable(
                     http.request(Method::POST, &submit_url)?
@@ -2194,7 +2197,8 @@ impl DocumentParser for StructuredDocApiDriver {
                     .api_key
                     .as_deref()
                     .ok_or_else(|| OcrError::InvalidInput("缺少 Mistral API Key".into()))?;
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&req.file_bytes);
+                let b64 =
+                    base64::engine::general_purpose::STANDARD.encode(req.file_bytes.as_slice());
                 let url = format!("{}/ocr", self.base_url.trim_end_matches('/'));
                 let body = json!({
                     "model": model,
@@ -2221,7 +2225,8 @@ impl DocumentParser for StructuredDocApiDriver {
                     .api_key
                     .as_deref()
                     .ok_or_else(|| OcrError::InvalidInput("缺少 Reducto API Key".into()))?;
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&req.file_bytes);
+                let b64 =
+                    base64::engine::general_purpose::STANDARD.encode(req.file_bytes.as_slice());
                 let url = format!("{}/parse", self.base_url);
                 let body = json!({
                     "input": format!("data:{};base64,{b64}", req.mime_type),
@@ -2265,7 +2270,8 @@ impl DocumentParser for StructuredDocApiDriver {
                     .api_key
                     .as_deref()
                     .ok_or_else(|| OcrError::InvalidInput("缺少 Azure API Key".into()))?;
-                let b64 = base64::engine::general_purpose::STANDARD.encode(&req.file_bytes);
+                let b64 =
+                    base64::engine::general_purpose::STANDARD.encode(req.file_bytes.as_slice());
                 let url = format!(
                     "{}/documentintelligence/documentModels/prebuilt-layout:analyze?api-version=2024-11-30",
                     self.base_url

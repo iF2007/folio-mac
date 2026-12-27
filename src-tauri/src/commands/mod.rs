@@ -7,14 +7,14 @@ use std::sync::{Arc, Mutex};
 
 use folio_core::{
     active_cloud_count, default_app_settings, download_verified_file, existing_download_outcome,
-    expand_user_path, find_model_entry, is_mineru_pack, is_model_installed,
+    expand_user_path, find_model_entry, inspect_local_runtime, is_mineru_pack, is_model_installed,
     list_model_catalog_status_with_mineru, load_or_create_engine_config, mineru_models_dir,
     provider_presets, resolve_download_url, resolve_model_target_path, sample_system_pressure,
     save_engine_config, scene_preset_config, sync_mineru_packs, validate_model_filename,
-    AppSettings, DbHandle, DownloadOutcome, HttpClient, JobSnapshot, KeyStatus, McpServerConfig,
-    McpServerHandle, MdxDictionary, MemoryBudgetReport, MemoryGuard, MinerUHealthStatus,
-    MinerUManager, ModelCatalogStatus, ModelSource, NativePdfBackend, PresetId, PriorityScheduler,
-    ProviderProfile, SecretVault, ServiceHubConfig, TileCache,
+    AppSettings, DbHandle, DownloadOutcome, HttpClient, JobSnapshot, KeyStatus, LocalRuntimeStatus,
+    McpServerConfig, McpServerHandle, MdxDictionary, MemoryBudgetReport, MemoryGuard,
+    MinerUHealthStatus, MinerUManager, ModelCatalogStatus, ModelSource, NativePdfBackend, PresetId,
+    PriorityScheduler, ProviderProfile, SecretVault, ServiceHubConfig, TileCache,
 };
 use serde::Serialize;
 use tauri::State;
@@ -39,6 +39,16 @@ pub struct AppState {
     pub download_tokens: Arc<Mutex<HashMap<String, CancellationToken>>>,
     /// book_id -> absolute source path, used by `folio://tile` to reopen PDFs after restart.
     pub book_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
+    /// Last source file read for page parse. Keyed by path, mtime, and length.
+    pub source_bytes: Mutex<Option<SourceBytesCache>>,
+}
+
+#[derive(Clone)]
+pub struct SourceBytesCache {
+    pub path: PathBuf,
+    pub mtime_secs: u64,
+    pub len: u64,
+    pub bytes: std::sync::Arc<Vec<u8>>,
 }
 
 pub const MCP_CONFIG_DB_KEY: &str = "mcp_config_v1";
@@ -526,6 +536,48 @@ pub fn update_viewport_priority(
     visible_pages: Vec<u32>,
 ) {
     state.scheduler.update_viewport(&book_id, &visible_pages);
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SetupStatus {
+    pub runtime: LocalRuntimeStatus,
+    pub setup: folio_core::SetupPreferences,
+    pub mineru_reachable: bool,
+    pub local_ocr: bool,
+    pub show_setup: bool,
+}
+
+#[tauri::command]
+pub async fn get_setup_status(state: State<'_, AppState>) -> Result<SetupStatus, String> {
+    let settings = get_settings(state.clone()).await?;
+    let engine = load_or_create_engine_config(&state.data_dir).unwrap_or_default();
+    let model_dir = expand_model_dir(&settings.service_hub.model_dir);
+    let runtime = inspect_local_runtime(
+        &model_dir,
+        &engine,
+        settings.service_hub.default_parse_tier,
+        settings.setup.pack_choice,
+    );
+    let mineru_reachable = {
+        let mgr = state.mineru.lock().await;
+        mgr.check_health(&state.http).await.reachable
+    };
+    let local_ocr = settings.service_hub.routes.iter().any(|route| {
+        route.capability == folio_core::CapabilityId::Ocr
+            && route.enabled
+            && route.provider_id.as_deref() == Some("mineru_local")
+    });
+    let show_setup = local_ocr
+        && !runtime.runtime_ready
+        && !settings.setup.completed
+        && !settings.setup.deferred;
+    Ok(SetupStatus {
+        runtime,
+        setup: settings.setup,
+        mineru_reachable,
+        local_ocr,
+        show_setup,
+    })
 }
 
 #[tauri::command]

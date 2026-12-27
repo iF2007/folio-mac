@@ -25,8 +25,10 @@ interface LibraryViewProps {
   desktopConnected: boolean
   activePreset?: PresetId
   mineruReachable?: boolean | null
+  setupNeeded?: boolean
   hasConfiguredCloudKey?: boolean | null
   onImport: () => void
+  onOpenSetup?: () => void
   onImportPath?: (filePath: string) => void
   onOpenBook: (book: BookRecord) => void
   onDeleteBook: (bookId: string) => void
@@ -47,12 +49,14 @@ export function LibraryView({
   desktopConnected,
   activePreset = 'hybrid_fast',
   mineruReachable = null,
+  setupNeeded = false,
   hasConfiguredCloudKey = null,
   onImport,
   onImportPath,
   onOpenBook,
   onDeleteBook,
   onOpenSettings,
+  onOpenSetup,
   onDragDropNotice,
 }: LibraryViewProps) {
   const [query, setQuery] = useState('')
@@ -234,6 +238,16 @@ export function LibraryView({
               MinerU：{mineruReachable === true ? '运行中' : mineruReachable === false ? '未启动' : '待检测'}
             </span>
           </button>
+
+          {setupNeeded && (
+            <button
+              type="button"
+              onClick={() => onOpenSetup?.()}
+              className="inline-flex items-center gap-1.5 rounded-full border border-accent-blue/40 bg-accent-blue-soft px-2.5 py-0.5 text-[11px] font-medium text-accent-blue cursor-pointer"
+            >
+              完成本地解析设置
+            </button>
+          )}
 
           <button
             type="button"

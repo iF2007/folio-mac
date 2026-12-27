@@ -692,6 +692,25 @@ impl DbHandle {
         .await
     }
 
+    /// Page indexes that already have blocks or a parse snapshot.
+    pub async fn list_indexed_pages(&self, book_id: String) -> Result<Vec<u32>, DbError> {
+        self.call(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT page_idx FROM blocks WHERE book_id = ?1
+                 UNION
+                 SELECT page_idx FROM parse_snapshots WHERE book_id = ?1
+                 ORDER BY 1 ASC",
+            )?;
+            let rows = stmt.query_map(params![book_id], |r| r.get::<_, u32>(0))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     pub async fn list_book_blocks(
         &self,
         book_id: String,

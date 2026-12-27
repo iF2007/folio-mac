@@ -298,6 +298,7 @@ pub fn default_app_settings() -> AppSettings {
             view_mode: ViewMode::Split,
         },
         service_hub: default_service_hub_config(),
+        setup: crate::core::types::SetupPreferences::default(),
     }
 }
 

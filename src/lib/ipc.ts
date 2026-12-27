@@ -91,11 +91,57 @@ export interface ReaderTypography {
   view_mode: ViewMode
 }
 
+export type MinerUSetupChoice = 'local' | 'later'
+export type MinerUPackChoice = 'recommended' | 'small_only' | 'later'
+
+export interface SetupPreferences {
+  completed: boolean
+  deferred: boolean
+  auto_start_mineru: boolean
+  mineru_choice: MinerUSetupChoice
+  pack_choice: MinerUPackChoice
+}
+
 export interface AppSettings {
   theme: ThemeMode
   locale: string
   typography: ReaderTypography
   service_hub: ServiceHubConfig
+  setup?: SetupPreferences
+}
+
+export interface SetupDownloadItem {
+  model_id: string
+  filename: string
+  size_bytes?: number | null
+  installed: boolean
+}
+
+export interface LocalRuntimeStatus {
+  mineru_api_found: boolean
+  mineru_api_path?: string | null
+  python_found: boolean
+  uv_found: boolean
+  onnx_ready: boolean
+  torch_ready: boolean
+  gguf_ready: boolean
+  mlx_ready: boolean
+  small_backend: string
+  vlm_engine: string
+  default_tier: string
+  required_models: string[]
+  missing_models: string[]
+  downloads: SetupDownloadItem[]
+  runtime_ready: boolean
+  install_hint: string
+}
+
+export interface SetupStatus {
+  runtime: LocalRuntimeStatus
+  setup: SetupPreferences
+  mineru_reachable: boolean
+  local_ocr: boolean
+  show_setup: boolean
 }
 
 export interface AppInfo {
@@ -243,6 +289,7 @@ export const ipc = {
   cancelParseJob: (jobId: string) => invokeTauri<boolean>('cancel_parse_job', { jobId }),
   updateViewportPriority: (bookId: string, visiblePages: number[]) =>
     invokeTauri<void>('update_viewport_priority', { bookId, visiblePages }),
+  getSetupStatus: () => invokeTauri<SetupStatus>('get_setup_status'),
   checkMineruHealth: () => invokeTauri<MinerUHealthStatus>('check_mineru_health'),
   startMineru: () => invokeTauri<MinerUHealthStatus>('start_mineru'),
   stopMineru: () => invokeTauri<void>('stop_mineru'),

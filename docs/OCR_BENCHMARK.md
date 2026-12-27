@@ -1,4 +1,6 @@
-# 🔬 OCR Benchmark Report — MinerU 4.5.3 (CPU ONNX Baseline)
+# OCR Benchmark Report — MinerU 4.5.3 (CPU ONNX Baseline)
+
+This report is the committed MinerU 4.5.3 CPU ONNX baseline. The app now launches MinerU 4.5.5. The fixture set and scoring method are unchanged.
 
 ![MinerU](https://img.shields.io/badge/MinerU-4.5.3-blue)
 ![Schema](https://img.shields.io/badge/schema-docvortex.middle%202.0-informational)

@@ -30,12 +30,15 @@ pub use core::secrets::KeychainDekStore;
 pub use core::secrets::{
     DekStore, FileDekStore, InMemoryDekStore, KeyStatus, SecretError, SecretVault,
 };
+pub use core::setup::{
+    inspect_local_runtime, required_mineru_model_ids, LocalRuntimeStatus, SetupDownloadItem,
+};
 pub use core::types::{
     AppSettings, BlockType, CapabilityId, CapabilityRoute, DocumentBlock, FallbackPolicy,
-    InlineSpan, MemoryBudget, ModelSource, NormalizedRect, ParseMode, ParseTier, ParsedDocument,
-    ParsedPage, PresetId, ProviderKind, ProviderOverride, ProviderProfile, ProviderProtocol,
-    ProviderRegion, ReaderTypography, RectError, RouteTargetKind, ServiceHubConfig, ThemeMode,
-    ViewMode,
+    InlineSpan, MemoryBudget, MinerUPackChoice, MinerUSetupChoice, ModelSource, NormalizedRect,
+    ParseMode, ParseTier, ParsedDocument, ParsedPage, PresetId, ProviderKind, ProviderOverride,
+    ProviderProfile, ProviderProtocol, ProviderRegion, ReaderTypography, RectError,
+    RouteTargetKind, ServiceHubConfig, SetupPreferences, ThemeMode, ViewMode,
 };
 pub use engine::backup::{
     export_library_backup, restore_library_backup, restore_library_backup_staged, BackupError,

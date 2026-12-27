@@ -1291,7 +1291,7 @@ impl DocumentParser for VisionLlmOcrDriver {
         cancel: CancellationToken,
     ) -> Result<ParsedDocument, OcrError> {
         use base64::Engine as _;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&req.file_bytes);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(req.file_bytes.as_slice());
         let media_type = match req
             .file_name
             .rsplit('.')
@@ -1615,7 +1615,7 @@ mod tests {
                 OcrRequest {
                     doc_id: "d1".into(),
                     file_name: "p.png".into(),
-                    file_bytes: vec![1, 2, 3],
+                    file_bytes: std::sync::Arc::new(vec![1, 2, 3]),
                     mime_type: "image/png".into(),
                     tier: ParseTier::High,
                     parse_mode: ParseMode::Ocr,

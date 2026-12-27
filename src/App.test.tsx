@@ -6,6 +6,7 @@ import {
   EXCLUDED_SCOPE_TERMS,
   NAV_ITEMS,
   SECTION_EMPTY_STATES,
+  SETUP_COPY,
   STATUS_COPY,
 } from './lib/copy'
 
@@ -87,6 +88,7 @@ describe('Quiet Atelier Shell', () => {
         s.actionLabel,
         ...s.details,
       ]),
+      ...Object.values(SETUP_COPY),
     ].join('\n')
     assertCleanCopy(tableCopy, 'copy.ts')
 

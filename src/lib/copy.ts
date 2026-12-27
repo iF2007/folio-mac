@@ -72,7 +72,7 @@ export const SECTION_EMPTY_STATES: Record<
     description: '尚未导入文档。拖入 PDF / EPUB / 图片或点击导入；导入后先以预览档建索引，再精排当前页。',
     actionLabel: '导入文档',
     details: [
-      '默认解析档：MinerU 4.5.5（high / auto）',
+      '默认解析档：MinerU 4.5.5（high / standard）',
       '滑动窗口：16 页 · 并发窗口：1',
       '默认下载源：Hugging Face（支持切换 HF-Mirror / ModelScope / 本地）',
     ],
@@ -102,7 +102,7 @@ export const SECTION_EMPTY_STATES: Record<
     description: '8 项能力均支持本地与云端独立切换，统一收纳于预设、路由、引擎与排版分页。',
     actionLabel: '查看预设',
     details: [
-      '本地小模型：PyTorch MPS（412 MB）+ llama.cpp Metal Q8_0（--parallel 2）',
+      '本地小模型：ONNX（433 MB）+ llama.cpp Metal Q8_0',
       '内存安全线按本机统一内存计算，VLM 空闲 90 秒卸载',
       '密钥托管：AES-256-GCM 密文存储，单主密钥（DEK）隔离',
     ],
@@ -191,6 +191,30 @@ export const SERVICE_HUB_TABS: ReadonlyArray<{ id: ServiceHubTab; label: string 
   { id: 'typography', label: '阅读与排版' },
   { id: 'advanced', label: '高级与工具' },
 ]
+
+export const SETUP_COPY = {
+  title: '准备本地解析',
+  description: 'Folio 会检查 MinerU 和默认模型。选好后即可导入文档，之后启动会自动拉起本地服务。',
+  mineruReady: '已找到 mineru-api',
+  mineruMissing: '未找到 mineru-api',
+  pythonReady: '已找到 Python',
+  pythonMissing: '未找到 python3',
+  modelsReady: '默认模型已就绪',
+  modelsMissing: '还缺默认模型',
+  installHintLabel: '安装 MinerU 4.5.5',
+  recheck: '重新检查',
+  recommended: '推荐：ONNX 小模型 + GGUF 视觉模型',
+  recommendedNote: '对应默认 high 档，适合论文、扫描件和公式。',
+  smallOnly: '仅小模型：ONNX',
+  smallOnlyNote: '适合 flash 和 medium。之后仍可再下载视觉模型。',
+  later: '稍后配置',
+  laterNote: '先用书库。需要本地解析时再从提示条继续。',
+  download: '下载所选模型',
+  start: '启动 MinerU',
+  continue: '开始使用',
+  downloading: '正在下载',
+  offline: '离线锁已开启，无法下载模型。',
+} as const
 
 export const BANNED_COPY_WORDS = [
   '赋能',
