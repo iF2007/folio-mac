@@ -6,13 +6,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use folio_core::{
-    active_cloud_count, default_app_settings, download_verified_file, find_model_entry,
-    list_model_catalog_status, provider_presets, resolve_download_url, resolve_model_target_path,
-    sample_system_pressure, scene_preset_config, validate_model_filename, AppSettings, DbHandle,
-    DownloadOutcome, HttpClient, JobSnapshot, KeyStatus, McpServerConfig, McpServerHandle,
-    MdxDictionary, MemoryBudgetReport, MemoryGuard, MinerUHealthStatus, MinerUManager,
-    ModelCatalogStatus, ModelSource, NativePdfBackend, PresetId, PriorityScheduler,
-    ProviderProfile, SecretVault, ServiceHubConfig, TileCache,
+    active_cloud_count, default_app_settings, download_verified_file, existing_download_outcome,
+    expand_user_path, find_model_entry, is_mineru_pack, is_model_installed,
+    list_model_catalog_status_with_mineru, mineru_models_dir, provider_presets,
+    resolve_download_url, resolve_model_target_path, sample_system_pressure, scene_preset_config,
+    sync_mineru_packs, validate_model_filename, AppSettings, DbHandle, DownloadOutcome, HttpClient,
+    JobSnapshot, KeyStatus, McpServerConfig, McpServerHandle, MdxDictionary, MemoryBudgetReport,
+    MemoryGuard, MinerUHealthStatus, MinerUManager, ModelCatalogStatus, ModelSource,
+    NativePdfBackend, PresetId, PriorityScheduler, ProviderProfile, SecretVault, ServiceHubConfig,
+    TileCache,
 };
 use serde::Serialize;
 use tauri::State;
@@ -107,12 +109,7 @@ pub struct PresetBundle {
 }
 
 fn expand_model_dir(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(raw)
+    expand_user_path(raw)
 }
 
 #[tauri::command]
@@ -236,6 +233,7 @@ pub fn mineru_launch_config(
     let mut cfg = folio_core::MinerULaunchConfig::default_m1_pro_16gb(mineru_home, String::new());
     cfg.binary_path = folio_core::resolve_mineru_api_binary();
     cfg.tier = settings.service_hub.default_parse_tier;
+    cfg.model_dir = expand_model_dir(&settings.service_hub.model_dir);
     cfg.model_source = settings.service_hub.model_source;
     cfg.disable_image_analysis = !settings.service_hub.image_analysis_enabled;
     cfg.pdf_render_dpi = settings.service_hub.memory_budget.pdf_render_dpi;
@@ -371,8 +369,11 @@ pub async fn list_model_catalog(
 ) -> Result<Vec<ModelCatalogStatus>, String> {
     let settings = get_settings(state.clone()).await?;
     let dir = expand_model_dir(&settings.service_hub.model_dir);
-    Ok(list_model_catalog_status(
+    let mineru_models = mineru_models_dir();
+    let _ = sync_mineru_packs(&mineru_models, &dir);
+    Ok(list_model_catalog_status_with_mineru(
         &dir,
+        &mineru_models,
         settings.service_hub.model_source,
     ))
 }
@@ -402,8 +403,14 @@ pub async fn download_model(
 
     let spec = entry.default_files.iter().find(|f| f.filename == filename);
     let model_dir = expand_model_dir(&settings.service_hub.model_dir);
+    if is_mineru_pack(&entry.id) {
+        let _ = sync_mineru_packs(&mineru_models_dir(), &model_dir);
+    }
     let target =
         resolve_model_target_path(&model_dir, &entry.id, &filename).map_err(|e| e.to_string())?;
+    if let Some(existing) = existing_download_outcome(&target, spec.and_then(|s| s.size_bytes)) {
+        return Ok(existing);
+    }
 
     let key = download_key(&model_id, &filename);
     let cancel = CancellationToken::new();
@@ -421,7 +428,7 @@ pub async fn download_model(
         key,
     };
 
-    download_verified_file(
+    let outcome = download_verified_file(
         &state.http,
         settings.service_hub.model_source,
         &url,
@@ -431,7 +438,16 @@ pub async fn download_model(
         cancel,
     )
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+
+    if is_mineru_pack(&model_id) && is_model_installed(&model_dir, &entry) {
+        let mut mgr = state.mineru.lock().await;
+        if mgr.is_running() {
+            mgr.stop().await;
+            let _ = mgr.start();
+        }
+    }
+    Ok(outcome)
 }
 
 #[tauri::command]
@@ -494,7 +510,7 @@ pub async fn start_mineru(state: State<'_, AppState>) -> Result<MinerUHealthStat
         }
     })?;
     match mgr
-        .wait_ready(&state.http, std::time::Duration::from_secs(8))
+        .wait_ready(&state.http, std::time::Duration::from_secs(90))
         .await
     {
         Ok(health) => Ok(health),

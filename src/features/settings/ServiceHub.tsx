@@ -831,7 +831,7 @@ export function ServiceHub({
                 </Badge>
               </div>
               <p className="text-[11px] text-ink-muted font-mono">
-                {mineruHealth?.endpoint ?? 'http://127.0.0.1:8000/v1'} · 小模型 MPS + 可选 VLM 精排
+                {mineruHealth?.endpoint ?? 'http://127.0.0.1:8000/v1'} · 小模型 ONNX + 可选 VLM 精排
               </p>
             </div>
             <div className="flex items-center gap-1.5">

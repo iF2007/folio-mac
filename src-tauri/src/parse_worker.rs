@@ -207,11 +207,25 @@ async fn run_parse_worker(app: AppHandle) {
 }
 
 async fn ensure_mineru_ready(state: &AppState) -> Result<(), String> {
+    let needed = load_app_settings(state)
+        .await
+        .ok()
+        .map(|s| s.service_hub.default_parse_tier.mineru_tier().to_string())
+        .unwrap_or_else(|| "standard".to_string());
     {
-        let mgr = state.mineru.lock().await;
+        let mut mgr = state.mineru.lock().await;
         let health = mgr.check_health(&state.http).await;
-        if health.reachable {
-            return Ok(());
+        if health.reachable && mgr.is_running() {
+            let tiers = mgr.list_tiers(&state.http).await;
+            // Flash is enough to index and search. Higher tiers fall back in reparse
+            // when the running server does not advertise them.
+            if needed == "flash"
+                || tiers.iter().any(|tier| tier == &needed)
+                || tiers.iter().any(|tier| tier == "flash")
+            {
+                return Ok(());
+            }
+            mgr.stop().await;
         }
     }
     let mut mgr = state.mineru.lock().await;
@@ -223,7 +237,7 @@ async fn ensure_mineru_ready(state: &AppState) -> Result<(), String> {
             format!("MinerU 启动失败：{msg}")
         }
     })?;
-    mgr.wait_ready(&state.http, std::time::Duration::from_secs(60))
+    mgr.wait_ready(&state.http, std::time::Duration::from_secs(120))
         .await
         .map(|_| ())
         .map_err(|e| {

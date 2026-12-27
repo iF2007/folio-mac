@@ -321,6 +321,25 @@ export function ProviderEditor({
                           <span>{SERVICE_HUB_COPY.downloadModel}</span>
                         </Button>
                       )}
+                      {files.length > 1 && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={modelSource === 'local' || offlineLock}
+                          aria-label={`下载全部 ${item.entry.display_name}`}
+                          data-testid={`download-all-${item.entry.id}`}
+                          onClick={() => {
+                            void (async () => {
+                              for (const file of files) {
+                                await onDownloadModel(item.entry.id, file.filename)
+                              }
+                            })()
+                          }}
+                        >
+                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>{SERVICE_HUB_COPY.downloadAll}</span>
+                        </Button>
+                      )}
                     </div>
 
                     {files.length > 0 && (

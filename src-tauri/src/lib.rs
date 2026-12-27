@@ -73,7 +73,9 @@ pub fn run() {
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
 
             let mineru_home = data_dir.join("mineru");
-            let mineru_cfg = MinerULaunchConfig::default_m1_pro_16gb(mineru_home, String::new());
+            let mut mineru_cfg =
+                MinerULaunchConfig::default_m1_pro_16gb(mineru_home, String::new());
+            mineru_cfg.model_dir = folio_core::default_folio_model_dir();
             let pdf_backend: Arc<dyn folio_core::NativePdfBackend> =
                 Arc::from(pdf_bridge::create_platform_pdf_backend());
 
@@ -158,8 +160,16 @@ pub fn run() {
             commands::workspace::set_mcp_config,
             commands::workspace::mcp_handle_request,
         ])
-        .run(tauri::generate_context!())
-        .expect("Folio 启动失败");
+        .build(tauri::generate_context!())
+        .expect("Folio 启动失败")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                let state = app.state::<AppState>();
+                tauri::async_runtime::block_on(async {
+                    state.mineru.lock().await.stop().await;
+                });
+            }
+        });
 }
 
 fn detect_memory_guard() -> MemoryGuard {

@@ -162,7 +162,7 @@ function cloudPreset(
 /** Synced 1:1 with `crates/folio-core/src/core/presets.rs` (29 providers). */
 export const FALLBACK_PROVIDERS: ProviderProfile[] = [
   // 8 local Apple Silicon runtimes
-  localPreset('mineru_local', 'MinerU 4.5.5（本地 MPS）', 'mineru_local_v1', 'http://127.0.0.1:8000/v1', ['ocr'], ['MinerU-4.5-high', 'MinerU-4.5-medium', 'MinerU-4.5-flash', 'MinerU-4.5-xhigh'], 3900, 'MPS 小模型（412 MB）+ Q8_0 视觉模型，窗口 16 页，空闲 90 秒卸载。', 'mineru_local_api_key'),
+  localPreset('mineru_local', 'MinerU 4.5.5（本地 ONNX）', 'mineru_local_v1', 'http://127.0.0.1:8000/v1', ['ocr'], ['MinerU-4.5-high', 'MinerU-4.5-medium', 'MinerU-4.5-flash', 'MinerU-4.5-xhigh'], 3900, 'ONNX 小模型（433 MB）+ Q8_0 视觉模型，窗口 16 页，空闲 90 秒卸载。', 'mineru_local_api_key'),
   localPreset('omlx', 'oMLX（本地连续批处理）', 'openai_compat', 'http://127.0.0.1:8088/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], ['embeddinggemma-2'], 256, '支持 OpenAI / Anthropic 协议与 SSD KV 前缀缓存。'),
   localPreset('llama_cpp', 'llama.cpp（Metal）', 'openai_compat', 'http://127.0.0.1:30000/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'reranker'], ['Hy-MT2-1.8B-Q8_0', 'Qwen3-Embedding-0.6B-Q8_0', 'Qwen3-Reranker-0.6B-Q8_0'], 1900, 'Metal Q8_0，默认 --parallel 2，兼容标准 GGUF 权重。'),
   localPreset('mlx_lm', 'mlx-lm', 'openai_compat', 'http://127.0.0.1:8081/v1', ['chat', 'translation', 'postprocess'], ['Hy-MT3-7B-8bit'], 4800, 'Apple Silicon MLX 8-bit 文本推理服务。'),
@@ -222,12 +222,48 @@ function modelStatus(
   }
 }
 
+const TORCH_FILES: ModelCatalogStatus['entry']['default_files'] = [
+  { filename: 'Layout/PP-DocLayoutV4/config.json', size_bytes: 4_811, sha256: 'e127db48760be55219b4873cd0e01e2284f4a6539193967b50dbf81014cf0aae' },
+  { filename: 'Layout/PP-DocLayoutV4/inference.yml', size_bytes: 1_482, sha256: '12073ce49d0f7c96fc5ad5ebda2098267913b6b4a21fe453a9085765034ee408' },
+  { filename: 'Layout/PP-DocLayoutV4/model.safetensors', size_bytes: 137_713_624, sha256: '93a2f6c7a0bdfe5c1d362d8494f042529fe62418967adeaa9126450a48cc38ee' },
+  { filename: 'Layout/PP-DocLayoutV4/preprocessor_config.json', size_bytes: 323, sha256: '48755e11ce7ce77d0a9438cc85d1f2350ec3d37d2fbacff82f38e0150d747f29' },
+  { filename: 'MFR/pp_formulanet_plus_m_lite/PP-FormulaNet_plus-M.safetensors', size_bytes: 166_586_082, sha256: 'dab6f2b433a6288a8961f4e51b5a4c9eca75ce761727cd5d1556081d89b7ccf8' },
+  { filename: 'MFR/pp_formulanet_plus_m_lite/PP-FormulaNet_plus-M_inference.json', size_bytes: 1_392_609, sha256: 'abbfa10f81f12305dda7c51a84e618571347043ef926586e38fcc4703b05cfdb' },
+  { filename: 'MFR/pp_formulanet_plus_m_lite/original_ids.npy', size_bytes: 102_528, sha256: '2876bd8e458e778dd5a789a650e3a20ea5bdaadb1568ef062ed9a9ca3d25b7fc' },
+  { filename: 'MFR/pp_formulanet_plus_m_lite/plus_m_draft.safetensors', size_bytes: 2_190_968, sha256: '10999d4642e9fd36bbfd0e285b82f52c54085a94533fa8f6f5164cc1c7f1be4c' },
+  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_det_infer.safetensors', size_bytes: 9_938_124, sha256: '89a96a8adc4e9cd0c994098edc76022e496d35844392562b4694c8fbc583f2da' },
+  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_rec_infer.safetensors', size_bytes: 21_204_736, sha256: 'f65a332afe5aa663f0b9d5706f4ae8457b5b4058a842d5c1eb22df505c27d642' },
+  { filename: 'OCR/paddleocr/ch_PP-OCRv6_tiny_det_infer.safetensors', size_bytes: 1_786_412, sha256: 'cae3c88d2a9902fd0293e6b17990428f54bfa7ec98f800a4368e95423a754d16' },
+  { filename: 'OCR/paddleocr/seal_PP-OCRv4_det_infer.safetensors', size_bytes: 14_402_056, sha256: 'cf82892e710ecc8d6093f13478a72a41605c861e594ec6a49f7fefa9215236f2' },
+  { filename: 'Table/LynxTSR/eyes_splitter.onnx', size_bytes: 43_789_130, sha256: '49fce9ac7aed286352c6590e5e3fd954039b309ada764f92d6a0c49566402198' },
+  { filename: 'Table/LynxTSR/head.onnx', size_bytes: 4_194_299, sha256: 'f1e88cd6255c7083ce0a49fbd0210949686a0be921984e21e5507d9b114103bb' },
+  { filename: 'Table/unet.onnx', size_bytes: 8_335_007, sha256: '0ea48d3a17e35ef5c2e498a5e799566073234d39b1079ca21d9f4fafe73c6d20' },
+]
+
+const ONNX_FILES: ModelCatalogStatus['entry']['default_files'] = [
+  { filename: 'Layout/PP-DocLayoutV4/inference.onnx', size_bytes: 136_832_715, sha256: '47e158c877ba082674a00463e01a52aa84917f3ba5a2c77731688c85eb4b6e75' },
+  { filename: 'Layout/PP-DocLayoutV4/inference.yml', size_bytes: 1_482, sha256: '12073ce49d0f7c96fc5ad5ebda2098267913b6b4a21fe453a9085765034ee408' },
+  { filename: 'MFR/pp_formulanet_plus_m_lite/graphs.zip', size_bytes: 20_678_475, sha256: '531ad1c92aaa1fa84f7f0f30f5344bed5b085e021354a3fd73241b350162857d' },
+  { filename: 'MFR/pp_formulanet_plus_m_lite/weights.data', size_bytes: 181_646_464, sha256: '1a06e1d27c810ffece90908b51af070c5ee066280cc970939d62a7c00a3893dd' },
+  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_det_infer.onnx', size_bytes: 9_880_512, sha256: 'd73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e' },
+  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_det_inference.yml', size_bytes: 1_070, sha256: 'ec3a7a04155cfe4393d1cdac866da47cbfafc7f2ee202d684d04d281f80427c6' },
+  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_rec_infer.onnx', size_bytes: 21_159_378, sha256: '5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634' },
+  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_rec_inference.yml', size_bytes: 150_752, sha256: 'c0541b06832948d7d3052e9ac6b572c6063d79ecd800493f4ec14d1b901c16d7' },
+  { filename: 'OCR/paddleocr/ch_PP-OCRv6_tiny_det_infer.onnx', size_bytes: 1_780_590, sha256: '193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8' },
+  { filename: 'OCR/paddleocr/ch_PP-OCRv6_tiny_det_inference.yml', size_bytes: 1_068, sha256: 'a1fa68ab31e29252936328e728633180908f997023d9eacb81f175e326676554' },
+  { filename: 'OCR/paddleocr/seal_PP-OCRv4_det_infer.onnx', size_bytes: 4_769_171, sha256: '3e190df84542c2756975febe8f73603b587a23c7f7badfdd3fc8a986540d5bc0' },
+  { filename: 'OCR/paddleocr/seal_PP-OCRv4_det_inference.yml', size_bytes: 711, sha256: 'e5b8dd5a727602bdd526d9db152cc767bc761198c453460df7c8f7ae59d2ea3c' },
+  { filename: 'Table/LynxTSR/eyes_splitter.onnx', size_bytes: 43_789_130, sha256: '49fce9ac7aed286352c6590e5e3fd954039b309ada764f92d6a0c49566402198' },
+  { filename: 'Table/LynxTSR/head.onnx', size_bytes: 4_194_299, sha256: 'f1e88cd6255c7083ce0a49fbd0210949686a0be921984e21e5507d9b114103bb' },
+  { filename: 'Table/unet.onnx', size_bytes: 8_335_007, sha256: '0ea48d3a17e35ef5c2e498a5e799566073234d39b1079ca21d9f4fafe73c6d20' },
+]
+
 /** Synced with `crates/folio-core/src/providers/model_hub.rs` (9 model entries). */
 export const FALLBACK_MODELS: ModelCatalogStatus[] = [
-  modelStatus('MinerU-4.5_models_torch', 'MinerU 4.5 小模型（PyTorch MPS）', 'ocr_small_mps', 'opendatalab/MinerU-4.5_models_torch', 'OpenDataLab/MinerU-4.5_models_torch', 15, 411_642_191, [], '15 个文件，411.6 MB（392.6 MiB），16GB M1 Pro 默认小模型后端。'),
-  modelStatus('MinerU-4.5_models_onnx', 'MinerU 4.5 小模型（ONNX）', 'ocr_small_onnx', 'opendatalab/MinerU-4.5_models_onnx', 'OpenDataLab/MinerU-4.5_models_onnx', 15, 433_220_824, [], '15 个文件，433.2 MB（413.2 MiB），跨平台 CPU/WebGPU 回退后端。'),
+  modelStatus('MinerU-4.5_models_torch', 'MinerU 4.5 小模型（PyTorch MPS）', 'ocr_small_mps', 'opendatalab/MinerU-4.5_models_torch', 'OpenDataLab/MinerU-4.5_models_torch', 15, 411_642_191, TORCH_FILES, '15 个文件，411.6 MB（392.6 MiB），PyTorch MPS 小模型包。'),
+  modelStatus('MinerU-4.5_models_onnx', 'MinerU 4.5 小模型（ONNX）', 'ocr_small_onnx', 'opendatalab/MinerU-4.5_models_onnx', 'OpenDataLab/MinerU-4.5_models_onnx', 15, 433_220_824, ONNX_FILES, '15 个文件，433.2 MB（413.2 MiB），Folio 启动 MinerU 时使用的小模型后端。'),
   modelStatus('MinerU2.5-Pro-2605-1.2B', 'MinerU2.5-Pro 1.2B（MLX / Safetensors）', 'ocr_vlm_mlx', 'opendatalab/MinerU2.5-Pro-2605-1.2B', 'OpenDataLab/MinerU2.5-Pro-2605-1.2B', null, null, [], '完整 safetensors 权重，用于进阶 mlx-vlm 8-bit 后端。'),
-  modelStatus('MinerU2.5-Pro-2605-1.2B-GGUF', 'MinerU2.5-Pro 1.2B（GGUF Q8_0）', 'ocr_vlm_gguf', 'jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF', 'jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF', 2, null, [{ filename: 'MinerU2.5-Pro-2605-1.2B-Q8_0.gguf' }, { filename: 'mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf' }], 'llama.cpp Metal 默认视觉权重（主模型 + mmproj，--parallel 2）。'),
+  modelStatus('MinerU2.5-Pro-2605-1.2B-GGUF', 'MinerU2.5-Pro 1.2B（GGUF Q8_0）', 'ocr_vlm_gguf', 'jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF', 'jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF', 2, 1_240_476_096, [{ filename: 'MinerU2.5-Pro-2605-1.2B-Q8_0.gguf', size_bytes: 531_066_496 }, { filename: 'mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf', size_bytes: 709_409_600 }], 'llama.cpp Metal 默认视觉权重（主模型 + mmproj，--parallel 2）。'),
   modelStatus('google/embeddinggemma-2', 'EmbeddingGemma 2（768d）', 'embedding', 'google/embeddinggemma-2', null, null, null, [], '740M 参数，768 维原生（纯文本约占 191 MB）。'),
   modelStatus('Qwen/Qwen3-Embedding-0.6B', 'Qwen3-Embedding-0.6B（1024d）', 'embedding', 'Qwen/Qwen3-Embedding-0.6B', 'Qwen/Qwen3-Embedding-0.6B', null, null, [], '32K 上下文，1024 维原生，支持多语言 MRL。'),
   modelStatus('Qwen/Qwen3-Reranker-0.6B', 'Qwen3-Reranker-0.6B', 'reranker', 'Qwen/Qwen3-Reranker-0.6B', 'Qwen/Qwen3-Reranker-0.6B', null, null, [], '0.6B 可选重排模型，默认关闭（优先 RRF 融合）。'),

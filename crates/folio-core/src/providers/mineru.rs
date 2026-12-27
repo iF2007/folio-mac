@@ -9,7 +9,9 @@ use tokio::process::{Child, Command};
 
 use crate::core::http::{HttpClient, HttpError};
 use crate::core::types::{ModelSource, ParseTier};
-use crate::providers::model_hub::mirror_env_vars;
+use crate::providers::model_hub::{
+    default_folio_model_dir, mineru_models_dir, mirror_env_vars, sync_mineru_packs,
+};
 
 #[derive(Debug, Error)]
 pub enum MinerUError {
@@ -45,6 +47,8 @@ pub struct MinerULaunchConfig {
     pub preload_models: bool,
     pub api_key: String,
     pub mineru_home: PathBuf,
+    /// Folio model directory that MinerU should read packs from.
+    pub model_dir: PathBuf,
     pub model_source: ModelSource,
     pub vlm_server_url: Option<String>,
     pub disable_image_analysis: bool,
@@ -98,6 +102,7 @@ impl MinerULaunchConfig {
             preload_models: true,
             api_key,
             mineru_home,
+            model_dir: default_folio_model_dir(),
             model_source: ModelSource::Huggingface,
             vlm_server_url: None,
             disable_image_analysis: false,
@@ -121,8 +126,9 @@ pub fn build_mineru_api_args(cfg: &MinerULaunchConfig) -> Vec<String> {
         cfg.host.clone(),
         "--port".into(),
         cfg.port.to_string(),
+        // `--tier` is a server ceiling. `auto` lets each request pick flash/basic/standard/advanced.
         "--tier".into(),
-        cfg.tier.mineru_tier().into(),
+        "auto".into(),
         "--concurrency".into(),
         cfg.concurrency.max(1).to_string(),
     ];
@@ -174,6 +180,9 @@ pub fn build_mineru_env(cfg: &MinerULaunchConfig) -> BTreeMap<String, String> {
         if cfg.auto_upscale { "1" } else { "0" }.into(),
     );
     env.insert("PYTORCH_MPS_HIGH_WATERMARK_RATIO".into(), "0.7".into());
+    // PyTorch rejects a low watermark that is not below the high watermark.
+    // The runtime default low ratio is 1.4, so lowering only the high ratio fails MPS init.
+    env.insert("PYTORCH_MPS_LOW_WATERMARK_RATIO".into(), "0.6".into());
     env.insert("PYTORCH_ENABLE_MPS_FALLBACK".into(), "1".into());
 
     for (k, v) in mirror_env_vars(cfg.model_source) {
@@ -416,10 +425,19 @@ impl MinerUManager {
         if self.is_running() {
             return Ok(());
         }
+        // Folio may have launched before MinerU was installed, or the saved path
+        // may point at a venv that was later removed. Resolve again on every start.
+        if !self.config.binary_path.is_file() {
+            self.config.binary_path = resolve_mineru_api_binary();
+        }
         self.stderr_tail
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        prepare_mineru_runtime(&self.config)?;
+        // A previous Folio process can leave mineru-api behind. Health may still
+        // answer while the worker pipe is broken, so replace any unowned listener.
+        reclaim_mineru_listener(self.config.port)?;
         let mut cmd = Command::new(&self.config.binary_path);
         cmd.args(build_mineru_api_args(&self.config))
             .envs(build_mineru_env(&self.config))
@@ -452,6 +470,34 @@ impl MinerUManager {
         }
         self.child = Some(child);
         Ok(())
+    }
+
+    /// List PDF/image tiers advertised by the running MinerU server.
+    pub async fn list_tiers(&self, http: &HttpClient) -> Vec<String> {
+        let url = format!("{}/tiers", self.config.base_url().trim_end_matches('/'));
+        let Ok(req) = http.request(reqwest::Method::GET, &url) else {
+            return Vec::new();
+        };
+        let Ok(resp) = req.timeout(Duration::from_secs(3)).send().await else {
+            return Vec::new();
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+        let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+        body.get("data")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        item.get("id")
+                            .and_then(|id| id.as_str())
+                            .map(str::to_string)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
     }
 
     /// Check MinerU 4.5.5 health endpoint (`/v1/health`).
@@ -544,6 +590,7 @@ impl MinerUManager {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
+        let _ = reclaim_mineru_listener(self.config.port);
     }
 }
 
@@ -553,6 +600,94 @@ impl Drop for MinerUManager {
             let _ = child.start_kill();
         }
     }
+}
+
+fn process_command_line(pid: u32) -> String {
+    std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .output()
+        .ok()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+fn mineru_listener_pids(port: u16) -> Vec<u32> {
+    let spec = format!("-iTCP:{port}");
+    let Ok(output) = std::process::Command::new("lsof")
+        .args(["-nP", &spec, "-sTCP:LISTEN", "-t"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .filter(|pid| process_command_line(*pid).contains("mineru-api"))
+        .collect()
+}
+
+fn signal_pid(pid: u32, signal: &str) {
+    let _ = std::process::Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .status();
+}
+
+/// Stop a leftover `mineru-api` that is listening on `port` but is not this process's child.
+pub fn reclaim_mineru_listener(port: u16) -> Result<(), MinerUError> {
+    let pids = mineru_listener_pids(port);
+    if pids.is_empty() {
+        return Ok(());
+    }
+    for pid in &pids {
+        signal_pid(*pid, "-TERM");
+    }
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if mineru_listener_pids(port).is_empty() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for pid in mineru_listener_pids(port) {
+        signal_pid(pid, "-KILL");
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    if mineru_listener_pids(port).is_empty() {
+        Ok(())
+    } else {
+        Err(MinerUError::Spawn(format!(
+            "端口 {port} 上仍有未退出的 mineru-api"
+        )))
+    }
+}
+
+/// Point MinerU at Folio's model directory and reuse packs already downloaded by MinerU.
+pub fn prepare_mineru_runtime(cfg: &MinerULaunchConfig) -> Result<(), MinerUError> {
+    std::fs::create_dir_all(&cfg.mineru_home)?;
+    std::fs::create_dir_all(&cfg.model_dir)?;
+    sync_mineru_packs(&mineru_models_dir(), &cfg.model_dir)?;
+    write_mineru_model_config(cfg)?;
+    Ok(())
+}
+
+fn write_mineru_model_config(cfg: &MinerULaunchConfig) -> Result<(), MinerUError> {
+    let source = match cfg.model_source {
+        ModelSource::Modelscope => "modelscope",
+        ModelSource::Local => "local",
+        ModelSource::Huggingface | ModelSource::HfMirror => "huggingface",
+    };
+    let base_dir = cfg
+        .model_dir
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    // ONNX is the small-model backend that returns searchable text for scanned PDFs
+    // and page images on this Apple Silicon host.
+    let body =
+        format!("model:\n  base_dir: \"{base_dir}\"\n  source: {source}\n  small_backend: onnx\n");
+    std::fs::write(cfg.mineru_home.join("config.yaml"), body)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -575,7 +710,8 @@ mod tests {
         assert!(args.contains(&"--port".into()));
         assert!(args.contains(&"8000".into()));
         assert!(args.contains(&"--tier".into()));
-        assert!(args.contains(&"standard".into()));
+        assert!(args.contains(&"auto".into()));
+        assert!(!args.contains(&"standard".into()));
         assert!(args.contains(&"--concurrency".into()));
         assert!(args.contains(&"1".into()));
         assert!(args.contains(&"--preload-models".into()));
@@ -620,6 +756,11 @@ mod tests {
             Some("0.7")
         );
         assert_eq!(
+            env.get("PYTORCH_MPS_LOW_WATERMARK_RATIO")
+                .map(String::as_str),
+            Some("0.6")
+        );
+        assert_eq!(
             env.get("PYTORCH_ENABLE_MPS_FALLBACK").map(String::as_str),
             Some("1")
         );
@@ -628,6 +769,22 @@ mod tests {
             Some("https://hf-mirror.com")
         );
         assert_eq!(env.get("HF_HUB_DISABLE_XET").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn prepare_mineru_runtime_points_models_at_folio_dir_and_onnx_backend() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("mineru_runtime_{}", uuid::Uuid::new_v4()));
+        let mineru_home = root.join("mineru");
+        let model_dir = root.join("models");
+        let mut cfg = MinerULaunchConfig::default_m1_pro_16gb(mineru_home.clone(), String::new());
+        cfg.model_dir = model_dir.clone();
+        prepare_mineru_runtime(&cfg).unwrap();
+        let yaml = std::fs::read_to_string(mineru_home.join("config.yaml")).unwrap();
+        assert!(yaml.contains("small_backend: onnx"));
+        assert!(yaml.contains(&model_dir.display().to_string()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

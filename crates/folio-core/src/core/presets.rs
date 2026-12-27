@@ -306,7 +306,7 @@ pub fn local_runtime_presets() -> Vec<ProviderProfile> {
     vec![
         ProviderProfile {
             id: "mineru_local".into(),
-            name: "MinerU 4.5.5（本地 MPS）".into(),
+            name: "MinerU 4.5.5（本地 ONNX）".into(),
             kind: ProviderKind::Local,
             region: ProviderRegion::Local,
             protocol: ProviderProtocol::MineruLocalV1,
@@ -325,7 +325,7 @@ pub fn local_runtime_presets() -> Vec<ProviderProfile> {
             supports_clear_thinking: false,
             rejects_thinking_disabled: false,
             supports_provider_pin: false,
-            notes: "MPS 小模型（412 MB）+ Q8_0 视觉模型，窗口 16 页，空闲 90 秒卸载。".into(),
+            notes: "ONNX 小模型（433 MB）+ Q8_0 视觉模型，窗口 16 页，空闲 90 秒卸载。".into(),
         },
         ProviderProfile {
             id: "omlx".into(),

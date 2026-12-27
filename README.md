@@ -33,7 +33,7 @@ All 8 capabilities route independently inside `设置 -> 服务与模型` across
 | **Postprocessing (`postprocess`)** | Reuses local LLM | Reuses cloud LLM | Disabled |
 
 - **Presets:** `local_offline` (all local + strict offline lock), `hybrid_fast` (local OCR/embeddings/`.mdx`, cloud Q&A/translation), `cloud_lite` (zero heavy local models, keeps `.mdx`), `custom`.
-- **Model downloads:** stored in `~/Library/Application Support/Folio/models` (`huggingface` default; switchable to `hf-mirror`, `ModelScope`, `local`). Downloads write to `.part`, verify SHA-256 and byte length, and rename atomically.
+- **Model downloads:** stored in `~/Library/Application Support/Folio/models` (`huggingface` default; switchable to `hf-mirror`, `ModelScope`, `local`). MinerU packs already present in `~/.mineru/models` are detected and linked into that directory. Folio starts `mineru-api` with `--tier auto` and writes `model.base_dir` plus `model.small_backend: onnx` so downloads are the files MinerU actually loads. If a previous session left `mineru-api` listening on the local port, Folio replaces that leftover process before OCR, because a surviving health check can still fail parsing with a broken worker pipe. The ONNX small-model backend is the path that OCRs scanned PDFs and page images on this Apple Silicon host. Downloads write to `.part`, verify SHA-256 and byte length, and rename atomically.
 - **Shortcuts:** `Cmd+K` palette · `Cmd+O` import PDF/EPUB/images · `Cmd+F` search blocks · `Cmd+\` split/PiP · `Cmd+L` companion panel · `Option` + drag region crop.
 
 ---
@@ -87,11 +87,11 @@ sha256sum -c SHA256SUMS.txt
 | Parameter | Default | Reason |
 | :--- | :--- | :--- |
 | Parse effort | `high` (`standard`) · `flash` for initial preview | Balances table/formula fidelity and throughput |
-| Small models | `MinerU-4.5_models_torch` on MPS (~1.3 GB RAM) | Full precision with Metal kernel reuse |
+| Small models | `MinerU-4.5_models_onnx` on CPU | Scanned PDF and image OCR keeps layout text; torch MPS remains in the catalog |
 | VLM backend | `llama.cpp` Metal `Q8_0` (`--parallel 2`) | Avoids `bf16` overhead and 4-bit quality loss |
 | Windowing | `PROCESSING_WINDOW_SIZE=16`, `MAX_CONCURRENT_WINDOWS=1` | Caps peak RAM on long scanned PDFs |
 | Rendering | `PDF_RENDER_THREADS=min(P_cores, 6)`, `DPI=168`, `auto_upscale=true` | Smooth scrolling and legible subscripts |
-| MPS guards | `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.7`, `PYTORCH_ENABLE_MPS_FALLBACK=1` | Bounds MPS cache and avoids CPU-op crashes |
+| MPS guards | `PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.7`, `PYTORCH_MPS_LOW_WATERMARK_RATIO=0.6`, `PYTORCH_ENABLE_MPS_FALLBACK=1` | Bounds MPS cache and avoids CPU-op crashes |
 | Memory ceiling | `8704 MB` (8.5 GiB) | Prevents unified-memory swap alongside macOS |
 | Idle eviction | VLM `90 s`, translator `180 s` | Avoids stacking VLM, 8B chat, and 7B translator |
 
