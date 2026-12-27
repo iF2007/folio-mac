@@ -9,8 +9,8 @@ Target platform is Apple Silicon macOS (`arm64`, 16 GB M1 Pro baseline: 200 GB/s
 
 ## 🧱 Architecture
 
-- **`crates/folio-core/`**: pure Rust domain logic (`core/`, `providers/`, `engine/`) with zero `tauri` or `webkit2gtk` dependencies. Runs headless via `cargo test -p folio-core` (**124 tests**: 120 unit + 4 golden OCR integration).
-- **`src-tauri/`**: thin Tauri `2.13.1` shell registering **55 IPC commands** (`src-tauri/src/lib.rs:86-140`), `folio://` protocol handler, and macOS-only `src-tauri/swift-bridge/FolioPdfBridge.swift` (**233 lines**).
+- **`crates/folio-core/`**: pure Rust domain logic (`core/`, `providers/`, `engine/`) with zero `tauri` or `webkit2gtk` dependencies. Runs headless via `cargo test -p folio-core` (**127 tests**: 123 unit + 4 golden OCR integration).
+- **`src-tauri/`**: thin Tauri `2.13.1` shell registering **56 IPC commands** (`src-tauri/src/lib.rs`), `folio://` protocol handler, and macOS-only `src-tauri/swift-bridge/FolioPdfBridge.swift` (**233 lines**).
 - **`src/`**: React `19.3.1`, React Compiler `1.0.0`, Vite `8.4.6`, Tailwind CSS `v4.3.5`, `@base-ui/react`, `lucide-react`, `react-resizable-panels`, `cmdk`, `katex`, `@tanstack/react-virtual`, `dompurify`, `pdfjs-dist` (Linux fallback), `react-markdown`, `remark-gfm`, `remark-math`, `rehype-katex`, `sonner`, and `@tauri-apps/plugin-opener` (all actively wired; `foliate-js` removed; **`28/28` Vitest tests across 5 files**).
 
 ### Four Reuse Rules

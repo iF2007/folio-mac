@@ -41,7 +41,7 @@ export interface ProviderEditorProps {
   ) => void | Promise<void>
   onDownloadModel: (modelId: string, filename: string) => void | Promise<void>
   onCancelDownload?: (modelId: string, filename: string) => void | Promise<void>
-  onTestConnection: (providerId: string) => void | Promise<void>
+  onTestConnection: (providerId: string, draftBaseUrl?: string) => void | Promise<void>
 }
 
 export function ProviderEditor({
@@ -127,7 +127,7 @@ export function ProviderEditor({
             size="sm"
             variant="secondary"
             disabled={testingConnection}
-            onClick={() => void onTestConnection(provider.id)}
+            onClick={() => void onTestConnection(provider.id, baseUrl)}
           >
             {testingConnection ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />

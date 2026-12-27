@@ -69,7 +69,7 @@ export const SECTION_EMPTY_STATES: Record<
 > = {
   library: {
     heading: '书库',
-    description: '尚未导入文档。拖入 PDF / EPUB 或点击导入；导入后先以预览档建索引，再精排当前页。',
+    description: '尚未导入文档。拖入 PDF / EPUB / 图片或点击导入；导入后先以预览档建索引，再精排当前页。',
     actionLabel: '导入文档',
     details: [
       '默认解析档：MinerU 4.5.5（high / auto）',
@@ -103,7 +103,7 @@ export const SECTION_EMPTY_STATES: Record<
     actionLabel: '查看预设',
     details: [
       '本地小模型：PyTorch MPS（412 MB）+ llama.cpp Metal Q8_0（--parallel 2）',
-      '内存安全线：8.5 GB / 16 GB 统一内存，VLM 空闲 90 秒卸载',
+      '内存安全线按本机统一内存计算，VLM 空闲 90 秒卸载',
       '密钥托管：AES-256-GCM 密文存储，单主密钥（DEK）隔离',
     ],
   },
@@ -143,8 +143,8 @@ export const SERVICE_HUB_COPY = {
   apiKeyPlaceholder: '输入 API Key（仅加密写入本地安全库）',
   baseUrlLabel: '接口地址',
   protocolLabel: '协议',
-  memoryNote: '安全线 8.5 GB / 16.0 GB；VLM 空闲 90 秒卸载，翻译空闲 180 秒卸载。',
-  memoryWarning: '当前峰值超过 8.5 GB 安全线，将触发互斥卸载。',
+  memoryNote: '安全线按本机统一内存计算；VLM 空闲 90 秒卸载，翻译空闲 180 秒卸载。',
+  memoryWarning: '当前峰值超过安全线，将触发互斥卸载。',
   localModeNoRemote: '当前为本地离线模式，拒绝发起网络下载。',
   hfMirrorEnvHint: '自动注入 HF_ENDPOINT=https://hf-mirror.com 与 HF_HUB_DISABLE_XET=1。',
   previewModeHint: PREVIEW_MODE_NOTICE,

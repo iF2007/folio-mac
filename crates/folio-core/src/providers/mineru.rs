@@ -55,10 +55,42 @@ pub struct MinerULaunchConfig {
     pub max_concurrent_windows: u32,
 }
 
+/// Locate `mineru-api` from `MINERU_API_BIN`, `PATH`, or common user install dirs.
+pub fn resolve_mineru_api_binary() -> PathBuf {
+    if let Ok(explicit) = std::env::var("MINERU_API_BIN") {
+        let path = PathBuf::from(explicit);
+        if path.is_file() {
+            return path;
+        }
+    }
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            let candidate = dir.join("mineru-api");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        for rel in [
+            ".local/bin/mineru-api",
+            "mineru-venv/bin/mineru-api",
+            ".venv/bin/mineru-api",
+        ] {
+            let candidate = home.join(rel);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("mineru-api")
+}
+
 impl MinerULaunchConfig {
     pub fn default_m1_pro_16gb(mineru_home: PathBuf, api_key: String) -> Self {
         Self {
-            binary_path: PathBuf::from("mineru-api"),
+            binary_path: resolve_mineru_api_binary(),
             host: "127.0.0.1".to_string(),
             port: 8000,
             tier: ParseTier::High,
@@ -356,6 +388,12 @@ impl MinerUManager {
 
     pub fn config(&self) -> &MinerULaunchConfig {
         &self.config
+    }
+
+    /// Replace launch parameters used by the next `start()`. A running process keeps
+    /// its current flags until it is stopped and started again.
+    pub fn set_config(&mut self, config: MinerULaunchConfig) {
+        self.config = config;
     }
 
     pub fn last_stderr_tail(&self) -> Vec<String> {

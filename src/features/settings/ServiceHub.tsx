@@ -94,6 +94,7 @@ export interface ServiceHubProps {
   onActiveCloudCountChange: (count: number) => void
   onTypographyChange?: (next: ReaderTypography) => void
   onSettingsLoaded?: (settings: AppSettings) => void
+  onLibraryRestored?: () => void
 }
 
 export function modelSourceHost(source: ModelSource): string {
@@ -123,6 +124,7 @@ export function ServiceHub({
   onActiveCloudCountChange,
   onTypographyChange,
   onSettingsLoaded,
+  onLibraryRestored,
 }: ServiceHubProps) {
   const desktopConnected = isTauriRuntime()
   const [activeTab, setActiveTab] = useState<ServiceHubTab>(initialTab)
@@ -486,7 +488,7 @@ export function ServiceHub({
     }
   }
 
-  async function handleTestConnection(providerId: string) {
+  async function handleTestConnection(providerId: string, draftBaseUrl?: string) {
     const start = performance.now()
     setTestingProviderId(providerId)
     try {
@@ -517,7 +519,7 @@ export function ServiceHub({
         return
       }
       if (desktopConnected && profile && profile.id !== 'mdx_local') {
-        const list = await ipc.testProviderConnection(providerId)
+        const list = await ipc.testProviderConnection(providerId, draftBaseUrl)
         const latencyMs = Math.round(performance.now() - start)
         const text =
           list.length > 0
@@ -769,7 +771,7 @@ export function ServiceHub({
               <div className="flex items-center gap-1.5 font-medium text-ink">
                 <Cpu className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />
                 <span>{SERVICE_HUB_COPY.memoryTitle}</span>
-                <Badge tone="neutral">{config.memory_budget.device_profile}</Badge>
+                <Badge tone="neutral">{memoryReport?.device_profile ?? config.memory_budget.device_profile}</Badge>
               </div>
               <span
                 className={cn(
@@ -801,15 +803,17 @@ export function ServiceHub({
               <div
                 className="absolute bottom-0 top-0 w-px bg-amber-highlight/80"
                 style={{ left: `${safePct}%` }}
-                title="8.5 GB 安全线"
+                title={`${(safeMb / 1024).toFixed(1)} GB 安全线`}
               />
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted">
-              <span>{SERVICE_HUB_COPY.memoryNote}</span>
+              <span>
+                安全线 {(safeMb / 1024).toFixed(1)} GB / {totalGb} GB；VLM 空闲 90 秒卸载，翻译空闲 180 秒卸载。
+              </span>
               {overLimit && (
                 <span className="font-medium text-status-warn">
-                  {SERVICE_HUB_COPY.memoryWarning}
+                  当前峰值超过 {(safeMb / 1024).toFixed(1)} GB 安全线，将触发互斥卸载。
                 </span>
               )}
             </div>
@@ -1424,7 +1428,11 @@ export function ServiceHub({
             </div>
           </details>
 
-          <SystemToolsSection onNotice={notify} safeLimitMb={safeMb} />
+          <SystemToolsSection
+            onNotice={notify}
+            safeLimitMb={safeMb}
+            onRestored={onLibraryRestored}
+          />
         </TabsPanel>
       </Tabs>
     </div>

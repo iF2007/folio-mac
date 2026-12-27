@@ -34,7 +34,7 @@ All 8 capabilities route independently inside `设置 -> 服务与模型` across
 
 - **Presets:** `local_offline` (all local + strict offline lock), `hybrid_fast` (local OCR/embeddings/`.mdx`, cloud Q&A/translation), `cloud_lite` (zero heavy local models, keeps `.mdx`), `custom`.
 - **Model downloads:** stored in `~/Library/Application Support/Folio/models` (`huggingface` default; switchable to `hf-mirror`, `ModelScope`, `local`). Downloads write to `.part`, verify SHA-256 and byte length, and rename atomically.
-- **Shortcuts:** `Cmd+K` palette · `Cmd+O` import PDF/EPUB · `Cmd+F` search blocks · `Cmd+\` split/PiP · `Cmd+L` companion panel · `Option` + drag region crop.
+- **Shortcuts:** `Cmd+K` palette · `Cmd+O` import PDF/EPUB/images · `Cmd+F` search blocks · `Cmd+\` split/PiP · `Cmd+L` companion panel · `Option` + drag region crop.
 
 ---
 
@@ -51,6 +51,8 @@ User-facing settings, IPC, SQLite, and CLI arguments use MinerU 4.5 effort names
 
 - **Geometry accuracy:** when MinerU 4.5 emits `extensions.mineru_source_transforms` for skewed or perspective-rectified scans, `folio-core` applies the 3×3 inverse homography to project bounding boxes back onto the original page coordinates.
 - **Apple Silicon stability:** MinerU `4.5.5` resolves the MPS + `safetensors 0.8.x` first-load layout model deadlock (`#5941`).
+- **Tier fallback:** import flash-indexes every page. If the local MinerU runtime does not expose the requested refine tier, Folio retries that page at `flash` so scanned PDFs and images remain searchable.
+- **Custom local gateway:** chat/vision/translation can point at any OpenAI-compatible URL with an optional API Key. Folio does not bundle or launch an LLM engine.
 
 ---
 
@@ -99,7 +101,7 @@ sha256sum -c SHA256SUMS.txt
 
 ```mermaid
 flowchart LR
-  UI["src/ (React 19 + Vite 8 + Tailwind v4)"] -->|"55 typed IPC cmds + folio://"| SHELL["src-tauri/ (Tauri 2.13.1)"]
+  UI["src/ (React 19 + Vite 8 + Tailwind v4)"] -->|"56 typed IPC cmds + folio://"| SHELL["src-tauri/ (Tauri 2.13.1)"]
   SHELL --> CORE["crates/folio-core/ (Pure Rust)"]
   SHELL -->|"macOS arm64 only"| SWIFT["FolioPdfBridge.swift"]
   CORE --> DB["SQLite WAL + zstd + sonic-rs"]

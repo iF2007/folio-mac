@@ -20,9 +20,11 @@ import {
 export function SystemToolsSection({
   onNotice,
   safeLimitMb = 8704,
+  onRestored,
 }: {
   onNotice: (msg: string, tone?: 'info' | 'error' | 'ok') => void
   safeLimitMb?: number
+  onRestored?: () => void
 }) {
   const desktopConnected = isTauriRuntime()
   const [dicts, setDicts] = useState<DictionaryRecord[]>([])
@@ -184,6 +186,7 @@ export function SystemToolsSection({
       if (!source || Array.isArray(source)) return
       const manifest = await ipc.restoreBackup(source)
       onNotice(`已恢复备份（${manifest.file_count} 个文件，数据库已重载）。`, 'ok')
+      onRestored?.()
     } catch (err: unknown) {
       onNotice(ipcErrorMessage(err, '恢复备份失败。'), 'error')
     }

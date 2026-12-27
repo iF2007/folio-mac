@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod parse_worker;
 pub mod pdf_bridge;
 pub mod protocol;
 
@@ -26,11 +27,23 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .register_uri_scheme_protocol("folio", |ctx, request| {
             let state = ctx.app_handle().state::<AppState>();
-            protocol::handle_folio_protocol(
+            let opener = |doc_id: &str| {
+                let path = state
+                    .book_paths
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(doc_id)
+                    .cloned();
+                if let Some(path) = path {
+                    let _ = state.pdf_backend.open_document(doc_id, &path);
+                }
+            };
+            protocol::handle_folio_protocol_with_opener(
                 &state.asset_root,
                 state.pdf_backend.as_ref(),
                 &state.tile_cache,
                 request,
+                Some(&opener),
             )
         })
         .setup(|app| {
@@ -79,6 +92,11 @@ pub fn run() {
                 mcp_config: Arc::new(Mutex::new(folio_core::McpServerConfig::default())),
                 mcp_server: Arc::new(tokio::sync::Mutex::new(None)),
                 download_tokens: Arc::new(Mutex::new(HashMap::new())),
+                book_paths: Arc::new(Mutex::new(HashMap::new())),
+            });
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                parse_worker::bootstrap_runtime(handle).await;
             });
             Ok(())
         })
@@ -115,6 +133,7 @@ pub fn run() {
             commands::workspace::get_pdf_page_info,
             commands::workspace::get_book_native_blocks,
             commands::workspace::get_book_toc,
+            commands::workspace::get_epub_chapter,
             commands::workspace::index_page_blocks,
             commands::workspace::test_provider_connection,
             commands::workspace::list_conversations,
@@ -196,16 +215,19 @@ fn init_secret_vault(
                             return Err(err);
                         }
                     };
-                if has_existing_secrets {
+                let file_dek_path = data_dir.join("master.dek");
+                let allow_file_dek =
+                    std::env::var("FOLIO_ALLOW_FILE_DEK").ok().as_deref() == Some("1");
+                if has_existing_secrets && !file_dek_path.is_file() && !allow_file_dek {
                     tracing::error!(
                         "数据库已存在加密密钥，拒绝生成新的文件主密钥以免造成混合 DEK 损坏"
                     );
                     return Err(err);
                 }
                 // Ad-hoc signed alpha builds change identity across installs, so Keychain
-                // often rejects the previous item. With an empty secrets table it is safe
-                // to create a local file DEK instead of aborting startup.
-                tracing::warn!("钥匙串不可用且 secrets 表为空，回退到受限权限文件主密钥");
+                // often rejects the previous item. Reuse an existing master.dek, honor
+                // FOLIO_ALLOW_FILE_DEK=1, or create a file DEK when the secrets table is empty.
+                tracing::warn!("钥匙串不可用，回退到受限权限文件主密钥");
                 let _ = err;
             }
         }

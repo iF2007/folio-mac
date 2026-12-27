@@ -17,8 +17,20 @@ pub fn handle_folio_protocol(
     tile_cache: &TileCache,
     request: Request<Vec<u8>>,
 ) -> Response<Vec<u8>> {
+    handle_folio_protocol_with_opener(asset_root, pdf_backend, tile_cache, request, None)
+}
+
+/// Same as [`handle_folio_protocol`], but tiles may ask `opener` to open a PDF
+/// that was imported in a previous session and is not yet in the native handle map.
+pub fn handle_folio_protocol_with_opener(
+    asset_root: &Path,
+    pdf_backend: &dyn NativePdfBackend,
+    tile_cache: &TileCache,
+    request: Request<Vec<u8>>,
+    opener: Option<&dyn Fn(&str)>,
+) -> Response<Vec<u8>> {
     if request.uri().host() == Some("tile") {
-        return handle_tile_request(pdf_backend, tile_cache, &request);
+        return handle_tile_request(pdf_backend, tile_cache, &request, opener);
     }
 
     let is_head = request.method() == Method::HEAD;
@@ -134,6 +146,7 @@ fn handle_tile_request(
     pdf_backend: &dyn NativePdfBackend,
     tile_cache: &TileCache,
     request: &Request<Vec<u8>>,
+    opener: Option<&dyn Fn(&str)>,
 ) -> Response<Vec<u8>> {
     if !pdf_backend.is_available() {
         return plain_response(StatusCode::NOT_IMPLEMENTED, "当前平台未启用原生 PDF 桥接。");
@@ -160,7 +173,7 @@ fn handle_tile_request(
     let tile = if let Some(hit) = tile_cache.get(&key) {
         hit
     } else {
-        match pdf_backend.render_tile(&req) {
+        match render_tile_opening_if_needed(pdf_backend, &req, opener) {
             Ok(rendered) => {
                 tile_cache.insert(key, rendered.clone());
                 rendered
@@ -186,6 +199,24 @@ fn handle_tile_request(
         .header(header::CONTENT_LENGTH, tile.png_bytes.len().to_string())
         .body(tile.png_bytes)
         .unwrap_or_else(|_| plain_response(StatusCode::INTERNAL_SERVER_ERROR, "响应构建失败。"))
+}
+
+fn render_tile_opening_if_needed(
+    pdf_backend: &dyn NativePdfBackend,
+    req: &folio_core::TileRequest,
+    opener: Option<&dyn Fn(&str)>,
+) -> Result<folio_core::TileResult, PdfNativeError> {
+    match pdf_backend.render_tile(req) {
+        Err(PdfNativeError::DocumentNotOpen(_)) => {
+            if let Some(open) = opener {
+                open(&req.doc_id);
+                pdf_backend.render_tile(req)
+            } else {
+                Err(PdfNativeError::DocumentNotOpen(req.doc_id.clone()))
+            }
+        }
+        other => other,
+    }
 }
 
 fn plain_response(status: StatusCode, msg: &str) -> Response<Vec<u8>> {

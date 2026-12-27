@@ -253,7 +253,9 @@ export function ReaderView({
   const searchHits = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
     if (!q) return []
-    return blocks.filter((b) => b.text.toLowerCase().includes(q))
+    return blocks.filter((b) =>
+      [b.text, b.latex ?? '', b.content_html ?? ''].join(' ').toLowerCase().includes(q),
+    )
   }, [blocks, searchQuery])
 
   useEffect(() => {
@@ -279,13 +281,13 @@ export function ReaderView({
     )
   }
 
-  const totalPages = Math.max(
-    1,
-    book.page_count || blocks.reduce((m, b) => Math.max(m, b.page_idx + 1), 1),
-  )
+  const inferredPages = blocks.reduce((m, b) => Math.max(m, b.page_idx + 1), 0)
+  const totalPages = Math.max(1, book.page_count, inferredPages)
   // Strict per-page filter: never dump all pages when the current page has 0 parsed blocks.
   const pageBlocks = blocks.filter((b) => b.page_idx === pageIdx)
-  const isEpub = book.file_format.toLowerCase() === 'epub'
+  const format = book.file_format.toLowerCase()
+  const isEpub = format === 'epub'
+  const isImage = ['png', 'jpg', 'jpeg', 'webp'].includes(format)
   const tierInfo = TIER_META[book.parse_tier as ParseTier]
 
   function jumpToSearchHit(delta: number) {
@@ -357,7 +359,7 @@ export function ReaderView({
     isEpub ? (
       <EpubSandbox
         title={book.title}
-        chapterHtml={epubHtml ?? '<p>EPUB 沙箱预览已就绪。</p>'}
+        chapterHtml={epubHtml ?? '<p>正在载入 EPUB 章节…</p>'}
         theme={effectiveTheme}
         fontFamily={fontFamily}
         fontSizePx={typography.font_size_px}
@@ -365,6 +367,18 @@ export function ReaderView({
         measureCh={typography.measure_ch}
         onSelectText={(text) => onAskSelection(text)}
       />
+    ) : isImage ? (
+      <div className="folio-scroll flex h-full w-full items-start justify-center overflow-auto bg-canvas p-5">
+        {fileUrl ? (
+          <img
+            src={fileUrl}
+            alt={book.title}
+            className="max-h-full max-w-full rounded border border-hairline bg-surface shadow-lg"
+          />
+        ) : (
+          <p className="text-xs text-ink-muted">无法载入图片原文。</p>
+        )}
+      </div>
     ) : (
       <OriginalPdfPane
         bookId={book.id}
