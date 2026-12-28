@@ -16,7 +16,8 @@ pub use core::engine_config::{
     ENGINE_CONFIG_FILENAME,
 };
 pub use core::http::{
-    check_outbound_allowed, is_loopback_or_unix_url, HttpClient, HttpError, HttpRequest,
+    check_outbound_allowed, is_loopback_or_unix_url, proxy_subprocess_env, validate_proxy_config,
+    HttpClient, HttpError, HttpRequest, ProxyEnvPlan,
 };
 pub use core::presets::{
     active_cloud_count, default_app_settings, default_service_hub_config, local_runtime_presets,
@@ -37,11 +38,13 @@ pub use core::setup::{
     SetupDownloadItem,
 };
 pub use core::types::{
-    AppSettings, BlockType, CapabilityId, CapabilityRoute, DocumentBlock, FallbackPolicy,
-    InlineSpan, MemoryBudget, MinerUPackChoice, MinerUSetupChoice, ModelSource, NormalizedRect,
-    ParseMode, ParseTier, ParsedDocument, ParsedPage, PresetId, ProviderKind, ProviderOverride,
-    ProviderProfile, ProviderProtocol, ProviderRegion, PypiMirror, ReaderTypography, RectError,
-    RouteTargetKind, ServiceHubConfig, SetupPreferences, ThemeMode, ViewMode,
+    default_proxy_port, AppSettings, BlockType, CapabilityId, CapabilityRoute,
+    CustomGatewayProtocol, CustomHeadersMap, DocumentBlock, FallbackPolicy, InlineSpan,
+    MemoryBudget, MinerUPackChoice, MinerUSetupChoice, ModelSource, NormalizedRect, ParseMode,
+    ParseTier, ParsedDocument, ParsedPage, PresetId, ProviderKind, ProviderOverride,
+    ProviderProfile, ProviderProtocol, ProviderRegion, ProxyConfig, ProxyMode, ProxyProtocol,
+    PypiMirror, ReaderTypography, RectError, RouteTargetKind, ServiceHubConfig, SetupPreferences,
+    ThemeMode, ViewMode, PROXY_PASSWORD_SECRET_KEY,
 };
 pub use engine::backup::{
     export_library_backup, restore_library_backup, restore_library_backup_staged, BackupError,
@@ -84,14 +87,21 @@ pub use engine::scheduler::{
     DOC_SNAPSHOT_PAGE_IDX,
 };
 pub use engine::translate::{
-    restore_latex, shield_latex, translate_blocks_cached, translation_cache_key, ShieldError,
-    TranslateBlockInput, TranslateBlockResult, TranslateError,
+    detect_primary_language_hint, normalize_google_lang, normalize_latex_placeholders,
+    parse_google_translate_response, resolve_auto_target_lang, restore_latex, shield_latex,
+    split_text_for_google, translate_blocks_cached, translate_blocks_with_google_free_cached,
+    translation_cache_key, GoogleTranslateFreeClient, GoogleTranslateOutcome, ShieldError,
+    TranslateBlockInput, TranslateBlockResult, TranslateError, GOOGLE_TRANSLATE_FREE_ENDPOINT,
+    GOOGLE_TRANSLATE_FREE_MODEL_ID,
 };
 pub use providers::llm::{
-    build_llm_gateway, build_openai_chat_payload, is_glm_rejecting_thinking_disabled,
-    parse_openai_chat_response, parse_rerank_response, AnthropicDriver, ChatMessage, ChatRequest,
-    ChatResponse, ChatRole, ContentPart, LlmError, LlmGateway, OpenAiCompatDriver,
-    OverrideLlmGateway, RerankItem, StreamEvent, ThinkingMode, VisionLlmOcrDriver,
+    build_llm_gateway, build_llm_gateway_with_options, build_openai_chat_payload,
+    build_openai_responses_payload, is_glm_rejecting_thinking_disabled, merge_extra_body,
+    parse_openai_chat_response, parse_openai_models_response, parse_openai_responses_response,
+    parse_rerank_response, validate_custom_headers, AnthropicDriver, ChatMessage, ChatRequest,
+    ChatResponse, ChatRole, ContentPart, LlmError, LlmGateway, LlmGatewayOptions,
+    OpenAiCompatDriver, OverrideLlmGateway, RerankItem, StreamEvent, ThinkingMode,
+    VisionLlmOcrDriver,
 };
 pub use providers::mineru::{
     build_mineru_api_args, build_mineru_env, check_mineru_health_endpoint,
@@ -107,10 +117,11 @@ pub use providers::model_hub::{
     is_model_file_ready, is_model_installed, is_safe_gguf_quant, legacy_folio_model_dir,
     list_hf_repo_files, list_model_catalog_status, list_model_catalog_status_with_mineru,
     loose_series_match, mineru_home_dir, mineru_models_dir, mirror_env_vars, model_registry,
-    normalize_hf_repo, resolve_download_url, resolve_hf_repo_file_url, resolve_model_target_path,
-    safe_model_dir_name, sync_mineru_packs, sync_mineru_packs_from_sources,
-    validate_model_filename, DownloadOutcome, HfModelPreview, HfRepoFile, ModelCatalogStatus,
-    ModelEntry, ModelFileSpec, ModelHubError, MINERU_COMPLETE_MARKER,
+    normalize_hf_repo, resolve_download_url, resolve_hf_repo_file_url, resolve_installed_model_dir,
+    resolve_model_target_path, safe_model_dir_name, sync_mineru_packs,
+    sync_mineru_packs_from_sources, validate_model_filename, DownloadOutcome, HfModelPreview,
+    HfRepoFile, ModelCatalogStatus, ModelEntry, ModelFileSpec, ModelHubError,
+    MINERU_COMPLETE_MARKER,
 };
 pub use providers::ocr::{
     apply_source_transform_bbox, extract_mineru_zip, normalize_azure_v4, normalize_llamaparse_bbox,

@@ -9,7 +9,9 @@ use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
 use crate::core::engine_config::{MinerUSmallBackend, MinerUTierCeiling, MinerUVlmEngine};
-use crate::core::http::{check_outbound_allowed, is_loopback_or_unix_url, HttpClient, HttpError};
+use crate::core::http::{
+    check_outbound_allowed, is_loopback_or_unix_url, HttpClient, HttpError, ProxyEnvPlan,
+};
 use crate::core::parse_leading_u32;
 use crate::core::types::{MinerUPackChoice, ModelSource, ParseTier};
 use crate::providers::model_hub::{
@@ -68,6 +70,10 @@ pub struct MinerULaunchConfig {
     /// so the local `mineru-api` subprocess cannot escape strict offline mode.
     #[serde(default)]
     pub offline_lock: bool,
+    /// Optional global proxy subprocess env plan (applied only when `!offline_lock`).
+    /// Skipped from serialization and redacted in `ProxyEnvPlan`'s `Debug` impl.
+    #[serde(skip)]
+    pub proxy_env: Option<ProxyEnvPlan>,
 }
 
 /// Inspect the installed `mineru` distribution version near a `mineru-api` binary.
@@ -321,7 +327,7 @@ impl MinerULaunchConfig {
             api_key,
             mineru_home,
             model_dir: default_folio_model_dir(),
-            model_source: ModelSource::Modelscope,
+            model_source: ModelSource::Huggingface,
             vlm_server_url: None,
             disable_image_analysis: false,
             p_cores: 6,
@@ -333,6 +339,7 @@ impl MinerULaunchConfig {
             small_backend: MinerUSmallBackend::Onnx,
             vlm_engine: MinerUVlmEngine::LlamaCpp,
             offline_lock: false,
+            proxy_env: None,
         }
     }
 
@@ -708,6 +715,16 @@ impl MinerUManager {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if !self.config.offline_lock {
+            if let Some(plan) = self.config.proxy_env.as_ref() {
+                for key in &plan.vars_to_remove {
+                    cmd.env_remove(key);
+                }
+                for (key, val) in &plan.vars_to_set {
+                    cmd.env(key, val);
+                }
+            }
+        }
         #[cfg(unix)]
         cmd.process_group(0);
         let mut child = cmd.spawn().map_err(|e| {
@@ -1090,7 +1107,7 @@ mod tests {
         let yaml = std::fs::read_to_string(mineru_home.join("config.yaml")).unwrap();
         assert!(yaml.contains("small_backend: onnx"));
         assert!(yaml.contains("engine: llama-cpp"));
-        assert!(yaml.contains("source: modelscope"));
+        assert!(yaml.contains("source: huggingface"));
         assert!(yaml.contains(&model_dir.display().to_string()));
         let _ = std::fs::remove_dir_all(&root);
     }

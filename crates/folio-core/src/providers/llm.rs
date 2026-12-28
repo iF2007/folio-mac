@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -12,8 +12,8 @@ use url::Url;
 
 use crate::core::http::{HttpClient, HttpError};
 use crate::core::types::{
-    BlockType, DocumentBlock, NormalizedRect, ParseMode, ParseTier, ParsedDocument, ParsedPage,
-    ProviderProfile, ProviderProtocol,
+    BlockType, CustomGatewayProtocol, DocumentBlock, NormalizedRect, ParseMode, ParseTier,
+    ParsedDocument, ParsedPage, ProviderOverride, ProviderProfile, ProviderProtocol,
 };
 use crate::providers::ocr::{DocumentParser, OcrError, OcrRequest};
 
@@ -328,13 +328,297 @@ pub fn build_openai_chat_payload(
     Ok(body)
 }
 
+/// Forbidden hop-by-hop or framing HTTP headers that callers must not override.
+const FORBIDDEN_CUSTOM_HEADERS: [&str; 4] =
+    ["host", "content-length", "transfer-encoding", "connection"];
+
+/// Validate user-configured custom HTTP headers before persisting or sending.
+///
+/// Rejects empty header names, CRLF/NUL control characters, forbidden framing/hop-by-hop
+/// headers (`host`, `content-length`, `transfer-encoding`, `connection`), invalid HTTP
+/// header names/values, and case-insensitive duplicate header names.
+pub fn validate_custom_headers(headers: &BTreeMap<String, String>) -> Result<(), LlmError> {
+    let mut seen_lower: HashSet<String> = HashSet::with_capacity(headers.len());
+    for (raw_name, raw_val) in headers {
+        let name = raw_name.trim();
+        if name.is_empty() {
+            return Err(LlmError::Parse("自定义请求头名称不能为空。".into()));
+        }
+        if name.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
+            || raw_val.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
+        {
+            return Err(LlmError::Parse(format!(
+                "自定义请求头 `{name}` 包含非法换行或控制字符。"
+            )));
+        }
+        let lower = name.to_ascii_lowercase();
+        if FORBIDDEN_CUSTOM_HEADERS.contains(&lower.as_str()) {
+            return Err(LlmError::Parse(format!(
+                "不允许覆盖受保护的 HTTP 请求头 `{name}`。"
+            )));
+        }
+        if !seen_lower.insert(lower) {
+            return Err(LlmError::Parse(format!(
+                "自定义请求头 `{name}` 存在大小写重复，请合并为一项。"
+            )));
+        }
+        HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| LlmError::Parse(format!("自定义请求头名称 `{name}` 格式无效。")))?;
+        HeaderValue::from_str(raw_val)
+            .map_err(|_| LlmError::Parse(format!("自定义请求头 `{name}` 的值包含无效字符。")))?;
+    }
+    Ok(())
+}
+
+/// Recursively merge `extra_body` JSON object into `base` JSON object, always pinning
+/// `base["stream"] = Value::Bool(stream)` afterwards so caller streaming mode cannot be flipped.
+pub fn merge_extra_body(
+    base: &mut serde_json::Value,
+    extra: &serde_json::Map<String, serde_json::Value>,
+    stream: bool,
+) {
+    fn merge_objects(
+        dst: &mut serde_json::Map<String, serde_json::Value>,
+        src: &serde_json::Map<String, serde_json::Value>,
+    ) {
+        for (k, v) in src {
+            match (dst.get_mut(k), v) {
+                (
+                    Some(serde_json::Value::Object(dst_child)),
+                    serde_json::Value::Object(src_child),
+                ) => {
+                    merge_objects(dst_child, src_child);
+                }
+                _ => {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+
+    if let Some(base_obj) = base.as_object_mut() {
+        merge_objects(base_obj, extra);
+        base_obj.insert("stream".to_string(), serde_json::Value::Bool(stream));
+    }
+}
+
+/// Options used to construct an [`LlmGateway`] with provider overrides (protocol, custom headers, extra body).
+#[derive(Debug, Clone, Default)]
+pub struct LlmGatewayOptions {
+    pub base_url_override: Option<String>,
+    pub gateway_protocol: CustomGatewayProtocol,
+    pub custom_headers: BTreeMap<String, String>,
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+impl LlmGatewayOptions {
+    pub fn from_override(ov: Option<&ProviderOverride>) -> Self {
+        match ov {
+            Some(o) => Self {
+                base_url_override: o.base_url.clone(),
+                gateway_protocol: o.gateway_protocol.unwrap_or_default(),
+                custom_headers: o.custom_headers.clone(),
+                extra_body: o.extra_body.clone(),
+            },
+            None => Self::default(),
+        }
+    }
+}
+
+/// Build an OpenAI Responses API payload (`POST {base_url}/responses`).
+///
+/// Never emits Chat Completions `thinking.type` (invalid on `/responses`).
+/// Reasoning parameters can be supplied via `extra_body` (e.g. `{"reasoning":{"effort":"low"}}`).
+pub fn build_openai_responses_payload(
+    req: &ChatRequest,
+    extra_body: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> serde_json::Value {
+    let mut system_parts = Vec::new();
+    let mut input_items = Vec::new();
+
+    for m in &req.messages {
+        match m.role {
+            ChatRole::System => {
+                let text = m.joined_text();
+                if !text.trim().is_empty() {
+                    system_parts.push(text);
+                }
+            }
+            ChatRole::User => {
+                let parts: Vec<serde_json::Value> = m
+                    .content
+                    .iter()
+                    .map(|p| match p {
+                        ContentPart::Text { text } => serde_json::json!({
+                            "type": "input_text",
+                            "text": text,
+                        }),
+                        ContentPart::ImageBase64 { media_type, data } => serde_json::json!({
+                            "type": "input_image",
+                            "image_url": format!("data:{media_type};base64,{data}"),
+                        }),
+                    })
+                    .collect();
+                input_items.push(serde_json::json!({
+                    "role": "user",
+                    "content": parts,
+                }));
+            }
+            ChatRole::Assistant => {
+                input_items.push(serde_json::json!({
+                    "role": "assistant",
+                    "content": [{
+                        "type": "output_text",
+                        "text": m.joined_text(),
+                    }],
+                }));
+            }
+        }
+    }
+
+    let mut body = serde_json::json!({
+        "model": req.model,
+        "input": input_items,
+        "stream": req.stream,
+    });
+    if !system_parts.is_empty() {
+        body["instructions"] = serde_json::Value::String(system_parts.join("\n\n"));
+    }
+    if let Some(temp) = req.temperature {
+        body["temperature"] = serde_json::json!(temp);
+    }
+    if let Some(max_tok) = req.max_tokens {
+        body["max_output_tokens"] = serde_json::json!(max_tok);
+    }
+    if let Some(extra) = extra_body {
+        merge_extra_body(&mut body, extra, req.stream);
+    }
+    body
+}
+
+/// Parse a non-streaming OpenAI Responses API JSON payload into [`ChatResponse`].
+pub fn parse_openai_responses_response(
+    text: &str,
+    fallback_model: &str,
+) -> Result<ChatResponse, LlmError> {
+    let val: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| LlmError::Parse(e.to_string()))?;
+
+    if let Some(err_val) = val.get("error").filter(|v| !v.is_null()) {
+        let msg = err_val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .or_else(|| err_val.as_str())
+            .unwrap_or("Responses 接口返回错误。");
+        return Err(LlmError::EmptyContent(msg.to_string()));
+    }
+
+    let status = val.get("status").and_then(|v| v.as_str());
+    if status == Some("failed") {
+        let msg = val
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .unwrap_or("Responses 请求执行失败（status=failed）。");
+        return Err(LlmError::EmptyContent(msg.to_string()));
+    }
+
+    let mut content = String::new();
+    let mut reasoning = String::new();
+
+    if let Some(top_text) = val
+        .get("output_text")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        content.push_str(top_text);
+    }
+
+    if let Some(output_arr) = val.get("output").and_then(|v| v.as_array()) {
+        let need_content = content.is_empty();
+        for item in output_arr {
+            let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if item_type == "reasoning" {
+                if let Some(summary_arr) = item.get("summary").and_then(|v| v.as_array()) {
+                    for s in summary_arr {
+                        if let Some(t) = s.get("text").and_then(|v| v.as_str()) {
+                            reasoning.push_str(t);
+                        }
+                    }
+                }
+                if let Some(content_arr) = item.get("content").and_then(|v| v.as_array()) {
+                    for c in content_arr {
+                        if let Some(t) = c.get("text").and_then(|v| v.as_str()) {
+                            reasoning.push_str(t);
+                        }
+                    }
+                }
+                continue;
+            }
+            if need_content {
+                if let Some(parts) = item.get("content").and_then(|v| v.as_array()) {
+                    for part in parts {
+                        let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if ptype == "output_text" || ptype == "text" {
+                            if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                                content.push_str(t);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if content.is_empty() {
+        if status == Some("incomplete") {
+            let reason = val
+                .get("incomplete_details")
+                .and_then(|d| d.get("reason"))
+                .and_then(|r| r.as_str())
+                .unwrap_or("unknown");
+            return Err(LlmError::EmptyContent(format!(
+                "Responses 响应未完成且无文本内容（reason={reason}）。"
+            )));
+        }
+        return Err(LlmError::EmptyContent(
+            "Responses 响应未返回有效文本内容。".into(),
+        ));
+    }
+
+    let model = val
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or(fallback_model)
+        .to_string();
+    let usage = val.get("usage");
+    let prompt_tokens = usage
+        .and_then(|u| u.get("input_tokens"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32);
+    let completion_tokens = usage
+        .and_then(|u| u.get("output_tokens"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32);
+
+    Ok(ChatResponse {
+        content,
+        reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+        model,
+        prompt_tokens,
+        completion_tokens,
+    })
+}
+
 /// OpenAI-compatible HTTP/SSE driver covering CN/US providers plus local `oMLX`,
-/// `llama.cpp`, `mlx-lm`, and `Ollama`.
+/// `llama.cpp`, `mlx-lm`, `Ollama`, and `custom_local` (Chat Completions & Responses).
 pub struct OpenAiCompatDriver {
     pub profile: ProviderProfile,
     pub api_key: Option<String>,
     pub base_url_override: Option<String>,
+    pub gateway_protocol: CustomGatewayProtocol,
     pub extra_headers: HashMap<String, String>,
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl OpenAiCompatDriver {
@@ -343,17 +627,34 @@ impl OpenAiCompatDriver {
             profile,
             api_key,
             base_url_override: None,
+            gateway_protocol: CustomGatewayProtocol::ChatCompletions,
             extra_headers: HashMap::new(),
+            extra_body: None,
         }
     }
 
     pub fn effective_base_url(&self) -> String {
-        self.base_url_override
+        let mut base = self
+            .base_url_override
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&self.profile.base_url)
+            .trim()
             .trim_end_matches('/')
-            .to_string()
+            .to_string();
+
+        // Normalize pasted full endpoint URLs so `/chat/completions`, `/responses`, and `/models`
+        // never duplicate suffixes.
+        let lower = base.to_ascii_lowercase();
+        for suffix in ["/chat/completions", "/responses"] {
+            if lower.ends_with(suffix) {
+                let new_len = base.len() - suffix.len();
+                base.truncate(new_len);
+                base = base.trim_end_matches('/').to_string();
+                break;
+            }
+        }
+        base
     }
 
     fn endpoint(&self, path: &str) -> Result<Url, LlmError> {
@@ -362,7 +663,7 @@ impl OpenAiCompatDriver {
         Url::parse(&full).map_err(|e| LlmError::InvalidUrl(format!("{full}: {e}")))
     }
 
-    fn headers(&self) -> HeaderMap {
+    fn headers(&self) -> Result<HeaderMap, LlmError> {
         let mut h = HeaderMap::new();
         h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if let Some(key) = self
@@ -371,19 +672,48 @@ impl OpenAiCompatDriver {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if let Ok(val) = HeaderValue::from_str(&format!("Bearer {key}")) {
-                h.insert(AUTHORIZATION, val);
-            }
+            let val = HeaderValue::from_str(&format!("Bearer {key}"))
+                .map_err(|_| LlmError::Parse("API Key 包含无效 HTTP 请求头字符。".into()))?;
+            h.insert(AUTHORIZATION, val);
         }
-        for (k, v) in &self.extra_headers {
-            if let (Ok(name), Ok(val)) = (
-                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
-                HeaderValue::from_str(v),
-            ) {
+        if !self.extra_headers.is_empty() {
+            let ordered: BTreeMap<String, String> = self
+                .extra_headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            validate_custom_headers(&ordered)?;
+            for (k, v) in &ordered {
+                let name = HeaderName::from_bytes(k.trim().as_bytes())
+                    .map_err(|_| LlmError::Parse(format!("自定义请求头名称 `{k}` 格式无效。")))?;
+                let val = HeaderValue::from_str(v).map_err(|_| {
+                    LlmError::Parse(format!("自定义请求头 `{k}` 的值包含无效字符。"))
+                })?;
                 h.insert(name, val);
             }
         }
-        h
+        Ok(h)
+    }
+
+    fn build_request_url_and_payload(
+        &self,
+        req: &ChatRequest,
+    ) -> Result<(Url, serde_json::Value), LlmError> {
+        match self.gateway_protocol {
+            CustomGatewayProtocol::ChatCompletions => {
+                let url = self.endpoint("chat/completions")?;
+                let mut payload = build_openai_chat_payload(&self.profile, req)?;
+                if let Some(extra) = self.extra_body.as_ref() {
+                    merge_extra_body(&mut payload, extra, req.stream);
+                }
+                Ok((url, payload))
+            }
+            CustomGatewayProtocol::Responses => {
+                let url = self.endpoint("responses")?;
+                let payload = build_openai_responses_payload(req, self.extra_body.as_ref());
+                Ok((url, payload))
+            }
+        }
     }
 }
 
@@ -458,12 +788,11 @@ impl LlmGateway for OpenAiCompatDriver {
         cancel: CancellationToken,
     ) -> Result<ChatResponse, LlmError> {
         req.stream = false;
-        let url = self.endpoint("chat/completions")?;
-        let payload = build_openai_chat_payload(&self.profile, &req)?;
+        let (url, payload) = self.build_request_url_and_payload(&req)?;
 
         let builder = http
             .request(reqwest::Method::POST, url.as_str())?
-            .headers(self.headers())
+            .headers(self.headers()?)
             .timeout(Duration::from_secs(120))
             .json(&payload);
 
@@ -482,7 +811,10 @@ impl LlmGateway for OpenAiCompatDriver {
                 body: truncate_err(&text),
             });
         }
-        parse_openai_chat_response(&text, &req.model)
+        match self.gateway_protocol {
+            CustomGatewayProtocol::ChatCompletions => parse_openai_chat_response(&text, &req.model),
+            CustomGatewayProtocol::Responses => parse_openai_responses_response(&text, &req.model),
+        }
     }
 
     async fn stream_chat(
@@ -493,12 +825,11 @@ impl LlmGateway for OpenAiCompatDriver {
         cancel: CancellationToken,
     ) -> Result<ChatResponse, LlmError> {
         req.stream = true;
-        let url = self.endpoint("chat/completions")?;
-        let payload = build_openai_chat_payload(&self.profile, &req)?;
+        let (url, payload) = self.build_request_url_and_payload(&req)?;
 
         let builder = http
             .request(reqwest::Method::POST, url.as_str())?
-            .headers(self.headers())
+            .headers(self.headers()?)
             .timeout(Duration::from_secs(180))
             .json(&payload);
 
@@ -525,56 +856,189 @@ impl LlmGateway for OpenAiCompatDriver {
         let mut full_content = String::new();
         let mut full_reasoning = String::new();
         let mut finish_reason: Option<String> = None;
+        let mut prompt_tokens: Option<u32> = None;
+        let mut completion_tokens: Option<u32> = None;
         let mut sent_done = false;
 
-        while let Some(data) = reader.next_data_line(&cancel).await? {
-            if data == "[DONE]" {
-                let _ = tx
-                    .send(StreamEvent::Done {
-                        finish_reason: finish_reason.clone(),
-                    })
-                    .await;
-                sent_done = true;
-                break;
-            }
-            let Ok(val) = serde_json::from_str::<serde_json::Value>(&data) else {
-                continue;
-            };
-            if let Some(err_msg) = val
-                .get("error")
-                .and_then(|e| e.get("message"))
-                .and_then(|m| m.as_str())
-            {
-                let _ = tx
-                    .send(StreamEvent::Error {
-                        message: err_msg.to_string(),
-                    })
-                    .await;
-                return Err(LlmError::EmptyContent(err_msg.to_string()));
-            }
-            let choice = &val["choices"][0];
-            if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
-                finish_reason = Some(fr.to_string());
-            }
-            let delta = &choice["delta"];
-            if let Some(r) = delta.get("reasoning_content").and_then(|v| v.as_str()) {
-                if !r.is_empty() {
-                    full_reasoning.push_str(r);
-                    let _ = tx
-                        .send(StreamEvent::ReasoningDelta {
-                            text: r.to_string(),
-                        })
-                        .await;
+        match self.gateway_protocol {
+            CustomGatewayProtocol::ChatCompletions => {
+                while let Some(data) = reader.next_data_line(&cancel).await? {
+                    if data == "[DONE]" {
+                        let _ = tx
+                            .send(StreamEvent::Done {
+                                finish_reason: finish_reason.clone(),
+                            })
+                            .await;
+                        sent_done = true;
+                        break;
+                    }
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&data) else {
+                        continue;
+                    };
+                    if let Some(err_msg) = val
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(|m| m.as_str())
+                    {
+                        let _ = tx
+                            .send(StreamEvent::Error {
+                                message: err_msg.to_string(),
+                            })
+                            .await;
+                        return Err(LlmError::EmptyContent(err_msg.to_string()));
+                    }
+                    let choice = &val["choices"][0];
+                    if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+                        finish_reason = Some(fr.to_string());
+                    }
+                    let delta = &choice["delta"];
+                    if let Some(r) = delta.get("reasoning_content").and_then(|v| v.as_str()) {
+                        if !r.is_empty() {
+                            full_reasoning.push_str(r);
+                            let _ = tx
+                                .send(StreamEvent::ReasoningDelta {
+                                    text: r.to_string(),
+                                })
+                                .await;
+                        }
+                    }
+                    if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
+                        if !c.is_empty() {
+                            full_content.push_str(c);
+                            let _ = tx
+                                .send(StreamEvent::Delta {
+                                    text: c.to_string(),
+                                })
+                                .await;
+                        }
+                    }
                 }
             }
-            if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
-                if !c.is_empty() {
-                    full_content.push_str(c);
-                    let _ = tx
-                        .send(StreamEvent::Delta {
-                            text: c.to_string(),
-                        })
-                        .await;
+            CustomGatewayProtocol::Responses => {
+                while let Some(data) = reader.next_data_line(&cancel).await? {
+                    if data == "[DONE]" {
+                        let _ = tx
+                            .send(StreamEvent::Done {
+                                finish_reason: finish_reason.clone(),
+                            })
+                            .await;
+                        sent_done = true;
+                        break;
+                    }
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(&data) else {
+                        continue;
+                    };
+                    let ev_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if ev_type == "response.failed"
+                        || ev_type == "error"
+                        || val.get("error").is_some_and(|e| !e.is_null())
+                    {
+                        let err_msg = val
+                            .get("error")
+                            .and_then(|e| {
+                                e.get("message")
+                                    .and_then(|m| m.as_str())
+                                    .or_else(|| e.as_str())
+                            })
+                            .or_else(|| {
+                                val.get("response")
+                                    .and_then(|r| r.get("error"))
+                                    .and_then(|e| e.get("message"))
+                                    .and_then(|m| m.as_str())
+                            })
+                            .or_else(|| val.get("message").and_then(|m| m.as_str()))
+                            .unwrap_or("Responses 流式响应返回错误。");
+                        let _ = tx
+                            .send(StreamEvent::Error {
+                                message: err_msg.to_string(),
+                            })
+                            .await;
+                        return Err(LlmError::EmptyContent(err_msg.to_string()));
+                    }
+                    match ev_type {
+                        "response.output_text.delta" => {
+                            if let Some(delta) = val.get("delta").and_then(|v| v.as_str()) {
+                                if !delta.is_empty() {
+                                    full_content.push_str(delta);
+                                    let _ = tx
+                                        .send(StreamEvent::Delta {
+                                            text: delta.to_string(),
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                        "response.reasoning_summary_text.delta"
+                        | "response.reasoning_text.delta" => {
+                            if let Some(delta) = val.get("delta").and_then(|v| v.as_str()) {
+                                if !delta.is_empty() {
+                                    full_reasoning.push_str(delta);
+                                    let _ = tx
+                                        .send(StreamEvent::ReasoningDelta {
+                                            text: delta.to_string(),
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                        "response.output_text.done" => {
+                            if full_content.is_empty() {
+                                if let Some(text) = val
+                                    .get("text")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    full_content.push_str(text);
+                                    let _ = tx
+                                        .send(StreamEvent::Delta {
+                                            text: text.to_string(),
+                                        })
+                                        .await;
+                                }
+                            }
+                        }
+                        "response.completed" => {
+                            if let Some(resp_obj) = val.get("response") {
+                                if let Some(usage) = resp_obj.get("usage") {
+                                    prompt_tokens = usage
+                                        .get("input_tokens")
+                                        .and_then(|v| v.as_u64())
+                                        .map(|n| n as u32);
+                                    completion_tokens = usage
+                                        .get("output_tokens")
+                                        .and_then(|v| v.as_u64())
+                                        .map(|n| n as u32);
+                                }
+                                if full_content.is_empty() {
+                                    if let Ok(parsed) = parse_openai_responses_response(
+                                        &resp_obj.to_string(),
+                                        &req.model,
+                                    ) {
+                                        if let Some(r) = parsed.reasoning_content {
+                                            if full_reasoning.is_empty() {
+                                                full_reasoning = r;
+                                            }
+                                        }
+                                        full_content.push_str(&parsed.content);
+                                        let _ = tx
+                                            .send(StreamEvent::Delta {
+                                                text: parsed.content,
+                                            })
+                                            .await;
+                                    }
+                                }
+                            }
+                            finish_reason = Some("completed".to_string());
+                            let _ = tx
+                                .send(StreamEvent::Done {
+                                    finish_reason: finish_reason.clone(),
+                                })
+                                .await;
+                            sent_done = true;
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -591,8 +1055,8 @@ impl LlmGateway for OpenAiCompatDriver {
             content: full_content,
             reasoning_content: (!full_reasoning.is_empty()).then_some(full_reasoning),
             model: req.model,
-            prompt_tokens: None,
-            completion_tokens: None,
+            prompt_tokens,
+            completion_tokens,
         })
     }
 
@@ -600,7 +1064,7 @@ impl LlmGateway for OpenAiCompatDriver {
         let url = self.endpoint("models")?;
         let resp = http
             .request(reqwest::Method::GET, url.as_str())?
-            .headers(self.headers())
+            .headers(self.headers()?)
             .timeout(Duration::from_secs(20))
             .send()
             .await?;
@@ -615,17 +1079,7 @@ impl LlmGateway for OpenAiCompatDriver {
                 body: truncate_err(&text),
             });
         }
-        let val: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| LlmError::Parse(e.to_string()))?;
-        let mut ids = Vec::new();
-        if let Some(arr) = val.get("data").and_then(|v| v.as_array()) {
-            for item in arr {
-                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                    ids.push(id.to_string());
-                }
-            }
-        }
-        Ok(ids)
+        parse_openai_models_response(&text)
     }
 
     async fn embed(
@@ -644,7 +1098,7 @@ impl LlmGateway for OpenAiCompatDriver {
         });
         let resp = http
             .request(reqwest::Method::POST, url.as_str())?
-            .headers(self.headers())
+            .headers(self.headers()?)
             .timeout(Duration::from_secs(60))
             .json(&payload)
             .send()
@@ -770,7 +1224,7 @@ impl LlmGateway for OpenAiCompatDriver {
 
         let resp = http
             .request(reqwest::Method::POST, url.as_str())?
-            .headers(self.headers())
+            .headers(self.headers()?)
             .timeout(Duration::from_secs(30))
             .json(&payload)
             .send()
@@ -788,6 +1242,34 @@ impl LlmGateway for OpenAiCompatDriver {
         }
         parse_rerank_response(&text)
     }
+}
+
+/// Parse OpenAI-compatible `/models` payloads, supporting both standard `data[].id`
+/// and alternate gateway `models[].id` / `models[].name` arrays while trimming,
+/// dropping empty entries, and preserving order during deduplication.
+pub fn parse_openai_models_response(text: &str) -> Result<Vec<String>, LlmError> {
+    let val: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| LlmError::Parse(e.to_string()))?;
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+
+    for key in ["data", "models"] {
+        if let Some(arr) = val.get(key).and_then(|v| v.as_array()) {
+            for item in arr {
+                let raw = item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| item.get("name").and_then(|v| v.as_str()))
+                    .or_else(|| item.as_str());
+                if let Some(id) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+                    if seen.insert(id.to_string()) {
+                        ids.push(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(ids)
 }
 
 /// Parse OpenAI chat JSON while treating HTTP 200 `content: null` or embedded `error` as explicit errors (OpenRouter quirk).
@@ -1247,17 +1729,35 @@ pub fn build_llm_gateway(
     api_key: Option<String>,
     base_url_override: Option<String>,
 ) -> Box<dyn LlmGateway> {
+    build_llm_gateway_with_options(
+        profile,
+        api_key,
+        LlmGatewayOptions {
+            base_url_override,
+            ..LlmGatewayOptions::default()
+        },
+    )
+}
+
+/// Construct an [`LlmGateway`] with full provider override options (protocol, custom headers, extra body).
+pub fn build_llm_gateway_with_options(
+    profile: ProviderProfile,
+    api_key: Option<String>,
+    options: LlmGatewayOptions,
+) -> Box<dyn LlmGateway> {
     match profile.protocol {
         ProviderProtocol::AnthropicMessages => Box::new(AnthropicDriver {
             profile,
             api_key,
-            base_url_override,
+            base_url_override: options.base_url_override,
         }),
         _ => Box::new(OpenAiCompatDriver {
             profile,
             api_key,
-            base_url_override,
-            extra_headers: HashMap::new(),
+            base_url_override: options.base_url_override,
+            gateway_protocol: options.gateway_protocol,
+            extra_headers: options.custom_headers.into_iter().collect(),
+            extra_body: options.extra_body,
         }),
     }
 }
@@ -1829,5 +2329,42 @@ mod tests {
             drv.embed("m", &["a".into(), "b".into()], &http).await,
             Err(LlmError::Parse(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn openai_list_models_parses_data_and_models_shapes_with_dedup() {
+        let standard =
+            r#"{"data":[{"id":"gpt-4o"},{"id":"  "},{"id":"gpt-4o"},{"id":"qwen3-32b"}]}"#;
+        assert_eq!(
+            parse_openai_models_response(standard).unwrap(),
+            vec!["gpt-4o".to_string(), "qwen3-32b".to_string()]
+        );
+
+        let alt = r#"{"models":[{"id":"llama3.3"},{"name":"qwen2.5:14b"},{"name":"llama3.3"},{"id":""}]}"#;
+        assert_eq!(
+            parse_openai_models_response(alt).unwrap(),
+            vec!["llama3.3".to_string(), "qwen2.5:14b".to_string()]
+        );
+
+        let mixed = r#"{"data":[{"id":"m1"}],"models":[{"id":"m1"},{"name":"m2"}]}"#;
+        assert_eq!(
+            parse_openai_models_response(mixed).unwrap(),
+            vec!["m1".to_string(), "m2".to_string()]
+        );
+
+        assert!(matches!(
+            parse_openai_models_response("<html>not json</html>"),
+            Err(LlmError::Parse(_))
+        ));
+
+        let base = serve_http_once("application/json", alt.to_string()).await;
+        let http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
+        let mut drv = OpenAiCompatDriver::new(find_preset("custom_local"), None);
+        drv.base_url_override = Some(base);
+        let listed = drv.list_models(&http).await.unwrap();
+        assert_eq!(
+            listed,
+            vec!["llama3.3".to_string(), "qwen2.5:14b".to_string()]
+        );
     }
 }

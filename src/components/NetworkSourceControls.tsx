@@ -1,10 +1,12 @@
 import { Button } from '@/components/ui/button'
 import { MODEL_SOURCE_META, PYPI_MIRROR_META, SERVICE_HUB_COPY } from '@/lib/copy'
 import type { ModelSource, PypiMirror } from '@/lib/ipc'
+import { cn } from '@/lib/utils'
 
 export interface ModelSourceSelectorProps {
   value: ModelSource
   onChange: (source: ModelSource) => void
+  /** Retained for backwards compatibility with existing callers; selector strictly renders 3 sources. */
   includeLocal?: boolean
   disabled?: boolean
   label?: string
@@ -16,16 +18,14 @@ export interface ModelSourceSelectorProps {
 export function ModelSourceSelector({
   value,
   onChange,
-  includeLocal = true,
+  includeLocal: _includeLocal,
   disabled = false,
   label = SERVICE_HUB_COPY.modelSourceTitle,
   testIdPrefix,
   showHint = false,
   layout = 'inline',
 }: ModelSourceSelectorProps) {
-  const options = includeLocal
-    ? MODEL_SOURCE_META
-    : MODEL_SOURCE_META.filter((src) => src.id !== 'local')
+  void _includeLocal
 
   return (
     <div className="space-y-1.5">
@@ -42,27 +42,41 @@ export function ModelSourceSelector({
           {label}
         </span>
         <div className="flex flex-wrap items-center gap-1.5">
-          {options.map((src) => (
-            <Button
-              key={src.id}
-              type="button"
-              size="sm"
-              variant={value === src.id ? 'default' : 'secondary'}
-              disabled={disabled}
-              onClick={() => onChange(src.id)}
-              data-testid={testIdPrefix ? `${testIdPrefix}-${src.id}` : undefined}
-            >
-              {src.label}
-            </Button>
-          ))}
+          {MODEL_SOURCE_META.map((src) => {
+            const active = value === src.id
+            return (
+              <Button
+                key={src.id}
+                type="button"
+                size="sm"
+                variant={active ? 'default' : 'secondary'}
+                aria-pressed={active}
+                disabled={disabled}
+                onClick={() => onChange(src.id)}
+                data-testid={testIdPrefix ? `${testIdPrefix}-${src.id}` : undefined}
+                className={cn(
+                  active
+                    ? 'font-semibold shadow-xs ring-1 ring-selected-ring'
+                    : 'text-ink-secondary',
+                )}
+              >
+                {src.label}
+              </Button>
+            )
+          })}
         </div>
       </div>
 
       {showHint && value === 'hf_mirror' && (
         <p className="font-mono text-[11px] text-ink-secondary">{SERVICE_HUB_COPY.hfMirrorEnvHint}</p>
       )}
-      {showHint && value === 'local' && (
-        <p className="text-[11px] text-ink-secondary">{SERVICE_HUB_COPY.localModeNoRemote}</p>
+      {value === 'local' && (
+        <p
+          className="text-[11px] text-ink-secondary"
+          data-testid="legacy-local-source-hint"
+        >
+          {SERVICE_HUB_COPY.legacyLocalSourceHint}
+        </p>
       )}
     </div>
   )
@@ -86,19 +100,28 @@ export function PypiMirrorSelector({
   return (
     <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={label}>
       <span className="text-[11px] text-ink-muted">{label}</span>
-      {PYPI_MIRROR_META.map((mirror) => (
-        <Button
-          key={mirror.id}
-          type="button"
-          size="sm"
-          variant={value === mirror.id ? 'default' : 'secondary'}
-          disabled={disabled}
-          onClick={() => onChange(mirror.id)}
-          data-testid={testIdPrefix ? `${testIdPrefix}-${mirror.id}` : undefined}
-        >
-          {mirror.label}
-        </Button>
-      ))}
+      {PYPI_MIRROR_META.map((mirror) => {
+        const active = value === mirror.id
+        return (
+          <Button
+            key={mirror.id}
+            type="button"
+            size="sm"
+            variant={active ? 'default' : 'secondary'}
+            aria-pressed={active}
+            disabled={disabled}
+            onClick={() => onChange(mirror.id)}
+            data-testid={testIdPrefix ? `${testIdPrefix}-${mirror.id}` : undefined}
+            className={cn(
+              active
+                ? 'font-semibold shadow-xs ring-1 ring-selected-ring'
+                : 'text-ink-secondary',
+            )}
+          >
+            {mirror.label}
+          </Button>
+        )
+      })}
     </div>
   )
 }

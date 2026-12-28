@@ -271,7 +271,7 @@ pub fn default_service_hub_config() -> ServiceHubConfig {
         preset: PresetId::HybridFast,
         offline_lock: false,
         model_dir: "~/Library/Application Support/com.folio-mac.app/models".to_string(),
-        model_source: ModelSource::Modelscope,
+        model_source: ModelSource::Huggingface,
         pypi_mirror: PypiMirror::Aliyun,
         default_parse_tier: ParseTier::Standard,
         default_parse_mode: ParseMode::Auto,
@@ -282,6 +282,8 @@ pub fn default_service_hub_config() -> ServiceHubConfig {
         memory_budget: default_memory_budget_m1_pro_16gb(),
         routes: hybrid_fast_routes(),
         provider_overrides: std::collections::BTreeMap::new(),
+        translation_target_lang: "auto".to_string(),
+        proxy: crate::core::types::ProxyConfig::default(),
     }
 }
 
@@ -467,7 +469,7 @@ pub fn local_runtime_presets() -> Vec<ProviderProfile> {
             supports_clear_thinking: false,
             rejects_thinking_disabled: false,
             supports_provider_pin: false,
-            notes: "填写本机或局域网 OpenAI 兼容网关的 URL、模型名和可选 API Key。".into(),
+            notes: "支持 Chat Completions 与 Responses 协议，可配置 URL、模型名、API Key、自定义 HTTP Header 与额外请求体。".into(),
         },
         ProviderProfile {
             id: "mdx_local".into(),
@@ -780,6 +782,24 @@ pub fn provider_presets() -> Vec<ProviderProfile> {
             &["prebuilt-layout"],
             "api-version=2024-11-30；PDF 坐标单位为 inch，图片为 pixel。",
         ),
+        ProviderProfile {
+            id: "google_translate_free".into(),
+            name: "Google 翻译（免 Key）".into(),
+            kind: ProviderKind::Cloud,
+            region: Us,
+            protocol: GoogleTranslateFree,
+            base_url: "https://translate.googleapis.com/translate_a/single".into(),
+            rerank_url: None,
+            capabilities: vec![Translation],
+            default_models: vec!["google-gtx".into()],
+            secret_key_id: None,
+            requires_api_key: false,
+            estimated_memory_mb: 0,
+            supports_clear_thinking: false,
+            rejects_thinking_disabled: false,
+            supports_provider_pin: false,
+            notes: "免 API Key，自动探测原文语言，默认中英互译并支持指定目标语言。".into(),
+        },
     ]);
 
     providers
@@ -829,7 +849,8 @@ mod tests {
             hub.model_dir,
             "~/Library/Application Support/com.folio-mac.app/models"
         );
-        assert_eq!(hub.model_source, ModelSource::Modelscope);
+        assert_eq!(hub.model_source, ModelSource::Huggingface);
+        assert_eq!(hub.translation_target_lang, "auto");
         assert_eq!(hub.pypi_mirror, PypiMirror::Aliyun);
         assert_eq!(hub.default_parse_tier, ParseTier::Standard);
         assert_eq!(hub.default_parse_mode, ParseMode::Auto);
@@ -872,10 +893,25 @@ mod tests {
     #[test]
     fn provider_presets_include_7_local_7_cn_8_us_and_2026_quirks() {
         let all = provider_presets();
+        assert_eq!(all.len(), 30);
         let local_count = all.iter().filter(|p| p.kind == ProviderKind::Local).count();
         assert_eq!(local_count, 8);
 
         let by_id = |id: &str| all.iter().find(|p| p.id == id).unwrap();
+        let gtx = by_id("google_translate_free");
+        assert_eq!(gtx.name, "Google 翻译（免 Key）");
+        assert_eq!(gtx.kind, ProviderKind::Cloud);
+        assert_eq!(gtx.region, ProviderRegion::Us);
+        assert_eq!(gtx.protocol, ProviderProtocol::GoogleTranslateFree);
+        assert_eq!(
+            gtx.base_url,
+            "https://translate.googleapis.com/translate_a/single"
+        );
+        assert_eq!(gtx.capabilities, vec![CapabilityId::Translation]);
+        assert_eq!(gtx.default_models, vec!["google-gtx".to_string()]);
+        assert_eq!(gtx.secret_key_id, None);
+        assert!(!gtx.requires_api_key);
+        assert_eq!(gtx.estimated_memory_mb, 0);
         assert_eq!(
             by_id("custom_local").secret_key_id.as_deref(),
             Some("custom_local_api_key")

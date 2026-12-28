@@ -91,7 +91,7 @@ export const SECTION_EMPTY_STATES: Record<
     details: [
       '本地解析引擎：MinerU 4.5.6（支持 flash / basic / standard / advanced）',
       '滑动窗口：16 页 · 并发窗口：1',
-      '默认下载源：ModelScope · 阿里云 PyPI 镜像（支持按需切换）',
+      '默认下载源：Hugging Face · 阿里云 PyPI 镜像（支持按需切换）',
     ],
   },
   reader: {
@@ -136,6 +136,24 @@ export const SERVICE_HUB_COPY = {
   modelSourceTitle: '本地模型下载源',
   pypiMirrorTitle: 'PyPI 安装镜像',
   modelDirLabel: '模型目录',
+  modelDirReadonlyLabel: '默认下载路径（只读）',
+  revealInFinder: '在 Finder 中查看',
+  noKeyRequired: '无需 API Key，即开即用',
+  customGatewayModelTitle: '默认模型配置',
+  customGatewayProtocolLabel: '网关协议',
+  customGatewayProtocolHint: '决定向自定义网关发送请求时使用的协议格式与接口路径。',
+  customGatewayHeadersTitle: '自定义 HTTP 请求头',
+  customGatewayHeadersHint: '每次请求均附加以下请求头；同名请求头将覆盖默认值。',
+  customGatewayAddHeader: '添加请求头',
+  customGatewayExtraBodyTitle: '额外请求体（JSON 对象）',
+  customGatewayExtraBodyHint: 'JSON 对象会合并进每次对话请求的请求体顶层（如 reasoning、top_p、metadata）。',
+  proxyTitle: '网络代理',
+  proxySubtitle: '作用于在线模型 API、模型下载与免 Key Google 翻译；本地回环地址（127.0.0.1、localhost）默认直连。',
+  proxySave: '保存代理设置',
+  proxyClearPassword: '清除密码',
+  fetchModelList: '拉取模型列表',
+  customModelIdLabel: '模型 ID',
+  customModelIdPlaceholder: '从列表选择或手动输入模型 ID',
   saveConfig: '保存配置',
   saveKey: '保存密钥',
   deleteKey: '删除密钥',
@@ -170,9 +188,11 @@ export const SERVICE_HUB_COPY = {
   memoryNote: '安全线按本机统一内存计算；VLM 空闲 90 秒卸载，翻译空闲 180 秒卸载。',
   memoryWarning: '当前峰值超过安全线，将触发互斥卸载。',
   localModeNoRemote: '当前为本地离线模式，拒绝发起网络下载。',
+  legacyLocalSourceHint:
+    '当前配置为旧版离线源，可点击上方任一下载源切换（离线限制请使用顶栏离线锁）。',
   hfMirrorEnvHint: '自动注入 HF_ENDPOINT=https://hf-mirror.com 与 HF_HUB_DISABLE_XET=1。',
-  modelscopeMissingRepo: 'ModelScope 暂无此模型镜像仓库，请切换至 HF-Mirror 或 Hugging Face。',
-  switchToHfMirror: '切换到 HF-Mirror',
+  modelscopeMissingRepo: 'ModelScope 暂无此模型镜像仓库，请手动切换至 Hugging Face 或 hf-mirror（不自动回退）。',
+  switchToHfMirror: '切换到 hf-mirror',
   previewModeHint: PREVIEW_MODE_NOTICE,
 } as const
 
@@ -196,10 +216,9 @@ export const MODEL_SOURCE_META: ReadonlyArray<{
   label: string
   endpoint: string
 }> = [
-  { id: 'modelscope', label: 'ModelScope', endpoint: 'modelscope.cn' },
-  { id: 'hf_mirror', label: 'HF-Mirror', endpoint: 'hf-mirror.com' },
   { id: 'huggingface', label: 'Hugging Face', endpoint: 'huggingface.co' },
-  { id: 'local', label: '本地离线', endpoint: 'file://' },
+  { id: 'hf_mirror', label: 'hf-mirror', endpoint: 'hf-mirror.com' },
+  { id: 'modelscope', label: 'ModelScope', endpoint: 'modelscope.cn' },
 ]
 
 export const PYPI_MIRROR_META: ReadonlyArray<{

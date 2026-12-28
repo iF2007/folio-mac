@@ -406,12 +406,14 @@ pub enum PresetId {
     Custom,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelSource {
+    #[default]
     Huggingface,
     HfMirror,
     Modelscope,
+    /// Preserved so legacy saved settings deserialize cleanly; hidden from UI selectors.
     Local,
 }
 
@@ -495,6 +497,7 @@ pub enum ProviderProtocol {
     StructuredOcrApi,
     LocalMdx,
     Ollama,
+    GoogleTranslateFree,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -567,15 +570,103 @@ pub struct MemoryBudget {
     pub auto_upscale: bool,
 }
 
+/// Wire protocol for the `custom_local` gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomGatewayProtocol {
+    /// OpenAI Chat Completions API (`POST {base_url}/chat/completions`).
+    #[default]
+    ChatCompletions,
+    /// OpenAI Responses API (`POST {base_url}/responses`).
+    Responses,
+}
+
+/// Comma-free type alias for custom HTTP headers (safe for Tauri IPC macro signatures).
+pub type CustomHeadersMap = BTreeMap<String, String>;
+
+/// SecretVault key storing the encrypted global proxy password.
+pub const PROXY_PASSWORD_SECRET_KEY: &str = "global_proxy_password";
+
+/// Global outbound proxy mode for all external HTTP/HTTPS requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyMode {
+    /// Direct connection, ignoring system and environment proxies.
+    Direct,
+    /// Follow macOS system proxy settings and `HTTP(S)_PROXY` / `ALL_PROXY` env vars.
+    #[default]
+    System,
+    /// Route external HTTP/HTTPS traffic through a user-configured HTTP or SOCKS5 proxy.
+    Custom,
+}
+
+/// Protocol used when [`ProxyMode::Custom`] is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyProtocol {
+    #[default]
+    Http,
+    Socks5,
+}
+
+pub fn default_proxy_port() -> u16 {
+    7890
+}
+
+/// Global outbound proxy configuration persisted in `ServiceHubConfig`.
+/// Password is NEVER stored here — it lives encrypted in `SecretVault` under
+/// [`PROXY_PASSWORD_SECRET_KEY`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyConfig {
+    #[serde(default)]
+    pub mode: ProxyMode,
+    #[serde(default)]
+    pub protocol: ProxyProtocol,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_proxy_port")]
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            mode: ProxyMode::System,
+            protocol: ProxyProtocol::Http,
+            host: String::new(),
+            port: default_proxy_port(),
+            username: None,
+        }
+    }
+}
+
 /// User-persisted overrides for a provider profile (kept separate from static capability flags).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProviderOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
+    /// Provider default model ID (used by `custom_local` to persist selected or manual model IDs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clear_thinking_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_pin: Option<String>,
+    /// Wire protocol for `custom_local` gateway (`chat_completions` default, or `responses`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_protocol: Option<CustomGatewayProtocol>,
+    /// Custom HTTP request headers sent on every request to this provider.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_headers: CustomHeadersMap,
+    /// Extra JSON object recursively merged into top-level `chat/completions` or `responses` body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+fn default_translation_target_lang() -> String {
+    "auto".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -596,6 +687,13 @@ pub struct ServiceHubConfig {
     pub routes: Vec<CapabilityRoute>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider_overrides: BTreeMap<String, ProviderOverride>,
+    /// Translation target language: `"auto"` detects source language and translates between
+    /// Chinese and English; otherwise an explicit BCP-47 code such as `"zh-CN"`, `"en"`, `"ja"`.
+    #[serde(default = "default_translation_target_lang")]
+    pub translation_target_lang: String,
+    /// Global outbound network proxy configuration (direct / system / custom HTTP or SOCKS5).
+    #[serde(default)]
+    pub proxy: ProxyConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -740,6 +838,42 @@ mod tests {
         assert_eq!(settings.setup.pack_choice, MinerUPackChoice::Recommended);
         assert_eq!(settings.service_hub.default_parse_tier, ParseTier::Standard);
         assert_eq!(settings.service_hub.pypi_mirror, PypiMirror::Aliyun);
+        assert_eq!(settings.service_hub.translation_target_lang, "auto");
+    }
+
+    #[test]
+    fn model_source_default_and_new_protocol_and_override_fields_are_backwards_compatible() {
+        assert_eq!(ModelSource::default(), ModelSource::Huggingface);
+        assert_eq!(
+            serde_json::from_str::<ModelSource>("\"local\"").unwrap(),
+            ModelSource::Local
+        );
+        assert_eq!(
+            serde_json::to_string(&ProviderProtocol::GoogleTranslateFree).unwrap(),
+            "\"google_translate_free\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ProviderProtocol>("\"google_translate_free\"").unwrap(),
+            ProviderProtocol::GoogleTranslateFree
+        );
+
+        // Legacy ProviderOverride without default_model still loads cleanly.
+        let legacy_ov: ProviderOverride =
+            serde_json::from_str(r#"{"base_url":"http://127.0.0.1:1234/v1"}"#).unwrap();
+        assert_eq!(legacy_ov.default_model, None);
+
+        let with_model = ProviderOverride {
+            base_url: Some("http://127.0.0.1:1234/v1".into()),
+            default_model: Some("qwen3-32b".into()),
+            clear_thinking_enabled: None,
+            provider_pin: None,
+            gateway_protocol: None,
+            custom_headers: BTreeMap::new(),
+            extra_body: None,
+        };
+        let encoded = serde_json::to_string(&with_model).unwrap();
+        let decoded: ProviderOverride = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, with_model);
     }
 
     #[test]

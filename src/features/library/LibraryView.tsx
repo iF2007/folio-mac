@@ -325,7 +325,7 @@ export function LibraryView({
               <Button
                 key={chip.id}
                 size="sm"
-                variant={formatFilter === chip.id ? 'default' : 'ghost'}
+                variant={formatFilter === chip.id ? 'selected' : 'ghost'}
                 aria-pressed={formatFilter === chip.id}
                 onClick={() => setFormatFilter(chip.id)}
               >

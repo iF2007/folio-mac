@@ -11,12 +11,14 @@ import {
 } from 'lucide-react'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Toaster, toast } from 'sonner'
+import { QuickRoutingPopover } from '@/components/QuickRoutingPopover'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Tooltip, TooltipProvider } from '@/components/ui/tooltip'
 import type { CompanionMessage } from '@/features/companion/CompanionPanel'
 import { LibraryView } from '@/features/library/LibraryView'
+import { FALLBACK_PRESETS, FALLBACK_PROVIDERS } from '@/features/settings/defaults'
 import type { DictLookupResult } from '@/features/reader/DictPopover'
 import { formatRegionLabel } from '@/lib/bbox'
 import {
@@ -43,6 +45,7 @@ import {
   normalizeParseTier,
   type AppSettings,
   type BookRecord,
+  type CapabilityId,
   type ChatReadinessStatus,
   type CitationCandidate,
   type CompanionStreamEvent,
@@ -53,11 +56,14 @@ import {
   type ParseTier,
   type PdfTocEntry,
   type PresetId,
+  type ProviderProfile,
   type ReaderTypography,
+  type ServiceHubConfig,
   type SetupStatus,
   type SnapshotMeta,
   type TranslateBlockResult,
 } from '@/lib/ipc'
+import { applyQuickRouteChoice } from '@/lib/routing'
 import {
   applyTheme,
   loadStoredTheme,
@@ -102,9 +108,13 @@ const THEME_ICONS: Record<ThemeMode, typeof Moon> = {
 
 function formatChatRouteLabel(settings: AppSettings): string {
   const chatRoute = settings.service_hub.routes.find((r) => r.capability === 'chat')
-  return chatRoute?.enabled
-    ? `${chatRoute.provider_id ?? '未指定'} · ${chatRoute.model_id ?? '默认'}`
-    : '未启用'
+  if (!chatRoute?.enabled) return '未启用'
+  const effectiveModel =
+    chatRoute.model_id?.trim() ||
+    (chatRoute.provider_id === 'custom_local'
+      ? settings.service_hub.provider_overrides?.custom_local?.default_model?.trim()
+      : undefined)
+  return `${chatRoute.provider_id ?? '未指定'} · ${effectiveModel || '默认'}`
 }
 
 function setupSyncKey(settings: AppSettings): string {
@@ -135,6 +145,11 @@ export function App() {
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null)
   const appSettingsRef = useRef<AppSettings | null>(null)
   appSettingsRef.current = appSettings
+  const [providers, setProviders] = useState<ProviderProfile[]>(FALLBACK_PROVIDERS)
+  const [previewServiceHub, setPreviewServiceHub] = useState<ServiceHubConfig>(
+    () => FALLBACK_PRESETS.hybrid_fast,
+  )
+  const [translationResetKey, setTranslationResetKey] = useState(0)
   const [typography, setTypography] = useState<ReaderTypography>(DEFAULT_TYPOGRAPHY)
   const typographyRef = useRef(typography)
   typographyRef.current = typography
@@ -270,8 +285,12 @@ export function App() {
     setTypography(settings.typography)
     const chatRoute = settings.service_hub.routes.find((r) => r.capability === 'chat')
     setChatModelLabel(formatChatRouteLabel(settings))
+    const customLocalDefaultModel =
+      settings.service_hub.provider_overrides?.custom_local?.default_model?.trim()
     const customGatewayNeedsModel =
-      chatRoute?.provider_id === 'custom_local' && !chatRoute.model_id
+      chatRoute?.provider_id === 'custom_local' &&
+      !chatRoute.model_id?.trim() &&
+      !customLocalDefaultModel
     setChatModelConfigured(
       Boolean(
         chatRoute?.enabled &&
@@ -344,8 +363,19 @@ export function App() {
     const nativePdfP = ipc.getNativePdfAvailable()
     const infoP = ipc.getAppInfo()
     const settingsP = ipc.getSettings()
+    const providersP = ipc.listProviders()
     const readinessP = ipc.checkChatReadiness()
     const setupP = ipc.getSetupStatus()
+
+    void providersP
+      .then((res) => {
+        if (!cancelled && Array.isArray(res) && res.length > 0) {
+          setProviders(res)
+        }
+      })
+      .catch(() => {
+        // fallback to FALLBACK_PROVIDERS
+      })
 
     const settingsResolved = Promise.allSettled([
       booksP,
@@ -831,12 +861,13 @@ export function App() {
       const targetBook = activeBookRef.current
       if (!desktopConnected || !targetBook || visibleBlocks.length === 0) return false
       const targetBookId = targetBook.id
+      const targetLang = appSettingsRef.current?.service_hub.translation_target_lang ?? 'auto'
       try {
         const res = await ipc.translateBlocks(
           targetBookId,
           visibleBlocks.map((b) => ({ block_id: b.id, page_idx: b.page_idx, text: b.text })),
-          'en',
-          'zh',
+          'auto',
+          targetLang,
         )
         if (activeBookRef.current?.id !== targetBookId) return false
         setTranslations((prev) => {
@@ -852,6 +883,123 @@ export function App() {
     },
     [desktopConnected],
   )
+
+  const effectiveServiceHub = appSettings?.service_hub ?? previewServiceHub
+
+  const handleQuickRouteChange = useCallback(
+    async (nextHub: ServiceHubConfig, capability: CapabilityId) => {
+      if (!desktopConnected) {
+        setPreviewServiceHub(nextHub)
+        setActivePreset(nextHub.preset)
+        setActiveCloudCount(computeActiveCloudCount(nextHub))
+        if (capability === 'translation' || capability === 'chat') {
+          setTranslations({})
+          setTranslationResetKey((n) => n + 1)
+        }
+        toast.success('已切换能力路由（预览模式）')
+        return
+      }
+      try {
+        const current = appSettingsRef.current ?? (await ipc.getSettings())
+        const saved = await ipc.saveSettings({ ...current, service_hub: nextHub })
+        syncSettingsAndRefreshSetup(saved)
+        if (capability === 'translation' || capability === 'chat') {
+          setTranslations({})
+          setTranslationResetKey((n) => n + 1)
+        }
+        toast.success('已更新能力路由')
+      } catch (err: unknown) {
+        toast.error(ipcErrorMessage(err, '更新能力路由失败。'))
+      }
+    },
+    [desktopConnected, syncSettingsAndRefreshSetup],
+  )
+
+  const handleChangeTranslationTargetLang = useCallback(
+    async (lang: string) => {
+      setTranslations({})
+      setTranslationResetKey((n) => n + 1)
+      if (!desktopConnected) {
+        setPreviewServiceHub((prev) => ({ ...prev, translation_target_lang: lang }))
+        return
+      }
+      try {
+        const current = appSettingsRef.current ?? (await ipc.getSettings())
+        const saved = await ipc.saveSettings({
+          ...current,
+          service_hub: {
+            ...current.service_hub,
+            translation_target_lang: lang,
+          },
+        })
+        syncSettingsSummary(saved)
+      } catch (err: unknown) {
+        toast.error(ipcErrorMessage(err, '保存目标语言失败。'))
+      }
+    },
+    [desktopConnected, syncSettingsSummary],
+  )
+
+  const handleSelectGoogleFreeTranslation = useCallback(async () => {
+    if (offlineLock) {
+      toast.error(STATUS_COPY.offlineBlocked('translate.googleapis.com'))
+      return
+    }
+    const baseHub = appSettingsRef.current?.service_hub ?? previewServiceHub
+    const nextHub = applyQuickRouteChoice(
+      baseHub,
+      'translation',
+      'cloud:google_translate_free',
+      providers,
+    )
+    if (!desktopConnected) {
+      setPreviewServiceHub(nextHub)
+      setActivePreset(nextHub.preset)
+      setActiveCloudCount(computeActiveCloudCount(nextHub))
+      setTranslations({})
+      setTranslationResetKey((n) => n + 1)
+      toast.success('已切换至免 Key Google 翻译（预览模式）')
+      return
+    }
+    try {
+      const current = appSettingsRef.current ?? (await ipc.getSettings())
+      const saved = await ipc.saveSettings({ ...current, service_hub: nextHub })
+      syncSettingsAndRefreshSetup(saved)
+      setTranslations({})
+      setTranslationResetKey((n) => n + 1)
+      toast.success('已切换至免 Key Google 翻译')
+    } catch (err: unknown) {
+      toast.error(ipcErrorMessage(err, '切换翻译路由失败。'))
+    }
+  }, [desktopConnected, offlineLock, previewServiceHub, providers, syncSettingsAndRefreshSetup])
+
+  const translationTargetLang = effectiveServiceHub.translation_target_lang ?? 'auto'
+  const effectiveTranslationRoute = useMemo(() => {
+    const transRoute = effectiveServiceHub.routes.find((r) => r.capability === 'translation')
+    if (!transRoute || !transRoute.enabled || transRoute.target === 'disabled') return null
+    if (transRoute.target === 'follow_chat') {
+      const chatRoute = effectiveServiceHub.routes.find((r) => r.capability === 'chat')
+      return chatRoute?.enabled && chatRoute.target !== 'disabled' ? chatRoute : null
+    }
+    return transRoute
+  }, [effectiveServiceHub.routes])
+
+  const translationUsingGoogleFree = Boolean(
+    effectiveTranslationRoute?.enabled &&
+      effectiveTranslationRoute.provider_id === 'google_translate_free',
+  )
+
+  const translationProviderLabel = useMemo(() => {
+    if (!effectiveTranslationRoute?.provider_id) return null
+    if (effectiveTranslationRoute.provider_id === 'google_translate_free') {
+      return 'Google 翻译（免 Key）'
+    }
+    const provider = providers.find((p) => p.id === effectiveTranslationRoute.provider_id)
+    const name = provider?.name ?? effectiveTranslationRoute.provider_id
+    return effectiveTranslationRoute.model_id
+      ? `${name} · ${effectiveTranslationRoute.model_id}`
+      : name
+  }, [effectiveTranslationRoute, providers])
 
   async function handleSendCompanion(
     question: string,
@@ -1199,6 +1347,17 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-2">
+            <QuickRoutingPopover
+              config={effectiveServiceHub}
+              providers={providers}
+              offlineLock={offlineLock}
+              onChangeConfig={(next, cap) => void handleQuickRouteChange(next, cap)}
+              onOpenDetailedSettings={() => {
+                setSettingsTab('routing')
+                setActiveNav('settings')
+              }}
+            />
+
             <Badge
               tone={activeCloudCount > 0 ? 'amber' : 'neutral'}
               data-testid="cloud-count-badge"
@@ -1259,12 +1418,18 @@ export function App() {
                       aria-label={item.label}
                       aria-current={isActive ? 'page' : undefined}
                       className={cn(
-                        'relative flex h-9 w-9 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue cursor-pointer',
+                        'relative flex h-9 w-9 items-center justify-center rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue cursor-pointer',
                         isActive
-                          ? 'bg-accent-blue-soft text-accent-blue'
-                          : 'text-ink-muted hover:bg-surface-elevated hover:text-ink',
+                          ? 'border-selected-border bg-selected-bg text-selected-ink shadow-xs'
+                          : 'border-transparent text-ink-muted hover:bg-surface-elevated hover:text-ink',
                       )}
                     >
+                      {isActive ? (
+                        <span
+                          aria-hidden="true"
+                          className="absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-r bg-accent-blue"
+                        />
+                      ) : null}
                       <Icon className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
                     </button>
                   </Tooltip>
@@ -1330,6 +1495,19 @@ export function App() {
                     offlineLock={offlineLock}
                     initialTab={settingsTab}
                     typography={typography}
+                    serviceHubConfig={effectiveServiceHub}
+                    onServiceHubConfigChange={(next) => {
+                      if (!desktopConnected) {
+                        setPreviewServiceHub(next)
+                        setActivePreset(next.preset)
+                        setActiveCloudCount(computeActiveCloudCount(next))
+                      } else if (appSettingsRef.current) {
+                        syncSettingsAndRefreshSetup({
+                          ...appSettingsRef.current,
+                          service_hub: next,
+                        })
+                      }
+                    }}
                     onOfflineLockChange={handleToggleOfflineLock}
                     onOfflineLockSync={setOfflineLock}
                     onActiveCloudCountChange={setActiveCloudCount}
@@ -1363,6 +1541,11 @@ export function App() {
                     }
                     translations={translations}
                     bilingualEnabled={bilingualEnabled}
+                    offlineLock={offlineLock}
+                    translationTargetLang={translationTargetLang}
+                    translationProviderLabel={translationProviderLabel}
+                    translationUsingGoogleFree={translationUsingGoogleFree}
+                    translationResetKey={String(translationResetKey)}
                     typography={typography}
                     companionOpen={companionOpen}
                     reparsing={reparsing}
@@ -1375,6 +1558,10 @@ export function App() {
                       if (b.page_idx !== pageIdx) void handleChangePage(b.page_idx)
                     }}
                     onToggleBilingual={handleToggleBilingual}
+                    onChangeTranslationTargetLang={(lang) =>
+                      void handleChangeTranslationTargetLang(lang)
+                    }
+                    onSelectGoogleFreeTranslation={() => void handleSelectGoogleFreeTranslation()}
                     onTypographyChange={handleTypographyChange}
                     onToggleCompanion={() => setCompanionOpen((v) => !v)}
                     onReparsePage={(tier) => void handleReparsePage(tier)}

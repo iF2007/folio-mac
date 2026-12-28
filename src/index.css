@@ -18,6 +18,10 @@
   --color-accent-blue: var(--folio-blue);
   --color-accent-blue-btn: var(--folio-blue-btn);
   --color-accent-blue-soft: var(--folio-blue-soft);
+  --color-selected-bg: var(--folio-selected-bg);
+  --color-selected-border: var(--folio-selected-border);
+  --color-selected-ink: var(--folio-selected-ink);
+  --color-selected-ring: var(--folio-selected-ring);
   --color-status-ok: var(--folio-ok);
   --color-status-warn: var(--folio-warn);
   --color-danger: var(--folio-danger);
@@ -43,6 +47,10 @@
   --folio-blue: #4f8ef7;
   --folio-blue-btn: #2860c8;
   --folio-blue-soft: oklch(0.65 0.16 258 / 0.18);
+  --folio-selected-bg: oklch(0.65 0.16 258 / 0.24);
+  --folio-selected-border: oklch(0.68 0.16 258 / 0.68);
+  --folio-selected-ink: #8cb8ff;
+  --folio-selected-ring: oklch(0.65 0.16 258 / 0.30);
 
   --folio-ok: #4cb782;
   --folio-warn: #d99b43;
@@ -73,6 +81,10 @@
   --folio-blue: #1d56d8;
   --folio-blue-btn: #1d56d8;
   --folio-blue-soft: oklch(0.55 0.2 260 / 0.11);
+  --folio-selected-bg: oklch(0.55 0.20 260 / 0.15);
+  --folio-selected-border: oklch(0.50 0.20 260 / 0.58);
+  --folio-selected-ink: #1644b0;
+  --folio-selected-ring: oklch(0.55 0.20 260 / 0.22);
   --folio-ok: #1b6f44;
   --folio-warn: #8f5608;
   --folio-danger: #b4232c;
@@ -259,7 +271,7 @@ dialog::backdrop {
   content: "";
   position: absolute;
   inset: auto 0 0;
-  border-block-end: 2px solid var(--folio-blue);
+  border-block-end: 2.5px solid var(--folio-blue);
 }
 
 @supports not (scrollbar-color: auto) {

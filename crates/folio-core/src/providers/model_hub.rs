@@ -1662,56 +1662,112 @@ pub fn mirror_env_vars(source: ModelSource) -> Vec<(String, String)> {
     }
 }
 
+/// Check whether a single non-symlink model directory satisfies installation checks.
+fn is_model_installed_in_dir(dir: &Path, entry: &ModelEntry) -> bool {
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return false;
+    }
+    if !entry.default_files.is_empty() {
+        if dir_contains_part_file(dir).unwrap_or(true) {
+            return false;
+        }
+        return verified_pinned_manifest_files(dir, &entry.default_files).is_some();
+    }
+    if is_mineru_manifest_pack(&entry.id) {
+        if dir_contains_part_file(dir).unwrap_or(true) {
+            return false;
+        }
+        return verify_mineru_complete_manifest(dir).is_some()
+            && verified_full_repo_manifest_files(dir)
+                .ok()
+                .flatten()
+                .is_some();
+    }
+    let (file_count, total_bytes) = scan_regular_model_files(dir);
+    let count_ok = entry
+        .file_count
+        .map(|c| file_count >= c)
+        .unwrap_or(file_count >= 1);
+    let size_ok = entry
+        .total_size_bytes
+        .map(|sz| total_bytes >= sz)
+        .unwrap_or(total_bytes >= 1024);
+    count_ok && size_ok
+}
+
+fn resolve_safe_installed_dir_under_root(root: &Path, entry: &ModelEntry) -> Option<PathBuf> {
+    let dir_name = safe_model_dir_name(&entry.id).ok()?;
+    let root_meta = std::fs::metadata(root).ok()?;
+    if !root_meta.is_dir() {
+        return None;
+    }
+    let canonical_root = std::fs::canonicalize(root).ok()?;
+
+    let mut rel_candidates = vec![entry.id.as_str()];
+    if dir_name != entry.id {
+        rel_candidates.push(dir_name.as_str());
+    }
+
+    for rel in rel_candidates {
+        let mut cur = root.to_path_buf();
+        let mut safe_chain = true;
+        for seg in rel.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                safe_chain = false;
+                break;
+            }
+            cur.push(seg);
+            let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+                safe_chain = false;
+                break;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                safe_chain = false;
+                break;
+            }
+        }
+        if !safe_chain {
+            continue;
+        }
+        let Ok(canonical_dir) = std::fs::canonicalize(&cur) else {
+            continue;
+        };
+        if !canonical_dir.starts_with(&canonical_root) {
+            continue;
+        }
+        if is_model_installed_in_dir(&cur, entry) {
+            return Some(canonical_dir);
+        }
+    }
+    None
+}
+
+/// Resolve the real, verified local directory of an installed model under `model_dir`
+/// (or `mineru_models_dir` for MinerU packs), rejecting missing installs, symlinks,
+/// and paths escaping their root directory.
+pub fn resolve_installed_model_dir(
+    model_dir: &Path,
+    mineru_models_dir: &Path,
+    entry: &ModelEntry,
+) -> Option<PathBuf> {
+    if let Some(found) = resolve_safe_installed_dir_under_root(model_dir, entry) {
+        return Some(found);
+    }
+    if is_mineru_pack(&entry.id) && mineru_models_dir != model_dir {
+        if let Some(found) = resolve_safe_installed_dir_under_root(mineru_models_dir, entry) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 /// Check if a model directory appears genuinely installed (ignores empty subdirs,
 /// `.part` temp files, forged `.mineru_complete` markers, symlinks, and tiny stub files).
 pub fn is_model_installed(model_dir: &Path, entry: &ModelEntry) -> bool {
-    let dir_name = entry.id.replace('/', "--");
-    let candidate_a = model_dir.join(&entry.id);
-    let candidate_b = model_dir.join(&dir_name);
-    for dir in [candidate_a, candidate_b] {
-        let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
-            continue;
-        };
-        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-            continue;
-        }
-        if !entry.default_files.is_empty() {
-            if dir_contains_part_file(&dir).unwrap_or(true) {
-                continue;
-            }
-            if verified_pinned_manifest_files(&dir, &entry.default_files).is_some() {
-                return true;
-            }
-            continue;
-        }
-        if is_mineru_manifest_pack(&entry.id) {
-            if dir_contains_part_file(&dir).unwrap_or(true) {
-                continue;
-            }
-            if verify_mineru_complete_manifest(&dir).is_some()
-                && verified_full_repo_manifest_files(&dir)
-                    .ok()
-                    .flatten()
-                    .is_some()
-            {
-                return true;
-            }
-            continue;
-        }
-        let (file_count, total_bytes) = scan_regular_model_files(&dir);
-        let count_ok = entry
-            .file_count
-            .map(|c| file_count >= c)
-            .unwrap_or(file_count >= 1);
-        let size_ok = entry
-            .total_size_bytes
-            .map(|sz| total_bytes >= sz)
-            .unwrap_or(total_bytes >= 1024);
-        if count_ok && size_ok {
-            return true;
-        }
-    }
-    false
+    resolve_safe_installed_dir_under_root(model_dir, entry).is_some()
 }
 
 fn scan_regular_model_files(root: &Path) -> (u32, u64) {
@@ -1763,16 +1819,16 @@ pub fn list_model_catalog_status_with_mineru(
     model_registry()
         .into_iter()
         .map(|entry| {
-            let installed = is_model_installed(model_dir, &entry)
-                || (is_mineru_pack(&entry.id) && is_model_installed(mineru_models_dir, &entry));
+            let installed_dir = resolve_installed_model_dir(model_dir, mineru_models_dir, &entry);
+            let installed = installed_dir.is_some();
             let sample_file = entry
                 .default_files
                 .first()
                 .map(|f| f.filename.as_str())
                 .unwrap_or("config.json");
             let resolved_sample_url = resolve_download_url(&entry, sample_file, source).ok();
-            let local_path = model_dir
-                .join(entry.id.replace('/', "--"))
+            let local_path = installed_dir
+                .unwrap_or_else(|| model_dir.join(entry.id.replace('/', "--")))
                 .display()
                 .to_string();
             ModelCatalogStatus {
@@ -3201,5 +3257,185 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_never_falls_back_across_sources_on_404_500_or_unavailable_modelscope() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("mhub_no_cross_fallback_{}", uuid::Uuid::new_v4()));
+        let http = HttpClient::new(Arc::new(AtomicBool::new(false))).unwrap();
+
+        // Standby server representing an alternate source that must receive 0 requests.
+        let standby_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let standby_hits = Arc::new(AtomicUsize::new(0));
+        let standby_hits_bg = Arc::clone(&standby_hits);
+        let standby_task = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = standby_listener.accept().await {
+                standby_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        // 1. Selected source returns 404 -> direct Err without touching any other source.
+        let l404 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr404 = l404.local_addr().unwrap();
+        let hits404 = Arc::new(AtomicUsize::new(0));
+        let hits404_bg = Arc::clone(&hits404);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = l404.accept().await {
+                hits404_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let err404 = download_verified_file_inner(
+            &http,
+            ModelSource::Huggingface,
+            &format!("http://{addr404}/missing.onnx"),
+            &dir.join("missing.onnx"),
+            None,
+            None,
+            CancellationToken::new(),
+            Duration::from_secs(2),
+            Duration::from_millis(10),
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err404,
+            ModelHubError::HttpStatus { status: 404, .. }
+        ));
+        assert_eq!(hits404.load(Ordering::SeqCst), 1);
+        assert_eq!(standby_hits.load(Ordering::SeqCst), 0);
+
+        // 2. Selected source consistently returns 500 -> retries same URL only (1 + 2 = 3 hits),
+        //    then returns Err without cross-source fallback.
+        let l500 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr500 = l500.local_addr().unwrap();
+        let hits500 = Arc::new(AtomicUsize::new(0));
+        let hits500_bg = Arc::clone(&hits500);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = l500.accept().await {
+                hits500_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let err500 = download_verified_file_inner(
+            &http,
+            ModelSource::HfMirror,
+            &format!("http://{addr500}/boom.gguf"),
+            &dir.join("boom.gguf"),
+            None,
+            None,
+            CancellationToken::new(),
+            Duration::from_secs(2),
+            Duration::from_millis(10),
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err500,
+            ModelHubError::HttpStatus { status: 500, .. }
+        ));
+        assert_eq!(hits500.load(Ordering::SeqCst), 1 + MAX_DOWNLOAD_RETRIES);
+        assert_eq!(standby_hits.load(Ordering::SeqCst), 0);
+
+        // 3. Unverified ModelScope model returns ModelScopeUnavailable directly (no fallback).
+        let gemma = find_model_entry("google/embeddinggemma-2").unwrap();
+        let err_ms =
+            resolve_download_url(&gemma, "config.json", ModelSource::Modelscope).unwrap_err();
+        assert!(matches!(
+            err_ms,
+            ModelHubError::ModelScopeUnavailable { .. }
+        ));
+        assert_eq!(standby_hits.load(Ordering::SeqCst), 0);
+
+        standby_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_installed_model_dir_matches_catalog_and_rejects_symlinks() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("mhub_resolve_dir_{}", uuid::Uuid::new_v4()));
+        let model_dir = root.join("folio-models");
+        let mineru_models = root.join("mineru-models");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::create_dir_all(&mineru_models).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // 1. Safe `--` directory under model_dir
+        let gemma = find_model_entry("google/embeddinggemma-2").unwrap();
+        assert!(resolve_installed_model_dir(&model_dir, &mineru_models, &gemma).is_none());
+        let gemma_dir = model_dir.join("google--embeddinggemma-2");
+        std::fs::create_dir_all(&gemma_dir).unwrap();
+        std::fs::write(gemma_dir.join("weights.safetensors"), vec![1u8; 2048]).unwrap();
+        let resolved_gemma = resolve_installed_model_dir(&model_dir, &mineru_models, &gemma)
+            .expect("gemma dir resolved");
+        assert_eq!(resolved_gemma, std::fs::canonicalize(&gemma_dir).unwrap());
+
+        // 2. MinerU pack present only under mineru_models_dir is resolved and reflected in catalog
+        let gguf = find_model_entry("MinerU2.5-Pro-2605-1.2B-GGUF").unwrap();
+        let gguf_dir = mineru_models.join(&gguf.id);
+        std::fs::create_dir_all(&gguf_dir).unwrap();
+        for spec in &gguf.default_files {
+            std::fs::File::create(gguf_dir.join(&spec.filename))
+                .unwrap()
+                .set_len(spec.size_bytes.unwrap())
+                .unwrap();
+        }
+        let resolved_gguf = resolve_installed_model_dir(&model_dir, &mineru_models, &gguf)
+            .expect("gguf dir resolved from mineru root");
+        assert_eq!(resolved_gguf, std::fs::canonicalize(&gguf_dir).unwrap());
+
+        let catalog = list_model_catalog_status_with_mineru(
+            &model_dir,
+            &mineru_models,
+            ModelSource::Huggingface,
+        );
+        let gguf_status = catalog.iter().find(|c| c.entry.id == gguf.id).unwrap();
+        assert!(gguf_status.installed);
+        assert_eq!(gguf_status.local_path, resolved_gguf.display().to_string());
+
+        // 3. Symlinked model directory escaping model_dir must be rejected
+        #[cfg(unix)]
+        {
+            let qwen = find_model_entry("Qwen/Qwen3-Embedding-0.6B").unwrap();
+            let outside_qwen = outside.join("qwen_target");
+            std::fs::create_dir_all(&outside_qwen).unwrap();
+            std::fs::write(outside_qwen.join("model.safetensors"), vec![2u8; 4096]).unwrap();
+            std::os::unix::fs::symlink(&outside_qwen, model_dir.join("Qwen--Qwen3-Embedding-0.6B"))
+                .unwrap();
+            assert!(
+                resolve_installed_model_dir(&model_dir, &mineru_models, &qwen).is_none(),
+                "symlinked model directory must never be treated as installed"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

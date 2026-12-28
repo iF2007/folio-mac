@@ -1,6 +1,8 @@
 import {
   ArrowRight,
+  Check,
   Cpu,
+  Globe,
   Lock,
   LockOpen,
   Play,
@@ -8,6 +10,7 @@ import {
   Search,
   SlidersHorizontal,
   Square,
+  Trash2,
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
@@ -17,6 +20,7 @@ import { Button } from '@/components/ui/button'
 import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs'
+import { Tooltip } from '@/components/ui/tooltip'
 import {
   CAPABILITY_META,
   FONT_LABELS,
@@ -31,8 +35,10 @@ import {
   VIEW_MODE_LABELS,
   type ServiceHubTab,
 } from '@/lib/copy'
+import { mapPool, SETUP_DOWNLOAD_CONCURRENCY } from '@/lib/downloadPool'
 import {
   applyPresetToConfig,
+  DEFAULT_PROXY_CONFIG,
   DEFAULT_TYPOGRAPHY,
   ipc,
   ipcErrorMessage,
@@ -42,6 +48,7 @@ import {
   migrateLegacyModelId,
   normalizeParseTier,
   PARSE_TIERS,
+  PROXY_PASSWORD_SECRET_KEY,
   restartMineruIfRunning,
   withSyncedParseTier,
   type AppSettings,
@@ -56,14 +63,22 @@ import {
   type PresetBundle,
   type PresetId,
   type ProviderOverride,
+  type ProviderProbeDraft,
   type ProviderProfile,
+  type ProxyConfig,
+  type ProxyMode,
+  type ProxyProtocol,
   type PypiMirror,
   type ReaderTypography,
   type RouteTargetKind,
   type ServiceHubConfig,
   type ViewMode,
 } from '@/lib/ipc'
-import { mapPool, SETUP_DOWNLOAD_CONCURRENCY } from '@/lib/downloadPool'
+import {
+  filterModelsForCapability,
+  pickDefaultModelForCapability,
+  syncCustomGatewayModelToRoutes,
+} from '@/lib/routing'
 import { cn } from '@/lib/utils'
 import {
   computeActiveCloudCount,
@@ -76,9 +91,12 @@ import {
 import {
   ProviderEditor,
   type ConnectionTestResult,
-  type FileDownloadProgress,
+  type ModelPackDownloadProgress,
+  type ProviderSaveFlags,
 } from './ProviderEditor'
 import { SystemToolsSection } from './SystemToolsSection'
+
+export { filterModelsForCapability, pickDefaultModelForCapability }
 
 const DEDICATED_OCR_IDS = new Set([
   'mineru_cloud',
@@ -94,6 +112,8 @@ export interface ServiceHubProps {
   initialTab?: ServiceHubTab
   initialProviderId?: string
   typography?: ReaderTypography
+  serviceHubConfig?: ServiceHubConfig
+  onServiceHubConfigChange?: (next: ServiceHubConfig) => void
   onOfflineLockChange: (locked: boolean) => void | Promise<void>
   /** Pure React state sync setter (does NOT invoke IPC write). */
   onOfflineLockSync?: (locked: boolean) => void
@@ -112,51 +132,36 @@ export function modelSourceHost(source: ModelSource): string {
   return MODEL_SOURCE_META.find((s) => s.id === source)?.endpoint ?? 'huggingface.co'
 }
 
-const RERANK_MODEL_RE = /rerank/i
-const EMBEDDING_MODEL_RE = /embed|bge-m3/i
-const OCR_ONLY_MODEL_RE =
-  /(?:^|[-_/])ocr(?:$|[-_/])|mineru-4\.5|paddleocr|prebuilt-layout|^(?:vlm|pipeline|auto|scan|parse|agentic|r-1|r-1-mini)$/i
-
-export function filterModelsForCapability(
-  models: ReadonlyArray<string>,
-  capability: CapabilityId,
-): string[] {
-  if (capability === 'dictionary') return []
-  if (capability === 'reranker') {
-    return models.filter((m) => RERANK_MODEL_RE.test(m))
-  }
-  if (capability === 'embedding') {
-    return models.filter((m) => EMBEDDING_MODEL_RE.test(m) && !RERANK_MODEL_RE.test(m))
-  }
-  if (capability === 'ocr') {
-    const ocrSpecific = models.filter((m) => OCR_ONLY_MODEL_RE.test(m))
-    if (ocrSpecific.length > 0) return ocrSpecific
-    return models.filter((m) => !EMBEDDING_MODEL_RE.test(m) && !RERANK_MODEL_RE.test(m))
-  }
-  return models.filter(
-    (m) => !EMBEDDING_MODEL_RE.test(m) && !RERANK_MODEL_RE.test(m) && !OCR_ONLY_MODEL_RE.test(m),
-  )
-}
-
-export function pickDefaultModelForCapability(
-  provider: ProviderProfile | undefined,
-  capability: CapabilityId,
-): string | null {
-  if (!provider || provider.default_models.length === 0) return null
-  const matched = filterModelsForCapability(provider.default_models, capability)
-  return matched[0] ?? null
-}
-
 function clampBudgetInt(raw: string, min: number, max: number, fallback: number): number {
   const parsed = Number.parseInt(raw, 10)
   if (!Number.isFinite(parsed)) return fallback
   return Math.min(max, Math.max(min, parsed))
 }
 
+function validateCustomProxyDraft(host: string, portStr: string): {
+  error: string | null
+  host: string
+  port: number
+} {
+  const trimmedHost = host.trim()
+  if (!trimmedHost) {
+    return { error: '请填写代理主机地址（例如 127.0.0.1）。', host: '', port: 0 }
+  }
+  if (/[\s/?#@]/.test(trimmedHost) || trimmedHost.includes('://')) {
+    return { error: '代理主机不能包含协议前缀、空白或路径字符。', host: trimmedHost, port: 0 }
+  }
+  const port = Number.parseInt(portStr.trim(), 10)
+  if (!Number.isFinite(port) || !/^\d+$/.test(portStr.trim()) || port < 1 || port > 65535) {
+    return { error: '代理端口必须是 1 到 65535 之间的整数。', host: trimmedHost, port: 0 }
+  }
+  return { error: null, host: trimmedHost, port }
+}
+
 function normalizeServiceHubConfig(cfg: ServiceHubConfig): ServiceHubConfig {
   return {
     ...cfg,
     pypi_mirror: cfg.pypi_mirror ?? 'aliyun',
+    proxy: cfg.proxy ?? { ...DEFAULT_PROXY_CONFIG },
     default_parse_tier: normalizeParseTier(cfg.default_parse_tier),
     routes: cfg.routes.map((r) =>
       r.model_id ? { ...r, model_id: migrateLegacyModelId(r.model_id) } : r,
@@ -203,6 +208,8 @@ export function ServiceHub({
   initialTab = 'overview',
   initialProviderId = 'mineru_local',
   typography: typographyProp,
+  serviceHubConfig: serviceHubConfigProp,
+  onServiceHubConfigChange,
   onOfflineLockChange,
   onOfflineLockSync,
   onActiveCloudCountChange,
@@ -219,10 +226,14 @@ export function ServiceHub({
   const [activeTab, setActiveTab] = useState<ServiceHubTab>(initialTab)
   const [presets, setPresets] = useState<PresetBundle>(FALLBACK_PRESETS)
   const [providers, setProviders] = useState<ProviderProfile[]>(FALLBACK_PROVIDERS)
-  const [config, setConfig] = useState<ServiceHubConfig>(() => ({
-    ...FALLBACK_PRESETS.hybrid_fast,
-    offline_lock: offlineLock,
-  }))
+  const [config, setConfig] = useState<ServiceHubConfig>(() =>
+    serviceHubConfigProp
+      ? normalizeServiceHubConfig({ ...serviceHubConfigProp, offline_lock: offlineLock })
+      : {
+          ...FALLBACK_PRESETS.hybrid_fast,
+          offline_lock: offlineLock,
+        },
+  )
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null)
   const [localTypography, setLocalTypography] = useState<ReaderTypography>(
     typographyProp ?? DEFAULT_TYPOGRAPHY,
@@ -234,25 +245,90 @@ export function ServiceHub({
   const [mineruBusy, setMineruBusy] = useState(false)
   const [selectedProviderId, setSelectedProviderId] = useState<string>(initialProviderId)
   const [providerQuery, setProviderQuery] = useState('')
-  const [activeDownloads, setActiveDownloads] = useState<Record<string, boolean>>({})
-  const [downloadProgress, setDownloadProgress] = useState<Record<string, FileDownloadProgress>>({})
   const [batchDownloadingModels, setBatchDownloadingModels] = useState<Record<string, boolean>>({})
+  const [modelPackProgress, setModelPackProgress] = useState<
+    Record<string, ModelPackDownloadProgress>
+  >({})
+  const [fetchedModelsByProvider, setFetchedModelsByProvider] = useState<Record<string, string[]>>(
+    {},
+  )
   const [testResults, setTestResults] = useState<Record<string, ConnectionTestResult>>({})
   const [testingProviderId, setTestingProviderId] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [modelDrafts, setModelDrafts] = useState<Record<string, string>>({})
   const [budgetDrafts, setBudgetDrafts] = useState<Partial<Record<BudgetNumericKey, string>>>({})
+  const savedProxy: ProxyConfig = config.proxy ?? DEFAULT_PROXY_CONFIG
+  const [proxyModeDraft, setProxyModeDraft] = useState<ProxyMode>(savedProxy.mode)
+  const [proxyProtocolDraft, setProxyProtocolDraft] = useState<ProxyProtocol>(savedProxy.protocol)
+  const [proxyHostDraft, setProxyHostDraft] = useState<string>(savedProxy.host)
+  const [proxyPortDraft, setProxyPortDraft] = useState<string>(String(savedProxy.port || 7890))
+  const [proxyUsernameDraft, setProxyUsernameDraft] = useState<string>(savedProxy.username ?? '')
+  const [proxyPasswordDraft, setProxyPasswordDraft] = useState<string>('')
+  const [proxyValidationError, setProxyValidationError] = useState<string | null>(null)
+  const [savingProxy, setSavingProxy] = useState(false)
+
+  useEffect(() => {
+    const p = config.proxy ?? DEFAULT_PROXY_CONFIG
+    setProxyModeDraft(p.mode)
+    setProxyProtocolDraft(p.protocol)
+    setProxyHostDraft(p.host)
+    setProxyPortDraft(String(p.port || 7890))
+    setProxyUsernameDraft(p.username ?? '')
+    setProxyValidationError(null)
+  }, [config.proxy])
 
   const batchDownloadingRef = useRef(batchDownloadingModels)
   batchDownloadingRef.current = batchDownloadingModels
+  const canceledModelsRef = useRef<Set<string>>(new Set())
+  const inFlightFilesByModelRef = useRef<Map<string, Set<string>>>(new Map())
+  const batchFileProgressByModelRef = useRef<
+    Map<string, Map<string, { downloaded: number; total: number }>>
+  >(new Map())
+  const batchMetaByModelRef = useRef<
+    Map<string, { completedFiles: number; totalFiles: number; expectedTotalBytes: number }>
+  >(new Map())
+  const modelsRef = useRef(models)
+  modelsRef.current = models
   const configRef = useRef(config)
   configRef.current = config
+  const lastSyncedExternalConfigRef = useRef<ServiceHubConfig | undefined>(serviceHubConfigProp)
   const appSettingsRef = useRef(appSettings)
   appSettingsRef.current = appSettings
   const persistQueueRef = useRef<Promise<void>>(Promise.resolve())
   const providerListRef = useRef<HTMLDivElement | null>(null)
 
   const typography = typographyProp ?? localTypography
+
+  function emitConfigChange(next: ServiceHubConfig) {
+    lastSyncedExternalConfigRef.current = next
+    onServiceHubConfigChange?.(next)
+  }
+
+  function recomputeModelPackProgress(modelId: string) {
+    const meta = batchMetaByModelRef.current.get(modelId)
+    const fileMap = batchFileProgressByModelRef.current.get(modelId)
+    if (!meta || !fileMap) return
+    let sumDownloaded = 0
+    let sumTotal = 0
+    for (const entry of fileMap.values()) {
+      sumDownloaded += entry.downloaded
+      sumTotal += entry.total
+    }
+    const totalBytes = Math.max(meta.expectedTotalBytes, sumTotal)
+    setModelPackProgress((prev) => {
+      const existing = prev[modelId]
+      const downloadedBytes = Math.max(existing?.downloadedBytes ?? 0, sumDownloaded)
+      return {
+        ...prev,
+        [modelId]: {
+          completedFiles: meta.completedFiles,
+          totalFiles: meta.totalFiles,
+          downloadedBytes,
+          totalBytes: Math.max(existing?.totalBytes ?? 0, totalBytes),
+        },
+      }
+    })
+  }
 
   useEffect(() => {
     setActiveTab(initialTab)
@@ -263,9 +339,27 @@ export function ServiceHub({
   }, [initialProviderId])
 
   useEffect(() => {
-    setConfig((prev) =>
-      prev.offline_lock === offlineLock ? prev : { ...prev, offline_lock: offlineLock },
-    )
+    if (!serviceHubConfigProp || serviceHubConfigProp === lastSyncedExternalConfigRef.current) {
+      return
+    }
+    lastSyncedExternalConfigRef.current = serviceHubConfigProp
+    const normalized = normalizeServiceHubConfig(serviceHubConfigProp)
+    configRef.current = normalized
+    setConfig(normalized)
+    if (appSettingsRef.current) {
+      const nextSettings = { ...appSettingsRef.current, service_hub: normalized }
+      appSettingsRef.current = nextSettings
+      setAppSettings(nextSettings)
+    }
+  }, [serviceHubConfigProp])
+
+  useEffect(() => {
+    setConfig((prev) => {
+      if (prev.offline_lock === offlineLock) return prev
+      const next = { ...prev, offline_lock: offlineLock }
+      configRef.current = next
+      return next
+    })
   }, [offlineLock])
 
   useEffect(() => {
@@ -278,11 +372,14 @@ export function ServiceHub({
     let unlisten: (() => void) | null = null
     listenModelDownloadProgress((evt) => {
       if (cancelled) return
-      const key = `${evt.model_id}::${evt.filename}`
-      setDownloadProgress((prev) => ({
-        ...prev,
-        [key]: { downloaded: evt.downloaded_bytes, total: evt.total_bytes ?? prev[key]?.total ?? null },
-      }))
+      const fileMap = batchFileProgressByModelRef.current.get(evt.model_id)
+      if (!fileMap) return
+      const prev = fileMap.get(evt.filename)
+      fileMap.set(evt.filename, {
+        downloaded: Math.max(prev?.downloaded ?? 0, evt.downloaded_bytes),
+        total: evt.total_bytes ?? prev?.total ?? 0,
+      })
+      recomputeModelPackProgress(evt.model_id)
     })
       .then((fn) => {
         if (cancelled) fn()
@@ -315,6 +412,7 @@ export function ServiceHub({
         configRef.current = normalizedSettings.service_hub
         setAppSettings(normalizedSettings)
         setConfig(normalizedSettings.service_hub)
+        emitConfigChange(normalizedSettings.service_hub)
         setLocalTypography(normalizedSettings.typography)
         setPresets({
           local_offline: normalizeServiceHubConfig(presetBundle.local_offline),
@@ -327,9 +425,14 @@ export function ServiceHub({
         onOfflineLockSync?.(normalizedSettings.service_hub.offline_lock)
         onSettingsLoaded?.(normalizedSettings)
 
-        const keyIds = providerList
-          .map((p) => p.secret_key_id)
-          .filter((id): id is string => Boolean(id))
+        const keyIds = Array.from(
+          new Set([
+            ...providerList
+              .map((p) => p.secret_key_id)
+              .filter((id): id is string => Boolean(id)),
+            PROXY_PASSWORD_SECRET_KEY,
+          ]),
+        )
         const [statusesRes, healthRes] = await Promise.allSettled([
           keyIds.length > 0 ? ipc.getSecretStatus(keyIds) : Promise.resolve([]),
           ipc.checkMineruHealth(),
@@ -372,6 +475,7 @@ export function ServiceHub({
   ): Promise<void> {
     configRef.current = nextConfig
     setConfig(nextConfig)
+    emitConfigChange(nextConfig)
 
     if (!desktopConnected) {
       if (opts?.syncOfflineLock) {
@@ -399,6 +503,7 @@ export function ServiceHub({
         configRef.current = saved.service_hub
         setAppSettings(saved)
         setConfig(saved.service_hub)
+        emitConfigChange(saved.service_hub)
         onSettingsLoaded?.(saved)
         if (opts?.syncOfflineLock) {
           if (onOfflineLockSync) {
@@ -419,6 +524,7 @@ export function ServiceHub({
         if (rollback) {
           configRef.current = rollback
           setConfig(rollback)
+          emitConfigChange(rollback)
         }
         notify(ipcErrorMessage(err, '保存配置失败。'), 'error')
       }
@@ -491,24 +597,30 @@ export function ServiceHub({
       enabled: true,
       target,
       provider_id: firstMatch?.id ?? null,
-      model_id: pickDefaultModelForCapability(firstMatch, capability),
+      model_id: pickDefaultModelForCapability(
+        firstMatch,
+        capability,
+        firstMatch ? configRef.current.provider_overrides?.[firstMatch.id] : undefined,
+      ),
     })
   }
 
   async function updateNetworkSetting(
     patch: Partial<Pick<ServiceHubConfig, 'model_source' | 'pypi_mirror'>>,
-    persistRemote: () => Promise<ServiceHubConfig>,
+    persistNetwork: () => Promise<ServiceHubConfig>,
     opts: { successMsg: string; errorMsg: string; refreshCatalog?: boolean },
   ) {
     const nextConfig = { ...configRef.current, ...patch }
     configRef.current = nextConfig
     setConfig(nextConfig)
+    emitConfigChange(nextConfig)
     if (!desktopConnected) return
     await enqueuePersist(async () => {
       try {
-        const updated = await persistRemote()
+        const updated = await persistNetwork()
         configRef.current = updated
         setConfig(updated)
+        emitConfigChange(updated)
         if (appSettingsRef.current) {
           const nextSettings = { ...appSettingsRef.current, service_hub: updated }
           appSettingsRef.current = nextSettings
@@ -524,6 +636,7 @@ export function ServiceHub({
         if (rollback) {
           configRef.current = rollback
           setConfig(rollback)
+          emitConfigChange(rollback)
         }
         notify(ipcErrorMessage(err, opts.errorMsg), 'error')
       }
@@ -595,72 +708,114 @@ export function ServiceHub({
     }
   }
 
-  async function runTrackedDownload(
-    dlKey: string,
-    catalogModelId: string,
-    filename: string,
-    task: () => Promise<{ bytes_written: number }>,
-    skipRestart = false,
-  ): Promise<boolean> {
-    if (config.model_source === 'local') {
-      notify(SERVICE_HUB_COPY.localModeNoRemote, 'info')
-      return false
-    }
-    if (offlineLock) {
-      notify(STATUS_COPY.offlineBlocked(modelSourceHost(config.model_source)), 'error')
-      return false
-    }
-    if (!desktopConnected) {
-      notify(SERVICE_HUB_COPY.previewModeHint, 'info')
-      return false
-    }
-    setActiveDownloads((prev) => ({ ...prev, [dlKey]: true }))
-    try {
-      const out = await task()
-      notify(`下载完成：${filename}（${(out.bytes_written / 1_000_000).toFixed(1)} MB）。`, 'ok')
-      setModels(await ipc.listModelCatalog())
-      if (!skipRestart) {
-        onModelsChanged?.()
-        if (isMineruModelId(catalogModelId)) {
-          await handleRestartMineruAfterDownload()
-        }
-      }
-      return true
-    } catch (err: unknown) {
-      notify(ipcErrorMessage(err, '下载模型失败。'), 'error')
-      return false
-    } finally {
-      setActiveDownloads((prev) => {
-        const next = { ...prev }
-        delete next[dlKey]
-        return next
-      })
-      setDownloadProgress((prev) => {
-        if (!(dlKey in prev)) return prev
-        const next = { ...prev }
-        delete next[dlKey]
-        return next
-      })
-    }
-  }
-
   async function handleDownloadModelBatch(
     modelId: string,
     files: ModelCatalogStatus['entry']['default_files'],
   ) {
     if (batchDownloadingRef.current[modelId]) return
+    if (files.length === 0) {
+      notify('暂无预置下载包，请在本地目录放置权重。', 'info')
+      return
+    }
+    const activeSource = configRef.current.model_source
+    if (activeSource === 'local') {
+      notify(SERVICE_HUB_COPY.localModeNoRemote, 'info')
+      return
+    }
+    if (offlineLock) {
+      notify(STATUS_COPY.offlineBlocked(modelSourceHost(activeSource)), 'error')
+      return
+    }
+    if (!desktopConnected) {
+      notify(SERVICE_HUB_COPY.previewModeHint, 'info')
+      return
+    }
+    const catalogItem = modelsRef.current.find((m) => m.entry.id === modelId)
+    const displayName = catalogItem?.entry.display_name ?? modelId
+    if (activeSource === 'modelscope' && catalogItem && !catalogItem.entry.modelscope_repo) {
+      notify(SERVICE_HUB_COPY.modelscopeMissingRepo, 'error')
+      return
+    }
+
+    canceledModelsRef.current.delete(modelId)
+    const inFlightSet = new Set<string>()
+    inFlightFilesByModelRef.current.set(modelId, inFlightSet)
+
+    const fileMap = new Map<string, { downloaded: number; total: number }>()
+    let expectedTotalBytes = 0
+    for (const file of files) {
+      const sz = file.size_bytes ?? 0
+      expectedTotalBytes += sz
+      fileMap.set(file.filename, { downloaded: 0, total: sz })
+    }
+    batchFileProgressByModelRef.current.set(modelId, fileMap)
+    batchMetaByModelRef.current.set(modelId, {
+      completedFiles: 0,
+      totalFiles: files.length,
+      expectedTotalBytes,
+    })
+
     setBatchDownloadingModels((prev) => ({ ...prev, [modelId]: true }))
+    setModelPackProgress((prev) => ({
+      ...prev,
+      [modelId]: {
+        completedFiles: 0,
+        totalFiles: files.length,
+        downloadedBytes: 0,
+        totalBytes: expectedTotalBytes,
+      },
+    }))
+
     let anySucceeded = false
+    let totalBytesWritten = 0
     try {
       await mapPool(files, SETUP_DOWNLOAD_CONCURRENCY, async (file) => {
-        const ok = await handleDownloadModel(modelId, file.filename, { skipRestart: true })
-        if (!ok) {
-          throw new Error(`下载失败：${file.filename}`)
+        if (canceledModelsRef.current.has(modelId)) {
+          throw new Error('已取消模型下载。')
         }
-        anySucceeded = true
+        inFlightSet.add(file.filename)
+        try {
+          const out = await ipc.downloadModel(modelId, file.filename)
+          const doneBytes = out.bytes_written || file.size_bytes || 0
+          totalBytesWritten += doneBytes
+          fileMap.set(file.filename, {
+            downloaded: doneBytes,
+            total: file.size_bytes ?? doneBytes,
+          })
+          const meta = batchMetaByModelRef.current.get(modelId)
+          if (meta) {
+            meta.completedFiles += 1
+          }
+          recomputeModelPackProgress(modelId)
+          anySucceeded = true
+          if (canceledModelsRef.current.has(modelId)) {
+            throw new Error('已取消模型下载。')
+          }
+        } finally {
+          inFlightSet.delete(file.filename)
+        }
       })
-    } catch {
-      // Individual errors are already surfaced by runTrackedDownload.
+
+      if (!canceledModelsRef.current.has(modelId)) {
+        setModels(await ipc.listModelCatalog())
+        const sizeNote =
+          totalBytesWritten > 0 ? `（${(totalBytesWritten / 1_000_000).toFixed(1)} MB）` : ''
+        notify(`下载完成：${displayName}${sizeNote}。`, 'ok')
+      }
+    } catch (err: unknown) {
+      if (canceledModelsRef.current.has(modelId)) {
+        notify(`已取消下载：${displayName}。`, 'info')
+      } else {
+        // Strict no cross-source fallback: surface the error from the selected source directly.
+        notify(ipcErrorMessage(err, '下载模型失败。'), 'error')
+      }
+      if (anySucceeded) {
+        try {
+          setModels(await ipc.listModelCatalog())
+        } catch {
+          // Ignore secondary refresh error after failure/cancellation.
+        }
+      }
     } finally {
       if (anySucceeded) {
         onModelsChanged?.()
@@ -668,7 +823,17 @@ export function ServiceHub({
           await handleRestartMineruAfterDownload()
         }
       }
+      canceledModelsRef.current.delete(modelId)
+      inFlightFilesByModelRef.current.delete(modelId)
+      batchFileProgressByModelRef.current.delete(modelId)
+      batchMetaByModelRef.current.delete(modelId)
       setBatchDownloadingModels((prev) => {
+        const next = { ...prev }
+        delete next[modelId]
+        return next
+      })
+      setModelPackProgress((prev) => {
+        if (!(modelId in prev)) return prev
         const next = { ...prev }
         delete next[modelId]
         return next
@@ -676,29 +841,15 @@ export function ServiceHub({
     }
   }
 
-  async function handleDownloadModel(
-    modelId: string,
-    filename: string,
-    options?: { skipRestart?: boolean },
-  ): Promise<boolean> {
-    if (!filename.trim()) {
-      notify('暂无预置文件清单，请在本地目录放置权重。', 'info')
-      return false
-    }
-    return runTrackedDownload(
-      `${modelId}::${filename}`,
-      modelId,
-      filename,
-      () => ipc.downloadModel(modelId, filename),
-      options?.skipRestart,
-    )
-  }
-
-  async function handleCancelDownload(modelId: string, filename: string) {
+  async function handleCancelModelBatch(modelId: string) {
+    canceledModelsRef.current.add(modelId)
     if (!desktopConnected) return
+    const inFlight = Array.from(inFlightFilesByModelRef.current.get(modelId) ?? [])
+    if (inFlight.length === 0) return
     try {
-      const ok = await ipc.cancelModelDownload(modelId, filename)
-      if (ok) notify(`已取消下载：${filename}`, 'info')
+      await Promise.allSettled(
+        inFlight.map((filename) => ipc.cancelModelDownload(modelId, filename)),
+      )
     } catch (err: unknown) {
       notify(ipcErrorMessage(err, '取消下载失败。'), 'error')
     }
@@ -716,7 +867,58 @@ export function ServiceHub({
     }
   }
 
-  async function handleTestConnection(providerId: string, draftBaseUrl?: string) {
+  async function handleRevealModel(modelId: string) {
+    if (!desktopConnected) {
+      notify(SERVICE_HUB_COPY.previewModeHint, 'info')
+      return
+    }
+    try {
+      await ipc.revealModelInFinder(modelId)
+    } catch (err: unknown) {
+      notify(ipcErrorMessage(err, '在 Finder 中查看模型失败。'), 'error')
+    }
+  }
+
+  async function handleFetchProviderModels(
+    providerId: string,
+    draftBaseUrl?: string,
+    draftApiKey?: string,
+    customHeaders?: Record<string, string>,
+  ): Promise<string[]> {
+    if (!desktopConnected) {
+      throw new Error(SERVICE_HUB_COPY.previewModeHint)
+    }
+    const profile = providers.find((p) => p.id === providerId)
+    const effectiveBaseUrl =
+      draftBaseUrl?.trim() ||
+      configRef.current.provider_overrides?.[providerId]?.base_url ||
+      profile?.base_url ||
+      providerId
+    if (profile && profile.kind === 'cloud' && offlineLock) {
+      let host = effectiveBaseUrl
+      try {
+        host = new URL(effectiveBaseUrl).host
+      } catch {
+        // Keep raw label when URL is malformed.
+      }
+      throw new Error(STATUS_COPY.offlineBlocked(host))
+    }
+    const rawList = await ipc.listProviderModels(
+      providerId,
+      draftBaseUrl?.trim() || null,
+      draftApiKey?.trim() || null,
+      customHeaders && Object.keys(customHeaders).length > 0 ? customHeaders : null,
+    )
+    const normalized = Array.from(new Set(rawList.map((m) => m.trim()).filter(Boolean)))
+    setFetchedModelsByProvider((prev) => ({ ...prev, [providerId]: normalized }))
+    return normalized
+  }
+
+  async function handleTestConnection(
+    providerId: string,
+    draftBaseUrl?: string,
+    draft?: ProviderProbeDraft,
+  ) {
     const start = performance.now()
     setTestingProviderId(providerId)
     try {
@@ -748,7 +950,7 @@ export function ServiceHub({
         return
       }
       if (desktopConnected && profile && profile.id !== 'mdx_local') {
-        const list = await ipc.testProviderConnection(providerId, draftBaseUrl)
+        const list = await ipc.testProviderConnection(providerId, draftBaseUrl, draft ?? null)
         const latencyMs = Math.round(performance.now() - start)
         const text =
           list.length > 0
@@ -773,25 +975,117 @@ export function ServiceHub({
   async function handleSaveProviderConfig(
     providerId: string,
     baseUrl: string,
-    flags: { clearThinking: boolean; providerPin: string },
+    flags: ProviderSaveFlags,
   ) {
     const current = configRef.current
     const profile = providers.find((p) => p.id === providerId)
+    const prevOverride = current.provider_overrides?.[providerId]
     const trimmedUrl = baseUrl.trim()
     const trimmedPin = flags.providerPin.trim()
+    const hasDefaultModelUpdate = flags.defaultModel !== undefined
+    const nextDefaultModel = hasDefaultModelUpdate
+      ? flags.defaultModel?.trim() || undefined
+      : prevOverride?.default_model?.trim() || undefined
     const nextOverride: ProviderOverride = {
       base_url: trimmedUrl || undefined,
+      ...(nextDefaultModel ? { default_model: nextDefaultModel } : {}),
       clear_thinking_enabled: profile?.supports_clear_thinking ? flags.clearThinking : undefined,
       provider_pin: profile?.supports_provider_pin && trimmedPin ? trimmedPin : undefined,
+      ...(providerId === 'custom_local' && flags.gatewayProtocol
+        ? { gateway_protocol: flags.gatewayProtocol }
+        : {}),
+      ...(providerId === 'custom_local' &&
+      flags.customHeaders &&
+      Object.keys(flags.customHeaders).length > 0
+        ? { custom_headers: flags.customHeaders }
+        : {}),
+      ...(providerId === 'custom_local' &&
+      flags.extraBody &&
+      Object.keys(flags.extraBody).length > 0
+        ? { extra_body: flags.extraBody }
+        : {}),
     }
-    const nextOverrides: Record<string, ProviderOverride> = {
-      ...(current.provider_overrides ?? {}),
-      [providerId]: nextOverride,
+    let nextConfig: ServiceHubConfig = {
+      ...current,
+      provider_overrides: {
+        ...(current.provider_overrides ?? {}),
+        [providerId]: nextOverride,
+      },
+    }
+    if (hasDefaultModelUpdate) {
+      nextConfig = syncCustomGatewayModelToRoutes(
+        nextConfig,
+        providerId,
+        prevOverride?.default_model,
+        flags.defaultModel,
+      )
+    }
+    await persistConfig(nextConfig, {
+      successNotice: `已保存配置：${profile?.name ?? providerId}。`,
+    })
+  }
+
+  async function handleSelectProxyMode(mode: ProxyMode) {
+    setProxyModeDraft(mode)
+    setProxyValidationError(null)
+    if (mode === 'custom') return
+    const current = configRef.current
+    const prevProxy = current.proxy ?? DEFAULT_PROXY_CONFIG
+    const nextProxy: ProxyConfig = {
+      ...prevProxy,
+      mode,
     }
     await persistConfig(
-      { ...current, provider_overrides: nextOverrides },
-      { successNotice: `已保存配置：${profile?.name ?? providerId}。` },
+      { ...current, proxy: nextProxy },
+      {
+        successNotice: mode === 'direct' ? '已切换为直连模式。' : '已切换为跟随系统代理。',
+      },
     )
+  }
+
+  async function handleSaveCustomProxy() {
+    const validated = validateCustomProxyDraft(proxyHostDraft, proxyPortDraft)
+    if (validated.error) {
+      setProxyValidationError(validated.error)
+      return
+    }
+    setProxyValidationError(null)
+    setSavingProxy(true)
+    try {
+      const password = proxyPasswordDraft.trim()
+      if (password) {
+        if (desktopConnected) {
+          const status = await ipc.setSecret(PROXY_PASSWORD_SECRET_KEY, password)
+          setKeyStatusMap((prev) => ({ ...prev, [PROXY_PASSWORD_SECRET_KEY]: status.configured }))
+        } else {
+          setKeyStatusMap((prev) => ({ ...prev, [PROXY_PASSWORD_SECRET_KEY]: true }))
+        }
+        setProxyPasswordDraft('')
+      }
+      const trimmedUser = proxyUsernameDraft.trim()
+      const nextProxy: ProxyConfig = {
+        mode: 'custom',
+        protocol: proxyProtocolDraft,
+        host: validated.host,
+        port: validated.port,
+        ...(trimmedUser ? { username: trimmedUser } : { username: null }),
+      }
+      await persistConfig(
+        { ...configRef.current, proxy: nextProxy },
+        {
+          successNotice: `已保存自定义代理（${proxyProtocolDraft.toUpperCase()} ${validated.host}:${validated.port}）。`,
+        },
+      )
+    } catch (err: unknown) {
+      notify(ipcErrorMessage(err, '保存代理设置失败。'), 'error')
+    } finally {
+      setSavingProxy(false)
+    }
+  }
+
+  async function handleClearProxyPassword() {
+    await handleDeleteKey(PROXY_PASSWORD_SECRET_KEY)
+    setProxyPasswordDraft('')
   }
 
   async function handleMineruAction(action: 'check' | 'start' | 'stop') {
@@ -1011,12 +1305,25 @@ export function ServiceHub({
                     className={cn(
                       'flex min-w-0 flex-col items-start rounded-lg border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue cursor-pointer',
                       active
-                        ? 'border-accent-blue bg-accent-blue-soft'
+                        ? 'border-selected-border bg-selected-bg ring-1 ring-selected-ring'
                         : 'border-hairline bg-surface-elevated hover:border-ink-muted',
                     )}
                   >
-                    <span className={cn('text-xs font-semibold', active ? 'text-accent-blue' : 'text-ink')}>
-                      {preset.label}
+                    <span className="flex w-full items-center justify-between gap-1.5">
+                      <span
+                        className={cn(
+                          'text-xs font-semibold',
+                          active ? 'text-selected-ink' : 'text-ink',
+                        )}
+                      >
+                        {preset.label}
+                      </span>
+                      {active && (
+                        <Check
+                          className="h-3.5 w-3.5 shrink-0 text-selected-ink"
+                          aria-hidden="true"
+                        />
+                      )}
                     </span>
                     <span className="mt-1 block w-full break-words text-[11px] leading-relaxed text-ink-secondary">
                       {preset.description}
@@ -1063,10 +1370,19 @@ export function ServiceHub({
                 style={{ width: `${usedPct}%` }}
               />
               <div
-                className="absolute bottom-0 top-0 w-px bg-amber-highlight/80"
+                className="absolute bottom-0 top-0 -translate-x-1/2"
                 style={{ left: `${safePct}%` }}
-                title={`${(safeMb / 1024).toFixed(1)} GB 安全线`}
-              />
+              >
+                <Tooltip
+                  content={`${(safeMb / 1024).toFixed(1)} GB 安全线`}
+                  side="top"
+                  className="h-full"
+                >
+                  <span className="flex h-full w-2 items-stretch justify-center">
+                    <span className="h-full w-px bg-amber-highlight/80" />
+                  </span>
+                </Tooltip>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted">
@@ -1086,7 +1402,7 @@ export function ServiceHub({
               <div className="space-y-1">
                 <h2 className="text-xs font-semibold text-ink">本地解析准备</h2>
                 <p className="text-[11px] text-ink-muted">
-                  首次使用先安装 MinerU 4.5.6，再下载模型。默认优先使用 ModelScope 与阿里云 PyPI 镜像，可按需切换。
+                  首次使用先安装 MinerU 4.5.6，再下载模型。默认优先使用 Hugging Face 下载源与阿里云 PyPI 镜像，可按需切换。
                 </p>
               </div>
               {setupNeeded && onOpenSetup && (
@@ -1107,6 +1423,227 @@ export function ServiceHub({
                 testIdPrefix="overview-pypi-mirror"
               />
             </div>
+          </section>
+
+          {/* Global Network Proxy Card */}
+          <section
+            className="rounded-lg border border-hairline bg-surface p-4 space-y-3"
+            data-testid="proxy-settings-section"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="space-y-1">
+                <div className="flex items-center gap-2">
+                  <Globe className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />
+                  <h2 className="text-xs font-semibold text-ink">{SERVICE_HUB_COPY.proxyTitle}</h2>
+                  <Badge tone={savedProxy.mode === 'custom' ? 'blue' : 'neutral'}>
+                    {savedProxy.mode === 'direct'
+                      ? '直连'
+                      : savedProxy.mode === 'system'
+                        ? '跟随系统'
+                        : savedProxy.protocol === 'socks5'
+                          ? 'SOCKS5 代理'
+                          : 'HTTP 代理'}
+                  </Badge>
+                </div>
+                <p className="text-[11px] text-ink-muted">{SERVICE_HUB_COPY.proxySubtitle}</p>
+              </div>
+            </div>
+
+            <div
+              className="grid grid-cols-1 gap-2 sm:grid-cols-3"
+              role="radiogroup"
+              aria-label={SERVICE_HUB_COPY.proxyTitle}
+            >
+              {(
+                [
+                  {
+                    id: 'direct' as const,
+                    label: '直连',
+                    note: '忽略系统代理与环境变量，直接发起网络请求',
+                  },
+                  {
+                    id: 'system' as const,
+                    label: '系统代理',
+                    note: '跟随 macOS 系统网络代理与环境变量设置',
+                  },
+                  {
+                    id: 'custom' as const,
+                    label: '自定义代理',
+                    note: '手动指定 HTTP 或 SOCKS5 代理服务器',
+                  },
+                ] as const
+              ).map((opt) => {
+                const active = proxyModeDraft === opt.id
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    data-testid={`proxy-mode-${opt.id}`}
+                    onClick={() => void handleSelectProxyMode(opt.id)}
+                    className={cn(
+                      'flex cursor-pointer flex-col items-start rounded-lg border p-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue',
+                      active
+                        ? 'border-selected-border bg-selected-bg ring-1 ring-selected-ring'
+                        : 'border-hairline bg-surface-elevated hover:border-ink-muted',
+                    )}
+                  >
+                    <span className="flex w-full items-center justify-between gap-1.5">
+                      <span
+                        className={cn(
+                          'text-xs font-semibold',
+                          active ? 'text-selected-ink' : 'text-ink',
+                        )}
+                      >
+                        {opt.label}
+                      </span>
+                      {active && (
+                        <Check
+                          className="h-3.5 w-3.5 shrink-0 text-selected-ink"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </span>
+                    <span className="mt-0.5 text-[11px] leading-relaxed text-ink-secondary">
+                      {opt.note}
+                    </span>
+                  </button>
+                )
+              })}
+            </div>
+
+            {proxyModeDraft === 'custom' && (
+              <div className="space-y-3 rounded-md border border-hairline bg-surface-elevated p-3">
+                <div className="grid gap-3 sm:grid-cols-[auto_minmax(0,1fr)_110px]">
+                  <div className="space-y-1 text-xs">
+                    <span className="block text-ink-secondary">代理协议</span>
+                    <div className="flex gap-1.5" role="radiogroup" aria-label="代理协议">
+                      {(
+                        [
+                          { id: 'http' as const, label: 'HTTP' },
+                          { id: 'socks5' as const, label: 'SOCKS5' },
+                        ] as const
+                      ).map((p) => {
+                        const active = proxyProtocolDraft === p.id
+                        return (
+                          <Button
+                            key={p.id}
+                            size="sm"
+                            variant={active ? 'selected' : 'secondary'}
+                            role="radio"
+                            aria-checked={active}
+                            data-testid={`proxy-protocol-${p.id}`}
+                            onClick={() => setProxyProtocolDraft(p.id)}
+                          >
+                            {p.label}
+                          </Button>
+                        )
+                      })}
+                    </div>
+                  </div>
+
+                  <label className="space-y-1 text-xs">
+                    <span className="block text-ink-secondary">代理主机</span>
+                    <input
+                      type="text"
+                      value={proxyHostDraft}
+                      onChange={(e) => {
+                        setProxyHostDraft(e.target.value)
+                        if (proxyValidationError) setProxyValidationError(null)
+                      }}
+                      placeholder="127.0.0.1"
+                      aria-label="代理主机"
+                      data-testid="proxy-host-input"
+                      className="w-full rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                    />
+                  </label>
+
+                  <label className="space-y-1 text-xs">
+                    <span className="block text-ink-secondary">代理端口</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={65535}
+                      value={proxyPortDraft}
+                      onChange={(e) => {
+                        setProxyPortDraft(e.target.value)
+                        if (proxyValidationError) setProxyValidationError(null)
+                      }}
+                      placeholder="7890"
+                      aria-label="代理端口"
+                      data-testid="proxy-port-input"
+                      className="w-full rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                    />
+                  </label>
+                </div>
+
+                <div className="space-y-1.5 border-t border-hairline/70 pt-2.5">
+                  <span className="block text-[11px] font-medium text-ink-secondary">
+                    认证（可选）
+                  </span>
+                  <div className="grid gap-2.5 sm:grid-cols-2">
+                    <input
+                      type="text"
+                      value={proxyUsernameDraft}
+                      onChange={(e) => setProxyUsernameDraft(e.target.value)}
+                      placeholder="用户名（可选）"
+                      aria-label="代理用户名"
+                      data-testid="proxy-username-input"
+                      className="w-full rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                    />
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="password"
+                        value={proxyPasswordDraft}
+                        onChange={(e) => setProxyPasswordDraft(e.target.value)}
+                        placeholder={
+                          keyStatusMap[PROXY_PASSWORD_SECRET_KEY]
+                            ? '已加密保存（留空保持不变）'
+                            : '密码（可选，加密存储）'
+                        }
+                        aria-label="代理密码"
+                        data-testid="proxy-password-input"
+                        className="min-w-0 flex-1 rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                      />
+                      {keyStatusMap[PROXY_PASSWORD_SECRET_KEY] && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          data-testid="proxy-clear-password-btn"
+                          onClick={() => void handleClearProxyPassword()}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>{SERVICE_HUB_COPY.proxyClearPassword}</span>
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {proxyValidationError && (
+                  <p
+                    role="alert"
+                    data-testid="proxy-validation-error"
+                    className="text-[11px] text-status-warn"
+                  >
+                    {proxyValidationError}
+                  </p>
+                )}
+
+                <div className="flex justify-end">
+                  <Button
+                    size="sm"
+                    variant="default"
+                    disabled={savingProxy}
+                    data-testid="proxy-save-btn"
+                    onClick={() => void handleSaveCustomProxy()}
+                  >
+                    {SERVICE_HUB_COPY.proxySave}
+                  </Button>
+                </div>
+              </div>
+            )}
           </section>
 
           {/* Local MinerU Process Card */}
@@ -1238,7 +1775,11 @@ export function ServiceHub({
                             })
                             handleUpdateRoute(r.capability, {
                               provider_id: pid || null,
-                              model_id: pickDefaultModelForCapability(matched, r.capability),
+                              model_id: pickDefaultModelForCapability(
+                                matched,
+                                r.capability,
+                                matched ? configRef.current.provider_overrides?.[matched.id] : undefined,
+                              ),
                             })
                           }}
                         />
@@ -1277,9 +1818,24 @@ export function ServiceHub({
                             className="h-7 w-full rounded-md border border-hairline bg-surface-elevated px-2 font-mono text-[11px] text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
                           />
                           <datalist id={`models-${r.capability}`}>
-                            {filterModelsForCapability(activeProvider.default_models, r.capability).map((m) => (
-                              <option key={m} value={m} />
-                            ))}
+                            {Array.from(
+                              new Set([
+                                ...(config.provider_overrides?.[activeProvider.id]?.default_model
+                                  ? [
+                                      config.provider_overrides[activeProvider.id].default_model!.trim(),
+                                    ]
+                                  : []),
+                                ...(fetchedModelsByProvider[activeProvider.id] ?? []),
+                                ...filterModelsForCapability(
+                                  activeProvider.default_models,
+                                  r.capability,
+                                ),
+                              ]),
+                            )
+                              .filter(Boolean)
+                              .map((m) => (
+                                <option key={m} value={m} />
+                              ))}
                           </datalist>
                         </>
                       ) : (
@@ -1309,10 +1865,10 @@ export function ServiceHub({
           </section>
         </TabsPanel>
 
-        {/* Tab 3: Grouped, Searchable Provider Pool + Single ProviderEditor */}
+        {/* Tab 3: Grouped, Searchable Provider Pool + Modular ProviderEditor */}
         <TabsPanel value="providers" className="space-y-4">
-          <div className="grid gap-4 md:grid-cols-[220px_minmax(0,1fr)] lg:grid-cols-[248px_minmax(0,1fr)]">
-            <aside className="rounded-lg border border-hairline bg-surface p-2.5 flex flex-col gap-2.5">
+          <div className="grid gap-4 md:grid-cols-[248px_minmax(0,1fr)] lg:grid-cols-[276px_minmax(0,1fr)]">
+            <aside className="flex flex-col gap-2.5 rounded-lg border border-hairline bg-surface p-2.5">
               <div className="relative">
                 <Search
                   className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted"
@@ -1333,17 +1889,31 @@ export function ServiceHub({
                 role="tablist"
                 aria-label={SERVICE_HUB_COPY.poolTitle}
                 aria-orientation="vertical"
-                className="folio-scroll max-h-52 space-y-3 overflow-y-auto pr-0.5 md:max-h-[460px] lg:max-h-[540px]"
+                className="folio-scroll max-h-52 space-y-4 overflow-y-auto pr-0.5 md:max-h-[480px] lg:max-h-[560px]"
               >
-                {groupedProviders.map((group) => (
-                  <div key={group.id} className="space-y-1">
-                    <p className="px-2 text-[10px] font-semibold uppercase tracking-wide text-ink-muted">
-                      {group.label} · {group.items.length}
-                    </p>
-                    <div className="space-y-0.5">
+                {groupedProviders.map((group, groupIdx) => (
+                  <div
+                    key={group.id}
+                    className={cn(
+                      'space-y-1.5',
+                      groupIdx > 0 && 'border-t border-hairline/70 pt-3',
+                    )}
+                  >
+                    <div className="flex items-center justify-between px-2 py-0.5 text-[11px] font-semibold tracking-wide text-ink-secondary">
+                      <span>{group.label}</span>
+                      <span className="font-mono text-[10px] font-medium text-ink-muted tabular-nums">
+                        {group.items.length}
+                      </span>
+                    </div>
+                    <div
+                      data-testid={`provider-group-items-${group.id}`}
+                      className="ml-3 border-l border-hairline pl-3.5 space-y-1"
+                    >
                       {group.items.map((p) => {
                         const active = p.id === selectedProvider.id
                         const flatIdx = flatIdxById.get(p.id) ?? 0
+                        const isNoKeyCloud =
+                          p.kind === 'cloud' && !p.requires_api_key && !p.secret_key_id
                         const configured =
                           p.id === 'custom_local'
                             ? Boolean(
@@ -1352,7 +1922,13 @@ export function ServiceHub({
                             : p.kind === 'local'
                               ? Boolean(localProviderInstalled.get(p.id)) ||
                                 (p.id === 'mineru_local' && Boolean(mineruHealth?.reachable))
-                              : Boolean(p.secret_key_id && keyStatusMap[p.secret_key_id])
+                              : !p.requires_api_key ||
+                                Boolean(p.secret_key_id && keyStatusMap[p.secret_key_id])
+                        const statusTooltip = isNoKeyCloud
+                          ? '已就绪 · 无需 API Key'
+                          : configured
+                            ? '已配置'
+                            : '未配置'
 
                         return (
                           <button
@@ -1367,21 +1943,30 @@ export function ServiceHub({
                             onKeyDown={(e) => handleProviderKeyDown(e, flatIdx)}
                             data-testid={`provider-tab-${p.id}`}
                             className={cn(
-                              'flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue cursor-pointer',
+                              'relative flex w-full cursor-pointer items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue',
                               active
-                                ? 'bg-accent-blue-soft font-medium text-accent-blue'
-                                : 'text-ink-secondary hover:bg-surface-elevated hover:text-ink',
+                                ? 'border-selected-border bg-selected-bg font-semibold text-selected-ink shadow-xs'
+                                : 'border-transparent text-ink-secondary hover:bg-surface-elevated hover:text-ink',
                             )}
                           >
+                            {active && (
+                              <span
+                                aria-hidden="true"
+                                className="pointer-events-none absolute bottom-1.5 left-0.5 top-1.5 w-[2.5px] rounded-full bg-accent-blue"
+                              />
+                            )}
                             <span className="truncate">{p.name}</span>
-                            <span
-                              className={cn(
-                                'h-2 w-2 shrink-0 rounded-full',
-                                configured ? 'bg-status-ok' : 'bg-hairline',
-                              )}
-                              title={configured ? '已配置' : '未配置'}
-                              aria-hidden="true"
-                            />
+                            <Tooltip content={statusTooltip} side="right">
+                              <span
+                                data-testid={`provider-status-${p.id}`}
+                                data-configured={configured ? 'true' : 'false'}
+                                className={cn(
+                                  'h-2 w-2 shrink-0 rounded-full',
+                                  configured ? 'bg-status-ok' : 'bg-hairline',
+                                )}
+                                aria-hidden="true"
+                              />
+                            </Tooltip>
                           </button>
                         )
                       })}
@@ -1412,56 +1997,24 @@ export function ServiceHub({
                 modelSource={config.model_source}
                 models={scopedModels}
                 offlineLock={offlineLock}
-                activeDownloads={activeDownloads}
-                downloadProgress={downloadProgress}
-                downloadingAllModels={batchDownloadingModels}
+                cachedModels={fetchedModelsByProvider[selectedProvider.id]}
+                downloadingModels={batchDownloadingModels}
+                modelPackProgress={modelPackProgress}
                 connectionTestResult={testResults[selectedProvider.id] ?? null}
                 testingConnection={testingProviderId === selectedProvider.id}
-                onModelDirChange={(dir) => {
-                  const next = { ...configRef.current, model_dir: dir }
-                  configRef.current = next
-                  setConfig(next)
-                }}
-                onModelDirBlur={(dir) => {
-                  const trimmed = dir.trim()
-                  if (!trimmed) return
-                  const persistedDir = appSettingsRef.current?.service_hub.model_dir.trim()
-                  if (persistedDir !== undefined && trimmed === persistedDir) return
-                  if (!desktopConnected && trimmed === configRef.current.model_dir.trim()) return
-                  void persistConfig(
-                    { ...configRef.current, model_dir: trimmed },
-                    { successNotice: '已保存模型目录。', refreshCatalog: true },
-                  )
-                }}
                 onOpenModelDir={handleOpenModelDir}
+                onRevealModel={handleRevealModel}
                 onModelSourceChange={(src) => void handleModelSourceChange(src)}
                 onSaveKey={handleSaveKey}
                 onDeleteKey={handleDeleteKey}
                 onSaveConfig={handleSaveProviderConfig}
-                onDownloadModel={handleDownloadModel}
-                onDownloadAllModels={handleDownloadModelBatch}
+                onFetchModels={handleFetchProviderModels}
+                onDownloadModelPack={handleDownloadModelBatch}
+                onCancelModelPack={handleCancelModelBatch}
                 onAfterModelBatchDownload={async (modelId) => {
                   if (isMineruModelId(modelId)) {
                     await handleRestartMineruAfterDownload()
                   }
-                }}
-                onCancelDownload={handleCancelDownload}
-                onPreviewHfVariant={async (catalogModelId, repo) => {
-                  if (!desktopConnected) {
-                    throw new Error(SERVICE_HUB_COPY.previewModeHint)
-                  }
-                  if (offlineLock) {
-                    throw new Error(STATUS_COPY.offlineBlocked(modelSourceHost(config.model_source)))
-                  }
-                  return ipc.previewHfModelVariant(catalogModelId, repo)
-                }}
-                onDownloadHfFile={async (catalogModelId, repo, filename, confirmed) => {
-                  await runTrackedDownload(
-                    `${repo}::${filename}`,
-                    catalogModelId,
-                    filename,
-                    () => ipc.downloadHfModelFile(catalogModelId, repo, filename, confirmed),
-                  )
                 }}
                 onTestConnection={handleTestConnection}
               />
@@ -1481,7 +2034,8 @@ export function ServiceHub({
                     <Button
                       key={f}
                       size="sm"
-                      variant={typography.font_family === f ? 'default' : 'secondary'}
+                      variant={typography.font_family === f ? 'selected' : 'secondary'}
+                      aria-pressed={typography.font_family === f}
                       onClick={() => handleTypographyPatch({ font_family: f })}
                       className="flex-1"
                     >

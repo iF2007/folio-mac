@@ -21,20 +21,24 @@ On Macs with 16 GB or less unified memory, Folio enforces an in-app safe memory 
 
 ## Core capabilities
 
-Eight capabilities route independently in **设置 -> 服务与模型**:
+Eight capabilities route independently in **设置 -> 服务与模型**, and can also be switched on the fly from the top-bar **路由** quick switcher outside Settings:
 
 | Capability | Local runtime | Default |
 | :--- | :--- | :--- |
 | OCR and layout | MinerU 4.5.6 (`>= 4.5.0`) | Local MinerU, `standard` |
 | Chat | oMLX, llama.cpp, mlx-lm, Ollama, custom local gateway | Unset until a local runtime or API key is configured |
 | Region vision Q&A | oMLX, llama.cpp, mlx-vlm, Ollama, custom local gateway | Follows chat |
-| Translation | Hy-MT3 1.8B or chat model | Follows chat; supports LaTeX placeholder protection |
+| Translation | Hy-MT3 1.8B, chat model, or keyless Google Translate (`google_translate_free`) | Follows chat; supports auto-detect source, default zh↔en, explicit target language, and LaTeX placeholder protection |
 | Embeddings | EmbeddingGemma 2, Qwen3-Embedding-0.6B | On demand, FTS5 fallback |
 | Reranker | Qwen3-Reranker-0.6B | Off, RRF fusion (when enabled: 18 to 6 rerank with RRF fallback) |
 | Dictionary | Read-only `.mdx` | Local `.mdx` only |
 | Postprocess | Reuses chat model | Off |
 
 Presets: `local_offline`, `hybrid_fast`, `cloud_lite`, and `custom`.
+
+- **Custom local gateway (`custom_local`)**: Supports **Chat Completions** (`/chat/completions`) and **Responses** (`/responses`) protocols, `/models` discovery picker alongside manual model ID input, custom HTTP headers, and extra top-level JSON request body merging.
+- **Global proxy**: Configured under **设置 -> 服务与模型 -> 预设与概览** (`direct`, `system`, or `custom` HTTP / SOCKS5 with encrypted password storage in `SecretVault`). Applies to all outbound HTTP/HTTPS requests (online model APIs, model downloads, and keyless Google Translate), while loopback addresses (`127.0.0.1`, `localhost`, `::1`) always connect directly.
+- **Reader productivity**: Recognized blocks support one-click quick copy and multi-format copy (plain text, Markdown, LaTeX equations, Markdown/TSV/HTML tables, and bilingual output), the Companion panel width is draggable and persisted, and UI tooltips appear after `120 ms`.
 
 When strict offline lock is enabled, outbound non-loopback HTTP requests are blocked on send and every redirect hop, proxies are disabled for loopback and Unix sockets, and local `mineru-api` is forced to `source: local`, `MINERU_MODEL_SOURCE=local`, and `HF_HUB_OFFLINE=1`.
 
@@ -44,7 +48,7 @@ On startup, Folio checks host Python (3.11 to 3.14 across Homebrew, miniforge, c
 
 1. If Python, MinerU (`>= 4.5.0`), and the saved model pack are ready, Folio starts `mineru-api` in the background and opens the library immediately.
 2. If anything is missing, Folio opens **准备本地解析** with three steps inside the app: verify Python and `uv`, install `mineru==4.5.6` into `~/mineru-venv`, and download the selected model pack.
-3. **Mainland China defaults:** In-app MinerU installation defaults to the **Aliyun** PyPI mirror (`mirrors.aliyun.com/pypi/simple`), with **Tsinghua TUNA** and **PyPI Official** selectable in UI. Model downloads default to **ModelScope** (`modelscope.cn`), with **HF-Mirror** (`hf-mirror.com`) and **Hugging Face** selectable in the setup sheet, and **本地离线** available under **设置 -> 服务与模型** (**模型下载源**).
+3. **Download & mirror defaults:** In-app MinerU installation defaults to the **Aliyun** PyPI mirror (`mirrors.aliyun.com/pypi/simple`), with **Tsinghua TUNA** and **PyPI Official** selectable in UI. Model downloads default to **Hugging Face**, ordered **Hugging Face** -> **hf-mirror** -> **ModelScope** (with strictly no automatic cross-source fallback on failure), and **本地离线** available under **设置 -> 服务与模型** (**模型下载源**). The model download UI hides individual filenames, displays the default download path as read-only, and provides **在 Finder 中查看** for installed models.
 4. Both MinerU installation and model downloads stream live progress inside the app and can be canceled at any time. A copyable shell command matching the selected Python and PyPI mirror is also available.
 5. **稍后配置** closes the sheet and leaves **完成本地解析设置** on the library bar.
 
@@ -98,7 +102,7 @@ xattr -cr /Applications/Folio.app
 ## Architecture
 
 - `crates/folio-core/`: Pure Rust domain core containing SQLite WAL + FTS5 + trigram storage, parse scheduler, MinerU v1 and cloud OCR drivers, LLM and Reranker gateways, hybrid RAG, EPUB and `.mdx` readers, memory guard, encrypted secret vault, backup, and read-only loopback MCP server.
-- `src-tauri/`: Thin Tauri 2 shell (`rlib`) exposing 65 IPC commands, 4 events, an async `folio://` tile protocol, a native CoreGraphics/PDFKit Swift bridge, and process-group lifecycle cleanup on `SIGTERM`/`SIGINT`.
+- `src-tauri/`: Thin Tauri 2 shell (`rlib`) exposing 67 IPC commands, 4 events, an async `folio://` tile protocol, a native CoreGraphics/PDFKit Swift bridge, and process-group lifecycle cleanup on `SIGTERM`/`SIGINT`.
 - `src/`: React 19, Vite 8 (`safari17` target with `.woff2`-only KaTeX fonts), and Tailwind CSS v4.
 
 ## Build from source

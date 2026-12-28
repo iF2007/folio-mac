@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use commands::AppState;
 use folio_core::{
-    default_app_settings, AppSettings, DbHandle, FileDekStore, HttpClient, MemoryGuard,
-    MinerULaunchConfig, MinerUManager, PriorityScheduler, SecretVault, TileCache,
+    default_app_settings, proxy_subprocess_env, AppSettings, DbHandle, FileDekStore, HttpClient,
+    MemoryGuard, MinerULaunchConfig, MinerUManager, PriorityScheduler, ProxyConfig, SecretVault,
+    TileCache, PROXY_PASSWORD_SECRET_KEY,
 };
 use tauri::Manager;
 
@@ -59,28 +60,56 @@ pub fn run() {
             let db = DbHandle::open(data_dir.join("folio.db"))
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
 
-            let initial_offline = tauri::async_runtime::block_on(async {
+            let initial_settings = tauri::async_runtime::block_on(async {
                 match db.get_setting(commands::SETTINGS_DB_KEY.to_string()).await {
                     Ok(Some(raw)) => serde_json::from_str::<AppSettings>(&raw)
-                        .map(|s| s.service_hub.offline_lock)
-                        .unwrap_or_else(|_| default_app_settings().service_hub.offline_lock),
-                    _ => default_app_settings().service_hub.offline_lock,
+                        .unwrap_or_else(|_| default_app_settings()),
+                    _ => default_app_settings(),
                 }
             });
-
-            let http = HttpClient::new(Arc::new(AtomicBool::new(initial_offline)))
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+            let initial_offline = initial_settings.service_hub.offline_lock;
+            let initial_proxy = initial_settings.service_hub.proxy.clone();
 
             // Single-DEK envelope encryption: Keychain on macOS release builds,
-            // 0600 restricted file fallback for dev/ad-hoc/Linux.
+            // 0600 restricted file fallback for dev/ad-hoc.
+            // Initialize SecretVault BEFORE HttpClient so saved proxy credentials are available.
             let secrets = init_secret_vault(db.clone(), &data_dir)
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+
+            let initial_proxy_password = tauri::async_runtime::block_on(async {
+                secrets
+                    .get_key(PROXY_PASSWORD_SECRET_KEY)
+                    .await
+                    .ok()
+                    .flatten()
+            });
+
+            let offline_flag = Arc::new(AtomicBool::new(initial_offline));
+            let http = match HttpClient::new_with_proxy(
+                Arc::clone(&offline_flag),
+                &initial_proxy,
+                initial_proxy_password.as_deref(),
+            ) {
+                Ok(client) => client,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "已保存的全局代理配置无效，启动时回退至系统代理模式"
+                    );
+                    HttpClient::new_with_proxy(offline_flag, &ProxyConfig::default(), None)
+                        .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?
+                }
+            };
 
             let mineru_home = data_dir.join("mineru");
             let mut mineru_cfg =
                 MinerULaunchConfig::default_m1_pro_16gb(mineru_home, String::new());
             mineru_cfg.model_dir = folio_core::default_folio_model_dir();
             mineru_cfg.offline_lock = initial_offline;
+            mineru_cfg.proxy_env = Some(proxy_subprocess_env(
+                &initial_proxy,
+                initial_proxy_password.as_deref(),
+            ));
             let mineru_base_url = mineru_cfg.base_url();
             let mineru_port = mineru_cfg.port;
             let pdf_backend: Arc<dyn folio_core::NativePdfBackend> =
@@ -170,6 +199,7 @@ pub fn run() {
             commands::set_model_source,
             commands::set_pypi_mirror,
             commands::open_model_dir,
+            commands::reveal_model_in_finder,
             commands::install_mineru,
             commands::cancel_mineru_install,
             commands::download_model,
@@ -197,6 +227,7 @@ pub fn run() {
             commands::workspace::get_book_toc,
             commands::workspace::get_epub_chapter,
             commands::workspace::index_page_blocks,
+            commands::workspace::list_provider_models,
             commands::workspace::test_provider_connection,
             commands::workspace::check_chat_readiness,
             commands::workspace::list_conversations,

@@ -55,10 +55,8 @@ Max chips pay off when keeping several local models loaded together, running `ad
 
 1. Install `mineru==4.5.6` into `~/mineru-venv` using the in-app installer in **准备本地解析** (defaults to the Aliyun PyPI mirror; Tsinghua TUNA and PyPI Official are selectable) or copy the equivalent shell command.
 2. Download the recommended pack (`MinerU-4.5_models_onnx` and `MinerU2.5-Pro-2605-1.2B-GGUF`, ~1.67 GB) into `~/Library/Application Support/com.folio-mac.app/models`. Pick the small-model pack (~433 MB) only if disk space is tight; it covers `flash` and `basic`, and you can add the VLM pack later.
-3. Keep the default **ModelScope** download source in mainland China, or switch to **HF-Mirror** or **Hugging Face** before starting downloads.
-4. Keep local translation on Hy-MT3 1.8B unless you have measured a need for 7B.
-
-Other GGUF or safetensors variants from the same model series can be downloaded from Hugging Face or HF-Mirror in **设置 -> 引擎与供应商**.
+3. Keep the default **Hugging Face** download source, or switch to **hf-mirror** or **ModelScope** before starting downloads (downloads do not automatically fall back across sources on failure). The model download page displays the default download path as read-only and offers **在 Finder 中查看** for installed packs.
+4. Keep local translation on Hy-MT3 1.8B unless you have measured a need for 7B (keyless Google Translate is also available for online translation).
 
 ## Scope of measured data
 

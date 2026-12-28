@@ -13,19 +13,22 @@ use folio_core::{
     download_verified_file_with_progress, effective_mineru_tier_ceiling,
     ensure_mineru_complete_manifests, existing_download_outcome_checked, expand_user_path,
     find_model_entry, inspect_local_runtime_for_mirror, is_mineru_pack, is_model_installed,
-    list_hf_repo_files, list_model_catalog_status_with_mineru, load_or_create_engine_config,
-    loose_series_match, migrate_legacy_model_id, mineru_models_dir, mineru_version_near,
-    mineru_version_supported, normalize_hf_repo, provider_presets, reclaim_mineru_listener,
-    recommended_app_safe_limit_mb, required_mineru_model_ids, resolve_download_url,
-    resolve_hf_repo_file_url, resolve_install_command_spec, resolve_model_target_path,
+    legacy_folio_model_dir, list_hf_repo_files, list_model_catalog_status_with_mineru,
+    load_or_create_engine_config, loose_series_match, migrate_legacy_model_id, mineru_models_dir,
+    mineru_version_near, mineru_version_supported, normalize_hf_repo, provider_presets,
+    proxy_subprocess_env, reclaim_mineru_listener, recommended_app_safe_limit_mb,
+    required_mineru_model_ids, resolve_download_url, resolve_hf_repo_file_url,
+    resolve_install_command_spec, resolve_installed_model_dir, resolve_model_target_path,
     sample_system_pressure, save_engine_config, scene_preset_config, sync_mineru_packs,
-    validate_model_filename, wait_mineru_ready_unlocked, AppSettings, CapabilityId, DbHandle,
-    DownloadOutcome, FolioEngineConfig, HfModelPreview, HttpClient, JobSnapshot, KeyStatus,
-    LocalRuntimeStatus, McpServerConfig, McpServerHandle, MdxDictionary, MemoryBudgetReport,
-    MemoryGuard, MinerUError, MinerUHealthStatus, MinerUInstallPlan, MinerULaunchConfig,
-    MinerUManager, MinerUPackChoice, MinerUSmallBackend, MinerUVlmEngine, ModelCatalogStatus,
-    ModelSource, NativePdfBackend, ParseTier, PresetId, PriorityScheduler, ProviderProfile,
-    PypiMirror, RouteTargetKind, SecretVault, ServiceHubConfig, TileCache,
+    validate_custom_headers, validate_model_filename, validate_proxy_config,
+    wait_mineru_ready_unlocked, AppSettings, CapabilityId, DbHandle, DownloadOutcome,
+    FolioEngineConfig, HfModelPreview, HttpClient, JobSnapshot, KeyStatus, LocalRuntimeStatus,
+    McpServerConfig, McpServerHandle, MdxDictionary, MemoryBudgetReport, MemoryGuard, MinerUError,
+    MinerUHealthStatus, MinerUInstallPlan, MinerULaunchConfig, MinerUManager, MinerUPackChoice,
+    MinerUSmallBackend, MinerUVlmEngine, ModelCatalogStatus, ModelEntry, ModelSource,
+    NativePdfBackend, ParseTier, PresetId, PriorityScheduler, ProviderProfile, ProxyConfig,
+    ProxyEnvPlan, PypiMirror, RouteTargetKind, SecretVault, ServiceHubConfig, TileCache,
+    PROXY_PASSWORD_SECRET_KEY,
 };
 use serde::Serialize;
 use tauri::{Emitter, State};
@@ -287,6 +290,24 @@ fn migrate_legacy_route_models(settings: &mut AppSettings) -> bool {
     changed
 }
 
+const DEFAULT_MODEL_DIR_DISPLAY: &str = "~/Library/Application Support/com.folio-mac.app/models";
+const LEGACY_MODEL_DIR_DISPLAY: &str = "~/Library/Application Support/Folio/models";
+
+/// Normalize empty or legacy pre-alpha.7 default `model_dir` onto the unified bundle path
+/// without disturbing explicit custom or isolated test directories.
+fn normalize_legacy_model_dir(settings: &mut AppSettings) -> bool {
+    let trimmed = settings.service_hub.model_dir.trim();
+    let is_legacy = trimmed.is_empty()
+        || trimmed == LEGACY_MODEL_DIR_DISPLAY
+        || expand_user_path(trimmed) == legacy_folio_model_dir();
+    if is_legacy && settings.service_hub.model_dir != DEFAULT_MODEL_DIR_DISPLAY {
+        settings.service_hub.model_dir = DEFAULT_MODEL_DIR_DISPLAY.to_string();
+        true
+    } else {
+        false
+    }
+}
+
 /// Keep local `mineru_local` OCR route's `model_id` aligned with `default_parse_tier`
 /// when it uses the canonical `MinerU-4.5-*` naming (G1-N1).
 fn sync_local_ocr_route_model_id(settings: &mut AppSettings) -> bool {
@@ -409,7 +430,8 @@ pub async fn load_app_settings(state: &AppState) -> Result<AppSettings, String> 
             Ok(mut parsed) => {
                 let migrated = migrate_legacy_route_models(&mut parsed);
                 let synced = sync_local_ocr_route_model_id(&mut parsed);
-                if migrated || synced {
+                let normalized_dir = normalize_legacy_model_dir(&mut parsed);
+                if migrated || synced || normalized_dir {
                     let json = serde_json::to_string(&parsed).map_err(|e| e.to_string())?;
                     db.set_setting(SETTINGS_DB_KEY.to_string(), json)
                         .await
@@ -501,6 +523,7 @@ fn has_allowed_external_vlm_url(vlm_server_url: Option<&str>, offline_lock: bool
         processing_window_size: 16,
         max_concurrent_windows: 1,
         tier_ceiling: ParseTier::Standard,
+        proxy_env: None,
         small_backend: MinerUSmallBackend::Onnx,
         vlm_engine: MinerUVlmEngine::LlamaCpp,
         offline_lock: true,
@@ -587,6 +610,14 @@ pub(crate) async fn save_settings_inner(
         (cfg.tier_ceiling, cfg.vlm_server_url.clone())
     };
     sync_local_ocr_route_model_id(&mut settings);
+    // Validate proxy & custom gateway headers BEFORE touching folio.yaml, SQLite, or offline-lock.
+    validate_proxy_config(&settings.service_hub.proxy).map_err(|e| e.to_string())?;
+    for (provider_id, ov) in &settings.service_hub.provider_overrides {
+        if !ov.custom_headers.is_empty() {
+            validate_custom_headers(&ov.custom_headers)
+                .map_err(|e| format!("供应商 {provider_id} 自定义请求头无效：{e}"))?;
+        }
+    }
     let target_lock = settings.service_hub.offline_lock;
     let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
     // Validate and persist engine fields BEFORE mutating SQLite or offline-lock state so
@@ -628,7 +659,31 @@ pub(crate) async fn save_settings_inner(
     Ok(settings)
 }
 
+pub async fn reload_http_proxy(state: &AppState, proxy: &ProxyConfig) {
+    let password = state
+        .secrets
+        .get_key(PROXY_PASSWORD_SECRET_KEY)
+        .await
+        .ok()
+        .flatten();
+    if let Err(err) = state.http.set_proxy_config(proxy, password.as_deref()) {
+        tracing::warn!(
+            error = %err,
+            "应用全局代理配置失败，回退至系统代理模式"
+        );
+        let _ = state.http.set_proxy_config(&ProxyConfig::default(), None);
+    }
+}
+
 pub async fn apply_runtime_settings(state: &AppState, settings: &AppSettings) {
+    reload_http_proxy(state, &settings.service_hub.proxy).await;
+    let proxy_password = state
+        .secrets
+        .get_key(PROXY_PASSWORD_SECRET_KEY)
+        .await
+        .ok()
+        .flatten();
+    let proxy_env = proxy_subprocess_env(&settings.service_hub.proxy, proxy_password.as_deref());
     state
         .scheduler
         .set_preload_radius(u32::from(settings.typography.preload_pages));
@@ -637,7 +692,7 @@ pub async fn apply_runtime_settings(state: &AppState, settings: &AppSettings) {
     let data_dir = state.data_dir.clone();
     let mineru_models_root = state.mineru_models_root.clone();
     let settings_owned = settings.clone();
-    let cfg = match tokio::task::spawn_blocking(move || {
+    let mut cfg = match tokio::task::spawn_blocking(move || {
         mineru_launch_config_with_context(
             mineru_home,
             &settings_owned,
@@ -654,6 +709,7 @@ pub async fn apply_runtime_settings(state: &AppState, settings: &AppSettings) {
             return;
         }
     };
+    cfg.proxy_env = Some(proxy_env);
     state.set_mineru_endpoint(cfg.base_url(), cfg.port);
     let mut mgr = state.mineru.lock().await;
     mgr.set_config(cfg);
@@ -815,6 +871,14 @@ pub async fn set_secret(
     key_id: String,
     value: String,
 ) -> Result<KeyStatus, String> {
+    set_secret_inner(&state, &key_id, &value).await
+}
+
+pub(crate) async fn set_secret_inner(
+    state: &AppState,
+    key_id: &str,
+    value: &str,
+) -> Result<KeyStatus, String> {
     let trimmed_id = key_id.trim();
     if trimmed_id.is_empty() {
         return Err("密钥标识不能为空。".to_string());
@@ -824,9 +888,14 @@ pub async fn set_secret(
     }
     state
         .secrets
-        .set_key(trimmed_id, &value)
+        .set_key(trimmed_id, value)
         .await
         .map_err(|e| e.to_string())?;
+    if trimmed_id == PROXY_PASSWORD_SECRET_KEY {
+        if let Ok(settings) = load_app_settings(state).await {
+            reload_http_proxy(state, &settings.service_hub.proxy).await;
+        }
+    }
     Ok(KeyStatus {
         key_id: trimmed_id.to_string(),
         configured: true,
@@ -835,11 +904,22 @@ pub async fn set_secret(
 
 #[tauri::command]
 pub async fn delete_secret(state: State<'_, AppState>, key_id: String) -> Result<bool, String> {
-    state
+    delete_secret_inner(&state, &key_id).await
+}
+
+pub(crate) async fn delete_secret_inner(state: &AppState, key_id: &str) -> Result<bool, String> {
+    let trimmed_id = key_id.trim();
+    let deleted = state
         .secrets
-        .delete_key(key_id.trim())
+        .delete_key(trimmed_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if trimmed_id == PROXY_PASSWORD_SECRET_KEY {
+        if let Ok(settings) = load_app_settings(state).await {
+            reload_http_proxy(state, &settings.service_hub.proxy).await;
+        }
+    }
+    Ok(deleted)
 }
 
 #[tauri::command]
@@ -1009,6 +1089,106 @@ pub async fn open_model_dir(
     let open_res = app.opener().open_path(&dir_str, None::<&str>);
     open_res.map_err(|e| format!("无法在访达中打开模型目录：{e}"))?;
     Ok(dir_str)
+}
+
+fn validate_reveal_root(root: &Path) -> Result<Option<PathBuf>, String> {
+    if is_disallowed_bundle_extension(root) {
+        return Err("出于安全限制，拒绝访问应用程序包或可执行脚本目录。".to_string());
+    }
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("出于安全限制，拒绝在符号链接目录中定位模型。".to_string());
+            }
+            if !meta.is_dir() {
+                return Ok(None);
+            }
+            let canonical =
+                std::fs::canonicalize(root).map_err(|e| format!("解析模型根目录失败：{e}"))?;
+            if is_disallowed_bundle_extension(&canonical) {
+                return Err("出于安全限制，拒绝访问应用程序包或可执行脚本目录。".to_string());
+            }
+            Ok(Some(canonical))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("读取模型根目录失败：{err}")),
+    }
+}
+
+/// Pure path resolver shared by `reveal_model_in_finder`: verifies that `entry` is genuinely
+/// installed under `model_dir` (or `mineru_models_root` for MinerU packs), rejects symlinks,
+/// path escapes, and disallowed macOS bundle extensions.
+pub(crate) fn resolve_installed_model_dir_for_reveal(
+    model_dir: &Path,
+    mineru_models_root: &Path,
+    entry: &ModelEntry,
+) -> Result<PathBuf, String> {
+    let canonical_model_root = validate_reveal_root(model_dir)?;
+    let canonical_mineru_root = if is_mineru_pack(&entry.id) && mineru_models_root != model_dir {
+        validate_reveal_root(mineru_models_root)?
+    } else {
+        None
+    };
+
+    let mut allowed_roots = Vec::new();
+    if let Some(ref root) = canonical_model_root {
+        allowed_roots.push(root.clone());
+    }
+    if let Some(ref root) = canonical_mineru_root {
+        allowed_roots.push(root.clone());
+    }
+    if allowed_roots.is_empty() {
+        return Err(format!("模型 {} 尚未下载到本地目录。", entry.id));
+    }
+
+    let safe_mineru_root = canonical_mineru_root.as_deref().unwrap_or(model_dir);
+    let safe_model_root = canonical_model_root.as_deref().unwrap_or(model_dir);
+    let Some(resolved) = resolve_installed_model_dir(safe_model_root, safe_mineru_root, entry)
+    else {
+        return Err(format!("模型 {} 尚未下载到本地目录。", entry.id));
+    };
+
+    let meta =
+        std::fs::symlink_metadata(&resolved).map_err(|e| format!("校验已下载模型目录失败：{e}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("出于安全限制，拒绝定位符号链接或非目录目标。".to_string());
+    }
+    if is_disallowed_bundle_extension(&resolved) {
+        return Err("出于安全限制，拒绝定位应用程序包或可执行脚本目录。".to_string());
+    }
+    let canonical_resolved =
+        std::fs::canonicalize(&resolved).map_err(|e| format!("解析模型目录路径失败：{e}"))?;
+    if is_disallowed_bundle_extension(&canonical_resolved) {
+        return Err("出于安全限制，拒绝定位应用程序包或可执行脚本目录。".to_string());
+    }
+    if !allowed_roots
+        .iter()
+        .any(|root| canonical_resolved.starts_with(root))
+    {
+        return Err("出于安全限制，拒绝定位超出模型目录范围的路径。".to_string());
+    }
+    Ok(canonical_resolved)
+}
+
+#[tauri::command]
+pub async fn reveal_model_in_finder(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<String, String> {
+    let entry = find_model_entry(&model_id).ok_or_else(|| format!("未知模型标识：{model_id}。"))?;
+    let settings = load_app_settings(&state).await?;
+    let model_dir = expand_user_path(&settings.service_hub.model_dir);
+    let mineru_models_root = state.mineru_models_root.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        resolve_installed_model_dir_for_reveal(&model_dir, &mineru_models_root, &entry)
+    })
+    .await
+    .map_err(|e| format!("校验已下载模型目录任务失败：{e}"))??;
+    app.opener()
+        .reveal_item_in_dir(&resolved)
+        .map_err(|e| format!("无法在访达中定位模型目录：{e}"))?;
+    Ok(resolved.to_string_lossy().into_owned())
 }
 
 struct TrackedDownloadSpec<'a> {
@@ -1463,6 +1643,7 @@ async fn run_install_step<F>(
     program: &Path,
     args: &[String],
     envs: &[(&str, &str)],
+    proxy_env: Option<&ProxyEnvPlan>,
     emit: &Arc<F>,
 ) -> Result<(), InstallStepError>
 where
@@ -1484,6 +1665,14 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(plan) = proxy_env {
+        for key in &plan.vars_to_remove {
+            cmd.env_remove(key);
+        }
+        for (key, val) in &plan.vars_to_set {
+            cmd.env(key, val);
+        }
+    }
     #[cfg(unix)]
     cmd.process_group(0);
 
@@ -1617,8 +1806,9 @@ where
         }
     };
 
-    let initial_offline = load_app_settings(state)
-        .await
+    let current_settings = load_app_settings(state).await.ok();
+    let initial_offline = current_settings
+        .as_ref()
         .map(|s| s.service_hub.offline_lock)
         .unwrap_or(false)
         || state.http.is_offline_locked();
@@ -1627,6 +1817,17 @@ where
         emit_stage("failed", &msg);
         return Err(msg);
     }
+    let proxy_cfg = current_settings
+        .as_ref()
+        .map(|s| s.service_hub.proxy.clone())
+        .unwrap_or_default();
+    let proxy_password = state
+        .secrets
+        .get_key(PROXY_PASSWORD_SECRET_KEY)
+        .await
+        .ok()
+        .flatten();
+    let proxy_env = proxy_subprocess_env(&proxy_cfg, proxy_password.as_deref());
 
     // Re-entrancy protection: allow at most one concurrent install_mineru task.
     let control = ActiveInstallControl {
@@ -1698,6 +1899,7 @@ where
         &venv_prog,
         &venv_args,
         &common_envs,
+        Some(&proxy_env),
         &emit,
     )
     .await
@@ -1748,6 +1950,7 @@ where
         &pip_prog,
         &pip_args,
         &common_envs,
+        Some(&proxy_env),
         &emit,
     )
     .await
@@ -2877,6 +3080,317 @@ mod tests {
             .find(|r| r.capability == CapabilityId::Ocr)
             .expect("loaded ocr route");
         assert_eq!(loaded_ocr.model_id.as_deref(), Some("MinerU-4.5-basic"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn load_app_settings_normalizes_empty_and_legacy_model_dir_without_altering_custom() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("legacy_model_dir_{}", folio_core::new_uuid()));
+        let state = build_isolated_test_state(&dir, Arc::new(folio_core::FallbackPdfBackend));
+        let db = state.db_handle().await.unwrap();
+
+        // 1. Legacy pre-alpha.7 default path is migrated onto com.folio-mac.app/models.
+        let mut legacy = default_app_settings();
+        legacy.service_hub.model_dir = LEGACY_MODEL_DIR_DISPLAY.to_string();
+        db.set_setting(
+            SETTINGS_DB_KEY.to_string(),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .await
+        .unwrap();
+        let loaded = load_app_settings(&state).await.unwrap();
+        assert_eq!(loaded.service_hub.model_dir, DEFAULT_MODEL_DIR_DISPLAY);
+
+        // 2. Empty string is normalized to the unified default path.
+        let mut empty = default_app_settings();
+        empty.service_hub.model_dir = "   ".to_string();
+        db.set_setting(
+            SETTINGS_DB_KEY.to_string(),
+            serde_json::to_string(&empty).unwrap(),
+        )
+        .await
+        .unwrap();
+        let loaded_empty = load_app_settings(&state).await.unwrap();
+        assert_eq!(
+            loaded_empty.service_hub.model_dir,
+            DEFAULT_MODEL_DIR_DISPLAY
+        );
+
+        // 3. Explicit custom / isolated test directory is preserved verbatim.
+        let custom_dir = dir.join("custom_models").to_string_lossy().into_owned();
+        let mut custom = default_app_settings();
+        custom.service_hub.model_dir = custom_dir.clone();
+        db.set_setting(
+            SETTINGS_DB_KEY.to_string(),
+            serde_json::to_string(&custom).unwrap(),
+        )
+        .await
+        .unwrap();
+        let loaded_custom = load_app_settings(&state).await.unwrap();
+        assert_eq!(loaded_custom.service_hub.model_dir, custom_dir);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_installed_model_dir_for_reveal_enforces_installation_and_security_boundaries() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("reveal_model_{}", folio_core::new_uuid()));
+        let model_dir = dir.join("models");
+        let mineru_dir = dir.join("mineru_models");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::create_dir_all(&mineru_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // 1. Missing model returns clear Chinese error.
+        let gemma = find_model_entry("google/embeddinggemma-2").unwrap();
+        let err_missing =
+            resolve_installed_model_dir_for_reveal(&model_dir, &mineru_dir, &gemma).unwrap_err();
+        assert!(
+            err_missing.contains("尚未下载"),
+            "unexpected missing err: {err_missing}"
+        );
+
+        // 2. Installed under safe `--` name under model_dir succeeds.
+        let gemma_dir = model_dir.join("google--embeddinggemma-2");
+        std::fs::create_dir_all(&gemma_dir).unwrap();
+        std::fs::write(gemma_dir.join("model.safetensors"), vec![7u8; 2048]).unwrap();
+        let resolved_gemma =
+            resolve_installed_model_dir_for_reveal(&model_dir, &mineru_dir, &gemma).unwrap();
+        assert_eq!(resolved_gemma, std::fs::canonicalize(&gemma_dir).unwrap());
+
+        // 3. MinerU pack installed under mineru_models_root succeeds.
+        let gguf = find_model_entry("MinerU2.5-Pro-2605-1.2B-GGUF").unwrap();
+        seed_model_pack(&mineru_dir, &gguf.id);
+        let resolved_gguf =
+            resolve_installed_model_dir_for_reveal(&model_dir, &mineru_dir, &gguf).unwrap();
+        assert_eq!(
+            resolved_gguf,
+            std::fs::canonicalize(mineru_dir.join(&gguf.id)).unwrap()
+        );
+
+        // 4. Disallowed bundle extension root is rejected.
+        let app_root = dir.join("Fake.app");
+        std::fs::create_dir_all(&app_root).unwrap();
+        let err_bundle =
+            resolve_installed_model_dir_for_reveal(&app_root, &mineru_dir, &gemma).unwrap_err();
+        assert!(
+            err_bundle.contains("安全限制"),
+            "unexpected bundle err: {err_bundle}"
+        );
+
+        // 5. Symlinked root and symlinked model directory escaping root are rejected.
+        #[cfg(unix)]
+        {
+            let link_root = dir.join("link_models");
+            std::os::unix::fs::symlink(&model_dir, &link_root).unwrap();
+            assert!(
+                resolve_installed_model_dir_for_reveal(&link_root, &mineru_dir, &gemma).is_err()
+            );
+
+            let qwen = find_model_entry("Qwen/Qwen3-Embedding-0.6B").unwrap();
+            let outside_qwen = outside.join("qwen");
+            std::fs::create_dir_all(&outside_qwen).unwrap();
+            std::fs::write(outside_qwen.join("weights.bin"), vec![3u8; 4096]).unwrap();
+            std::os::unix::fs::symlink(&outside_qwen, model_dir.join("Qwen--Qwen3-Embedding-0.6B"))
+                .unwrap();
+            assert!(
+                resolve_installed_model_dir_for_reveal(&model_dir, &mineru_dir, &qwen).is_err()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_settings_rejects_invalid_proxy_and_custom_headers_before_mutating_db() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!(
+                "save_settings_proxy_val_{}",
+                folio_core::new_uuid()
+            ));
+        let state = build_isolated_test_state(&dir, Arc::new(folio_core::FallbackPdfBackend));
+
+        let mut baseline = default_app_settings();
+        baseline.service_hub.model_dir = dir.join("models").to_string_lossy().into_owned();
+        save_settings_inner(&state, baseline.clone()).await.unwrap();
+
+        // 1. Invalid custom proxy (empty host)
+        let mut bad_host = baseline.clone();
+        bad_host.service_hub.proxy = ProxyConfig {
+            mode: folio_core::ProxyMode::Custom,
+            protocol: folio_core::ProxyProtocol::Http,
+            host: "   ".into(),
+            port: 7890,
+            username: None,
+        };
+        let err = save_settings_inner(&state, bad_host).await.unwrap_err();
+        assert!(
+            err.contains("主机") || err.contains("代理"),
+            "unexpected err: {err}"
+        );
+        assert_eq!(
+            state.http.proxy_config().mode,
+            folio_core::ProxyMode::System
+        );
+
+        // 2. Invalid custom proxy (port 0)
+        let mut bad_port = baseline.clone();
+        bad_port.service_hub.proxy = ProxyConfig {
+            mode: folio_core::ProxyMode::Custom,
+            protocol: folio_core::ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 0,
+            username: None,
+        };
+        let err = save_settings_inner(&state, bad_port).await.unwrap_err();
+        assert!(
+            err.contains("端口") || err.contains("代理"),
+            "unexpected err: {err}"
+        );
+        assert_eq!(
+            state.http.proxy_config().mode,
+            folio_core::ProxyMode::System
+        );
+
+        // 3. Invalid custom header (forbidden Host)
+        let mut bad_header = baseline.clone();
+        let mut headers = folio_core::CustomHeadersMap::new();
+        headers.insert("Host".into(), "evil.example".into());
+        bad_header.service_hub.provider_overrides.insert(
+            "custom_local".into(),
+            folio_core::ProviderOverride {
+                custom_headers: headers,
+                ..Default::default()
+            },
+        );
+        let err = save_settings_inner(&state, bad_header).await.unwrap_err();
+        assert!(err.contains("custom_local"), "unexpected err: {err}");
+
+        // 4. Case-insensitive duplicate custom header
+        let mut dup_header = baseline.clone();
+        let mut headers = folio_core::CustomHeadersMap::new();
+        headers.insert("X-Token".into(), "abc12345".into());
+        headers.insert("x-token".into(), "def67890".into());
+        dup_header.service_hub.provider_overrides.insert(
+            "custom_local".into(),
+            folio_core::ProviderOverride {
+                custom_headers: headers,
+                ..Default::default()
+            },
+        );
+        let err = save_settings_inner(&state, dup_header).await.unwrap_err();
+        assert!(err.contains("custom_local"), "unexpected err: {err}");
+
+        // Verify DB still holds baseline unchanged.
+        let persisted = load_app_settings(&state).await.unwrap();
+        assert_eq!(
+            persisted.service_hub.proxy.mode,
+            folio_core::ProxyMode::System
+        );
+        assert!(!persisted
+            .service_hub
+            .provider_overrides
+            .contains_key("custom_local"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_settings_and_proxy_password_secret_hot_reload_http_proxy() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!(
+                "save_settings_proxy_hot_{}",
+                folio_core::new_uuid()
+            ));
+        let state = build_isolated_test_state(&dir, Arc::new(folio_core::FallbackPdfBackend));
+
+        let mut settings = default_app_settings();
+        settings.service_hub.model_dir = dir.join("models").to_string_lossy().into_owned();
+        settings.service_hub.proxy = ProxyConfig {
+            mode: folio_core::ProxyMode::Custom,
+            protocol: folio_core::ProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: Some("alice".into()),
+        };
+        save_settings_inner(&state, settings).await.unwrap();
+
+        let live = state.http.proxy_config();
+        assert_eq!(live.mode, folio_core::ProxyMode::Custom);
+        assert_eq!(live.protocol, folio_core::ProxyProtocol::Socks5);
+        assert_eq!(live.host, "127.0.0.1");
+        assert_eq!(live.port, 1080);
+
+        // Hot-reload on set_secret / delete_secret for PROXY_PASSWORD_SECRET_KEY.
+        let status = set_secret_inner(&state, PROXY_PASSWORD_SECRET_KEY, "s3cr3t-pass")
+            .await
+            .unwrap();
+        assert!(status.configured);
+        assert_eq!(state.http.proxy_config().port, 1080);
+
+        let deleted = delete_secret_inner(&state, PROXY_PASSWORD_SECRET_KEY)
+            .await
+            .unwrap();
+        assert!(deleted);
+        assert_eq!(
+            state.http.proxy_config().mode,
+            folio_core::ProxyMode::Custom
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn restore_backup_reloads_proxy_config_cleanly() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("restore_backup_proxy_{}", folio_core::new_uuid()));
+        let state = build_isolated_test_state(&dir, Arc::new(folio_core::FallbackPdfBackend));
+
+        // Save custom HTTP proxy and export backup.
+        let mut settings = default_app_settings();
+        settings.service_hub.model_dir = dir.join("models").to_string_lossy().into_owned();
+        settings.service_hub.proxy = ProxyConfig {
+            mode: folio_core::ProxyMode::Custom,
+            protocol: folio_core::ProxyProtocol::Http,
+            host: "127.0.0.1".into(),
+            port: 7890,
+            username: None,
+        };
+        save_settings_inner(&state, settings.clone()).await.unwrap();
+        assert_eq!(
+            state.http.proxy_config().mode,
+            folio_core::ProxyMode::Custom
+        );
+
+        let backup_zip = dir.join("backup.zip");
+        folio_core::export_library_backup(&dir.join("folio.db"), &state.asset_root, &backup_zip)
+            .unwrap();
+
+        // Switch live settings to Direct before restoring.
+        settings.service_hub.proxy.mode = folio_core::ProxyMode::Direct;
+        save_settings_inner(&state, settings).await.unwrap();
+        assert_eq!(
+            state.http.proxy_config().mode,
+            folio_core::ProxyMode::Direct
+        );
+
+        // Restoring the backup must hot-reload the Custom HTTP proxy from the restored DB.
+        workspace::restore_backup_inner(&state, &backup_zip)
+            .await
+            .unwrap();
+        let restored = state.http.proxy_config();
+        assert_eq!(restored.mode, folio_core::ProxyMode::Custom);
+        assert_eq!(restored.protocol, folio_core::ProxyProtocol::Http);
+        assert_eq!(restored.port, 7890);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

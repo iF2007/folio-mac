@@ -1,6 +1,6 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
-import { FALLBACK_PRESETS } from './features/settings/defaults'
+import { FALLBACK_PRESETS, FALLBACK_PROVIDERS } from './features/settings/defaults'
 import App from './App'
 import {
   BANNED_COPY_WORDS,
@@ -14,7 +14,7 @@ import {
   STATUS_COPY,
   TIER_META,
 } from './lib/copy'
-import { ipc } from './lib/ipc'
+import { ipc, type AppSettings, type BookRecord, type ParsedBlockRow } from './lib/ipc'
 
 function assertCleanCopy(text: string, label: string) {
   for (const banned of BANNED_COPY_WORDS) {
@@ -137,7 +137,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.0-alpha.7',
+      version: '0.1.0-alpha.8',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -313,7 +313,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.0-alpha.7',
+      version: '0.1.0-alpha.8',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -369,6 +369,299 @@ describe('Quiet Atelier Shell', () => {
       spyChatReadiness.mockRestore()
       spySetupStatus.mockRestore()
       spyListJobs.mockRestore()
+    }
+  })
+
+  it('QuickRoutingPopover exposes all 8 capabilities outside Settings, respects offline lock, and jumps to Settings Routing tab (R1.3)', async () => {
+    render(<App />)
+
+    // Trigger is accessible from Library (non-settings view)
+    const trigger = screen.getByTestId('quick-routing-trigger')
+    fireEvent.click(trigger)
+
+    for (const cap of [
+      'ocr',
+      'chat',
+      'vision_qa',
+      'translation',
+      'embedding',
+      'reranker',
+      'dictionary',
+      'postprocess',
+    ] as const) {
+      expect(await screen.findByTestId(`quick-route-row-${cap}`)).toBeInTheDocument()
+      expect(screen.getByTestId(`quick-route-select-${cap}`)).toBeInTheDocument()
+    }
+
+    // Switch translation to keyless Google Translate in preview mode
+    fireEvent.click(screen.getByTestId('quick-route-select-translation'))
+    const googleOpt = await screen.findByRole('option', { name: /Google 翻译/ })
+    fireEvent.pointerDown(googleOpt)
+    fireEvent.mouseDown(googleOpt)
+    fireEvent.pointerUp(googleOpt)
+    fireEvent.mouseUp(googleOpt)
+    fireEvent.click(googleOpt)
+
+    await waitFor(() => {
+      expect(screen.getByTestId('cloud-count-badge')).toHaveTextContent('云端 1 项')
+    })
+
+    // Turn on offline lock (which closes the popover on outside click), then reopen popover -> cloud options are disabled
+    fireEvent.click(screen.getByRole('switch', { name: STATUS_COPY.offlineLockToggle }))
+    fireEvent.click(trigger)
+    fireEvent.click(await screen.findByTestId('quick-route-select-translation'))
+    const disabledGoogleOpt = await screen.findByRole('option', { name: /Google 翻译/ })
+    expect(disabledGoogleOpt).toHaveAttribute('aria-disabled', 'true')
+    fireEvent.keyDown(disabledGoogleOpt, { key: 'Escape' })
+
+    // Footer button opens Settings -> Routing tab
+    fireEvent.click(screen.getByTestId('quick-routing-open-settings'))
+    expect(await screen.findByRole('heading', { name: '服务与模型' })).toBeInTheDocument()
+    expect(screen.getByTestId('settings-tab-routing')).toHaveAttribute('aria-selected', 'true')
+  })
+
+  it('wires R1.8 translation end-to-end: sourceLang=auto, default target=auto, explicit target selection, and one-click google_translate_free switch', async () => {
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      transformCallback: () => 0,
+      invoke: async () => 0,
+      unregisterCallback: () => {},
+    }
+    ;(window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: () => {},
+    }
+
+    let persistedSettings: AppSettings = {
+      theme: 'dark',
+      locale: 'zh-CN',
+      typography: {
+        font_family: 'sans',
+        font_size_px: 16,
+        line_height: 1.75,
+        measure_ch: 68,
+        preload_pages: 2,
+        original_dark_invert: false,
+        view_mode: 'reflow',
+      },
+      service_hub: structuredClone(FALLBACK_PRESETS.hybrid_fast),
+      setup: {
+        completed: true,
+        deferred: false,
+        auto_start_mineru: true,
+        mineru_choice: 'local',
+        pack_choice: 'recommended',
+      },
+    }
+
+    const book: BookRecord = {
+      id: 'bk_trans',
+      title: 'Attention Paper',
+      authors_json: '["Vaswani"]',
+      file_path: '/tmp/attention.pdf',
+      file_format: 'pdf',
+      file_sha256: 'h_trans',
+      page_count: 1,
+      parse_tier: 'standard',
+      parse_mode: 'balanced',
+      last_page_idx: 0,
+      added_at: 1_700_000_000_000,
+      updated_at: 1_700_000_000_000,
+    }
+    const block: ParsedBlockRow = {
+      id: 'blk_1',
+      book_id: 'bk_trans',
+      page_idx: 0,
+      block_index: 0,
+      block_type: 'paragraph',
+      text: 'The dominant sequence transduction models are based on complex recurrent networks.',
+      tokenized_text: 'the dominant sequence transduction models',
+      latex: null,
+      bbox_json: '[0.1,0.1,0.9,0.2]',
+    }
+
+    const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([book])
+    const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
+    const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
+    const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
+      name: 'Folio',
+      version: '0.1.0-alpha.8',
+      platform: 'macos',
+      arch: 'aarch64',
+      target_baseline: 'M1 Pro 16GB',
+      active_cloud_count: 0,
+      offline_lock: false,
+    })
+    const spySettings = vi
+      .spyOn(ipc, 'getSettings')
+      .mockImplementation(async () => structuredClone(persistedSettings))
+    const spySaveSettings = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
+      persistedSettings = structuredClone(next)
+      return structuredClone(persistedSettings)
+    })
+    const spyProviders = vi
+      .spyOn(ipc, 'listProviders')
+      .mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
+    const spyChatReadiness = vi.spyOn(ipc, 'checkChatReadiness').mockResolvedValue({
+      configured: true,
+      provider_id: 'omlx',
+      model_id: 'Qwen3.5-4B',
+      has_cloud_key: false,
+    })
+    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockResolvedValue({
+      runtime: {
+        mineru_api_found: true,
+        mineru_api_path: '/usr/local/bin/mineru-api',
+        mineru_version: '4.5.6',
+        mineru_version_ok: true,
+        python_found: true,
+        python_version: '3.12',
+        python_ok: true,
+        uv_found: true,
+        onnx_ready: true,
+        torch_ready: false,
+        gguf_ready: true,
+        mlx_ready: false,
+        small_backend: 'onnx',
+        vlm_engine: 'llama-cpp',
+        default_tier: 'standard',
+        required_models: [],
+        missing_models: [],
+        downloads: [],
+        runtime_ready: true,
+        install_hint: '',
+      },
+      setup: {
+        completed: true,
+        deferred: false,
+        auto_start_mineru: true,
+        mineru_choice: 'local',
+        pack_choice: 'recommended',
+      },
+      mineru_reachable: true,
+      local_ocr: true,
+      show_setup: false,
+    })
+    const spyListJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+    const spyGetBlocks = vi.spyOn(ipc, 'getBookBlocks').mockResolvedValue([block])
+    const spyToc = vi.spyOn(ipc, 'getBookToc').mockResolvedValue([])
+    const spySnaps = vi.spyOn(ipc, 'listPageSnapshots').mockResolvedValue([])
+    const spyConvs = vi.spyOn(ipc, 'listConversations').mockResolvedValue([])
+    const spyViewport = vi.spyOn(ipc, 'updateViewportPriority').mockResolvedValue(undefined)
+    const spyTranslate = vi.spyOn(ipc, 'translateBlocks').mockResolvedValue([
+      {
+        block_id: 'blk_1',
+        source_text: block.text,
+        translated_text: '主流的序列转导模型基于复杂的循环网络。',
+        from_cache: false,
+        shield_fallback: false,
+      },
+    ])
+
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+    const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')
+    const origScrollHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollHeight')
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      width: 800,
+      height: 120,
+      top: 0,
+      left: 0,
+      bottom: 120,
+      right: 800,
+      toJSON: () => {},
+    })
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', {
+      configurable: true,
+      get: () => 800,
+    })
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+      configurable: true,
+      get: () => 120,
+    })
+    Object.defineProperty(HTMLElement.prototype, 'scrollHeight', {
+      configurable: true,
+      get: () => 800,
+    })
+
+    let unmountApp: (() => void) | null = null
+    try {
+      const rendered = render(<App />)
+      unmountApp = rendered.unmount
+
+      // Open book from library
+      await screen.findByText('Attention Paper')
+      fireEvent.click(screen.getByRole('button', { name: '打开阅读' }))
+      await screen.findByRole('button', { name: '切换双语对照' })
+
+      // Enable bilingual translation -> calls translateBlocks with sourceLang='auto', targetLang='auto'
+      fireEvent.click(screen.getByRole('button', { name: '切换双语对照' }))
+      await waitFor(() => {
+        expect(spyTranslate).toHaveBeenCalledWith(
+          'bk_trans',
+          [expect.objectContaining({ block_id: 'blk_1' })],
+          'auto',
+          'auto',
+        )
+      })
+
+      // Select explicit target language 'ja' -> persists and re-translates with targetLang='ja'
+      fireEvent.click(screen.getByTestId('translation-target-lang-select'))
+      const jaOption = await screen.findByRole('option', { name: '日语' })
+      fireEvent.pointerDown(jaOption)
+      fireEvent.mouseDown(jaOption)
+      fireEvent.pointerUp(jaOption)
+      fireEvent.mouseUp(jaOption)
+      fireEvent.click(jaOption)
+
+      await waitFor(() => {
+        expect(persistedSettings.service_hub.translation_target_lang).toBe('ja')
+        expect(spyTranslate).toHaveBeenCalledWith(
+          'bk_trans',
+          [expect.objectContaining({ block_id: 'blk_1' })],
+          'auto',
+          'ja',
+        )
+      })
+
+      // One-click switch to keyless Google Translate
+      fireEvent.click(screen.getByTestId('use-google-free-translate-btn'))
+      await waitFor(() => {
+        const transRoute = persistedSettings.service_hub.routes.find(
+          (r) => r.capability === 'translation',
+        )
+        expect(transRoute?.provider_id).toBe('google_translate_free')
+        expect(transRoute?.target).toBe('cloud')
+      })
+    } finally {
+      unmountApp?.()
+      rectSpy.mockRestore()
+      if (origClientHeight) {
+        Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight)
+      }
+      if (origOffsetHeight) {
+        Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight)
+      }
+      if (origScrollHeight) {
+        Object.defineProperty(HTMLElement.prototype, 'scrollHeight', origScrollHeight)
+      }
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      delete (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__
+      spyListBooks.mockRestore()
+      spyListExcerpts.mockRestore()
+      spyNativePdf.mockRestore()
+      spyAppInfo.mockRestore()
+      spySettings.mockRestore()
+      spySaveSettings.mockRestore()
+      spyProviders.mockRestore()
+      spyChatReadiness.mockRestore()
+      spySetupStatus.mockRestore()
+      spyListJobs.mockRestore()
+      spyGetBlocks.mockRestore()
+      spyToc.mockRestore()
+      spySnaps.mockRestore()
+      spyConvs.mockRestore()
+      spyViewport.mockRestore()
+      spyTranslate.mockRestore()
     }
   })
 })

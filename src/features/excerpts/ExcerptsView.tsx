@@ -6,6 +6,8 @@ import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/dialog'
 import { EmptyState } from '@/components/ui/empty-state'
 import { Select } from '@/components/ui/select'
+import { Tooltip } from '@/components/ui/tooltip'
+import { copyTextToClipboard } from '@/lib/blockCopy'
 import { SECTION_EMPTY_STATES } from '@/lib/copy'
 import type { BookRecord, ExcerptRecord } from '@/lib/ipc'
 
@@ -47,6 +49,9 @@ export function ExcerptsView({
   )
   const selectedBookTitle = targetBookId ? bookTitles.get(targetBookId) ?? targetBookId : null
   const exportLabel = targetBookId ? '导出当前文档 Markdown' : '导出全部 Markdown'
+  const exportTooltip = selectedBookTitle
+    ? `导出《${selectedBookTitle}》的 ${bookScopedCount} 条摘录`
+    : `导出全部文档的 ${bookScopedCount} 条摘录`
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -62,10 +67,10 @@ export function ExcerptsView({
   }, [excerpts, bookFilter, query, bookTitles])
 
   async function handleCopyQuote(text: string) {
-    try {
-      await navigator.clipboard.writeText(text)
+    const ok = await copyTextToClipboard(text)
+    if (ok) {
       toast.success('已复制摘录')
-    } catch {
+    } else {
       toast.error('无法访问剪贴板')
     }
   }
@@ -109,20 +114,17 @@ export function ExcerptsView({
             onValueChange={setBookFilter}
           />
 
-          <Button
-            variant="secondary"
-            data-testid="export-excerpts-btn"
-            title={
-              selectedBookTitle
-                ? `导出《${selectedBookTitle}》的 ${bookScopedCount} 条摘录`
-                : `导出全部文档的 ${bookScopedCount} 条摘录`
-            }
-            onClick={() => onExportMarkdown(targetBookId)}
-            disabled={bookScopedCount === 0}
-          >
-            <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            {exportLabel}
-          </Button>
+          <Tooltip content={exportTooltip} side="bottom">
+            <Button
+              variant="secondary"
+              data-testid="export-excerpts-btn"
+              onClick={() => onExportMarkdown(targetBookId)}
+              disabled={bookScopedCount === 0}
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              {exportLabel}
+            </Button>
+          </Tooltip>
         </div>
       </div>
 
@@ -166,35 +168,41 @@ export function ExcerptsView({
                       <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
                       定位原文
                     </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      aria-label="复制摘录"
-                      onClick={() => void handleCopyQuote(exc.quote_text)}
-                    >
-                      <Copy className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
-                    </Button>
-                    {onSaveNote && (
+                    <Tooltip content="复制摘录" side="top">
                       <Button
                         size="sm"
                         variant="ghost"
-                        aria-label="编辑备注"
-                        onClick={() => {
-                          setEditingId(exc.id)
-                          setNoteDraft(exc.note_text)
-                        }}
+                        aria-label="复制摘录"
+                        onClick={() => void handleCopyQuote(exc.quote_text)}
                       >
-                        <Pencil className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+                        <Copy className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
                       </Button>
+                    </Tooltip>
+                    {onSaveNote && (
+                      <Tooltip content="编辑备注" side="top">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          aria-label="编辑备注"
+                          onClick={() => {
+                            setEditingId(exc.id)
+                            setNoteDraft(exc.note_text)
+                          }}
+                        >
+                          <Pencil className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+                        </Button>
+                      </Tooltip>
                     )}
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      aria-label="删除摘录"
-                      onClick={() => setPendingDelete(exc)}
-                    >
-                      <Trash2 className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
-                    </Button>
+                    <Tooltip content="删除摘录" side="top">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        aria-label="删除摘录"
+                        onClick={() => setPendingDelete(exc)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+                      </Button>
+                    </Tooltip>
                   </div>
                 </div>
 

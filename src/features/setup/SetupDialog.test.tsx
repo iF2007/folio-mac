@@ -452,7 +452,11 @@ describe('SetupDialog', () => {
       )
       fireEvent.click(screen.getByRole('button', { name: SETUP_COPY.download }))
       const cancelBtn = await screen.findByTestId('setup-cancel-download')
-      expect(screen.getByTestId('setup-download-progress')).toBeInTheDocument()
+      const progressBox = screen.getByTestId('setup-download-progress')
+      expect(progressBox).toBeInTheDocument()
+      // R3: Must NOT render specific model filenames inside setup download progress
+      expect(progressBox.textContent).not.toContain('Table/unet.onnx')
+      expect(progressBox.textContent).not.toMatch(/\.onnx\b/i)
       fireEvent.click(cancelBtn)
       await waitFor(() => {
         expect(spyCancel).toHaveBeenCalledWith('MinerU-4.5_models_onnx', 'Table/unet.onnx')
@@ -467,5 +471,48 @@ describe('SetupDialog', () => {
       spyDownload.mockRestore()
       spyCancel.mockRestore()
     }
+  })
+
+  it('orders download sources strictly Hugging Face -> hf-mirror -> ModelScope, highlights selected pack card, and omits native title attributes (R1.3, R3)', () => {
+    render(
+      <SetupDialog
+        open
+        status={missingStatus}
+        settings={settings}
+        offlineLock={false}
+        onOpenChange={vi.fn()}
+        onStatusChange={vi.fn()}
+        onSettingsChange={vi.fn()}
+      />,
+    )
+
+    const sourceGroup = screen.getByRole('group', { name: SETUP_COPY.downloadSource })
+    const sourceLabels = Array.from(sourceGroup.querySelectorAll('button')).map((b) =>
+      b.textContent?.trim(),
+    )
+    expect(sourceLabels).toEqual(['Hugging Face', 'hf-mirror', 'ModelScope'])
+    expect(screen.getByTestId('setup-model-source-huggingface')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+
+    const recCard = screen.getByTestId('setup-pack-recommended')
+    const smallCard = screen.getByTestId('setup-pack-small_only')
+    expect(recCard.className).toContain('border-selected-border')
+    expect(recCard.className).toContain('bg-selected-bg')
+    expect(recCard.className).toContain('ring-selected-ring')
+    expect(smallCard.className).not.toContain('bg-selected-bg')
+
+    fireEvent.click(screen.getByRole('radio', { name: /仅小模型/ }))
+    expect(smallCard.className).toContain('border-selected-border')
+    expect(smallCard.className).toContain('bg-selected-bg')
+    expect(recCard.className).not.toContain('bg-selected-bg')
+
+    const dialogEl = screen.getByTestId('setup-dialog')
+    expect(dialogEl.querySelectorAll('[title]').length).toBe(0)
+
+    const readonlyPath = screen.getByTestId('setup-model-dir-readonly')
+    expect(readonlyPath).toHaveTextContent(settings.service_hub.model_dir)
+    expect(readonlyPath.tagName).not.toBe('INPUT')
   })
 })

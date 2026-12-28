@@ -38,6 +38,49 @@ fn is_excluded_backup_filename(name: &str) -> bool {
     lower == "master.dek" || lower.ends_with(".dek") || lower.ends_with(".part")
 }
 
+/// Strip `service_hub.provider_overrides[*].custom_headers` from exported `app_settings_v1`
+/// so custom gateway auth headers never leak into backup archives.
+fn sanitize_backup_settings(conn: &Connection) -> Result<(), BackupError> {
+    let existing: Option<String> = match conn.query_row(
+        "SELECT value_json FROM settings WHERE key = 'app_settings_v1';",
+        [],
+        |row| row.get(0),
+    ) {
+        Ok(val) => Some(val),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(BackupError::Sqlite(e)),
+    };
+    let Some(raw_json) = existing else {
+        return Ok(());
+    };
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw_json) else {
+        return Ok(());
+    };
+    let mut modified = false;
+    if let Some(overrides) = val
+        .get_mut("service_hub")
+        .and_then(|sh| sh.get_mut("provider_overrides"))
+        .and_then(|po| po.as_object_mut())
+    {
+        for (_provider_id, ov) in overrides.iter_mut() {
+            if let Some(ov_obj) = ov.as_object_mut() {
+                if ov_obj.remove("custom_headers").is_some() {
+                    modified = true;
+                }
+            }
+        }
+    }
+    if modified {
+        if let Ok(cleaned) = serde_json::to_string(&val) {
+            conn.execute(
+                "UPDATE settings SET value_json = ?1 WHERE key = 'app_settings_v1';",
+                rusqlite::params![cleaned],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupManifest {
     pub schema_version: u32,
@@ -94,6 +137,7 @@ pub fn export_library_backup(
 
     let snap_conn = Connection::open(&tmp_db)?;
     snap_conn.execute("DELETE FROM secrets;", [])?;
+    sanitize_backup_settings(&snap_conn)?;
     snap_conn.execute_batch("VACUUM;")?;
     drop(snap_conn);
 

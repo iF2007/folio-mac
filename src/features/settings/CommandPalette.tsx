@@ -44,7 +44,7 @@ export interface CommandPaletteProps {
 }
 
 const ITEM_CLASS =
-  'flex items-center gap-2 rounded-md px-2.5 py-2 text-xs text-ink aria-selected:bg-accent-blue-soft aria-selected:text-accent-blue cursor-pointer'
+  'flex items-center gap-2 rounded-md px-2.5 py-2 text-xs text-ink aria-selected:bg-selected-bg aria-selected:font-semibold aria-selected:text-selected-ink cursor-pointer'
 
 export function CommandPalette({
   open,

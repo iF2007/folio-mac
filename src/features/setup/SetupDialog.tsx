@@ -1,4 +1,4 @@
-import { Download, Loader2, X } from 'lucide-react'
+import { Check, Download, Loader2, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ModelSourceSelector, PypiMirrorSelector } from '@/components/NetworkSourceControls'
 import { Button } from '@/components/ui/button'
@@ -8,7 +8,7 @@ import {
   DialogDescription,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { SETUP_COPY } from '@/lib/copy'
+import { SERVICE_HUB_COPY, SETUP_COPY } from '@/lib/copy'
 import { mapPool, SETUP_DOWNLOAD_CONCURRENCY } from '@/lib/downloadPool'
 import { formatModelBytes } from '@/lib/format'
 import {
@@ -27,6 +27,7 @@ import {
   type SetupDownloadItem,
   type SetupStatus,
 } from '@/lib/ipc'
+import { cn } from '@/lib/utils'
 
 const MIN_COMPATIBLE_MINERU: readonly [number, number, number] = [4, 5, 0]
 const RECOMMENDED_MINERU: readonly [number, number, number] = [4, 5, 6]
@@ -66,7 +67,6 @@ interface SetupDialogProps {
 interface DownloadProgressState {
   doneFiles: number
   totalFiles: number
-  activeFile: string | null
   downloadedBytes: number
   totalBytes: number
 }
@@ -166,19 +166,18 @@ export function SetupDialog({
       const prev = fileProgressRef.current.get(key)
       const knownTotal = evt.total_bytes ?? prev?.total ?? 0
       fileProgressRef.current.set(key, {
-        downloaded: evt.downloaded_bytes,
+        downloaded: Math.max(prev?.downloaded ?? 0, evt.downloaded_bytes),
         total: knownTotal,
       })
       const sums = sumFileProgress(fileProgressRef.current)
       const meta = downloadMetaRef.current
       if (meta.totalFiles > 0) {
-        setDownloadProgress({
+        setDownloadProgress((prevProg) => ({
           doneFiles: meta.doneFiles,
           totalFiles: meta.totalFiles,
-          activeFile: evt.filename,
-          downloadedBytes: sums.downloaded,
-          totalBytes: Math.max(meta.totalBytes, sums.total),
-        })
+          downloadedBytes: Math.max(prevProg?.downloadedBytes ?? 0, sums.downloaded),
+          totalBytes: Math.max(meta.totalBytes, sums.total, prevProg?.totalBytes ?? 0),
+        }))
       }
     })
       .then((fn) => {
@@ -383,7 +382,6 @@ export function SetupDialog({
         setDownloadProgress({
           doneFiles: 0,
           totalFiles: files.length,
-          activeFile: files[0]?.filename ?? null,
           downloadedBytes: 0,
           totalBytes: expectedTotalBytes,
         })
@@ -403,13 +401,12 @@ export function SetupDialog({
             })
             downloadMetaRef.current.doneFiles += 1
             const sums = sumFileProgress(fileProgressRef.current)
-            setDownloadProgress({
+            setDownloadProgress((prevProg) => ({
               doneFiles: downloadMetaRef.current.doneFiles,
               totalFiles: files.length,
-              activeFile: item.filename,
-              downloadedBytes: sums.downloaded,
-              totalBytes: Math.max(expectedTotalBytes, sums.total),
-            })
+              downloadedBytes: Math.max(prevProg?.downloadedBytes ?? 0, sums.downloaded),
+              totalBytes: Math.max(expectedTotalBytes, sums.total, prevProg?.totalBytes ?? 0),
+            }))
           } finally {
             inFlightDownloadsRef.current = inFlightDownloadsRef.current.filter(
               (entry) => !(entry.model_id === item.model_id && entry.filename === item.filename),
@@ -663,6 +660,17 @@ export function SetupDialog({
               ? SETUP_COPY.modelsReady
               : `${SETUP_COPY.modelsMissing}：${status.runtime.missing_models.join('、')}`}
           </p>
+          <div className="space-y-1 text-xs">
+            <span className="block text-[11px] text-ink-muted">
+              {SERVICE_HUB_COPY.modelDirReadonlyLabel}
+            </span>
+            <div
+              data-testid="setup-model-dir-readonly"
+              className="w-full min-w-0 truncate rounded-md border border-hairline bg-surface/80 px-2.5 py-1.5 font-mono text-[11px] text-ink-secondary select-all"
+            >
+              {settings.service_hub.model_dir}
+            </div>
+          </div>
           <ModelSourceSelector
             value={settings.service_hub.model_source}
             onChange={(src) => void handleSourceChange(src)}
@@ -677,25 +685,47 @@ export function SetupDialog({
                 ['recommended', SETUP_COPY.recommended, SETUP_COPY.recommendedNote],
                 ['small_only', SETUP_COPY.smallOnly, SETUP_COPY.smallOnlyNote],
               ] as const
-            ).map(([value, label, note]) => (
-              <label
-                key={value}
-                className="flex cursor-pointer items-start gap-2 rounded-md border border-hairline px-3 py-2"
-              >
-                <input
-                  type="radio"
-                  name="mineru-pack"
-                  className="mt-0.5"
-                  disabled={controlsLocked}
-                  checked={packChoice === value}
-                  onChange={() => void handlePackChange(value)}
-                />
-                <span>
-                  <span className="block text-xs font-medium text-ink">{label}</span>
-                  <span className="block text-[11px] text-ink-muted">{note}</span>
-                </span>
-              </label>
-            ))}
+            ).map(([value, label, note]) => {
+              const active = packChoice === value
+              return (
+                <label
+                  key={value}
+                  data-testid={`setup-pack-${value}`}
+                  className={cn(
+                    'flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2.5 transition-colors',
+                    active
+                      ? 'border-selected-border bg-selected-bg ring-1 ring-selected-ring'
+                      : 'border-hairline bg-surface-elevated hover:border-ink-muted',
+                  )}
+                >
+                  <input
+                    type="radio"
+                    name="mineru-pack"
+                    className="mt-0.5 shrink-0"
+                    disabled={controlsLocked}
+                    checked={active}
+                    onChange={() => void handlePackChange(value)}
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span
+                      className={cn(
+                        'block text-xs',
+                        active ? 'font-semibold text-selected-ink' : 'font-medium text-ink',
+                      )}
+                    >
+                      {label}
+                    </span>
+                    <span className="block text-[11px] text-ink-secondary">{note}</span>
+                  </span>
+                  {active && (
+                    <Check
+                      className="mt-0.5 h-4 w-4 shrink-0 text-selected-ink"
+                      aria-hidden="true"
+                    />
+                  )}
+                </label>
+              )
+            })}
           </fieldset>
         </section>
 
@@ -743,11 +773,6 @@ export function SetupDialog({
                   style={{ width: `${downloadPct}%` }}
                 />
               </div>
-            )}
-            {downloadProgress.activeFile && (
-              <p className="truncate font-mono text-[10px] text-ink-secondary">
-                {downloadProgress.activeFile}
-              </p>
             )}
           </div>
         )}

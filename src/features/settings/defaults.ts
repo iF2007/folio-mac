@@ -1,11 +1,13 @@
-import type {
-  CapabilityId,
-  CapabilityRoute,
-  ModelCatalogStatus,
-  PresetBundle,
-  PresetId,
-  ProviderProfile,
-  ServiceHubConfig,
+import {
+  DEFAULT_PROXY_CONFIG,
+  type CapabilityId,
+  type CapabilityRoute,
+  type ModelCatalogStatus,
+  type PresetBundle,
+  type PresetId,
+  type ProviderProfile,
+  type ProviderProtocol,
+  type ServiceHubConfig,
 } from '@/lib/ipc'
 
 function route(
@@ -30,8 +32,10 @@ export function createDefaultServiceHubConfig(preset: PresetId = 'hybrid_fast'):
     preset,
     offline_lock: preset === 'local_offline',
     model_dir: '~/Library/Application Support/com.folio-mac.app/models',
-    model_source: 'modelscope',
+    model_source: 'huggingface',
     pypi_mirror: 'aliyun',
+    translation_target_lang: 'auto',
+    proxy: { ...DEFAULT_PROXY_CONFIG },
     default_parse_tier: 'standard',
     default_parse_mode: 'auto',
     image_analysis_enabled: true,
@@ -102,7 +106,7 @@ export const FALLBACK_PRESETS: PresetBundle = {
 function localPreset(
   id: string,
   name: string,
-  protocol: string,
+  protocol: ProviderProtocol,
   base_url: string,
   capabilities: CapabilityId[],
   default_models: string[],
@@ -133,7 +137,7 @@ function cloudPreset(
   id: string,
   name: string,
   region: 'cn' | 'us',
-  protocol: string,
+  protocol: ProviderProtocol,
   base_url: string,
   capabilities: CapabilityId[],
   default_models: string[],
@@ -160,7 +164,7 @@ function cloudPreset(
   }
 }
 
-/** Synced 1:1 with `crates/folio-core/src/core/presets.rs` (29 providers). */
+/** Synced 1:1 with `crates/folio-core/src/core/presets.rs` (30 providers). */
 export const FALLBACK_PROVIDERS: ProviderProfile[] = [
   // 8 local Apple Silicon runtimes
   localPreset('mineru_local', 'MinerU 4.5.6（本地 ONNX）', 'mineru_local_v1', 'http://127.0.0.1:8000/v1', ['ocr'], ['MinerU-4.5-standard', 'MinerU-4.5-basic', 'MinerU-4.5-flash', 'MinerU-4.5-advanced'], 3900, 'ONNX 小模型（433 MB）+ Q8_0 视觉模型，窗口 16 页，空闲 90 秒卸载。', 'mineru_local_api_key'),
@@ -169,7 +173,7 @@ export const FALLBACK_PROVIDERS: ProviderProfile[] = [
   localPreset('mlx_lm', 'mlx-lm', 'openai_compat', 'http://127.0.0.1:8081/v1', ['chat', 'translation', 'postprocess'], ['Hy-MT3-1.8B-8bit'], 1900, 'Apple Silicon MLX 8-bit 文本推理服务。'),
   localPreset('mlx_vlm', 'mlx-vlm', 'openai_compat', 'http://127.0.0.1:8080/v1', ['ocr', 'vision_qa'], ['MinerU2.5-Pro-2605-1.2B-8bit'], 1800, '进阶 8-bit 视觉模型后端，约占 1.76 GB 内存。'),
   localPreset('ollama', 'Ollama', 'ollama', 'http://127.0.0.1:11434/v1', ['chat', 'vision_qa', 'translation', 'embedding'], [], 0, '复用本机 Ollama 服务；无原生 /rerank 接口。'),
-  localPreset('custom_local', '自定义本地网关', 'openai_compat', 'http://127.0.0.1:1234/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], [], 0, '填写本机或局域网 OpenAI 兼容网关的 URL、模型名和可选 API Key。', 'custom_local_api_key'),
+  localPreset('custom_local', '自定义本地网关', 'openai_compat', 'http://127.0.0.1:1234/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], [], 0, '支持 Chat Completions 与 Responses 协议，可配置自定义 HTTP 请求头、额外请求体、模型 ID 与可选 API Key。', 'custom_local_api_key'),
   localPreset('mdx_local', '本地 .mdx 词典', 'local_mdx', 'file://local-mdx', ['dictionary'], [], 24, 'memmap2 只读映射，支持 MDict v1.2 / v2.0 词库。'),
 
   // 7 CN cloud LLM/API providers
@@ -198,6 +202,7 @@ export const FALLBACK_PROVIDERS: ProviderProfile[] = [
   cloudPreset('llamaparse', 'LlamaParse v2', 'us', 'structured_ocr_api', 'https://api.cloud.llamaindex.ai', ['ocr'], ['agentic'], 'tier 必须同时指定 version；查询需携带 expand=markdown,items。'),
   cloudPreset('reducto', 'Reducto Parse', 'us', 'structured_ocr_api', 'https://platform.reducto.ai', ['ocr'], ['r-1', 'r-1-mini'], '返回已归一化 [0,1] 坐标；大文档通过 result.url 拉取。'),
   cloudPreset('azure_doc_intel', 'Azure Document Intelligence v4', 'us', 'structured_ocr_api', 'https://{resource}.cognitiveservices.azure.com', ['ocr'], ['prebuilt-layout'], 'api-version=2024-11-30；PDF 坐标单位为 inch，图片为 pixel。'),
+  cloudPreset('google_translate_free', 'Google 翻译（免 Key）', 'us', 'google_translate_free', 'https://translate.googleapis.com/translate_a/single', ['translation'], ['google-gtx'], '免 API Key，自动探测原文语言，默认中英互译并支持指定目标语言。', { secret_key_id: null, requires_api_key: false }),
 ]
 
 function modelStatus(
@@ -217,10 +222,8 @@ function modelStatus(
     entry: { id, display_name, purpose, hf_repo, modelscope_repo, file_count, total_size_bytes, default_files, notes },
     installed: false,
     local_path: `~/Library/Application Support/com.folio-mac.app/models/${slug}`,
-    resolved_sample_url: modelscope_repo
-      ? `https://modelscope.cn/models/${modelscope_repo}/resolve/master/${sampleFile}`
-      : `https://huggingface.co/${hf_repo}/resolve/main/${sampleFile}`,
-    mirror_env: [['MINERU_MODEL_SOURCE', 'modelscope']],
+    resolved_sample_url: `https://huggingface.co/${hf_repo}/resolve/main/${sampleFile}`,
+    mirror_env: [['MINERU_MODEL_SOURCE', 'huggingface']],
   }
 }
 

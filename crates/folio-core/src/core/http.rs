@@ -1,14 +1,17 @@
+use std::fmt;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
-use reqwest::{Body, Client, Method, Request, RequestBuilder, Response};
+use reqwest::{Body, Client, Method, NoProxy, Proxy, Request, RequestBuilder, Response};
 use serde::Serialize;
 use thiserror::Error;
 use url::Url;
+
+use crate::core::types::{ProxyConfig, ProxyMode, ProxyProtocol};
 
 /// Errors returned by the single outbound HTTP gateway.
 #[derive(Debug, Error)]
@@ -146,16 +149,225 @@ impl HttpRequest {
     }
 }
 
+/// Defense-in-depth `NoProxy` list attached to custom `reqwest::Proxy` instances so
+/// even redirected loopback hops bypass the external proxy.
+const LOOPBACK_NO_PROXY_SPEC: &str = "localhost,localhost.,127.0.0.0/8,::1";
+
+/// Subprocess environment plan derived from [`ProxyConfig`].
+///
+/// Custom `Debug` redacts `vars_to_set` values so proxy credentials never leak into logs.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ProxyEnvPlan {
+    pub vars_to_set: Vec<(String, String)>,
+    pub vars_to_remove: Vec<&'static str>,
+}
+
+impl fmt::Debug for ProxyEnvPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<&str> = self.vars_to_set.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("ProxyEnvPlan")
+            .field("vars_to_set_keys", &keys)
+            .field("vars_to_remove", &self.vars_to_remove)
+            .finish()
+    }
+}
+
+fn format_proxy_host(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
+        format!("[{trimmed}]")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn percent_encode_userinfo(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Validate a [`ProxyConfig`] before persisting or applying it.
+///
+/// Strict host/port validation is enforced only when `mode == ProxyMode::Custom`,
+/// preserving saved draft fields while the user toggles to `Direct` or `System`.
+pub fn validate_proxy_config(config: &ProxyConfig) -> Result<(), HttpError> {
+    if config.mode != ProxyMode::Custom {
+        return Ok(());
+    }
+    let host = config.host.trim();
+    if host.is_empty() {
+        return Err(HttpError::BuildClient(
+            "自定义代理主机地址不能为空。".into(),
+        ));
+    }
+    if host.contains("://")
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@' | '\r' | '\n' | '\0'))
+    {
+        return Err(HttpError::BuildClient(
+            "自定义代理主机地址无效，请仅填写主机名或 IP（不含协议前缀和路径）。".into(),
+        ));
+    }
+    if config.port == 0 {
+        return Err(HttpError::BuildClient(
+            "自定义代理端口必须在 1–65535 之间。".into(),
+        ));
+    }
+    let formatted_host = format_proxy_host(host);
+    let scheme = match config.protocol {
+        ProxyProtocol::Http => "http",
+        ProxyProtocol::Socks5 => "socks5h",
+    };
+    let candidate = format!("{scheme}://{formatted_host}:{}", config.port);
+    Url::parse(&candidate)
+        .map_err(|_| HttpError::BuildClient("自定义代理地址格式无效，请检查主机与端口。".into()))?;
+    Ok(())
+}
+
+/// Build the subprocess environment mutation plan (`vars_to_set` + `vars_to_remove`)
+/// corresponding to `config` and optional `password`.
+pub fn proxy_subprocess_env(config: &ProxyConfig, password: Option<&str>) -> ProxyEnvPlan {
+    const PROXY_ENV_KEYS: [&str; 6] = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ];
+    match config.mode {
+        ProxyMode::Direct => ProxyEnvPlan {
+            vars_to_set: Vec::new(),
+            vars_to_remove: PROXY_ENV_KEYS.to_vec(),
+        },
+        ProxyMode::System => ProxyEnvPlan::default(),
+        ProxyMode::Custom => {
+            if validate_proxy_config(config).is_err() {
+                return ProxyEnvPlan::default();
+            }
+            let scheme = match config.protocol {
+                ProxyProtocol::Http => "http",
+                ProxyProtocol::Socks5 => "socks5h",
+            };
+            let formatted_host = format_proxy_host(&config.host);
+            let auth_prefix = match config
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(user) => {
+                    let enc_user = percent_encode_userinfo(user);
+                    let enc_pass = percent_encode_userinfo(password.unwrap_or_default());
+                    format!("{enc_user}:{enc_pass}@")
+                }
+                None => String::new(),
+            };
+            let proxy_url = format!("{scheme}://{auth_prefix}{formatted_host}:{}", config.port);
+            let mut vars_to_set: Vec<(String, String)> = PROXY_ENV_KEYS
+                .iter()
+                .map(|k| ((*k).to_string(), proxy_url.clone()))
+                .collect();
+            vars_to_set.push((
+                "NO_PROXY".to_string(),
+                "localhost,127.0.0.1,::1".to_string(),
+            ));
+            vars_to_set.push((
+                "no_proxy".to_string(),
+                "localhost,127.0.0.1,::1".to_string(),
+            ));
+            ProxyEnvPlan {
+                vars_to_set,
+                vars_to_remove: Vec::new(),
+            }
+        }
+    }
+}
+
+fn build_direct_client(offline_lock: Arc<AtomicBool>) -> Result<Client, HttpError> {
+    Client::builder()
+        .no_proxy()
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(15))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
+        .redirect(make_redirect_policy(offline_lock))
+        .user_agent(concat!("folio-mac/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| HttpError::BuildClient(e.to_string()))
+}
+
+fn build_external_client(
+    config: &ProxyConfig,
+    password: Option<&str>,
+    offline_lock: Arc<AtomicBool>,
+) -> Result<Client, HttpError> {
+    validate_proxy_config(config)?;
+    let mut builder = Client::builder()
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(15))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(8)
+        .redirect(make_redirect_policy(offline_lock))
+        .user_agent(concat!("folio-mac/", env!("CARGO_PKG_VERSION")));
+
+    match config.mode {
+        ProxyMode::Direct => {
+            builder = builder.no_proxy();
+        }
+        ProxyMode::System => {
+            // Default reqwest system-proxy support (macOS System Settings + HTTP(S)_PROXY / ALL_PROXY).
+        }
+        ProxyMode::Custom => {
+            let scheme = match config.protocol {
+                ProxyProtocol::Http => "http",
+                ProxyProtocol::Socks5 => "socks5h",
+            };
+            let formatted_host = format_proxy_host(&config.host);
+            let proxy_url = format!("{scheme}://{formatted_host}:{}", config.port);
+            let mut proxy = Proxy::all(&proxy_url)
+                .map_err(|_| HttpError::BuildClient("自定义代理配置无效。".into()))?;
+            if let Some(username) = config
+                .username
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                proxy = proxy.basic_auth(username, password.unwrap_or_default());
+            }
+            proxy = proxy.no_proxy(NoProxy::from_string(LOOPBACK_NO_PROXY_SPEC));
+            // Call `.no_proxy()` first to disable ambient system/env proxies so ONLY the custom proxy is used.
+            builder = builder.no_proxy().proxy(proxy);
+        }
+    }
+
+    builder
+        .build()
+        .map_err(|_| HttpError::BuildClient("构建代理 HTTP 客户端失败。".into()))
+}
+
 /// Single outbound HTTP gateway for the entire application.
 ///
 /// Enforces the transport-level strict offline lock before every request AND on
-/// every HTTP redirect hop. Loopback/Unix requests and all requests sent while
-/// `offline_lock == true` unconditionally use a `.no_proxy()` client so system
-/// proxies (`HTTP_PROXY` / macOS proxy settings) cannot intercept local traffic.
+/// every HTTP redirect hop, and applies the active global [`ProxyConfig`] to all
+/// external HTTP/HTTPS requests. Loopback/Unix requests and all requests sent while
+/// `offline_lock == true` unconditionally use a `.no_proxy()` client so system or
+/// custom proxies cannot intercept local traffic.
 #[derive(Clone)]
 pub struct HttpClient {
     direct: Client,
-    proxied: Client,
+    external: Arc<RwLock<Client>>,
+    proxy_config: Arc<RwLock<ProxyConfig>>,
     offline_lock: Arc<AtomicBool>,
 }
 
@@ -174,34 +386,58 @@ fn make_redirect_policy(offline_lock: Arc<AtomicBool>) -> Policy {
 }
 
 impl HttpClient {
-    /// Construct a new HTTP client bound to a shared `offline_lock` flag.
+    /// Construct a new HTTP client bound to a shared `offline_lock` flag using
+    /// the default [`ProxyConfig`] (`ProxyMode::System`).
     pub fn new(offline_lock: Arc<AtomicBool>) -> Result<Self, HttpError> {
-        let direct = Client::builder()
-            .no_proxy()
-            .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(15))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(8)
-            .redirect(make_redirect_policy(Arc::clone(&offline_lock)))
-            .user_agent(concat!("folio-mac/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| HttpError::BuildClient(e.to_string()))?;
+        Self::new_with_proxy(offline_lock, &ProxyConfig::default(), None)
+    }
 
-        let proxied = Client::builder()
-            .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(15))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(8)
-            .redirect(make_redirect_policy(Arc::clone(&offline_lock)))
-            .user_agent(concat!("folio-mac/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| HttpError::BuildClient(e.to_string()))?;
-
+    /// Construct a new HTTP client with an explicit global [`ProxyConfig`] and
+    /// optional proxy password (from `SecretVault`).
+    pub fn new_with_proxy(
+        offline_lock: Arc<AtomicBool>,
+        config: &ProxyConfig,
+        password: Option<&str>,
+    ) -> Result<Self, HttpError> {
+        let direct = build_direct_client(Arc::clone(&offline_lock))?;
+        let external = build_external_client(config, password, Arc::clone(&offline_lock))?;
         Ok(Self {
             direct,
-            proxied,
+            external: Arc::new(RwLock::new(external)),
+            proxy_config: Arc::new(RwLock::new(config.clone())),
             offline_lock,
         })
+    }
+
+    /// Hot-swap the active global proxy configuration at runtime.
+    pub fn set_proxy_config(
+        &self,
+        config: &ProxyConfig,
+        password: Option<&str>,
+    ) -> Result<(), HttpError> {
+        let next_client = build_external_client(config, password, Arc::clone(&self.offline_lock))?;
+        *self.external.write().unwrap_or_else(|e| e.into_inner()) = next_client;
+        *self.proxy_config.write().unwrap_or_else(|e| e.into_inner()) = config.clone();
+        Ok(())
+    }
+
+    /// Return a snapshot of the active [`ProxyConfig`].
+    pub fn proxy_config(&self) -> ProxyConfig {
+        self.proxy_config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn select_client(&self, url: &Url, locked: bool) -> Client {
+        if locked || is_loopback_or_unix_url(url) {
+            self.direct.clone()
+        } else {
+            self.external
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
     }
 
     pub fn is_offline_locked(&self) -> bool {
@@ -226,11 +462,7 @@ impl HttpClient {
         let locked = self.is_offline_locked();
         let url = Url::parse(raw_url)?;
         check_outbound_allowed(&url, locked)?;
-        let client = if locked || is_loopback_or_unix_url(&url) {
-            &self.direct
-        } else {
-            &self.proxied
-        };
+        let client = self.select_client(&url, locked);
         Ok(HttpRequest {
             inner: client.request(method, url),
             gateway: self.clone(),
@@ -270,11 +502,7 @@ impl HttpClient {
     pub async fn send(&self, request: Request) -> Result<Response, HttpError> {
         let locked = self.is_offline_locked();
         check_outbound_allowed(request.url(), locked)?;
-        let client = if locked || is_loopback_or_unix_url(request.url()) {
-            &self.direct
-        } else {
-            &self.proxied
-        };
+        let client = self.select_client(request.url(), locked);
         match client.execute(request).await {
             Ok(resp) => Ok(resp),
             Err(err) => {
