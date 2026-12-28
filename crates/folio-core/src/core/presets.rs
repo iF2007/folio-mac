@@ -333,6 +333,24 @@ pub fn local_runtime_presets() -> Vec<ProviderProfile> {
             notes: "ONNX 小模型（433 MB）+ Q8_0 视觉模型，窗口 16 页，空闲 90 秒卸载。".into(),
         },
         ProviderProfile {
+            id: "ovis_ocr3".into(),
+            name: "OvisOCR 3.0（本地 Metal）".into(),
+            kind: ProviderKind::Local,
+            region: ProviderRegion::Local,
+            protocol: ProviderProtocol::LocalVlmOcr,
+            base_url: "http://127.0.0.1:18090/v1".into(),
+            rerank_url: None,
+            capabilities: vec![CapabilityId::Ocr],
+            default_models: vec!["OvisOCR3-Q4_K_M".into(), "OvisOCR3-Q8_0".into()],
+            secret_key_id: None,
+            requires_api_key: false,
+            estimated_memory_mb: 1_390,
+            supports_clear_thinking: false,
+            rejects_thinking_disabled: false,
+            supports_provider_pin: false,
+            notes: "0.8B 轻量本地视觉 OCR（Q4_K_M + BF16 视觉，703 MB），复用本机 llama-server Metal，支持公式、表格、双栏与离线运行。".into(),
+        },
+        ProviderProfile {
             id: "omlx".into(),
             name: "oMLX（本地连续批处理）".into(),
             kind: ProviderKind::Local,
@@ -890,11 +908,50 @@ mod tests {
     #[test]
     fn provider_presets_include_7_local_7_cn_8_us_and_2026_quirks() {
         let all = provider_presets();
-        assert_eq!(all.len(), 30);
+        assert_eq!(all.len(), 31);
         let local_count = all.iter().filter(|p| p.kind == ProviderKind::Local).count();
-        assert_eq!(local_count, 8);
+        assert_eq!(local_count, 9);
 
         let by_id = |id: &str| all.iter().find(|p| p.id == id).unwrap();
+        let ovis = by_id("ovis_ocr3");
+        assert_eq!(ovis.name, "OvisOCR 3.0（本地 Metal）");
+        assert_eq!(ovis.kind, ProviderKind::Local);
+        assert_eq!(ovis.region, ProviderRegion::Local);
+        assert_eq!(ovis.protocol, ProviderProtocol::LocalVlmOcr);
+        assert_eq!(ovis.base_url, "http://127.0.0.1:18090/v1");
+        assert_eq!(ovis.capabilities, vec![CapabilityId::Ocr]);
+        assert_eq!(
+            ovis.default_models,
+            vec!["OvisOCR3-Q4_K_M", "OvisOCR3-Q8_0"]
+        );
+        assert!(!ovis.requires_api_key);
+        assert!(ovis.secret_key_id.is_none());
+        assert_eq!(ovis.estimated_memory_mb, 1_390);
+        assert_eq!(
+            serde_json::to_string(&ProviderProtocol::LocalVlmOcr).unwrap(),
+            "\"local_vlm_ocr\""
+        );
+        for banned in [
+            "赋能",
+            "一站式",
+            "极致",
+            "畅享",
+            "贴心",
+            "为您",
+            "智能伴随",
+            "因材施教",
+            "安心",
+            "全面守护",
+            "轻松搞定",
+            "无缝衔接",
+            "尊敬的用户",
+            "马上就好",
+        ] {
+            assert!(
+                !ovis.notes.contains(banned),
+                "ovis_ocr3 notes contains banned word {banned}"
+            );
+        }
         let gt = by_id("google_translate");
         assert_eq!(gt.kind, ProviderKind::Cloud);
         assert_eq!(gt.region, ProviderRegion::Us);

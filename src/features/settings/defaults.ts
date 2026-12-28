@@ -184,10 +184,11 @@ function cloudPreset(
   }
 }
 
-/** Synced 1:1 with `crates/folio-core/src/core/presets.rs` (30 providers). */
+/** Synced 1:1 with `crates/folio-core/src/core/presets.rs` (31 providers). */
 export const FALLBACK_PROVIDERS: ProviderProfile[] = [
-  // 8 local Apple Silicon runtimes
+  // 9 local Apple Silicon runtimes
   localPreset('mineru_local', 'MinerU 4.5.6（本地 ONNX）', 'mineru_local_v1', 'http://127.0.0.1:8000/v1', ['ocr'], ['MinerU-4.5-standard', 'MinerU-4.5-basic', 'MinerU-4.5-flash', 'MinerU-4.5-advanced'], 3900, 'ONNX 小模型（433 MB）+ Q8_0 视觉模型，窗口 16 页，空闲 90 秒卸载。', 'mineru_local_api_key'),
+  localPreset('ovis_ocr3', 'OvisOCR 3.0（本地 Metal）', 'local_vlm_ocr', 'http://127.0.0.1:18090/v1', ['ocr'], ['OvisOCR3-Q4_K_M', 'OvisOCR3-Q8_0'], 1390, '0.8B 轻量本地视觉 OCR（Q4_K_M + BF16 视觉，703 MB），复用本机 llama-server Metal，支持公式、表格、双栏与离线运行。'),
   localPreset('omlx', 'oMLX（本地连续批处理）', 'openai_compat', 'http://127.0.0.1:8088/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], ['embeddinggemma-2'], 256, '支持 OpenAI / Anthropic 协议与 SSD KV 前缀缓存。'),
   localPreset('llama_cpp', 'llama.cpp（Metal）', 'openai_compat', 'http://127.0.0.1:30000/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'reranker'], ['Hy-MT3-1.8B-Q8_0', 'Qwen3-Embedding-0.6B-Q8_0', 'Qwen3-Reranker-0.6B-Q8_0'], 1900, 'Metal Q8_0，默认 --parallel 2，兼容标准 GGUF 权重。'),
   localPreset('mlx_lm', 'mlx-lm', 'openai_compat', 'http://127.0.0.1:8081/v1', ['chat', 'translation', 'postprocess'], ['Hy-MT3-1.8B-8bit'], 1900, 'Apple Silicon MLX 8-bit 文本推理服务。'),
@@ -283,12 +284,13 @@ const ONNX_FILES: ModelCatalogStatus['entry']['default_files'] = [
   { filename: 'Table/unet.onnx', size_bytes: 8_335_007 },
 ]
 
-/** Synced with `crates/folio-core/src/providers/model_hub.rs` (9 model entries). */
+/** Synced with `crates/folio-core/src/providers/model_hub.rs` (10 model entries). */
 export const FALLBACK_MODELS: ModelCatalogStatus[] = [
   modelStatus('MinerU-4.5_models_torch', 'MinerU 4.5 小模型（PyTorch MPS）', 'ocr_small_mps', 'opendatalab/MinerU-4.5_models_torch', 'OpenDataLab/MinerU-4.5_models_torch', 15, 411_642_191, TORCH_FILES, '15 个文件，411.6 MB（392.6 MiB），PyTorch MPS 小模型包。'),
   modelStatus('MinerU-4.5_models_onnx', 'MinerU 4.5 小模型（ONNX）', 'ocr_small_onnx', 'opendatalab/MinerU-4.5_models_onnx', 'OpenDataLab/MinerU-4.5_models_onnx', 15, 433_220_824, ONNX_FILES, '15 个文件，433.2 MB（413.2 MiB），Folio 启动 MinerU 时使用的小模型后端。'),
   modelStatus('MinerU2.5-Pro-2605-1.2B', 'MinerU2.5-Pro 1.2B（MLX / Safetensors）', 'ocr_vlm_mlx', 'opendatalab/MinerU2.5-Pro-2605-1.2B', 'OpenDataLab/MinerU2.5-Pro-2605-1.2B', null, null, [], 'MinerU 4.5 使用的最新视觉权重（2605）。完整 safetensors，用于进阶 mlx-vlm 8-bit 后端。'),
   modelStatus('MinerU2.5-Pro-2605-1.2B-GGUF', 'MinerU2.5-Pro 1.2B（GGUF Q8_0）', 'ocr_vlm_gguf', 'jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF', 'jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF', 2, 1_240_476_096, [{ filename: 'MinerU2.5-Pro-2605-1.2B-Q8_0.gguf', size_bytes: 531_066_496 }, { filename: 'mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf', size_bytes: 709_409_600 }], 'MinerU 4.5 默认 llama.cpp 视觉权重（主模型 + mmproj，--parallel 2）。'),
+  modelStatus('OvisOCR3-GGUF', 'OvisOCR 3.0 0.8B（GGUF Q4_K_M + BF16 视觉）', 'ocr_vlm_ovis', 'prithivMLmods/ATH-MaaS-OvisOCR3-GGUF', 'prithivMLmods/ATH-MaaS-OvisOCR3-GGUF', 2, 736_644_000, [{ filename: 'OvisOCR3.Q4_K_M.gguf', size_bytes: 529_297_568, sha256: 'c7b0faf006f146883dedaf1e3c886088e3a36eb8abbbb21f95122ec5c0166e1e' }, { filename: 'OvisOCR3.mmproj-bf16.gguf', size_bytes: 207_346_432, sha256: 'b75172bce7c24944f02b8dd6cf434b3d027b7cd89f94cde73dfd07f863d281ec' }], 'OvisOCR 3.0 0.8B 视觉权重（Q4_K_M 主模型 + BF16 mmproj，702.5 MiB），支持公式、表格与双栏。'),
   modelStatus('google/embeddinggemma-2', 'EmbeddingGemma 2（768d）', 'embedding', 'google/embeddinggemma-2', null, null, null, [], '740M 参数，768 维原生（纯文本约占 191 MB）。'),
   modelStatus('Qwen/Qwen3-Embedding-0.6B', 'Qwen3-Embedding-0.6B（1024d）', 'embedding', 'Qwen/Qwen3-Embedding-0.6B', 'Qwen/Qwen3-Embedding-0.6B', null, null, [], '32K 上下文，1024 维原生，支持多语言 MRL。'),
   modelStatus('Qwen/Qwen3-Reranker-0.6B', 'Qwen3-Reranker-0.6B', 'reranker', 'Qwen/Qwen3-Reranker-0.6B', 'Qwen/Qwen3-Reranker-0.6B', null, null, [], '0.6B 可选重排模型，默认关闭（优先 RRF 融合）。'),
@@ -298,6 +300,7 @@ export const FALLBACK_MODELS: ModelCatalogStatus[] = [
 
 const PROVIDER_MODEL_PURPOSES: Record<string, ReadonlyArray<string>> = {
   mineru_local: ['ocr_small_mps', 'ocr_small_onnx', 'ocr_vlm_gguf', 'ocr_vlm_alt'],
+  ovis_ocr3: ['ocr_vlm_ovis'],
   llama_cpp: ['ocr_vlm_gguf', 'ocr_vlm_alt', 'translation', 'embedding', 'reranker'],
   mlx_vlm: ['ocr_vlm_mlx'],
   mlx_lm: ['translation'],

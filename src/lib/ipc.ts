@@ -20,6 +20,7 @@ export type CustomProxyProtocol = 'http' | 'socks5'
 export type CustomGatewayProtocol = 'chat_completions' | 'responses'
 export type ProviderProtocol =
   | 'mineru_local_v1'
+  | 'local_vlm_ocr'
   | 'openai_compat'
   | 'anthropic_messages'
   | 'ollama'
@@ -82,6 +83,18 @@ const MINERU_MODEL_IDS = new Set([
 export function isMineruModelId(modelId: string): boolean {
   return MINERU_MODEL_IDS.has(modelId) || modelId.startsWith('MinerU')
 }
+
+export const OVIS_OCR3_PROVIDER_ID = 'ovis_ocr3'
+export const OVIS_OCR3_MODEL_HUB_ID = 'OvisOCR3-GGUF'
+
+const OVIS_OCR3_MODEL_RE = /^(?:moomkzm9(?:$|[-_.])|ovisocr3?(?:$|[-_.]))/i
+
+export function isOvisOcrModelId(modelId: string): boolean {
+  return OVIS_OCR3_MODEL_RE.test(modelId.trim())
+}
+
+export const OCR_ONLY_MODEL_RE =
+  /(?:^|[-_/])ocr(?:$|[-_/])|mineru-4\.5|paddleocr|prebuilt-layout|moomkzm9|ovisocr|^(?:vlm|pipeline|auto|scan|parse|agentic|r-1|r-1-mini)$/i
 export type ParseMode = 'auto' | 'txt' | 'ocr'
 export type FallbackPolicy = 'never_escalate_to_cloud' | 'ask_before_cloud'
 export type RouteTargetKind = 'local' | 'cloud' | 'follow_chat' | 'disabled'
@@ -181,6 +194,22 @@ export function hasLocalMineruOcrRoute(hub: ServiceHubConfig): boolean {
       r.target === 'local' &&
       r.provider_id === 'mineru_local',
   )
+}
+
+/** Return true when OCR is enabled and routed to local OvisOCR 3.0 (`ovis_ocr3`). */
+export function hasLocalOvisOcrRoute(hub: ServiceHubConfig): boolean {
+  return hub.routes.some(
+    (r) =>
+      r.capability === 'ocr' &&
+      r.enabled &&
+      r.target === 'local' &&
+      r.provider_id === OVIS_OCR3_PROVIDER_ID,
+  )
+}
+
+/** Return true when OCR is enabled and routed to a Folio-managed local OCR engine (MinerU or OvisOCR 3.0). */
+export function hasLocalManagedOcrRoute(hub: ServiceHubConfig): boolean {
+  return hasLocalMineruOcrRoute(hub) || hasLocalOvisOcrRoute(hub)
 }
 
 /**

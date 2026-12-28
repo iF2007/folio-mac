@@ -141,9 +141,11 @@ export const SERVICE_HUB_COPY = {
   saveKey: '保存密钥',
   deleteKey: '删除密钥',
   downloadModel: '下载模型',
+  downloadOvisOcr3: '一键下载 OvisOCR 3.0（703 MB）',
   noPresetPackHint: '由对应运行时按需拉取（无独立预置包）',
   cancelDownload: '取消下载',
   testConnection: '测试连接',
+  checkLocalVlmReady: '检查就绪',
   fetchModels: '拉取模型列表',
   enableOfflineLock: '开启离线锁',
   disableOfflineLock: '关闭离线锁',
@@ -156,6 +158,13 @@ export const SERVICE_HUB_COPY = {
   noApiKeyRequired: '免 API Key',
   localRuntime: '本地引擎',
   cloudProvider: '云端服务',
+  localVlmOcrSummaryTitle: '本地 Metal 视觉 OCR（自动托管）',
+  localVlmOcrSummaryBody:
+    '离线可用、免 API Key，首次解析时自动按需拉起本机 llama-server Metal，空闲 90 秒自动卸载。',
+  localVlmOcrAdvancedEndpoint: '高级：自定义服务地址（留空或保持默认即由 Folio 自动托管）',
+  ovisOcr3Ready: 'OvisOCR 3.0：已就绪',
+  ovisOcr3NeedDownload: 'OvisOCR 3.0：待下载模型',
+  ovisOcr3Checking: 'OvisOCR 3.0：待检测',
   installed: '已安装',
   notInstalled: '未下载',
   clearThinkingLabel: '启用 clear_thinking',
@@ -245,7 +254,7 @@ export const PYPI_MIRROR_META: ReadonlyArray<{
 ]
 
 export const CAPABILITY_META: Record<CapabilityId, { label: string; note: string }> = {
-  ocr: { label: 'OCR / 文档解析', note: '本地 MinerU 4.5.6 与中美结构化解析服务。' },
+  ocr: { label: 'OCR / 文档解析', note: '本地 MinerU 4.5.6、OvisOCR 3.0 与中美结构化解析服务。' },
   chat: { label: '伴读主问答', note: '默认不自动回退云端，引用编号执行硬校验。' },
   vision_qa: { label: '视觉框选问答', note: '可跟随主问答模型，或指定多模态模型。' },
   translation: { label: '交错双语翻译', note: '默认开启 LaTeX 占位符保护，预取后 1 页。' },

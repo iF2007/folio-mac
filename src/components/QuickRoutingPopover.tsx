@@ -7,13 +7,14 @@ import { Select } from '@/components/ui/select'
 import { Tooltip } from '@/components/ui/tooltip'
 import { FALLBACK_PROVIDERS } from '@/features/settings/defaults'
 import { CAPABILITY_META, SERVICE_HUB_COPY } from '@/lib/copy'
-import type {
-  CapabilityId,
-  CapabilityRoute,
-  ProviderOverride,
-  ProviderProfile,
-  RouteTargetKind,
-  ServiceHubConfig,
+import {
+  OCR_ONLY_MODEL_RE,
+  type CapabilityId,
+  type CapabilityRoute,
+  type ProviderOverride,
+  type ProviderProfile,
+  type RouteTargetKind,
+  type ServiceHubConfig,
 } from '@/lib/ipc'
 import { cn } from '@/lib/utils'
 
@@ -30,8 +31,6 @@ const CAPABILITY_ORDER: ReadonlyArray<CapabilityId> = [
 
 const RERANK_MODEL_RE = /rerank/i
 const EMBEDDING_MODEL_RE = /embed|bge-m3/i
-const OCR_ONLY_MODEL_RE =
-  /(?:^|[-_/])ocr(?:$|[-_/])|mineru-4\.5|paddleocr|prebuilt-layout|^(?:vlm|pipeline|auto|scan|parse|agentic|r-1|r-1-mini)$/i
 
 export function pickModelForCapability(
   provider: ProviderProfile | undefined,

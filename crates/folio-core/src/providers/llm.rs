@@ -10,11 +10,14 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::core::http::{HttpClient, HttpError};
+#[cfg(test)]
+use crate::core::types::{BlockType, ParseMode, ParseTier};
 use crate::core::types::{
-    BlockType, CustomGatewayProtocol, DocumentBlock, NormalizedRect, ParseMode, ParseTier,
-    ParsedDocument, ParsedPage, ProviderOverride, ProviderProfile, ProviderProtocol,
+    CustomGatewayProtocol, ProviderOverride, ProviderProfile, ProviderProtocol,
 };
-use crate::providers::ocr::{DocumentParser, OcrError, OcrRequest};
+use crate::providers::ocr::{
+    DocumentParser, OcrError, OcrRequest, VlmOcrDriver, GENERIC_VISION_PROFILE,
+};
 use std::collections::BTreeMap;
 
 const FORBIDDEN_CUSTOM_HEADERS: [&str; 8] = [
@@ -1809,12 +1812,9 @@ pub fn build_llm_gateway_with_override(
     }
 }
 
-/// Zero-duplication OCR adapter reusing `LlmGateway` for `Qwen-VL-OCR`, `GLM-OCR`,
-/// and any vision-capable local or cloud LLM.
+/// Compatibility wrapper delegating to [`VlmOcrDriver`] with [`GENERIC_VISION_PROFILE`].
 pub struct VisionLlmOcrDriver {
-    pub gateway: Box<dyn LlmGateway>,
-    pub model: String,
-    pub engine_id: String,
+    inner: VlmOcrDriver,
 }
 
 impl VisionLlmOcrDriver {
@@ -1824,9 +1824,7 @@ impl VisionLlmOcrDriver {
         engine_id: impl Into<String>,
     ) -> Self {
         Self {
-            gateway,
-            model: model.into(),
-            engine_id: engine_id.into(),
+            inner: VlmOcrDriver::from_gateway(GENERIC_VISION_PROFILE, gateway, model, engine_id),
         }
     }
 }
@@ -1834,7 +1832,7 @@ impl VisionLlmOcrDriver {
 #[async_trait]
 impl DocumentParser for VisionLlmOcrDriver {
     fn id(&self) -> &str {
-        &self.engine_id
+        self.inner.id()
     }
 
     async fn parse(
@@ -1842,128 +1840,9 @@ impl DocumentParser for VisionLlmOcrDriver {
         req: OcrRequest,
         http: &HttpClient,
         cancel: CancellationToken,
-    ) -> Result<ParsedDocument, OcrError> {
-        use base64::Engine as _;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(req.file_bytes.as_slice());
-        let media_type = match req
-            .file_name
-            .rsplit('.')
-            .next()
-            .unwrap_or("png")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "jpg" | "jpeg" => "image/jpeg",
-            "webp" => "image/webp",
-            _ => "image/png",
-        };
-        let prompt = "提取页面中的文字、标题、表格和 LaTeX 公式。输出 JSON 数组，每项包含 {\"type\":\"text|equation|table|paragraph_title\",\"bbox\":[x0,y0,x1,y1],\"text\":\"...\",\"latex\":null}，bbox 归一化到 [0,1] 左上角原点。仅输出 JSON。";
-        let chat_req = ChatRequest::simple(
-            &self.model,
-            vec![ChatMessage::user_with_image(prompt, media_type, encoded)],
-        );
-        let resp = self
-            .gateway
-            .complete(chat_req, http, cancel)
-            .await
-            .map_err(|e| OcrError::RemoteApi {
-                code: "vision_llm".into(),
-                message: e.to_string(),
-            })?;
-
-        let blocks =
-            parse_vision_ocr_blocks(&resp.content, req.page_range.as_deref().unwrap_or("0"));
-        Ok(ParsedDocument {
-            schema_version: "vision-llm-ocr-1.0".into(),
-            doc_id: req.doc_id,
-            tier: ParseTier::Standard,
-            parse_mode: ParseMode::Ocr,
-            engine_id: self.engine_id.clone(),
-            pages: vec![ParsedPage {
-                page_idx: 0,
-                width_pt: None,
-                height_pt: None,
-                blocks,
-            }],
-        })
+    ) -> Result<crate::core::types::ParsedDocument, OcrError> {
+        self.inner.parse(req, http, cancel).await
     }
-}
-
-fn parse_vision_ocr_blocks(raw: &str, _page_hint: &str) -> Vec<DocumentBlock> {
-    let trimmed = raw
-        .trim()
-        .strip_prefix("```json")
-        .or_else(|| raw.trim().strip_prefix("```"))
-        .unwrap_or(raw.trim());
-    let cleaned = trimmed.strip_suffix("```").unwrap_or(trimmed).trim();
-    if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(cleaned) {
-        let mut blocks = Vec::new();
-        for (i, item) in arr.iter().enumerate() {
-            let text = item
-                .get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let latex = item
-                .get("latex")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let btype = match item.get("type").and_then(|v| v.as_str()) {
-                Some("equation") => BlockType::Equation,
-                Some("table") => BlockType::Table,
-                Some("paragraph_title") => BlockType::ParagraphTitle,
-                Some("doc_title") => BlockType::DocTitle,
-                _ => BlockType::Text,
-            };
-            let bbox = item
-                .get("bbox")
-                .and_then(|v| v.as_array())
-                .filter(|a| a.len() == 4)
-                .and_then(|a| {
-                    NormalizedRect::clamped(
-                        a[0].as_f64()? as f32,
-                        a[1].as_f64()? as f32,
-                        a[2].as_f64()? as f32,
-                        a[3].as_f64()? as f32,
-                    )
-                    .ok()
-                })
-                .unwrap_or_else(|| NormalizedRect::new(0.05, 0.05, 0.95, 0.95).unwrap());
-            if !text.is_empty() || latex.is_some() {
-                blocks.push(DocumentBlock {
-                    id: format!("vocr-0-{i}"),
-                    page_idx: 0,
-                    index: i as u32,
-                    block_type: btype,
-                    bbox,
-                    content_html: None,
-                    text,
-                    latex,
-                    image_path: None,
-                    level: None,
-                    rotation_deg: 0.0,
-                    spans: Vec::new(),
-                });
-            }
-        }
-        if !blocks.is_empty() {
-            return blocks;
-        }
-    }
-    vec![DocumentBlock {
-        id: "vocr-0-0".into(),
-        page_idx: 0,
-        index: 0,
-        block_type: BlockType::Text,
-        bbox: NormalizedRect::new(0.05, 0.05, 0.95, 0.95).unwrap(),
-        content_html: None,
-        text: raw.trim().to_string(),
-        latex: None,
-        image_path: None,
-        level: None,
-        rotation_deg: 0.0,
-        spans: Vec::new(),
-    }]
 }
 
 /// Wrapper applying user `ProviderOverride` defaults (`clear_thinking`, `provider_pin`)

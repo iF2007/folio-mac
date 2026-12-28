@@ -289,6 +289,14 @@ pub struct TileResult {
     pub from_cache: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedImage {
+    pub width: u32,
+    pub height: u32,
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TileCacheStats {
     pub entries: usize,
@@ -430,6 +438,30 @@ pub trait NativePdfBackend: Send + Sync {
     fn page_count(&self, doc_id: &str) -> Result<u32, PdfNativeError>;
     fn page_info(&self, doc_id: &str, page_idx: u32) -> Result<PdfPageInfo, PdfNativeError>;
     fn render_tile(&self, req: &TileRequest) -> Result<TileResult, PdfNativeError>;
+    /// Render a full page to JPEG (preferred fast path for VLM OCR), falling back
+    /// to PNG `render_tile` on mock/non-macOS backends.
+    fn render_page_jpeg(
+        &self,
+        doc_id: &str,
+        page_idx: u32,
+        dpi: u32,
+        max_edge_px: u32,
+    ) -> Result<RenderedImage, PdfNativeError> {
+        let info = self.page_info(doc_id, page_idx)?;
+        let clamped_dpi = dpi.clamp(72, 300) as f32;
+        let max_edge = max_edge_px.clamp(64, MAX_TILE_EDGE_PX) as f32;
+        let base_max = info.width_pt.max(info.height_pt).max(1.0);
+        let scale = (clamped_dpi / 72.0)
+            .min(max_edge / base_max)
+            .clamp(MIN_TILE_SCALE, MAX_TILE_SCALE);
+        let tile = self.render_tile(&TileRequest::full_page(doc_id, page_idx, scale, false))?;
+        Ok(RenderedImage {
+            width: tile.width,
+            height: tile.height,
+            mime_type: "image/png".to_string(),
+            bytes: tile.png_bytes,
+        })
+    }
     fn extract_line_rects(
         &self,
         doc_id: &str,

@@ -1,9 +1,4 @@
-//! User-editable Folio engine configuration.
-//!
-//! The live file is `folio.yaml` in the app data directory. Folio writes the
-//! default file once, then reads it on startup and whenever MinerU relaunches.
-//! Unknown keys are ignored so a hand edit can keep comments and extra fields
-//! until Folio rewrites the known keys.
+//! User-editable Folio engine configuration (`folio.yaml` in app data dir).
 
 use std::path::{Path, PathBuf};
 
@@ -14,31 +9,7 @@ use crate::core::types::ParseTier;
 
 pub const ENGINE_CONFIG_FILENAME: &str = "folio.yaml";
 
-const DEFAULT_ENGINE_CONFIG_YAML: &str = "\
-# Folio engine config. Edit this file, then restart Folio.
-# MinerU reads the values Folio writes into its own mineru/config.yaml.
-#
-# Defaults prefer correctness first, then speed on Apple Silicon:
-# - small_backend onnx: flash/basic stayed faster and kept readable text on this host
-# - vlm_engine llama-cpp: MinerU's macOS default, uses the Q8_0 GGUF pack
-# - tier_ceiling standard: keeps flash, basic, and standard available
-#   auto can hide standard when ONNX runs on CPU and the host has fewer than 12 cores
-# - max_concurrent_windows 1: two MPS windows need at least 16 GB unified memory
-
-mineru:
-  # flash | basic | standard | advanced
-  tier_ceiling: standard
-  # onnx | torch | auto
-  small_backend: onnx
-  # llama-cpp | mlx | auto
-  vlm_engine: llama-cpp
-  preload_models: true
-  image_analysis: true
-  pdf_render_dpi: 168
-  auto_upscale: true
-  processing_window_size: 16
-  max_concurrent_windows: 1
-";
+const DEFAULT_ENGINE_CONFIG_YAML: &str = "# Folio engine config. Edit this file, then restart Folio.\n# MinerU reads the values Folio writes into its own mineru/config.yaml.\n\nmineru:\n  tier_ceiling: standard\n  small_backend: onnx\n  vlm_engine: llama-cpp\n  preload_models: true\n  image_analysis: true\n  pdf_render_dpi: 168\n  auto_upscale: true\n  processing_window_size: 16\n  max_concurrent_windows: 1\n";
 
 #[derive(Debug, Error)]
 pub enum EngineConfigError {
@@ -58,8 +29,6 @@ pub enum EngineConfigError {
     Invalid(String),
 }
 
-/// Server `--tier` ceiling, unified with [`ParseTier`] (`flash` / `basic` / `standard` / `advanced`)
-/// while accepting legacy names (`medium` / `high` / `xhigh`) on deserialization.
 pub type MinerUTierCeiling = ParseTier;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,7 +40,7 @@ pub enum MinerUSmallBackend {
 }
 
 impl MinerUSmallBackend {
-    pub fn as_mineru_value(self) -> &'static str {
+    pub const fn as_mineru_value(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Onnx => "onnx",
@@ -81,17 +50,15 @@ impl MinerUSmallBackend {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum MinerUVlmEngine {
-    #[serde(rename = "auto")]
     Auto,
-    #[serde(rename = "llama-cpp")]
     LlamaCpp,
-    #[serde(rename = "mlx")]
     Mlx,
 }
 
 impl MinerUVlmEngine {
-    pub fn as_mineru_value(self) -> &'static str {
+    pub const fn as_mineru_value(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::LlamaCpp => "llama-cpp",
@@ -138,24 +105,31 @@ impl Default for FolioEngineConfig {
 
 impl FolioEngineConfig {
     pub fn validate(&self) -> Result<(), EngineConfigError> {
-        let mineru = &self.mineru;
-        if !(72..=300).contains(&mineru.pdf_render_dpi) {
+        let m = &self.mineru;
+        if !(72..=300).contains(&m.pdf_render_dpi) {
             return Err(EngineConfigError::Invalid(format!(
                 "mineru.pdf_render_dpi 必须在 72 到 300 之间，当前是 {}",
-                mineru.pdf_render_dpi
+                m.pdf_render_dpi
             )));
         }
-        if mineru.processing_window_size == 0 {
+        if m.processing_window_size == 0 {
             return Err(EngineConfigError::Invalid(
                 "mineru.processing_window_size 必须大于 0".into(),
             ));
         }
-        if mineru.max_concurrent_windows == 0 || mineru.max_concurrent_windows > 2 {
+        if !(1..=2).contains(&m.max_concurrent_windows) {
             return Err(EngineConfigError::Invalid(
                 "mineru.max_concurrent_windows 必须是 1 或 2".into(),
             ));
         }
         Ok(())
+    }
+}
+
+fn io_err(path: &Path, source: std::io::Error) -> EngineConfigError {
+    EngineConfigError::Io {
+        path: path.display().to_string(),
+        source,
     }
 }
 
@@ -177,29 +151,18 @@ pub fn parse_engine_config(raw: &str, path: &Path) -> Result<FolioEngineConfig, 
     Ok(cfg)
 }
 
-/// Load `folio.yaml`, creating the commented default file when it is missing.
-/// A present but invalid file is left untouched and returned as an error.
 pub fn load_or_create_engine_config(
     data_dir: &Path,
 ) -> Result<FolioEngineConfig, EngineConfigError> {
-    std::fs::create_dir_all(data_dir).map_err(|source| EngineConfigError::Io {
-        path: data_dir.display().to_string(),
-        source,
-    })?;
+    std::fs::create_dir_all(data_dir).map_err(|e| io_err(data_dir, e))?;
     let path = engine_config_path(data_dir);
     if !path.exists() {
-        std::fs::write(&path, DEFAULT_ENGINE_CONFIG_YAML).map_err(|source| {
-            EngineConfigError::Io {
-                path: path.display().to_string(),
-                source,
-            }
-        })?;
+        std::fs::write(&path, DEFAULT_ENGINE_CONFIG_YAML).map_err(|e| io_err(&path, e))?;
     }
-    let raw = std::fs::read_to_string(&path).map_err(|source| EngineConfigError::Io {
-        path: path.display().to_string(),
-        source,
-    })?;
-    parse_engine_config(&raw, &path)
+    parse_engine_config(
+        &std::fs::read_to_string(&path).map_err(|e| io_err(&path, e))?,
+        &path,
+    )
 }
 
 pub fn save_engine_config(
@@ -208,17 +171,12 @@ pub fn save_engine_config(
 ) -> Result<(), EngineConfigError> {
     cfg.validate()?;
     let path = engine_config_path(data_dir);
-    let serialized = serde_yaml::to_string(cfg).map_err(|source| EngineConfigError::Parse {
+    let yaml = serde_yaml::to_string(cfg).map_err(|source| EngineConfigError::Parse {
         path: path.display().to_string(),
         source,
     })?;
-    let body = format!(
-        "# Folio engine config. Edit this file, then restart Folio.\n# See config/folio.yaml in the repository for field comments.\n{serialized}"
-    );
-    std::fs::write(&path, body).map_err(|source| EngineConfigError::Io {
-        path: path.display().to_string(),
-        source,
-    })
+    let body = format!("# Folio engine config. Edit this file, then restart Folio.\n# See config/folio.yaml in the repository for field comments.\n{yaml}");
+    std::fs::write(&path, body).map_err(|e| io_err(&path, e))
 }
 
 #[cfg(test)]
@@ -247,18 +205,25 @@ mod tests {
     fn missing_file_is_created_and_invalid_backend_is_rejected() {
         let root =
             std::env::temp_dir().join(format!("folio_engine_config_{}", uuid::Uuid::new_v4()));
-        let cfg = load_or_create_engine_config(&root).unwrap();
-        assert_eq!(cfg.mineru.small_backend, MinerUSmallBackend::Onnx);
+        assert_eq!(
+            load_or_create_engine_config(&root)
+                .unwrap()
+                .mineru
+                .small_backend,
+            MinerUSmallBackend::Onnx
+        );
         let path = engine_config_path(&root);
         std::fs::write(
             &path,
             "mineru:\n  tier_ceiling: standard\n  small_backend: cuda\n  vlm_engine: llama-cpp\n  preload_models: true\n  image_analysis: true\n  pdf_render_dpi: 168\n  auto_upscale: true\n  processing_window_size: 16\n  max_concurrent_windows: 1\n",
-        )
-        .unwrap();
-        let err = load_or_create_engine_config(&root).unwrap_err();
-        assert!(matches!(err, EngineConfigError::Parse { .. }));
-        let kept = std::fs::read_to_string(&path).unwrap();
-        assert!(kept.contains("small_backend: cuda"));
+        ).unwrap();
+        assert!(matches!(
+            load_or_create_engine_config(&root),
+            Err(EngineConfigError::Parse { .. })
+        ));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("small_backend: cuda"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

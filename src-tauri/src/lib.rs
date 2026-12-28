@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use commands::AppState;
 use folio_core::{
-    default_app_settings, AppSettings, DbHandle, FileDekStore, HttpClient, MemoryGuard,
-    MinerULaunchConfig, MinerUManager, PriorityScheduler, SecretVault, TileCache,
+    default_app_settings, AppSettings, DbHandle, FileDekStore, HttpClient, LocalVlmRuntimeManager,
+    MemoryGuard, MinerULaunchConfig, MinerUManager, PriorityScheduler, SecretVault, TileCache,
 };
 use tauri::Manager;
 
@@ -105,6 +105,9 @@ pub fn run() {
             mineru_cfg.proxy_env = http.subprocess_proxy_env();
             let mineru_base_url = mineru_cfg.base_url();
             let mineru_port = mineru_cfg.port;
+            let mut local_vlm_mgr = LocalVlmRuntimeManager::new();
+            local_vlm_mgr.set_network_policy(initial_offline, http.subprocess_proxy_env());
+            let local_vlm_port = local_vlm_mgr.active_port_handle();
             let pdf_backend: Arc<dyn folio_core::NativePdfBackend> =
                 Arc::from(pdf_bridge::create_platform_pdf_backend());
 
@@ -116,8 +119,12 @@ pub fn run() {
                 asset_root,
                 mineru_models_root: folio_core::mineru_models_dir(),
                 memory_guard: Arc::new(Mutex::new(detect_memory_guard())),
-                scheduler: PriorityScheduler::default(),
+                scheduler: PriorityScheduler::new(2),
                 mineru: Arc::new(tokio::sync::Mutex::new(MinerUManager::new(mineru_cfg))),
+                local_vlm: Arc::new(tokio::sync::Mutex::new(local_vlm_mgr)),
+                local_vlm_port,
+                mineru_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+                local_vlm_sem: Arc::new(tokio::sync::Semaphore::new(2)),
                 mineru_base_url: Arc::new(Mutex::new(mineru_base_url)),
                 mineru_port: Arc::new(AtomicU16::new(mineru_port)),
                 mineru_lifecycle: Arc::new(tokio::sync::Mutex::new(())),

@@ -44,6 +44,7 @@ import {
   listenModelDownloadProgress,
   migrateLegacyModelId,
   normalizeParseTier,
+  OCR_ONLY_MODEL_RE,
   PARSE_TIERS,
   PROXY_PASSWORD_SECRET_ID,
   restartMineruIfRunning,
@@ -125,8 +126,6 @@ export function modelSourceHost(source: ModelSource): string {
 
 const RERANK_MODEL_RE = /rerank/i
 const EMBEDDING_MODEL_RE = /embed|bge-m3/i
-const OCR_ONLY_MODEL_RE =
-  /(?:^|[-_/])ocr(?:$|[-_/])|mineru-4\.5|paddleocr|prebuilt-layout|^(?:vlm|pipeline|auto|scan|parse|agentic|r-1|r-1-mini)$/i
 
 export function filterModelsForCapability(
   models: ReadonlyArray<string>,
@@ -1033,9 +1032,13 @@ export function ServiceHub({
           : await ipc.testProviderConnection(providerId, draftBaseUrl)
         const latencyMs = Math.round(performance.now() - start)
         const text =
-          list.length > 0
-            ? `连接成功：拉取到 ${list.length} 个模型。`
-            : '连接成功，接口未返回模型列表。'
+          profile.protocol === 'local_vlm_ocr'
+            ? list.length > 0
+              ? `引擎已就绪：可用模型 ${list.join('、')}。`
+              : '本地引擎已就绪。'
+            : list.length > 0
+              ? `连接成功：拉取到 ${list.length} 个模型。`
+              : '连接成功，接口未返回模型列表。'
         setTestResults((prev) => ({
           ...prev,
           [providerId]: { ok: true, text, latencyMs, models: list },

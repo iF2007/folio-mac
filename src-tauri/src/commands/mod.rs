@@ -22,12 +22,13 @@ use folio_core::{
     save_engine_config, scene_preset_config, sync_mineru_packs, validate_custom_headers,
     validate_model_filename, validate_proxy_config, wait_mineru_ready_unlocked, AppSettings,
     CapabilityId, DbHandle, DownloadOutcome, FolioEngineConfig, HfModelPreview, HttpClient,
-    JobSnapshot, KeyStatus, LocalRuntimeStatus, McpServerConfig, McpServerHandle, MdxDictionary,
-    MemoryBudgetReport, MemoryGuard, MinerUError, MinerUHealthStatus, MinerUInstallPlan,
-    MinerULaunchConfig, MinerUManager, MinerUPackChoice, MinerUSmallBackend, MinerUVlmEngine,
-    ModelCatalogStatus, ModelSource, NativePdfBackend, ParseTier, PresetId, PriorityScheduler,
-    ProviderProfile, ProxyConfig, ProxyMode, PypiMirror, RouteTargetKind, SecretVault,
-    ServiceHubConfig, SubprocessProxyEnv, TileCache, PROXY_PASSWORD_SECRET_ID,
+    JobSnapshot, KeyStatus, LocalRuntimeStatus, LocalVlmRuntimeManager, McpServerConfig,
+    McpServerHandle, MdxDictionary, MemoryBudgetReport, MemoryGuard, MinerUError,
+    MinerUHealthStatus, MinerUInstallPlan, MinerULaunchConfig, MinerUManager, MinerUPackChoice,
+    MinerUSmallBackend, MinerUVlmEngine, ModelCatalogStatus, ModelSource, NativePdfBackend,
+    ParseTier, PresetId, PriorityScheduler, ProviderProfile, ProxyConfig, ProxyMode, PypiMirror,
+    RouteTargetKind, SecretVault, ServiceHubConfig, SubprocessProxyEnv, TileCache,
+    PROXY_PASSWORD_SECRET_ID,
 };
 use serde::Serialize;
 use tauri::{Emitter, State};
@@ -63,6 +64,13 @@ pub struct AppState {
     pub memory_guard: Arc<Mutex<MemoryGuard>>,
     pub scheduler: PriorityScheduler,
     pub mineru: Arc<tokio::sync::Mutex<MinerUManager>>,
+    pub local_vlm: Arc<tokio::sync::Mutex<LocalVlmRuntimeManager>>,
+    /// Active local VLM listener port shared with `LocalVlmRuntimeManager` so shutdown
+    /// can reclaim an orphaned `llama-server` even if the `local_vlm` mutex is busy.
+    pub local_vlm_port: Arc<AtomicU16>,
+    /// Per-engine concurrency gates: MinerU strictly 1 window, local VLM OCR 2 parallel Metal slots.
+    pub mineru_sem: Arc<tokio::sync::Semaphore>,
+    pub local_vlm_sem: Arc<tokio::sync::Semaphore>,
     /// Cached base URL (`http://127.0.0.1:<port>/v1`) so health/tier probes never lock `mineru`.
     pub mineru_base_url: Arc<Mutex<String>>,
     /// Cached port so shutdown can reclaim an unowned listener even if `mineru` lock is busy.
@@ -246,22 +254,44 @@ async fn shutdown_app_state_inner(state: &AppState) {
 
     state.preempt_mineru_lifecycle();
 
-    // `MinerUManager::stop()` uses an 800ms TERM grace + KILL + async `spawn_blocking` reclaim
-    // (total <= 1.25s), so a 1.6s budget completes `-pgid` SIGKILL without premature cancellation.
-    match tokio::time::timeout(Duration::from_millis(250), state.mineru.lock()).await {
-        Ok(mut mgr) => {
-            let _ = tokio::time::timeout(Duration::from_millis(1_600), mgr.stop()).await;
+    // Stop MinerU and LocalVlmRuntimeManager concurrently within the 2s shutdown budget.
+    let stop_mineru_fut = async {
+        match tokio::time::timeout(Duration::from_millis(250), state.mineru.lock()).await {
+            Ok(mut mgr) => {
+                let _ = tokio::time::timeout(Duration::from_millis(1_500), mgr.stop()).await;
+            }
+            Err(_) => {
+                tracing::warn!("退出清理时等待 MinerU 状态锁超时，改用端口进程组回收");
+                let port = state.mineru_port.load(Ordering::SeqCst);
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(1_400),
+                    tokio::task::spawn_blocking(move || reclaim_mineru_listener(port)),
+                )
+                .await;
+            }
         }
-        Err(_) => {
-            tracing::warn!("退出清理时等待 MinerU 状态锁超时，改用端口进程组回收");
-            let port = state.mineru_port.load(Ordering::SeqCst);
-            let _ = tokio::time::timeout(
-                Duration::from_millis(1_400),
-                tokio::task::spawn_blocking(move || reclaim_mineru_listener(port)),
-            )
-            .await;
+    };
+    let stop_vlm_fut = async {
+        match tokio::time::timeout(Duration::from_millis(250), state.local_vlm.lock()).await {
+            Ok(mut mgr) => {
+                let _ = tokio::time::timeout(Duration::from_millis(1_500), mgr.stop()).await;
+            }
+            Err(_) => {
+                tracing::warn!("退出清理时等待本地 VLM 状态锁超时，改用端口进程组回收");
+                let port = state.local_vlm_port.load(Ordering::Acquire);
+                if port != 0 {
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(1_400),
+                        tokio::task::spawn_blocking(move || {
+                            let _ = folio_core::reclaim_listener(port, "llama-server");
+                        }),
+                    )
+                    .await;
+                }
+            }
         }
-    }
+    };
+    tokio::join!(stop_mineru_fut, stop_vlm_fut);
 
     if let Ok(mut mcp_guard) =
         tokio::time::timeout(Duration::from_millis(100), state.mcp_server.lock()).await
@@ -694,6 +724,10 @@ pub async fn apply_runtime_settings(state: &AppState, settings: &AppSettings) {
         .set_preload_radius(u32::from(settings.typography.preload_pages));
     let existing_vlm_url = { state.mineru.lock().await.config().vlm_server_url.clone() };
     let proxy_env = state.http.subprocess_proxy_env();
+    {
+        let mut vlm_mgr = state.local_vlm.lock().await;
+        vlm_mgr.set_network_policy(settings.service_hub.offline_lock, proxy_env.clone());
+    }
     let mineru_home = state.data_dir.join("mineru");
     let data_dir = state.data_dir.clone();
     let mineru_models_root = state.mineru_models_root.clone();
@@ -2070,6 +2104,9 @@ async fn launch_mineru_and_wait(
         return Err("MinerU 启动已取消。".to_string());
     }
 
+    // Mutual exclusion on <= 16 GB Macs: stop idle local VLM daemon before starting MinerU.
+    stop_idle_local_vlm_for_16gb(state).await;
+
     let base_url = start_mineru_subprocess_blocking(state).await?;
     if state.mineru_lifecycle_epoch.load(Ordering::SeqCst) != expected_epoch
         || cancel.is_cancelled()
@@ -2102,6 +2139,41 @@ pub(crate) async fn stop_mineru_inner(state: &AppState) {
     let _lifecycle = state.mineru_lifecycle.lock().await;
     let mut mgr = state.mineru.lock().await;
     mgr.stop().await;
+}
+
+pub(crate) fn is_constrained_16gb_host(state: &AppState) -> bool {
+    let mb = host_memory_mb().unwrap_or_else(|| {
+        state
+            .memory_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_unified_memory_mb
+    });
+    mb <= 16_384
+}
+
+pub(crate) async fn stop_idle_local_vlm_for_16gb(state: &AppState) {
+    if !is_constrained_16gb_host(state) {
+        return;
+    }
+    let mut vlm = state.local_vlm.lock().await;
+    if vlm.is_running() && vlm.in_flight_count() == 0 {
+        tracing::info!("<= 16GB 内存互斥：启动 MinerU 前卸载空闲本地 VLM OCR 进程");
+        vlm.stop().await;
+    }
+}
+
+pub(crate) async fn stop_idle_mineru_for_16gb(state: &AppState) {
+    if !is_constrained_16gb_host(state) {
+        return;
+    }
+    if let Ok(_permit) = state.mineru_sem.try_acquire() {
+        let running = { state.mineru.lock().await.is_running() };
+        if running {
+            tracing::info!("<= 16GB 内存互斥：启动本地 VLM OCR 前停止空闲 MinerU 进程");
+            stop_mineru_inner(state).await;
+        }
+    }
 }
 
 #[tauri::command]
@@ -2143,6 +2215,8 @@ mod tests {
             MinerULaunchConfig::default_m1_pro_16gb(data_dir.join("mineru"), String::new());
         let base_url = mineru_cfg.base_url();
         let port = mineru_cfg.port;
+        let local_vlm_mgr = LocalVlmRuntimeManager::new();
+        let local_vlm_port = local_vlm_mgr.active_port_handle();
         AppState {
             db: Arc::new(tokio::sync::RwLock::new(Some(db))),
             http,
@@ -2151,8 +2225,12 @@ mod tests {
             asset_root,
             mineru_models_root,
             memory_guard: Arc::new(Mutex::new(MemoryGuard::new_m1_pro_16gb())),
-            scheduler: PriorityScheduler::default(),
+            scheduler: PriorityScheduler::new(2),
             mineru: Arc::new(tokio::sync::Mutex::new(MinerUManager::new(mineru_cfg))),
+            local_vlm: Arc::new(tokio::sync::Mutex::new(local_vlm_mgr)),
+            local_vlm_port,
+            mineru_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+            local_vlm_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             mineru_base_url: Arc::new(Mutex::new(base_url)),
             mineru_port: Arc::new(AtomicU16::new(port)),
             mineru_lifecycle: Arc::new(tokio::sync::Mutex::new(())),

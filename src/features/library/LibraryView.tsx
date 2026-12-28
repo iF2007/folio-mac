@@ -9,10 +9,18 @@ import {
   PRESET_LABELS,
   PREVIEW_MODE_NOTICE,
   SECTION_EMPTY_STATES,
+  SERVICE_HUB_COPY,
   TIER_META,
   type ServiceHubTab,
 } from '@/lib/copy'
-import { ipc, normalizeParseTier, type BookRecord, type JobSnapshot, type PresetId } from '@/lib/ipc'
+import {
+  ipc,
+  normalizeParseTier,
+  OVIS_OCR3_PROVIDER_ID,
+  type BookRecord,
+  type JobSnapshot,
+  type PresetId,
+} from '@/lib/ipc'
 import { cn } from '@/lib/utils'
 
 type FormatFilter = 'all' | 'pdf' | 'epub' | 'image' | 'flash'
@@ -28,12 +36,16 @@ const FORMAT_FILTER_LABELS: Record<FormatFilter, string> = {
 const IMPORTABLE_EXT = /\.(pdf|epub|png|jpe?g|webp)$/i
 type SortOrder = 'updated' | 'title'
 
+export type ActiveOcrEngine = 'mineru_local' | 'ovis_ocr3' | 'other'
+
 interface LibraryViewProps {
   books: BookRecord[]
   activeBookId: string | null
   desktopConnected: boolean
   activePreset?: PresetId
+  activeOcrEngine?: ActiveOcrEngine
   mineruReachable?: boolean | null
+  ovisOcr3Installed?: boolean | null
   setupNeeded?: boolean
   hasConfiguredCloudKey?: boolean | null
   onImport: () => void
@@ -41,7 +53,7 @@ interface LibraryViewProps {
   onImportPath?: (filePath: string) => void
   onOpenBook: (book: BookRecord) => void
   onDeleteBook: (bookId: string) => void
-  onOpenSettings: (tab?: ServiceHubTab) => void
+  onOpenSettings: (tab?: ServiceHubTab, providerId?: string) => void
   onDragDropNotice?: (msg: string) => void
 }
 
@@ -50,7 +62,9 @@ export function LibraryView({
   activeBookId,
   desktopConnected,
   activePreset = 'hybrid_fast',
+  activeOcrEngine = 'mineru_local',
   mineruReachable = null,
+  ovisOcr3Installed = null,
   setupNeeded = false,
   hasConfiguredCloudKey = null,
   onImport,
@@ -233,21 +247,47 @@ export function LibraryView({
         data-testid="readiness-strip"
       >
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => onOpenSettings('overview')}
-            className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-surface-elevated px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary hover:border-ink-muted hover:text-ink cursor-pointer"
-          >
-            <CheckCircle2
-              className={cn('h-3 w-3', mineruReachable ? 'text-status-ok' : 'text-ink-muted')}
-              aria-hidden="true"
-            />
-            <span>
-              MinerU：{mineruReachable === true ? '运行中' : mineruReachable === false ? '未启动' : '待检测'}
-            </span>
-          </button>
+          {activeOcrEngine === 'ovis_ocr3' ? (
+            <button
+              type="button"
+              data-testid="ocr-readiness-pill"
+              onClick={() => onOpenSettings('providers', OVIS_OCR3_PROVIDER_ID)}
+              className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-surface-elevated px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary hover:border-ink-muted hover:text-ink cursor-pointer"
+            >
+              <CheckCircle2
+                className={cn(
+                  'h-3 w-3',
+                  ovisOcr3Installed ? 'text-status-ok' : 'text-ink-muted',
+                )}
+                aria-hidden="true"
+              />
+              <span>
+                {ovisOcr3Installed === true
+                  ? SERVICE_HUB_COPY.ovisOcr3Ready
+                  : ovisOcr3Installed === false
+                    ? SERVICE_HUB_COPY.ovisOcr3NeedDownload
+                    : SERVICE_HUB_COPY.ovisOcr3Checking}
+              </span>
+            </button>
+          ) : activeOcrEngine === 'mineru_local' ? (
+            <button
+              type="button"
+              data-testid="ocr-readiness-pill"
+              onClick={() => onOpenSettings('overview')}
+              className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-surface-elevated px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary hover:border-ink-muted hover:text-ink cursor-pointer"
+            >
+              <CheckCircle2
+                className={cn('h-3 w-3', mineruReachable ? 'text-status-ok' : 'text-ink-muted')}
+                aria-hidden="true"
+              />
+              <span>
+                MinerU：
+                {mineruReachable === true ? '运行中' : mineruReachable === false ? '未启动' : '待检测'}
+              </span>
+            </button>
+          ) : null}
 
-          {setupNeeded && (
+          {setupNeeded && activeOcrEngine === 'mineru_local' && (
             <button
               type="button"
               onClick={() => onOpenSetup?.()}
