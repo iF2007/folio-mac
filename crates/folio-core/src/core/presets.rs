@@ -1,8 +1,8 @@
 use crate::core::types::{
-    AppSettings, CapabilityId, CapabilityRoute, FallbackPolicy, MemoryBudget, ModelSource,
-    ParseMode, ParseTier, PresetId, ProviderKind, ProviderProfile, ProviderProtocol,
-    ProviderRegion, PypiMirror, ReaderTypography, RouteTargetKind, ServiceHubConfig, ThemeMode,
-    ViewMode,
+    default_translation_target_lang, AppSettings, CapabilityId, CapabilityRoute, FallbackPolicy,
+    MemoryBudget, ModelSource, ParseMode, ParseTier, PresetId, ProviderKind, ProviderProfile,
+    ProviderProtocol, ProviderRegion, ProxyConfig, PypiMirror, ReaderTypography, RouteTargetKind,
+    ServiceHubConfig, ThemeMode, ViewMode,
 };
 
 /// Count how many enabled capability routes currently target a cloud provider.
@@ -271,8 +271,9 @@ pub fn default_service_hub_config() -> ServiceHubConfig {
         preset: PresetId::HybridFast,
         offline_lock: false,
         model_dir: "~/Library/Application Support/com.folio-mac.app/models".to_string(),
-        model_source: ModelSource::Modelscope,
+        model_source: ModelSource::Huggingface,
         pypi_mirror: PypiMirror::Aliyun,
+        translation_target_lang: default_translation_target_lang(),
         default_parse_tier: ParseTier::Standard,
         default_parse_mode: ParseMode::Auto,
         image_analysis_enabled: true,
@@ -301,6 +302,7 @@ pub fn default_app_settings() -> AppSettings {
         },
         service_hub: default_service_hub_config(),
         setup: crate::core::types::SetupPreferences::default(),
+        proxy: ProxyConfig::default(),
     }
 }
 
@@ -467,7 +469,7 @@ pub fn local_runtime_presets() -> Vec<ProviderProfile> {
             supports_clear_thinking: false,
             rejects_thinking_disabled: false,
             supports_provider_pin: false,
-            notes: "填写本机或局域网 OpenAI 兼容网关的 URL、模型名和可选 API Key。".into(),
+            notes: "支持 Chat Completions 与 Responses 协议，可配置端点 URL、模型、可选 API Key、自定义请求头与额外请求体。".into(),
         },
         ProviderProfile {
             id: "mdx_local".into(),
@@ -613,7 +615,20 @@ pub fn provider_presets() -> Vec<ProviderProfile> {
     );
     textin.secret_key_id = Some("textin_secret".into());
 
-    // 7 CN + 8 US cloud LLM/service providers + 6 dedicated structured OCR cloud presets
+    let mut google_translate = cloud_profile(
+        "google_translate",
+        "Google 翻译（免 API Key）",
+        Us,
+        GoogleTranslateFree,
+        "https://translate.googleapis.com/translate_a/single",
+        &[Translation],
+        &["google-translate-free"],
+        "免 API Key，支持自动探测源语言、默认中英互译与显式目标语言，遵循全局代理与离线锁。",
+    );
+    google_translate.secret_key_id = None;
+    google_translate.requires_api_key = false;
+
+    // 7 CN + 9 US cloud LLM/service providers + 6 dedicated structured OCR cloud presets
     providers.extend([
         cloud_profile(
             "deepseek",
@@ -729,6 +744,7 @@ pub fn provider_presets() -> Vec<ProviderProfile> {
             &["mistral-ocr-4-1", "mistral-ocr-latest"],
             "OCR 使用 mistral-ocr-4-1（美国区勿用 mistral-ocr-4 别名）。",
         ),
+        google_translate,
         cloud_profile(
             "mineru_cloud",
             "MinerU Cloud（/api/v4）",
@@ -829,8 +845,10 @@ mod tests {
             hub.model_dir,
             "~/Library/Application Support/com.folio-mac.app/models"
         );
-        assert_eq!(hub.model_source, ModelSource::Modelscope);
+        assert_eq!(hub.model_source, ModelSource::Huggingface);
         assert_eq!(hub.pypi_mirror, PypiMirror::Aliyun);
+        assert_eq!(hub.translation_target_lang, "auto");
+        assert_eq!(settings.proxy, ProxyConfig::default());
         assert_eq!(hub.default_parse_tier, ParseTier::Standard);
         assert_eq!(hub.default_parse_mode, ParseMode::Auto);
         assert_eq!(hub.fallback_policy, FallbackPolicy::NeverEscalateToCloud);
@@ -872,10 +890,19 @@ mod tests {
     #[test]
     fn provider_presets_include_7_local_7_cn_8_us_and_2026_quirks() {
         let all = provider_presets();
+        assert_eq!(all.len(), 30);
         let local_count = all.iter().filter(|p| p.kind == ProviderKind::Local).count();
         assert_eq!(local_count, 8);
 
         let by_id = |id: &str| all.iter().find(|p| p.id == id).unwrap();
+        let gt = by_id("google_translate");
+        assert_eq!(gt.kind, ProviderKind::Cloud);
+        assert_eq!(gt.region, ProviderRegion::Us);
+        assert_eq!(gt.protocol, ProviderProtocol::GoogleTranslateFree);
+        assert!(!gt.requires_api_key);
+        assert!(gt.secret_key_id.is_none());
+        assert_eq!(gt.capabilities, vec![CapabilityId::Translation]);
+        assert_eq!(gt.default_models, vec!["google-translate-free"]);
         assert_eq!(
             by_id("custom_local").secret_key_id.as_deref(),
             Some("custom_local_api_key")

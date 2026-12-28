@@ -9,7 +9,7 @@ export function Switch({
   return (
     <BaseSwitch.Root
       className={cn(
-        'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-ink-muted/35 bg-hairline transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue data-[checked]:border-accent-blue-btn data-[checked]:bg-accent-blue-btn',
+        'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border border-ink-muted/45 bg-hairline transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue data-[checked]:border-accent-blue-border data-[checked]:bg-accent-blue-btn data-[checked]:shadow-xs',
         className,
       )}
       {...props}

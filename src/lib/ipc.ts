@@ -15,6 +15,29 @@ export type CapabilityId =
 export type PresetId = 'local_offline' | 'hybrid_fast' | 'cloud_lite' | 'custom'
 export type ModelSource = 'huggingface' | 'hf_mirror' | 'modelscope' | 'local'
 export type PypiMirror = 'aliyun' | 'tsinghua' | 'official'
+export type ProxyMode = 'direct' | 'system' | 'custom'
+export type CustomProxyProtocol = 'http' | 'socks5'
+export type CustomGatewayProtocol = 'chat_completions' | 'responses'
+export type ProviderProtocol =
+  | 'mineru_local_v1'
+  | 'openai_compat'
+  | 'anthropic_messages'
+  | 'ollama'
+  | 'local_mdx'
+  | 'mineru_cloud_v4'
+  | 'structured_ocr_api'
+  | 'google_translate_free'
+  | (string & {})
+
+export const PROXY_PASSWORD_SECRET_ID = 'proxy_password'
+
+export interface ProxyConfig {
+  mode: ProxyMode
+  protocol: CustomProxyProtocol
+  host: string
+  port: number
+  username?: string | null
+}
 export type ParseTier = 'flash' | 'basic' | 'standard' | 'advanced'
 export const PARSE_TIERS: readonly ParseTier[] = ['flash', 'basic', 'standard', 'advanced']
 
@@ -107,6 +130,10 @@ export interface ProviderOverride {
   base_url?: string
   clear_thinking_enabled?: boolean
   provider_pin?: string
+  api_protocol?: CustomGatewayProtocol | null
+  default_model?: string | null
+  custom_headers?: Record<string, string>
+  extra_body?: Record<string, unknown> | null
 }
 
 export interface ServiceHubConfig {
@@ -115,6 +142,7 @@ export interface ServiceHubConfig {
   model_dir: string
   model_source: ModelSource
   pypi_mirror?: PypiMirror
+  translation_target_lang?: string
   default_parse_tier: ParseTier
   default_parse_mode: ParseMode
   image_analysis_enabled: boolean
@@ -126,7 +154,7 @@ export interface ServiceHubConfig {
   provider_overrides?: Record<string, ProviderOverride>
 }
 
-/** Merge a scene preset template while preserving user-level directory, mirrors, and provider overrides. */
+/** Merge a scene preset template while preserving user-level directory, mirrors, target language, and provider overrides. */
 export function applyPresetToConfig(
   current: ServiceHubConfig,
   template: ServiceHubConfig,
@@ -137,6 +165,8 @@ export function applyPresetToConfig(
     model_dir: current.model_dir,
     model_source: current.model_source,
     pypi_mirror: current.pypi_mirror ?? template.pypi_mirror ?? 'aliyun',
+    translation_target_lang:
+      current.translation_target_lang ?? template.translation_target_lang ?? 'auto',
     provider_overrides: current.provider_overrides,
     preset: presetId,
   }
@@ -230,6 +260,7 @@ export interface AppSettings {
   typography: ReaderTypography
   service_hub: ServiceHubConfig
   setup?: SetupPreferences
+  proxy?: ProxyConfig
 }
 
 export interface SetupDownloadItem {
@@ -287,7 +318,7 @@ export interface ProviderProfile {
   name: string
   kind: 'local' | 'cloud'
   region: 'local' | 'cn' | 'us' | 'custom'
-  protocol: string
+  protocol: ProviderProtocol
   base_url: string
   rerank_url?: string | null
   capabilities: CapabilityId[]
@@ -443,6 +474,8 @@ export const ipc = {
   setModelSource: (source: ModelSource) => invokeTauri<ServiceHubConfig>('set_model_source', { source }),
   setPypiMirror: (mirror: PypiMirror) => invokeTauri<ServiceHubConfig>('set_pypi_mirror', { mirror }),
   openModelDir: () => invokeTauri<string>('open_model_dir'),
+  revealModelInFinder: (modelId: string) =>
+    invokeTauri<string>('reveal_model_in_finder', { modelId }),
   installMineru: () => invokeTauri<SetupStatus>('install_mineru'),
   cancelMineruInstall: () => invokeTauri<boolean>('cancel_mineru_install'),
   downloadModel: (modelId: string, filename: string) =>
@@ -491,8 +524,22 @@ export const ipc = {
     invokeTauri<EpubChapterPayload>('get_epub_chapter', { bookId, pageIdx }),
   indexPageBlocks: (bookId: string, pageIdx: number, blocks: ParsedBlockRow[]) =>
     invokeTauri<number>('index_page_blocks', { bookId, pageIdx, blocks }),
-  testProviderConnection: (providerId: string, baseUrl?: string | null) =>
-    invokeTauri<string[]>('test_provider_connection', { providerId, baseUrl: baseUrl ?? null }),
+  testProviderConnection: (
+    providerId: string,
+    baseUrl?: string | null,
+    options?: {
+      apiProtocol?: CustomGatewayProtocol | null
+      customHeaders?: Record<string, string> | null
+      extraBody?: Record<string, unknown> | null
+    },
+  ) =>
+    invokeTauri<string[]>('test_provider_connection', {
+      providerId,
+      baseUrl: baseUrl ?? null,
+      apiProtocol: options?.apiProtocol ?? null,
+      customHeaders: options?.customHeaders ?? null,
+      extraBody: options?.extraBody ?? null,
+    }),
   checkChatReadiness: () => invokeTauri<ChatReadinessStatus>('check_chat_readiness'),
   listConversations: (bookId?: string | null) =>
     invokeTauri<ConversationRecord[]>('list_conversations', { bookId: bookId ?? null }),
@@ -755,6 +802,8 @@ export interface TranslateBlockResult {
   translated_text: string
   from_cache: boolean
   shield_fallback: boolean
+  detected_source_lang?: string | null
+  resolved_target_lang?: string | null
 }
 
 export interface ExcerptRecord {

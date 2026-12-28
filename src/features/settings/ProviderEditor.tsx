@@ -1,31 +1,68 @@
-import { useEffect, useState } from 'react'
-import { Check, Download, FolderOpen, KeyRound, Loader2, PlugZap, Trash2, X } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Check,
+  Download,
+  FolderOpen,
+  KeyRound,
+  Loader2,
+  PlugZap,
+  Plus,
+  RefreshCw,
+  Trash2,
+  X,
+} from 'lucide-react'
 import { ModelSourceSelector } from '@/components/NetworkSourceControls'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
+import { Tooltip } from '@/components/ui/tooltip'
 import { SERVICE_HUB_COPY } from '@/lib/copy'
 import { mapPool, SETUP_DOWNLOAD_CONCURRENCY } from '@/lib/downloadPool'
 import { formatModelBytes } from '@/lib/format'
 import {
   isMineruModelId,
   restartMineruIfRunning,
-  type HfModelPreview,
+  type CustomGatewayProtocol,
   type ModelCatalogStatus,
   type ModelSource,
   type ProviderOverride,
   type ProviderProfile,
 } from '@/lib/ipc'
+import { DEFAULT_MODEL_DIR } from './defaults'
 
 export interface ConnectionTestResult {
   ok: boolean
   text: string
   latencyMs?: number
+  models?: string[]
 }
 
 export interface FileDownloadProgress {
   downloaded: number
   total?: number | null
+}
+
+export interface ModelBatchProgress {
+  doneFiles: number
+  totalFiles: number
+  downloadedBytes: number
+  totalBytes: number
+}
+
+export interface SaveProviderConfigPayload {
+  clearThinking: boolean
+  providerPin: string
+  apiProtocol?: CustomGatewayProtocol
+  defaultModel?: string
+  customHeaders?: Record<string, string>
+  extraBody?: Record<string, unknown> | null
+}
+
+export interface TestConnectionDraftOptions {
+  apiProtocol?: CustomGatewayProtocol | null
+  customHeaders?: Record<string, string> | null
+  extraBody?: Record<string, unknown> | null
 }
 
 export interface ProviderEditorProps {
@@ -39,18 +76,18 @@ export interface ProviderEditorProps {
   activeDownloads?: Record<string, boolean>
   downloadProgress?: Record<string, FileDownloadProgress>
   downloadingAllModels?: Record<string, boolean>
+  batchDownloadProgress?: Record<string, ModelBatchProgress>
   connectionTestResult?: ConnectionTestResult | null
   testingConnection?: boolean
-  onModelDirChange: (dir: string) => void
-  onModelDirBlur?: (dir: string) => void | Promise<void>
   onOpenModelDir?: () => void | Promise<void>
+  onRevealModelInFinder?: (modelId: string) => void | Promise<void>
   onModelSourceChange: (source: ModelSource) => void
-  onSaveKey: (keyId: string, value: string) => void | Promise<void>
+  onSaveKey: (keyId: string, value: string) => void | boolean | Promise<void | boolean>
   onDeleteKey: (keyId: string) => void | Promise<void>
   onSaveConfig: (
     providerId: string,
     baseUrl: string,
-    flags: { clearThinking: boolean; providerPin: string },
+    flags: SaveProviderConfigPayload,
   ) => void | Promise<void>
   onDownloadModel: (
     modelId: string,
@@ -63,209 +100,122 @@ export interface ProviderEditorProps {
   ) => void | Promise<void>
   onAfterModelBatchDownload?: (modelId: string) => void | Promise<void>
   onCancelDownload?: (modelId: string, filename: string) => void | Promise<void>
-  onPreviewHfVariant?: (catalogModelId: string, repo: string) => Promise<HfModelPreview>
-  onDownloadHfFile?: (
-    catalogModelId: string,
-    repo: string,
-    filename: string,
-    confirmed: boolean,
+  onCancelModelBatchDownload?: (modelId: string) => void | Promise<void>
+  onTestConnection: (
+    providerId: string,
+    draftBaseUrl?: string,
+    options?: TestConnectionDraftOptions,
   ) => void | Promise<void>
-  onTestConnection: (providerId: string, draftBaseUrl?: string) => void | Promise<void>
 }
 
-function ModelFileRow({
-  filename,
-  sizeBytes,
-  downloading,
-  progress,
-  downloadDisabled,
-  downloadTestId,
-  progressTestId,
-  onDownload,
-  onCancel,
-}: {
-  filename: string
-  sizeBytes?: number | null
-  downloading: boolean
-  progress?: FileDownloadProgress
-  downloadDisabled: boolean
-  downloadTestId?: string
-  progressTestId?: string
-  onDownload: () => void
-  onCancel?: () => void
-}) {
-  const fileSize = sizeBytes ? formatModelBytes(sizeBytes) : null
-  const progTotal = progress?.total ?? sizeBytes ?? null
-  const progPct =
-    progress && progTotal && progTotal > 0
-      ? Math.min(100, Math.round((progress.downloaded / progTotal) * 100))
-      : null
-
-  return (
-    <li className="flex items-center justify-between gap-2 text-[11px]">
-      <div className="min-w-0 flex-1 flex items-center gap-2">
-        <span className="min-w-0 truncate font-mono text-ink-secondary" title={filename}>
-          {filename}
-        </span>
-        {downloading && progress ? (
-          <span
-            data-testid={progressTestId}
-            className="shrink-0 font-mono text-accent-blue tabular-nums"
-          >
-            {formatModelBytes(progress.downloaded)}
-            {progTotal ? ` / ${formatModelBytes(progTotal)}` : ''}
-            {progPct !== null ? ` (${progPct}%)` : ''}
-          </span>
-        ) : (
-          fileSize && <span className="shrink-0 text-ink-muted tabular-nums">{fileSize}</span>
-        )}
-      </div>
-      {downloading && onCancel ? (
-        <Button
-          size="sm"
-          variant="ghost"
-          className="shrink-0"
-          aria-label={`取消下载 ${filename}`}
-          onClick={onCancel}
-        >
-          <X className="h-3 w-3" aria-hidden="true" />
-          <span>{SERVICE_HUB_COPY.cancelDownload}</span>
-        </Button>
-      ) : (
-        <Button
-          size="sm"
-          variant="secondary"
-          className="shrink-0"
-          disabled={downloadDisabled || downloading}
-          aria-label={`下载 ${filename}`}
-          data-testid={downloadTestId}
-          onClick={onDownload}
-        >
-          <Download className="h-3 w-3" aria-hidden="true" />
-          <span>{SERVICE_HUB_COPY.downloadModel}</span>
-        </Button>
-      )}
-    </li>
-  )
+interface HeaderRow {
+  id: string
+  name: string
+  value: string
 }
 
-function AlternateVersionDownload({
-  catalogModelId,
-  modelSource,
-  offlineLock,
-  activeDownloads,
-  downloadProgress,
-  onCancelDownload,
-  onPreviewHfVariant,
-  onDownloadHfFile,
-}: {
-  catalogModelId: string
-  modelSource: ModelSource
-  offlineLock: boolean
-  activeDownloads: Record<string, boolean>
-  downloadProgress: Record<string, FileDownloadProgress>
-  onCancelDownload?: (modelId: string, filename: string) => void | Promise<void>
-  onPreviewHfVariant?: (catalogModelId: string, repo: string) => Promise<HfModelPreview>
-  onDownloadHfFile?: (
-    catalogModelId: string,
-    repo: string,
-    filename: string,
-    confirmed: boolean,
-  ) => void | Promise<void>
-}) {
-  const [repo, setRepo] = useState('')
-  const [preview, setPreview] = useState<HfModelPreview | null>(null)
-  const [confirmed, setConfirmed] = useState(false)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const hfReady = modelSource === 'huggingface' || modelSource === 'hf_mirror'
+const FORBIDDEN_HEADER_NAMES = new Set([
+  'host',
+  'content-length',
+  'transfer-encoding',
+  'connection',
+  'te',
+  'upgrade',
+  'keep-alive',
+  'proxy-connection',
+])
 
-  async function lookup() {
-    if (!onPreviewHfVariant || !repo.trim()) return
-    setBusy(true)
-    setError(null)
-    try {
-      const next = await onPreviewHfVariant(catalogModelId, repo.trim())
-      setPreview(next)
-      setConfirmed(next.series_match)
-    } catch (err: unknown) {
-      setPreview(null)
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setBusy(false)
+const VALID_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+
+function headersRecordToRows(headers?: Record<string, string>): HeaderRow[] {
+  if (!headers) return []
+  return Object.entries(headers).map(([name, value], idx) => ({
+    id: `hdr-${idx}-${name}`,
+    name,
+    value,
+  }))
+}
+
+export function validateCustomHeaderRows(rows: ReadonlyArray<HeaderRow>): {
+  headers: Record<string, string>
+  error: string | null
+} {
+  const headers: Record<string, string> = {}
+  const seenLower = new Set<string>()
+  for (const row of rows) {
+    const name = row.name.trim()
+    const value = row.value
+    if (!name && !value.trim()) continue
+    if (!name) {
+      return { headers: {}, error: '自定义请求头名称不能为空。' }
     }
+    if (!VALID_HEADER_NAME_RE.test(name)) {
+      return { headers: {}, error: `请求头名称无效：${name}` }
+    }
+    const lower = name.toLowerCase()
+    if (FORBIDDEN_HEADER_NAMES.has(lower)) {
+      return { headers: {}, error: `不允许覆写受限请求头：${name}` }
+    }
+    if (seenLower.has(lower)) {
+      return { headers: {}, error: `存在重复请求头（忽略大小写）：${name}` }
+    }
+    if (/[\r\n\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value)) {
+      return { headers: {}, error: `请求头「${name}」的值包含非法换行或控制字符。` }
+    }
+    seenLower.add(lower)
+    headers[name] = value
   }
-
-  return (
-    <div className="space-y-2 border-t border-hairline/70 pt-2">
-      <p className="text-[11px] text-ink-secondary">{SERVICE_HUB_COPY.otherVersion}</p>
-      {!hfReady ? (
-        <p className="text-[11px] text-ink-muted">{SERVICE_HUB_COPY.otherVersionNeedHf}</p>
-      ) : (
-        <>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <input
-              type="text"
-              value={repo}
-              onChange={(e) => setRepo(e.target.value)}
-              placeholder="tencent/Hy-MT3-1.8B-GGUF"
-              aria-label={`${SERVICE_HUB_COPY.otherVersionRepo} ${catalogModelId}`}
-              data-testid={`hf-repo-${catalogModelId}`}
-              className="min-w-0 flex-1 rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-[11px] text-ink focus:border-accent-blue focus:outline-none"
-            />
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={offlineLock || busy || !repo.trim() || !onPreviewHfVariant}
-              data-testid={`hf-lookup-${catalogModelId}`}
-              onClick={() => void lookup()}
-            >
-              {SERVICE_HUB_COPY.otherVersionLookup}
-            </Button>
-          </div>
-          {error && <p className="text-[11px] text-danger">{error}</p>}
-          {preview && !preview.series_match && (
-            <label className="flex items-center gap-2 text-[11px] text-ink-secondary">
-              <input
-                type="checkbox"
-                checked={confirmed}
-                onChange={(e) => setConfirmed(e.target.checked)}
-              />
-              <span>{SERVICE_HUB_COPY.otherVersionConfirm}</span>
-            </label>
-          )}
-          {preview && (
-            <ul className="space-y-1.5">
-              {preview.files.map((file) => {
-                const dlKey = `${preview.repo}::${file.filename}`
-                return (
-                  <ModelFileRow
-                    key={file.filename}
-                    filename={file.filename}
-                    sizeBytes={file.size_bytes}
-                    downloading={Boolean(activeDownloads[dlKey])}
-                    progress={downloadProgress[dlKey]}
-                    downloadDisabled={offlineLock || (!preview.series_match && !confirmed)}
-                    downloadTestId={`hf-download-${catalogModelId}-${file.filename}`}
-                    progressTestId={`hf-progress-${catalogModelId}-${file.filename}`}
-                    onDownload={() =>
-                      void onDownloadHfFile?.(catalogModelId, preview.repo, file.filename, confirmed)
-                    }
-                    onCancel={
-                      onCancelDownload
-                        ? () => void onCancelDownload(preview.repo, file.filename)
-                        : undefined
-                    }
-                  />
-                )
-              })}
-            </ul>
-          )}
-        </>
-      )}
-    </div>
-  )
+  return { headers, error: null }
 }
+
+export function parseExtraBodyText(raw: string): {
+  value: Record<string, unknown> | null
+  error: string | null
+} {
+  const trimmed = raw.trim()
+  if (!trimmed) return { value: null, error: null }
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return { value: null, error: '额外请求体必须是 JSON 对象（例如 {"top_p": 0.9}）。' }
+    }
+    return { value: parsed as Record<string, unknown>, error: null }
+  } catch {
+    return { value: null, error: '额外请求体 JSON 语法无效，请检查引号与逗号。' }
+  }
+}
+
+function stableJson(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`
+  if (typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) =>
+      a.localeCompare(b),
+    )
+    return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(',')}}`
+  }
+  return JSON.stringify(value)
+}
+
+const CUSTOM_GATEWAY_PROTOCOLS: ReadonlyArray<{
+  id: CustomGatewayProtocol
+  label: string
+  path: string
+  hint: string
+}> = [
+  {
+    id: 'chat_completions',
+    label: 'Chat Completions',
+    path: '/chat/completions',
+    hint: '标准 OpenAI 兼容对话接口（POST /chat/completions），适用于 LM Studio、vLLM、One API 等。',
+  },
+  {
+    id: 'responses',
+    label: 'Responses',
+    path: '/responses',
+    hint: 'OpenAI Responses 协议（POST /responses），支持 instructions、多模态 input 与增量事件流。',
+  },
+]
 
 export function ProviderEditor({
   provider,
@@ -278,11 +228,11 @@ export function ProviderEditor({
   activeDownloads = {},
   downloadProgress = {},
   downloadingAllModels,
+  batchDownloadProgress,
   connectionTestResult,
   testingConnection = false,
-  onModelDirChange,
-  onModelDirBlur,
   onOpenModelDir,
+  onRevealModelInFinder,
   onModelSourceChange,
   onSaveKey,
   onDeleteKey,
@@ -291,192 +241,700 @@ export function ProviderEditor({
   onDownloadAllModels,
   onAfterModelBatchDownload,
   onCancelDownload,
-  onPreviewHfVariant,
-  onDownloadHfFile,
+  onCancelModelBatchDownload,
   onTestConnection,
 }: ProviderEditorProps) {
   const defaultBaseUrl = override?.base_url ?? provider.base_url
   const defaultClearThinking = override?.clear_thinking_enabled ?? provider.supports_clear_thinking
   const defaultProviderPin = override?.provider_pin ?? ''
+  const defaultApiProtocol: CustomGatewayProtocol = override?.api_protocol ?? 'chat_completions'
+  const defaultModelValue = override?.default_model ?? ''
+  const defaultCustomHeaders = override?.custom_headers ?? {}
+  const defaultExtraBodyText =
+    override?.extra_body && Object.keys(override.extra_body).length > 0
+      ? JSON.stringify(override.extra_body, null, 2)
+      : ''
 
   const [baseUrl, setBaseUrl] = useState(defaultBaseUrl)
   const [apiKeyDraft, setApiKeyDraft] = useState('')
+  const [savingApiKey, setSavingApiKey] = useState(false)
   const [clearThinking, setClearThinking] = useState(defaultClearThinking)
   const [providerPin, setProviderPin] = useState(defaultProviderPin)
-  const [downloadingAll, setDownloadingAll] = useState<Record<string, boolean>>({})
+  const [apiProtocol, setApiProtocol] = useState<CustomGatewayProtocol>(defaultApiProtocol)
+  const [defaultModel, setDefaultModel] = useState(defaultModelValue)
+  const [headerRows, setHeaderRows] = useState<HeaderRow[]>(() =>
+    headersRecordToRows(defaultCustomHeaders),
+  )
+  const [extraBodyText, setExtraBodyText] = useState(defaultExtraBodyText)
+  const [localBatchDownloading, setLocalBatchDownloading] = useState<Record<string, boolean>>({})
+  const [localBatchProgress, setLocalBatchProgress] = useState<Record<string, ModelBatchProgress>>(
+    {},
+  )
+
+  const nextHeaderSeqRef = useRef(1)
+  const localCancelFlagsRef = useRef<Record<string, boolean>>({})
+  const localActiveFilesRef = useRef<Record<string, Set<string>>>({})
+
+  const defaultHeadersSignature = useMemo(
+    () => stableJson(defaultCustomHeaders),
+    [defaultCustomHeaders],
+  )
+  const defaultExtraBodySignature = useMemo(
+    () => stableJson(override?.extra_body ?? null),
+    [override?.extra_body],
+  )
 
   useEffect(() => {
     setBaseUrl(defaultBaseUrl)
     setClearThinking(defaultClearThinking)
     setProviderPin(defaultProviderPin)
-  }, [provider.id, defaultBaseUrl, defaultClearThinking, defaultProviderPin])
+    setApiProtocol(defaultApiProtocol)
+    setDefaultModel(defaultModelValue)
+    setHeaderRows(headersRecordToRows(defaultCustomHeaders))
+    setExtraBodyText(defaultExtraBodyText)
+  }, [
+    provider.id,
+    defaultBaseUrl,
+    defaultClearThinking,
+    defaultProviderPin,
+    defaultApiProtocol,
+    defaultModelValue,
+    defaultHeadersSignature,
+    defaultExtraBodySignature,
+    defaultExtraBodyText,
+  ])
 
   const isLocal = provider.kind === 'local'
   const isCustomGateway = provider.id === 'custom_local'
-  const showModelDir = isLocal && !isCustomGateway
+  const isGoogleTranslate = provider.protocol === 'google_translate_free'
+  const showModelStorage =
+    isLocal && !isCustomGateway && provider.id !== 'mdx_local' && provider.id !== 'ollama'
   const showApiKey =
-    (provider.requires_api_key || Boolean(provider.secret_key_id)) && provider.protocol !== 'local_mdx'
+    (provider.requires_api_key || Boolean(provider.secret_key_id)) &&
+    provider.protocol !== 'local_mdx' &&
+    !isGoogleTranslate
   const keyId = provider.secret_key_id ?? provider.id
-  const isDirty =
-    baseUrl.trim() !== defaultBaseUrl.trim() ||
-    clearThinking !== defaultClearThinking ||
-    providerPin.trim() !== defaultProviderPin.trim()
+  const effectiveReadOnlyModelDir = modelDir.trim() || DEFAULT_MODEL_DIR
 
-  function submitApiKey() {
+  const headerValidation = useMemo(() => validateCustomHeaderRows(headerRows), [headerRows])
+  const extraBodyValidation = useMemo(() => parseExtraBodyText(extraBodyText), [extraBodyText])
+  const hasCustomGatewayErrors =
+    isCustomGateway && Boolean(headerValidation.error || extraBodyValidation.error)
+
+  const fetchedModels = connectionTestResult?.models ?? []
+
+  const isDirty = useMemo(() => {
+    if (baseUrl.trim() !== defaultBaseUrl.trim()) return true
+    if (clearThinking !== defaultClearThinking) return true
+    if (providerPin.trim() !== defaultProviderPin.trim()) return true
+    if (isCustomGateway) {
+      if (apiProtocol !== defaultApiProtocol) return true
+      if (defaultModel.trim() !== defaultModelValue.trim()) return true
+      if (stableJson(headerValidation.headers) !== defaultHeadersSignature) return true
+      if (
+        extraBodyValidation.error !== null ||
+        stableJson(extraBodyValidation.value) !== defaultExtraBodySignature
+      ) {
+        return true
+      }
+    }
+    return false
+  }, [
+    baseUrl,
+    defaultBaseUrl,
+    clearThinking,
+    defaultClearThinking,
+    providerPin,
+    defaultProviderPin,
+    isCustomGateway,
+    apiProtocol,
+    defaultApiProtocol,
+    defaultModel,
+    defaultModelValue,
+    headerValidation.headers,
+    defaultHeadersSignature,
+    extraBodyValidation.error,
+    extraBodyValidation.value,
+    defaultExtraBodySignature,
+  ])
+
+  async function submitApiKey() {
     const val = apiKeyDraft.trim()
-    if (!val) return
-    void onSaveKey(keyId, val)
-    setApiKeyDraft('')
+    if (!val || savingApiKey) return
+    setSavingApiKey(true)
+    try {
+      const ok = await onSaveKey(keyId, val)
+      if (ok !== false) {
+        setApiKeyDraft('')
+      }
+    } finally {
+      setSavingApiKey(false)
+    }
   }
+
+  function buildDraftTestOptions(): TestConnectionDraftOptions | undefined {
+    if (!isCustomGateway) return undefined
+    return {
+      apiProtocol,
+      customHeaders: headerValidation.error ? null : headerValidation.headers,
+      extraBody: extraBodyValidation.error ? null : extraBodyValidation.value,
+    }
+  }
+
+  function handleAddHeaderRow() {
+    const seq = nextHeaderSeqRef.current++
+    setHeaderRows((prev) => [...prev, { id: `hdr-new-${seq}`, name: '', value: '' }])
+  }
+
+  function handleUpdateHeaderRow(id: string, field: 'name' | 'value', nextValue: string) {
+    setHeaderRows((prev) =>
+      prev.map((row) => (row.id === id ? { ...row, [field]: nextValue } : row)),
+    )
+  }
+
+  function handleRemoveHeaderRow(id: string) {
+    setHeaderRows((prev) => prev.filter((row) => row.id !== id))
+  }
+
+  function handleSave() {
+    if (hasCustomGatewayErrors) return
+    const payload: SaveProviderConfigPayload = {
+      clearThinking,
+      providerPin: providerPin.trim(),
+      ...(isCustomGateway
+        ? {
+            apiProtocol,
+            defaultModel: defaultModel.trim(),
+            customHeaders: headerValidation.headers,
+            extraBody: extraBodyValidation.value,
+          }
+        : {}),
+    }
+    void onSaveConfig(provider.id, baseUrl.trim(), payload)
+  }
+
+  function startLocalBatchDownload(
+    modelId: string,
+    files: ModelCatalogStatus['entry']['default_files'],
+  ) {
+    localCancelFlagsRef.current[modelId] = false
+    const activeSet = new Set<string>()
+    localActiveFilesRef.current[modelId] = activeSet
+    const totalBytesExpected = files.reduce((sum, f) => sum + (f.size_bytes ?? 0), 0)
+    const perFileBytes = new Map<string, { downloaded: number; total: number }>()
+    for (const f of files) {
+      perFileBytes.set(f.filename, { downloaded: 0, total: f.size_bytes ?? 0 })
+    }
+    let doneFiles = 0
+
+    setLocalBatchDownloading((prev) => ({ ...prev, [modelId]: true }))
+    setLocalBatchProgress((prev) => ({
+      ...prev,
+      [modelId]: {
+        doneFiles: 0,
+        totalFiles: files.length,
+        downloadedBytes: 0,
+        totalBytes: totalBytesExpected,
+      },
+    }))
+
+    void (async () => {
+      let anySucceeded = false
+      try {
+        await mapPool(files, SETUP_DOWNLOAD_CONCURRENCY, async (file) => {
+          if (localCancelFlagsRef.current[modelId]) {
+            throw new Error('已取消模型下载。')
+          }
+          activeSet.add(file.filename)
+          try {
+            const ok = await onDownloadModel(modelId, file.filename, {
+              skipRestart: true,
+            })
+            if (ok === false) {
+              throw new Error(`下载失败：${file.filename}`)
+            }
+            anySucceeded = true
+            doneFiles += 1
+            const knownSize = file.size_bytes ?? 0
+            perFileBytes.set(file.filename, { downloaded: knownSize, total: knownSize })
+            let downloadedSum = 0
+            let totalSum = 0
+            for (const entry of perFileBytes.values()) {
+              downloadedSum += entry.downloaded
+              totalSum += entry.total
+            }
+            setLocalBatchProgress((prev) => ({
+              ...prev,
+              [modelId]: {
+                doneFiles,
+                totalFiles: files.length,
+                downloadedBytes: downloadedSum,
+                totalBytes: Math.max(totalBytesExpected, totalSum),
+              },
+            }))
+          } finally {
+            activeSet.delete(file.filename)
+          }
+        })
+      } catch {
+        // Individual download errors are surfaced by onDownloadModel.
+      } finally {
+        if (anySucceeded && isMineruModelId(modelId)) {
+          try {
+            if (onAfterModelBatchDownload) {
+              await onAfterModelBatchDownload(modelId)
+            } else {
+              await restartMineruIfRunning()
+            }
+          } catch {
+            // Non-fatal: models are already saved on disk.
+          }
+        }
+        delete localActiveFilesRef.current[modelId]
+        setLocalBatchDownloading((prev) => {
+          const next = { ...prev }
+          delete next[modelId]
+          return next
+        })
+        setLocalBatchProgress((prev) => {
+          const next = { ...prev }
+          delete next[modelId]
+          return next
+        })
+      }
+    })()
+  }
+
+  function cancelLocalBatchDownload(modelId: string) {
+    localCancelFlagsRef.current[modelId] = true
+    const activeFiles = Array.from(localActiveFilesRef.current[modelId] ?? [])
+    for (const filename of activeFiles) {
+      void onCancelDownload?.(modelId, filename)
+    }
+  }
+
+  function resolveModelAggregateProgress(item: ModelCatalogStatus): ModelBatchProgress | null {
+    const modelId = item.entry.id
+    if (batchDownloadProgress?.[modelId]) return batchDownloadProgress[modelId]
+    if (localBatchProgress[modelId]) return localBatchProgress[modelId]
+    const files = item.entry.default_files
+    const anyFileActive = files.some((f) => Boolean(activeDownloads[`${modelId}::${f.filename}`]))
+    if (!anyFileActive) return null
+    let downloadedBytes = 0
+    let totalBytes = 0
+    for (const f of files) {
+      const prog = downloadProgress[`${modelId}::${f.filename}`]
+      downloadedBytes += prog?.downloaded ?? 0
+      totalBytes += prog?.total ?? f.size_bytes ?? 0
+    }
+    return {
+      doneFiles: 0,
+      totalFiles: files.length,
+      downloadedBytes,
+      totalBytes,
+    }
+  }
+
+  const activeProtocolMeta =
+    CUSTOM_GATEWAY_PROTOCOLS.find((p) => p.id === apiProtocol) ?? CUSTOM_GATEWAY_PROTOCOLS[0]
 
   return (
     <div
       className="rounded-lg border border-hairline bg-surface-elevated p-4 space-y-4"
       data-testid={`provider-editor-${provider.id}`}
     >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="space-y-1 min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
-            <h3 className="text-sm font-semibold text-ink">{provider.name}</h3>
-            <Badge tone={isLocal ? 'ok' : 'amber'}>
-              {isLocal ? SERVICE_HUB_COPY.localRuntime : SERVICE_HUB_COPY.cloudProvider}
-            </Badge>
-            <Badge tone="neutral">{provider.protocol}</Badge>
+      {/* Section 1: Header & Connection Status */}
+      <section className="space-y-2.5">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="space-y-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-sm font-semibold text-ink">{provider.name}</h3>
+              <Badge tone={isLocal ? 'ok' : 'amber'}>
+                {isLocal ? SERVICE_HUB_COPY.localRuntime : SERVICE_HUB_COPY.cloudProvider}
+              </Badge>
+              <Badge tone="neutral">{provider.protocol}</Badge>
+              {isGoogleTranslate && (
+                <Badge tone="ok" data-testid="no-api-key-badge">
+                  {SERVICE_HUB_COPY.noApiKeyRequired}
+                </Badge>
+              )}
+            </div>
+            <p className="text-xs text-ink-secondary">{provider.notes}</p>
           </div>
-          <p className="text-xs text-ink-secondary">{provider.notes}</p>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {showApiKey && (
-            <Badge tone={keyConfigured ? 'ok' : 'neutral'}>
-              <KeyRound className="h-3 w-3" aria-hidden="true" />
-              <span>{keyConfigured ? SERVICE_HUB_COPY.keyConfigured : SERVICE_HUB_COPY.keyMissing}</span>
-            </Badge>
-          )}
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={testingConnection}
-            onClick={() => void onTestConnection(provider.id, baseUrl)}
-          >
-            {testingConnection ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-            ) : (
-              <PlugZap className="h-3.5 w-3.5" aria-hidden="true" />
+          <div className="flex flex-wrap items-center gap-2">
+            {showApiKey && (
+              <Badge tone={keyConfigured ? 'ok' : 'neutral'}>
+                <KeyRound className="h-3 w-3" aria-hidden="true" />
+                <span>
+                  {keyConfigured ? SERVICE_HUB_COPY.keyConfigured : SERVICE_HUB_COPY.keyMissing}
+                </span>
+              </Badge>
             )}
-            <span>{SERVICE_HUB_COPY.testConnection}</span>
-          </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={testingConnection || hasCustomGatewayErrors}
+              data-testid="test-connection-btn"
+              onClick={() =>
+                void onTestConnection(provider.id, baseUrl, buildDraftTestOptions())
+              }
+            >
+              {testingConnection ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <PlugZap className="h-3.5 w-3.5" aria-hidden="true" />
+              )}
+              <span>{SERVICE_HUB_COPY.testConnection}</span>
+            </Button>
+          </div>
         </div>
-      </div>
 
-      {connectionTestResult && (
-        <div
-          role="status"
-          data-testid="connection-test-result"
-          className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-1.5 text-[11px] ${
-            connectionTestResult.ok
-              ? 'border-status-ok/35 bg-status-ok/10 text-status-ok'
-              : 'border-amber-highlight/40 bg-amber-soft text-amber-text'
-          }`}
-        >
-          <span>{connectionTestResult.text}</span>
-          {typeof connectionTestResult.latencyMs === 'number' && (
-            <span className="font-mono tabular-nums">{connectionTestResult.latencyMs} ms</span>
+        {connectionTestResult && (
+          <div
+            role="status"
+            data-testid="connection-test-result"
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-1.5 text-[11px] ${
+              connectionTestResult.ok
+                ? 'border-status-ok/35 bg-status-ok/10 text-status-ok'
+                : 'border-amber-highlight/40 bg-amber-soft text-amber-text'
+            }`}
+          >
+            <span>{connectionTestResult.text}</span>
+            {typeof connectionTestResult.latencyMs === 'number' && (
+              <span className="font-mono tabular-nums">{connectionTestResult.latencyMs} ms</span>
+            )}
+          </div>
+        )}
+      </section>
+
+      {/* Section 2: Connection & Protocol Configuration */}
+      <section className="rounded-md border border-hairline bg-surface p-3.5 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <h4 className="text-xs font-semibold text-ink">连接与协议配置</h4>
+          {isGoogleTranslate && (
+            <span className="text-[11px] text-ink-muted">
+              无需配置密钥；默认自动探测源语言并执行中英互译
+            </span>
           )}
         </div>
-      )}
 
-      {/* Shared endpoint & secret controls */}
-      <div className="grid gap-3 xl:grid-cols-2">
-        <label className="space-y-1 text-xs">
-          <span className="text-ink-secondary">{SERVICE_HUB_COPY.baseUrlLabel}</span>
-          <input
-            type="text"
-            value={baseUrl}
-            onChange={(e) => setBaseUrl(e.target.value)}
-            className="w-full rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent-blue focus:outline-none"
-          />
-        </label>
+        <div className="grid gap-3 xl:grid-cols-2">
+          <label className="space-y-1 text-xs">
+            <span className="text-ink-secondary">{SERVICE_HUB_COPY.baseUrlLabel}</span>
+            <input
+              type="text"
+              value={baseUrl}
+              onChange={(e) => setBaseUrl(e.target.value)}
+              className="w-full rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent-blue focus:outline-none"
+            />
+          </label>
 
-        {showModelDir && (
-          <div className="space-y-1 text-xs">
-            <label htmlFor={`model-dir-${provider.id}`} className="text-ink-secondary block">
-              {SERVICE_HUB_COPY.modelDirLabel}
-            </label>
-            <div className="flex items-center gap-1.5">
-              <input
-                id={`model-dir-${provider.id}`}
-                type="text"
-                value={modelDir}
-                onChange={(e) => onModelDirChange(e.target.value)}
-                onBlur={(e) => void onModelDirBlur?.(e.target.value)}
-                title={modelDir}
-                className="min-w-0 flex-1 rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent-blue focus:outline-none"
-              />
-              {onOpenModelDir && (
+          {showApiKey && (
+            <div className="space-y-1 text-xs">
+              <label htmlFor={`api-key-${provider.id}`} className="text-ink-secondary block">
+                API Key
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  id={`api-key-${provider.id}`}
+                  type="password"
+                  value={apiKeyDraft}
+                  onChange={(e) => setApiKeyDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                      void submitApiKey()
+                    }
+                  }}
+                  placeholder={SERVICE_HUB_COPY.apiKeyPlaceholder}
+                  className="min-w-0 flex-1 rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                />
                 <Button
+                  size="sm"
+                  variant="default"
+                  disabled={!apiKeyDraft.trim() || savingApiKey}
+                  onClick={() => void submitApiKey()}
+                >
+                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{SERVICE_HUB_COPY.saveKey}</span>
+                </Button>
+                {keyConfigured && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => void onDeleteKey(keyId)}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{SERVICE_HUB_COPY.deleteKey}</span>
+                  </Button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Custom Local Gateway Controls */}
+        {isCustomGateway && (
+          <div className="space-y-4 border-t border-hairline pt-3" data-testid="custom-gateway-config">
+            {/* Protocol Selector */}
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium text-ink">接口协议</span>
+                <div
+                  className="inline-flex items-center gap-1 rounded-md border border-hairline bg-canvas/70 p-0.5"
+                  role="group"
+                  aria-label="自定义网关协议"
+                >
+                  {CUSTOM_GATEWAY_PROTOCOLS.map((proto) => {
+                    const active = apiProtocol === proto.id
+                    return (
+                      <Button
+                        key={proto.id}
+                        type="button"
+                        size="sm"
+                        variant={active ? 'default' : 'ghost'}
+                        aria-pressed={active}
+                        data-testid={`custom-protocol-${proto.id}`}
+                        onClick={() => setApiProtocol(proto.id)}
+                      >
+                        <span>{proto.label}</span>
+                        <span className="font-mono text-[10px] opacity-80">{proto.path}</span>
+                      </Button>
+                    )
+                  })}
+                </div>
+              </div>
+              <p className="text-[11px] text-ink-muted">{activeProtocolMeta.hint}</p>
+            </div>
+
+            {/* Model Selection: Fetch Model List + Picker + Manual Model ID Input */}
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium text-ink">默认模型选择</span>
+                <Button
+                  type="button"
                   size="sm"
                   variant="secondary"
-                  aria-label="打开模型目录"
-                  title="在访达中打开模型目录"
-                  onClick={() => void onOpenModelDir()}
-                >
-                  <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>打开</span>
-                </Button>
-              )}
-            </div>
-          </div>
-        )}
-
-        {showApiKey && (
-          <div className="space-y-1 text-xs">
-            <label htmlFor={`api-key-${provider.id}`} className="text-ink-secondary block">
-              API Key
-            </label>
-            <div className="flex items-center gap-2">
-              <input
-                id={`api-key-${provider.id}`}
-                type="password"
-                value={apiKeyDraft}
-                onChange={(e) => setApiKeyDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault()
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return
-                    submitApiKey()
+                  disabled={testingConnection || hasCustomGatewayErrors}
+                  data-testid="custom-gateway-fetch-models"
+                  onClick={() =>
+                    void onTestConnection(provider.id, baseUrl, buildDraftTestOptions())
                   }
-                }}
-                placeholder={SERVICE_HUB_COPY.apiKeyPlaceholder}
-                className="min-w-0 flex-1 rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
-              />
-              <Button
-                size="sm"
-                variant="default"
-                disabled={!apiKeyDraft.trim()}
-                onClick={submitApiKey}
-              >
-                <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{SERVICE_HUB_COPY.saveKey}</span>
-              </Button>
-              {keyConfigured && (
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => void onDeleteKey(keyId)}
                 >
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{SERVICE_HUB_COPY.deleteKey}</span>
+                  {testingConnection ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>{SERVICE_HUB_COPY.fetchModels}</span>
                 </Button>
+              </div>
+
+              <div className="grid gap-2.5 md:grid-cols-2">
+                {fetchedModels.length > 0 && (
+                  <div className="space-y-1 text-xs">
+                    <span className="text-ink-secondary">已拉取模型（点选自动填入）</span>
+                    <Select
+                      ariaLabel="从拉取列表选择模型"
+                      testId="custom-gateway-model-select"
+                      value={fetchedModels.includes(defaultModel) ? defaultModel : ''}
+                      placeholder={`共 ${fetchedModels.length} 个模型，点击选择`}
+                      className="w-full"
+                      options={fetchedModels.map((modelId) => ({
+                        value: modelId,
+                        label: modelId,
+                      }))}
+                      onValueChange={(nextModel) => setDefaultModel(nextModel)}
+                    />
+                  </div>
+                )}
+
+                <label
+                  className={
+                    fetchedModels.length > 0 ? 'space-y-1 text-xs' : 'space-y-1 text-xs md:col-span-2'
+                  }
+                >
+                  <span className="text-ink-secondary">模型 ID（支持手动输入）</span>
+                  <input
+                    type="text"
+                    value={defaultModel}
+                    onChange={(e) => setDefaultModel(e.target.value)}
+                    placeholder="例如：qwen3-8b、gpt-4.1-mini 或网关部署名"
+                    data-testid="custom-gateway-model-input"
+                    className="w-full rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                  />
+                </label>
+              </div>
+
+              {fetchedModels.length > 0 && (
+                <div className="flex flex-wrap gap-1.5" data-testid="custom-gateway-model-pills">
+                  {fetchedModels.slice(0, 8).map((modelId) => {
+                    const active = defaultModel.trim() === modelId
+                    return (
+                      <button
+                        key={modelId}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setDefaultModel(modelId)}
+                        className={`rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors cursor-pointer ${
+                          active
+                            ? 'border-accent-blue-border bg-accent-blue-soft font-semibold text-accent-blue'
+                            : 'border-hairline bg-surface-elevated text-ink-secondary hover:border-ink-muted hover:text-ink'
+                        }`}
+                      >
+                        {modelId}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+
+            {/* Custom HTTP Headers Key-Value Editor */}
+            <div className="space-y-2 border-t border-hairline/70 pt-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="space-y-0.5">
+                  <span className="text-xs font-medium text-ink">自定义 HTTP 请求头</span>
+                  <p className="text-[11px] text-ink-muted">
+                    随每次网关请求发送（包括拉取模型、问答、翻译与向量接口）。
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  data-testid="custom-header-add"
+                  onClick={handleAddHeaderRow}
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>添加请求头</span>
+                </Button>
+              </div>
+
+              {headerRows.length === 0 ? (
+                <p className="text-[11px] text-ink-muted">暂未配置自定义请求头。</p>
+              ) : (
+                <div className="space-y-1.5">
+                  {headerRows.map((row, idx) => (
+                    <div
+                      key={row.id}
+                      className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)_auto] items-center gap-1.5"
+                      data-testid={`custom-header-row-${idx}`}
+                    >
+                      <input
+                        type="text"
+                        value={row.name}
+                        onChange={(e) => handleUpdateHeaderRow(row.id, 'name', e.target.value)}
+                        placeholder="Header 名称，如 X-Tenant-Id"
+                        aria-label={`请求头名称 ${idx + 1}`}
+                        data-testid={`custom-header-name-${idx}`}
+                        className="rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        value={row.value}
+                        onChange={(e) => handleUpdateHeaderRow(row.id, 'value', e.target.value)}
+                        placeholder="Header 值"
+                        aria-label={`请求头值 ${idx + 1}`}
+                        data-testid={`custom-header-value-${idx}`}
+                        className="rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                      />
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="ghost"
+                        aria-label={`删除请求头 ${idx + 1}`}
+                        data-testid={`custom-header-remove-${idx}`}
+                        onClick={() => handleRemoveHeaderRow(row.id)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </Button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {headerValidation.error && (
+                <p
+                  role="alert"
+                  data-testid="custom-header-error"
+                  className="text-[11px] text-danger"
+                >
+                  {headerValidation.error}
+                </p>
+              )}
+            </div>
+
+            {/* Extra Request Body JSON Editor */}
+            <div className="space-y-1.5 border-t border-hairline/70 pt-3">
+              <label htmlFor="custom-extra-body" className="block space-y-0.5 text-xs">
+                <span className="font-medium text-ink">额外请求体（JSON 对象）</span>
+                <p className="text-[11px] text-ink-muted">
+                  合并至对话 / 翻译 / 视觉请求顶层 JSON（如 reasoning、top_p、metadata）；不会注入向量与重排接口。
+                </p>
+              </label>
+              <textarea
+                id="custom-extra-body"
+                rows={4}
+                value={extraBodyText}
+                onChange={(e) => setExtraBodyText(e.target.value)}
+                placeholder={'{\n  "top_p": 0.9,\n  "reasoning": { "effort": "medium" }\n}'}
+                data-testid="custom-extra-body-input"
+                className="w-full rounded-md border border-hairline bg-surface-elevated p-2.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+              />
+              {extraBodyValidation.error && (
+                <p
+                  role="alert"
+                  data-testid="custom-extra-body-error"
+                  className="text-[11px] text-danger"
+                >
+                  {extraBodyValidation.error}
+                </p>
               )}
             </div>
           </div>
         )}
-      </div>
+      </section>
 
-      {/* Local runtime controls: download source + provider-filtered model catalog */}
-      {showModelDir && (
-        <div className="space-y-3 border-t border-hairline pt-3">
+      {/* Section 3: Model Download & Read-Only Storage (Local runtimes with model packs) */}
+      {showModelStorage && (
+        <section className="rounded-md border border-hairline bg-surface p-3.5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="text-xs font-semibold text-ink">本地模型管理</h4>
+            <span className="text-[11px] text-ink-muted">
+              下载失败时严格报错，不自动回退其他下载源
+            </span>
+          </div>
+
+          {/* Read-only default download path */}
+          <div className="space-y-1 text-xs">
+            <span className="text-ink-secondary block">{SERVICE_HUB_COPY.modelDirLabel}</span>
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-hairline bg-canvas/60 px-2.5 py-1.5">
+              <code
+                data-testid="readonly-model-dir"
+                className="min-w-0 flex-1 truncate font-mono text-xs text-ink-secondary select-all"
+              >
+                {effectiveReadOnlyModelDir}
+              </code>
+              {onOpenModelDir && (
+                <Tooltip content="在访达中打开默认模型目录" side="top">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    aria-label="打开模型目录"
+                    onClick={() => void onOpenModelDir()}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>打开目录</span>
+                  </Button>
+                </Tooltip>
+              )}
+            </div>
+          </div>
+
           <ModelSourceSelector
             value={modelSource}
             onChange={onModelSourceChange}
@@ -488,117 +946,152 @@ export function ProviderEditor({
           {models.length > 0 ? (
             <div className="space-y-2">
               {models.map((item) => {
-                const sizeMb = item.entry.total_size_bytes
+                const sizeText = item.entry.total_size_bytes
                   ? formatModelBytes(item.entry.total_size_bytes)
                   : null
                 const files = item.entry.default_files
+                const hasPresetFiles = files.length >= 1
                 const missingModelscopeRepo =
                   modelSource === 'modelscope' && !item.entry.modelscope_repo
-                const isBatchDownloading =
+                const isDownloading =
                   Boolean(downloadingAllModels?.[item.entry.id]) ||
-                  Boolean(downloadingAll[item.entry.id]) ||
-                  files.some((file) => Boolean(activeDownloads[`${item.entry.id}::${file.filename}`]))
+                  Boolean(localBatchDownloading[item.entry.id]) ||
+                  files.some((file) =>
+                    Boolean(activeDownloads[`${item.entry.id}::${file.filename}`]),
+                  )
+                const aggProgress = isDownloading ? resolveModelAggregateProgress(item) : null
+                const aggPct =
+                  aggProgress && aggProgress.totalBytes > 0
+                    ? Math.min(
+                        100,
+                        Math.round((aggProgress.downloadedBytes / aggProgress.totalBytes) * 100),
+                      )
+                    : null
+
                 return (
                   <div
                     key={item.entry.id}
-                    className="rounded-md border border-hairline bg-surface px-3 py-2.5 text-xs space-y-2"
+                    data-testid={`model-card-${item.entry.id}`}
+                    className="rounded-md border border-hairline bg-surface-elevated px-3 py-2.5 text-xs space-y-2"
                   >
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="min-w-0 flex-1 space-y-0.5">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="font-medium text-ink">{item.entry.display_name}</span>
                           <Badge tone={item.installed ? 'ok' : 'neutral'}>
-                            {item.installed ? SERVICE_HUB_COPY.installed : SERVICE_HUB_COPY.notInstalled}
+                            {item.installed
+                              ? SERVICE_HUB_COPY.installed
+                              : SERVICE_HUB_COPY.notInstalled}
                           </Badge>
-                          {sizeMb && (
-                            <span className="text-[11px] text-ink-muted tabular-nums">{sizeMb}</span>
+                          {sizeText && (
+                            <span className="text-[11px] text-ink-muted tabular-nums">
+                              {sizeText}
+                            </span>
                           )}
                         </div>
                         <p className="truncate font-mono text-[11px] text-ink-muted">
                           {modelSource === 'modelscope' && item.entry.modelscope_repo
                             ? item.entry.modelscope_repo
                             : item.entry.hf_repo}
-                          {item.entry.file_count ? ` · ${item.entry.file_count} 文件` : ''}
-                          {files.length === 0 ? ' · 暂无预置文件清单' : ''}
                         </p>
+                        {!hasPresetFiles && (
+                          <p className="text-[11px] text-ink-secondary">
+                            {SERVICE_HUB_COPY.noPresetPackHint}
+                          </p>
+                        )}
                       </div>
 
-                      {files.length === 0 && (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          className="shrink-0"
-                          disabled
-                          title="暂无预置文件清单"
-                        >
-                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>{SERVICE_HUB_COPY.downloadModel}</span>
-                        </Button>
-                      )}
-                      {files.length > 1 && (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          className="shrink-0"
-                          disabled={
-                            modelSource === 'local' ||
-                            offlineLock ||
-                            missingModelscopeRepo ||
-                            isBatchDownloading
-                          }
-                          aria-label={`下载全部 ${item.entry.display_name}`}
-                          data-testid={`download-all-${item.entry.id}`}
-                          onClick={() => {
-                            if (isBatchDownloading) return
-                            if (onDownloadAllModels) {
-                              void onDownloadAllModels(item.entry.id, files)
-                              return
-                            }
-                            setDownloadingAll((prev) => ({ ...prev, [item.entry.id]: true }))
-                            void (async () => {
-                              let anySucceeded = false
-                              try {
-                                await mapPool(files, SETUP_DOWNLOAD_CONCURRENCY, async (file) => {
-                                  const ok = await onDownloadModel(item.entry.id, file.filename, {
-                                    skipRestart: true,
-                                  })
-                                  if (ok === false) {
-                                    throw new Error(`下载失败：${file.filename}`)
-                                  }
-                                  anySucceeded = true
-                                })
-                              } catch {
-                                // Individual download errors are already toasted by onDownloadModel.
-                              } finally {
-                                if (anySucceeded && isMineruModelId(item.entry.id)) {
-                                  try {
-                                    if (onAfterModelBatchDownload) {
-                                      await onAfterModelBatchDownload(item.entry.id)
-                                    } else {
-                                      await restartMineruIfRunning()
-                                    }
-                                  } catch {
-                                    // Non-fatal: models are already saved on disk.
-                                  }
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                        {item.installed && onRevealModelInFinder && (
+                          <Tooltip content="在访达中选中此模型目录" side="top">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="secondary"
+                              data-testid={`reveal-model-${item.entry.id}`}
+                              onClick={() => void onRevealModelInFinder(item.entry.id)}
+                            >
+                              <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>{SERVICE_HUB_COPY.revealInFinder}</span>
+                            </Button>
+                          </Tooltip>
+                        )}
+
+                        {hasPresetFiles &&
+                          (isDownloading ? (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              data-testid={`cancel-model-${item.entry.id}`}
+                              onClick={() => {
+                                if (onCancelModelBatchDownload) {
+                                  void onCancelModelBatchDownload(item.entry.id)
+                                } else {
+                                  cancelLocalBatchDownload(item.entry.id)
                                 }
-                                setDownloadingAll((prev) => {
-                                  const next = { ...prev }
-                                  delete next[item.entry.id]
-                                  return next
-                                })
-                              }
-                            })()
-                          }}
-                        >
-                          {isBatchDownloading ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                              }}
+                            >
+                              <X className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>{SERVICE_HUB_COPY.cancelDownload}</span>
+                            </Button>
                           ) : (
-                            <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                          )}
-                          <span>{SERVICE_HUB_COPY.downloadAll}</span>
-                        </Button>
-                      )}
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant={item.installed ? 'secondary' : 'default'}
+                              disabled={
+                                modelSource === 'local' ||
+                                offlineLock ||
+                                missingModelscopeRepo
+                              }
+                              aria-label={`下载模型 ${item.entry.display_name}`}
+                              data-testid={`download-model-${item.entry.id}`}
+                              onClick={() => {
+                                if (isDownloading) return
+                                if (onDownloadAllModels) {
+                                  void onDownloadAllModels(item.entry.id, files)
+                                  return
+                                }
+                                startLocalBatchDownload(item.entry.id, files)
+                              }}
+                            >
+                              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>{SERVICE_HUB_COPY.downloadModel}</span>
+                            </Button>
+                          ))}
+                      </div>
                     </div>
+
+                    {isDownloading && aggProgress && (
+                      <div
+                        data-testid={`model-progress-${item.entry.id}`}
+                        className="space-y-1.5 rounded-md border border-accent-blue-border/50 bg-accent-blue-soft/60 px-2.5 py-2 text-[11px]"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-accent-blue">
+                          <span className="inline-flex items-center gap-1.5 font-medium tabular-nums">
+                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                            <span>
+                              已完成 {aggProgress.doneFiles} / {aggProgress.totalFiles}
+                              {aggProgress.totalBytes > 0
+                                ? ` · ${formatModelBytes(aggProgress.downloadedBytes)} / ${formatModelBytes(aggProgress.totalBytes)}`
+                                : aggProgress.downloadedBytes > 0
+                                  ? ` · ${formatModelBytes(aggProgress.downloadedBytes)}`
+                                  : ''}
+                              {aggPct !== null ? ` (${aggPct}%)` : ''}
+                            </span>
+                          </span>
+                        </div>
+                        {aggPct !== null && (
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface">
+                            <div
+                              className="h-full bg-accent-blue transition-all"
+                              style={{ width: `${aggPct}%` }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     {missingModelscopeRepo && (
                       <div
@@ -607,6 +1100,7 @@ export function ProviderEditor({
                       >
                         <span>{SERVICE_HUB_COPY.modelscopeMissingRepo}</span>
                         <Button
+                          type="button"
                           size="sm"
                           variant="secondary"
                           data-testid={`switch-hf-mirror-${item.entry.id}`}
@@ -616,44 +1110,6 @@ export function ProviderEditor({
                         </Button>
                       </div>
                     )}
-
-                    {files.length > 0 && (
-                      <ul className="space-y-1.5 border-t border-hairline/70 pt-2">
-                        {files.map((file) => {
-                          const dlKey = `${item.entry.id}::${file.filename}`
-                          return (
-                            <ModelFileRow
-                              key={file.filename}
-                              filename={file.filename}
-                              sizeBytes={file.size_bytes}
-                              downloading={Boolean(activeDownloads[dlKey])}
-                              progress={downloadProgress[dlKey]}
-                              downloadDisabled={
-                                modelSource === 'local' || offlineLock || missingModelscopeRepo
-                              }
-                              downloadTestId={`download-${item.entry.id}-${file.filename}`}
-                              progressTestId={`progress-${item.entry.id}-${file.filename}`}
-                              onDownload={() => void onDownloadModel(item.entry.id, file.filename)}
-                              onCancel={
-                                onCancelDownload
-                                  ? () => void onCancelDownload(item.entry.id, file.filename)
-                                  : undefined
-                              }
-                            />
-                          )
-                        })}
-                      </ul>
-                    )}
-                    <AlternateVersionDownload
-                      catalogModelId={item.entry.id}
-                      modelSource={modelSource}
-                      offlineLock={offlineLock}
-                      activeDownloads={activeDownloads}
-                      downloadProgress={downloadProgress}
-                      onCancelDownload={onCancelDownload}
-                      onPreviewHfVariant={onPreviewHfVariant}
-                      onDownloadHfFile={onDownloadHfFile}
-                    />
                   </div>
                 )
               })}
@@ -663,12 +1119,14 @@ export function ProviderEditor({
               当前运行时无绑定预置下载包，请按服务地址连接本机已有实例或导入本地资源。
             </p>
           )}
-        </div>
+        </section>
       )}
 
-      {/* Provider-specific cloud flags */}
+      {/* Section 4: Provider-specific Advanced Options */}
       {!isLocal && (provider.supports_clear_thinking || provider.supports_provider_pin) && (
-        <div className="space-y-3 border-t border-hairline pt-3">
+        <section className="rounded-md border border-hairline bg-surface p-3.5 space-y-3">
+          <h4 className="text-xs font-semibold text-ink">协议高级选项</h4>
+
           {provider.supports_clear_thinking && (
             <div className="flex items-center justify-between gap-3">
               <div className="space-y-0.5">
@@ -695,19 +1153,24 @@ export function ProviderEditor({
                 value={providerPin}
                 onChange={(e) => setProviderPin(e.target.value)}
                 placeholder={SERVICE_HUB_COPY.providerPinPlaceholder}
-                className="w-full rounded-md border border-hairline bg-surface px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                className="w-full rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
               />
             </label>
           )}
-        </div>
+        </section>
       )}
 
+      {/* Section 5: Footer Save Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-3">
         <span className="text-[11px] text-ink-muted tabular-nums">
-          {isDirty ? (
+          {hasCustomGatewayErrors ? (
+            <span className="font-medium text-danger">请先修正上方自定义请求头或额外请求体错误</span>
+          ) : isDirty ? (
             <span className="font-medium text-amber-text">有未保存修改 · 点击右侧保存生效</span>
           ) : isCustomGateway ? (
-            'API Key 可选；保存接口地址后即可测试连接。'
+            'API Key 可选；支持选择协议、配置请求头/额外请求体与模型 ID。'
+          ) : isGoogleTranslate ? (
+            '免 API Key；保存自定义地址覆写后可测试连接。'
           ) : isLocal ? (
             `预计统一内存：${(provider.estimated_memory_mb / 1024).toFixed(2)} GB`
           ) : (
@@ -715,14 +1178,11 @@ export function ProviderEditor({
           )}
         </span>
         <Button
+          type="button"
           size="sm"
           variant={isDirty ? 'default' : 'secondary'}
-          onClick={() =>
-            onSaveConfig(provider.id, baseUrl.trim(), {
-              clearThinking,
-              providerPin: providerPin.trim(),
-            })
-          }
+          disabled={hasCustomGatewayErrors}
+          onClick={handleSave}
         >
           {SERVICE_HUB_COPY.saveConfig}
         </Button>

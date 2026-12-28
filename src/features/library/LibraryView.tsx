@@ -321,17 +321,26 @@ export function LibraryView({
                 { id: 'image', label: '图片' },
                 { id: 'flash', label: '待精排' },
               ] as const
-            ).map((chip) => (
-              <Button
-                key={chip.id}
-                size="sm"
-                variant={formatFilter === chip.id ? 'default' : 'ghost'}
-                aria-pressed={formatFilter === chip.id}
-                onClick={() => setFormatFilter(chip.id)}
-              >
-                {chip.label}
-              </Button>
-            ))}
+            ).map((chip) => {
+              const active = formatFilter === chip.id
+              return (
+                <button
+                  key={chip.id}
+                  type="button"
+                  aria-pressed={active}
+                  data-testid={`library-filter-${chip.id}`}
+                  onClick={() => setFormatFilter(chip.id)}
+                  className={cn(
+                    'inline-flex h-7 items-center rounded-md border px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue cursor-pointer',
+                    active
+                      ? 'border-accent-blue-border bg-accent-blue-soft font-semibold text-accent-blue shadow-xs'
+                      : 'border-transparent text-ink-secondary hover:bg-surface-elevated hover:text-ink',
+                  )}
+                >
+                  {chip.label}
+                </button>
+              )
+            })}
           </div>
 
           <Select
@@ -392,7 +401,7 @@ export function LibraryView({
                 className={cn(
                   'group flex flex-col justify-between rounded-lg border p-4 transition-colors',
                   isActive
-                    ? 'border-accent-blue bg-surface-elevated'
+                    ? 'border-accent-blue-border bg-accent-blue-soft/35 ring-1 ring-accent-blue/30'
                     : 'border-hairline bg-surface hover:border-ink-muted/70',
                 )}
               >

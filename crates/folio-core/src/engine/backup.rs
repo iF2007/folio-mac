@@ -63,10 +63,88 @@ impl Drop for TempDirGuard {
     }
 }
 
+fn is_sensitive_custom_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "authorization"
+        || lower == "proxy-authorization"
+        || lower == "cookie"
+        || lower == "set-cookie"
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("passwd")
+        || lower.contains("password")
+        || lower.contains("credential")
+        || lower.contains("auth")
+        || lower.ends_with("-key")
+        || lower.ends_with("_key")
+}
+
+/// Scrub sensitive credentials from an exported `settings` JSON blob (in particular
+/// `app_settings_v1`): removes sensitive `custom_headers` entries under
+/// `service_hub.provider_overrides` and strips any legacy plaintext `proxy.password`.
+pub fn scrub_settings_json_for_backup(raw_json: &str) -> Option<String> {
+    let mut val: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    let mut changed = false;
+
+    if let Some(overrides) = val
+        .get_mut("service_hub")
+        .and_then(|sh| sh.get_mut("provider_overrides"))
+        .and_then(|ov| ov.as_object_mut())
+    {
+        for override_val in overrides.values_mut() {
+            if let Some(headers) = override_val
+                .get_mut("custom_headers")
+                .and_then(|h| h.as_object_mut())
+            {
+                let before = headers.len();
+                headers.retain(|k, _| !is_sensitive_custom_header(k));
+                if headers.len() != before {
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    if let Some(proxy_obj) = val.get_mut("proxy").and_then(|p| p.as_object_mut()) {
+        let before = proxy_obj.len();
+        proxy_obj.retain(|k, _| !k.eq_ignore_ascii_case("password"));
+        if proxy_obj.len() != before {
+            changed = true;
+        }
+    }
+
+    if changed {
+        serde_json::to_string(&val).ok()
+    } else {
+        None
+    }
+}
+
+fn scrub_exported_settings_table(conn: &Connection) -> Result<(), BackupError> {
+    let mut stmt = conn.prepare("SELECT key, value_json FROM settings;")?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    for (key, value_json) in rows {
+        if let Some(scrubbed) = scrub_settings_json_for_backup(&value_json) {
+            conn.execute(
+                "UPDATE settings SET value_json = ?1 WHERE key = ?2;",
+                rusqlite::params![scrubbed, key],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Export a clean SQLite backup snapshot + library assets into a `.zip` archive.
 ///
-/// Explicitly strips ALL rows from `secrets` and never includes `master.dek` or
-/// plaintext/encrypted API keys.
+/// Explicitly strips ALL rows from `secrets`, scrubs sensitive `custom_headers`
+/// and any legacy `proxy.password` in `settings`, and never includes `master.dek`
+/// or plaintext/encrypted API keys.
 pub fn export_library_backup(
     db_path: &Path,
     asset_root: &Path,
@@ -85,7 +163,8 @@ pub fn export_library_backup(
         .unwrap_or_else(|| PathBuf::from(&tmp_name));
     let _tmp_guard = TempFileGuard(tmp_db.clone());
 
-    // Create a consistent SQLite snapshot via VACUUM INTO, then delete secrets rows.
+    // Create a consistent SQLite snapshot via VACUUM INTO, then delete secrets rows
+    // and scrub sensitive headers/passwords from settings JSON.
     let src_conn = Connection::open(db_path)?;
     src_conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let escaped = tmp_db.to_string_lossy().replace('\'', "''");
@@ -94,6 +173,7 @@ pub fn export_library_backup(
 
     let snap_conn = Connection::open(&tmp_db)?;
     snap_conn.execute("DELETE FROM secrets;", [])?;
+    scrub_exported_settings_table(&snap_conn)?;
     snap_conn.execute_batch("VACUUM;")?;
     drop(snap_conn);
 
@@ -251,6 +331,7 @@ pub fn restore_library_backup_staged(
     }
     let conn = Connection::open(&restored_db)?;
     conn.execute("DELETE FROM secrets;", [])?;
+    scrub_exported_settings_table(&conn)?;
     conn.execute_batch("VACUUM;")?;
 
     Ok(manifest)

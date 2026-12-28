@@ -760,7 +760,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.0-alpha.7',
+      version: '0.1.0-alpha.8',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -867,16 +867,16 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     }
   })
 
-  it('refreshes setupNeeded in App after changing model_dir to a ready directory (F4b)', async () => {
+  it('displays read-only default model download path without editable input and reveals installed models in Finder (F4b / R1.4)', async () => {
     const runtime = installMockTauriRuntime()
-    let persisted = makeSettings()
+    const persisted = makeSettings()
 
     const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([])
     const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.0-alpha.7',
+      version: '0.1.0-alpha.8',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -886,17 +886,15 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockImplementation(async () =>
       structuredClone(persisted),
     )
-    const spySaveSettings = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
-      persisted = structuredClone(next)
-      return structuredClone(persisted)
-    })
     const spyPresets = vi.spyOn(ipc, 'getPresets').mockResolvedValue(structuredClone(FALLBACK_PRESETS))
     const spyProviders = vi
       .spyOn(ipc, 'listProviders')
       .mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
-    const spyCatalog = vi
-      .spyOn(ipc, 'listModelCatalog')
-      .mockResolvedValue(structuredClone(FALLBACK_MODELS))
+    const spyCatalog = vi.spyOn(ipc, 'listModelCatalog').mockResolvedValue(
+      FALLBACK_MODELS.map((m) =>
+        m.entry.id === 'MinerU-4.5_models_onnx' ? { ...m, installed: true } : m,
+      ),
+    )
     const spyBudget = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
       device_profile: 'M1 Pro 16GB',
       total_unified_memory_mb: 16_384,
@@ -919,41 +917,48 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
       model_id: null,
       has_cloud_key: false,
     })
-    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockImplementation(async () => {
-      const readyDir = persisted.service_hub.model_dir === '/Volumes/SSD/ready-models'
-      return makeSetupStatus({
+    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockResolvedValue(
+      makeSetupStatus({
         packChoice: 'recommended',
         mineruFound: true,
-        onnxInstalled: readyDir,
-        ggufInstalled: readyDir,
+        onnxInstalled: true,
+        ggufInstalled: true,
         localOcr: true,
         showSetup: false,
-      })
-    })
+      }),
+    )
     const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
       reachable: false,
       status: 'stopped',
       endpoint: 'http://127.0.0.1:8000/v1',
     })
     const spyJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+    const spyReveal = vi
+      .spyOn(ipc, 'revealModelInFinder')
+      .mockResolvedValue('/Users/test/Library/Application Support/com.folio-mac.app/models/MinerU-4.5_models_onnx')
 
     try {
       render(<App />)
-      expect(await screen.findByRole('button', { name: '完成本地解析设置' })).toBeInTheDocument()
 
       fireEvent.click(screen.getByRole('button', { name: '设置' }))
       fireEvent.click(await screen.findByTestId('settings-tab-providers'))
-      const dirInput = await screen.findByLabelText(SERVICE_HUB_COPY.modelDirLabel)
-      fireEvent.change(dirInput, { target: { value: '/Volumes/SSD/ready-models' } })
-      fireEvent.blur(dirInput)
 
-      await waitFor(() => {
-        expect(persisted.service_hub.model_dir).toBe('/Volumes/SSD/ready-models')
-      })
+      // Default download path is read-only (not an editable input)
+      const readonlyDir = await screen.findByTestId('readonly-model-dir')
+      expect(readonlyDir).toHaveTextContent(
+        '~/Library/Application Support/com.folio-mac.app/models',
+      )
+      expect(screen.queryByLabelText(SERVICE_HUB_COPY.modelDirLabel)).not.toBeInTheDocument()
 
-      fireEvent.click(screen.getByRole('button', { name: '书库' }))
+      // Concrete model filenames are hidden from the model download page
+      expect(screen.queryByText(/inference\.onnx/)).not.toBeInTheDocument()
+      expect(screen.queryByText(/weights\.data/)).not.toBeInTheDocument()
+
+      // Installed model offers Reveal in Finder button calling ipc.revealModelInFinder
+      const revealBtn = await screen.findByTestId('reveal-model-MinerU-4.5_models_onnx')
+      fireEvent.click(revealBtn)
       await waitFor(() => {
-        expect(screen.queryByRole('button', { name: '完成本地解析设置' })).not.toBeInTheDocument()
+        expect(spyReveal).toHaveBeenCalledWith('MinerU-4.5_models_onnx')
       })
     } finally {
       cleanup()
@@ -962,7 +967,6 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
       spyNativePdf.mockRestore()
       spyAppInfo.mockRestore()
       spyGetSettings.mockRestore()
-      spySaveSettings.mockRestore()
       spyPresets.mockRestore()
       spyProviders.mockRestore()
       spyCatalog.mockRestore()
@@ -972,37 +976,32 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
       spySetupStatus.mockRestore()
       spyHealth.mockRestore()
       spyJobs.mockRestore()
+      spyReveal.mockRestore()
       runtime.cleanup()
     }
   })
 
-  it('refreshes listModelCatalog() immediately after editing and blurring model_dir in ServiceHub (F5)', async () => {
+  it('orders model sources as Hugging Face -> hf-mirror -> ModelScope with Hugging Face default and refreshes listModelCatalog() on switch (F5 / R1.5)', async () => {
     const runtime = installMockTauriRuntime()
     let persisted = makeSettings()
 
     const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockImplementation(async () =>
       structuredClone(persisted),
     )
-    const spySaveSettings = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
-      persisted = structuredClone(next)
-      return structuredClone(persisted)
+    const spySetSource = vi.spyOn(ipc, 'setModelSource').mockImplementation(async (source) => {
+      persisted = {
+        ...persisted,
+        service_hub: { ...persisted.service_hub, model_source: source },
+      }
+      return structuredClone(persisted.service_hub)
     })
     const spyPresets = vi.spyOn(ipc, 'getPresets').mockResolvedValue(structuredClone(FALLBACK_PRESETS))
     const spyProviders = vi
       .spyOn(ipc, 'listProviders')
       .mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
-    const spyCatalog = vi.spyOn(ipc, 'listModelCatalog').mockImplementation(async () => {
-      const readyDir = persisted.service_hub.model_dir === '/Volumes/SSD/ready-models'
-      return FALLBACK_MODELS.map((m) =>
-        m.entry.id === 'MinerU-4.5_models_onnx'
-          ? {
-              ...m,
-              installed: readyDir,
-              local_path: `${persisted.service_hub.model_dir}/${m.entry.id}`,
-            }
-          : m,
-      )
-    })
+    const spyCatalog = vi
+      .spyOn(ipc, 'listModelCatalog')
+      .mockImplementation(async () => structuredClone(FALLBACK_MODELS))
     const spyBudget = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
       device_profile: 'M1 Pro 16GB',
       total_unified_memory_mb: 16_384,
@@ -1039,23 +1038,27 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
       await waitFor(() => {
         expect(spyCatalog).toHaveBeenCalledTimes(1)
       })
-      const modelDirInput = screen.getByLabelText(SERVICE_HUB_COPY.modelDirLabel)
-      fireEvent.change(modelDirInput, { target: { value: '/Volumes/SSD/ready-models' } })
-      fireEvent.blur(modelDirInput)
 
-      await waitFor(() => {
-        expect(persisted.service_hub.model_dir).toBe('/Volumes/SSD/ready-models')
-      })
+      // Default source is huggingface and UI order is Hugging Face -> hf-mirror -> ModelScope
+      const sourceGroup = screen.getByRole('group', { name: SERVICE_HUB_COPY.modelSourceTitle })
+      const sourceBtns = within(sourceGroup).getAllByRole('button')
+      expect(sourceBtns.slice(0, 3).map((b) => b.textContent?.trim())).toEqual([
+        'Hugging Face',
+        'hf-mirror',
+        'ModelScope',
+      ])
+      expect(screen.getByTestId('model-source-huggingface')).toHaveAttribute('aria-pressed', 'true')
 
-      // listModelCatalog MUST be re-queried after model_dir change so installed badges refresh
+      // Switching source to hf_mirror refreshes listModelCatalog()
+      fireEvent.click(screen.getByTestId('model-source-hf_mirror'))
       await waitFor(() => {
+        expect(spySetSource).toHaveBeenCalledWith('hf_mirror')
         expect(spyCatalog.mock.calls.length).toBeGreaterThanOrEqual(2)
       })
-      expect(screen.getAllByText(SERVICE_HUB_COPY.installed).length).toBeGreaterThan(0)
     } finally {
       cleanup()
       spyGetSettings.mockRestore()
-      spySaveSettings.mockRestore()
+      spySetSource.mockRestore()
       spyPresets.mockRestore()
       spyProviders.mockRestore()
       spyCatalog.mockRestore()
@@ -1079,7 +1082,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.0-alpha.7',
+      version: '0.1.0-alpha.8',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1213,7 +1216,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.0-alpha.7',
+      version: '0.1.0-alpha.8',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1365,7 +1368,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.0-alpha.7',
+      version: '0.1.0-alpha.8',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1488,7 +1491,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.0-alpha.7',
+      version: '0.1.0-alpha.8',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1648,29 +1651,29 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
         expect(spyGetSettings).toHaveBeenCalledTimes(1)
       })
 
-      const dlAllBtn = screen.getByTestId(
-        'download-all-MinerU2.5-Pro-2605-1.2B-GGUF',
+      const dlBtn = screen.getByTestId(
+        'download-model-MinerU2.5-Pro-2605-1.2B-GGUF',
       ) as HTMLButtonElement
-      fireEvent.click(dlAllBtn)
+      fireEvent.click(dlBtn)
 
       await waitFor(() => {
         expect(spyDownload).toHaveBeenCalledTimes(2)
-        expect(dlAllBtn).toBeDisabled()
+        expect(
+          screen.getByTestId('cancel-model-MinerU2.5-Pro-2605-1.2B-GGUF'),
+        ).toBeInTheDocument()
       })
 
       // Switch to another provider and immediately switch back to mineru_local
       fireEvent.click(screen.getByTestId('provider-tab-ollama'))
       fireEvent.click(screen.getByTestId('provider-tab-mineru_local'))
 
-      const dlAllBtnAfterSwitch = screen.getByTestId(
-        'download-all-MinerU2.5-Pro-2605-1.2B-GGUF',
-      ) as HTMLButtonElement
+      // Re-entrancy guard MUST stay active: download button remains replaced by cancel control & no extra downloads start
       expect(
-        dlAllBtnAfterSwitch,
-        'download-all button MUST stay disabled while batch files are still actively downloading',
-      ).toBeDisabled()
-
-      fireEvent.click(dlAllBtnAfterSwitch)
+        screen.queryByTestId('download-model-MinerU2.5-Pro-2605-1.2B-GGUF'),
+      ).not.toBeInTheDocument()
+      expect(
+        screen.getByTestId('cancel-model-MinerU2.5-Pro-2605-1.2B-GGUF'),
+      ).toBeInTheDocument()
       expect(spyDownload).toHaveBeenCalledTimes(2)
     } finally {
       cleanup()
@@ -1692,9 +1695,9 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     }
   })
 
-  it('exposes real-time byte progress and cancel control during AlternateVersionDownload HF download (F8)', async () => {
+  it('exposes aggregate real-time byte progress and batch cancel control without rendering concrete filenames (F8 / R1.4)', async () => {
     const runtime = installMockTauriRuntime()
-    const hfPending = deferred<{ target_path: string; bytes_written: number; sha256: string }>()
+    const dlPending = deferred<{ target_path: string; bytes_written: number; sha256: string }>()
 
     const hfSettings = makeSettings({
       service_hub: {
@@ -1732,12 +1735,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
       status: 'stopped',
       endpoint: 'http://127.0.0.1:8000/v1',
     })
-    const spyPreviewHf = vi.spyOn(ipc, 'previewHfModelVariant').mockResolvedValue({
-      repo: 'tencent/Hy-MT3-1.8B-GGUF',
-      series_match: true,
-      files: [{ filename: 'Hy-MT3-1.8B-Q4_K_M.gguf', size_bytes: 1_200_000_000 }],
-    })
-    const spyDownloadHf = vi.spyOn(ipc, 'downloadHfModelFile').mockReturnValue(hfPending.promise)
+    const spyDownload = vi.spyOn(ipc, 'downloadModel').mockReturnValue(dlPending.promise)
     const spyCancel = vi.spyOn(ipc, 'cancelModelDownload').mockResolvedValue(true)
 
     try {
@@ -1751,44 +1749,46 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
         />,
       )
 
-      const repoInput = await screen.findByTestId('hf-repo-tencent/Hy-MT3-1.8B-GGUF')
-      fireEvent.change(repoInput, { target: { value: 'tencent/Hy-MT3-1.8B-GGUF' } })
-      fireEvent.click(screen.getByTestId('hf-lookup-tencent/Hy-MT3-1.8B-GGUF'))
+      // No AlternateVersionDownload or concrete filename list is exposed in UI
+      expect(screen.queryByTestId('hf-repo-tencent/Hy-MT3-1.8B-GGUF')).not.toBeInTheDocument()
+      expect(screen.queryByText('Hy-MT3-1.8B-Q8_0.gguf')).not.toBeInTheDocument()
 
-      const hfDlBtn = await screen.findByTestId(
-        'hf-download-tencent/Hy-MT3-1.8B-GGUF-Hy-MT3-1.8B-Q4_K_M.gguf',
-      )
-      fireEvent.click(hfDlBtn)
+      const dlBtn = await screen.findByTestId('download-model-tencent/Hy-MT3-1.8B-GGUF')
+      fireEvent.click(dlBtn)
 
       await waitFor(() => {
-        expect(spyDownloadHf).toHaveBeenCalledTimes(1)
+        expect(spyDownload).toHaveBeenCalledWith(
+          'tencent/Hy-MT3-1.8B-GGUF',
+          'Hy-MT3-1.8B-Q8_0.gguf',
+        )
       })
 
-      // Backend emits model-download-progress with token_model_id = repo
       act(() => {
         runtime.emit('model-download-progress', {
           model_id: 'tencent/Hy-MT3-1.8B-GGUF',
-          filename: 'Hy-MT3-1.8B-Q4_K_M.gguf',
+          filename: 'Hy-MT3-1.8B-Q8_0.gguf',
           downloaded_bytes: 300_000_000,
-          total_bytes: 1_200_000_000,
+          total_bytes: 1_908_528_448,
         })
       })
 
-      // MUST display live progress and expose cancel button that calls cancelModelDownload(repo, filename)
-      expect(await screen.findByText(/300\.0 MB/)).toBeInTheDocument()
-      const cancelBtn = screen.getByRole('button', { name: /取消下载/ })
+      const progressEl = await screen.findByTestId('model-progress-tencent/Hy-MT3-1.8B-GGUF')
+      expect(progressEl).toHaveTextContent(/300\.0 MB/)
+      expect(progressEl).not.toHaveTextContent('Hy-MT3-1.8B-Q8_0.gguf')
+
+      const cancelBtn = screen.getByTestId('cancel-model-tencent/Hy-MT3-1.8B-GGUF')
       fireEvent.click(cancelBtn)
       await waitFor(() => {
         expect(spyCancel).toHaveBeenCalledWith(
           'tencent/Hy-MT3-1.8B-GGUF',
-          'Hy-MT3-1.8B-Q4_K_M.gguf',
+          'Hy-MT3-1.8B-Q8_0.gguf',
         )
       })
     } finally {
       cleanup()
       await act(async () => {
-        hfPending.reject(new Error('cleanup'))
-        await hfPending.promise.catch(() => {})
+        dlPending.reject(new Error('cleanup'))
+        await dlPending.promise.catch(() => {})
       })
       spyGetSettings.mockRestore()
       spyPresets.mockRestore()
@@ -1797,8 +1797,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
       spyBudget.mockRestore()
       spySecrets.mockRestore()
       spyHealth.mockRestore()
-      spyPreviewHf.mockRestore()
-      spyDownloadHf.mockRestore()
+      spyDownload.mockRestore()
       spyCancel.mockRestore()
       runtime.cleanup()
     }
@@ -1902,7 +1901,7 @@ describe('Challenger Suite 3: ExcerptsView, ReaderView & CommandPalette boundary
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.0-alpha.7',
+      version: '0.1.0-alpha.8',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -2164,6 +2163,24 @@ describe('Challenger Suite 4: Build artifacts, IPC contract & copy hygiene regre
     )
     expect(rustCommands.size).toBeGreaterThanOrEqual(65)
 
+    // Split top-level comma-separated Rust parameter lists without breaking inside `<K, V>` generics.
+    const splitTopLevelParams = (raw: string): string[] => {
+      const out: string[] = []
+      let depth = 0
+      let start = 0
+      for (let i = 0; i < raw.length; i += 1) {
+        const ch = raw[i]
+        if (ch === '<' || ch === '(' || ch === '[') depth += 1
+        else if (ch === '>' || ch === ')' || ch === ']') depth = Math.max(0, depth - 1)
+        else if (ch === ',' && depth === 0) {
+          out.push(raw.slice(start, i))
+          start = i + 1
+        }
+      }
+      out.push(raw.slice(start))
+      return out
+    }
+
     // Parse all #[tauri::command] signatures for parameter name validation
     const rustParams = new Map<string, Array<{ camel: string; optional: boolean }>>()
     for (const rsFile of walkFiles(path.join(REPO_ROOT, 'src-tauri/src/commands'), (f) =>
@@ -2174,7 +2191,7 @@ describe('Challenger Suite 4: Build artifacts, IPC contract & copy hygiene regre
       let m: RegExpExecArray | null
       while ((m = cmdRe.exec(content)) !== null) {
         const params: Array<{ camel: string; optional: boolean }> = []
-        for (const part of m[2].split(',')) {
+        for (const part of splitTopLevelParams(m[2])) {
           const p = part.trim()
           const idx = p.indexOf(':')
           if (idx === -1) continue

@@ -21,14 +21,14 @@ On Macs with 16 GB or less unified memory, Folio enforces an in-app safe memory 
 
 ## Core capabilities
 
-Eight capabilities route independently in **设置 -> 服务与模型**:
+Eight capabilities route independently in **设置 -> 服务与模型** (30 built-in providers across local runtimes, cloud APIs, and specialized OCR services), and can also be switched on the fly from the top-bar **能力路由** quick popover outside Settings:
 
 | Capability | Local runtime | Default |
 | :--- | :--- | :--- |
 | OCR and layout | MinerU 4.5.6 (`>= 4.5.0`) | Local MinerU, `standard` |
 | Chat | oMLX, llama.cpp, mlx-lm, Ollama, custom local gateway | Unset until a local runtime or API key is configured |
 | Region vision Q&A | oMLX, llama.cpp, mlx-vlm, Ollama, custom local gateway | Follows chat |
-| Translation | Hy-MT3 1.8B or chat model | Follows chat; supports LaTeX placeholder protection |
+| Translation | Hy-MT3 1.8B or local chat model | Follows chat (or optional keyless cloud `google_translate`); supports LaTeX placeholder protection, automatic source detection, default ZH↔EN bidirectional translation, and explicit target language selection |
 | Embeddings | EmbeddingGemma 2, Qwen3-Embedding-0.6B | On demand, FTS5 fallback |
 | Reranker | Qwen3-Reranker-0.6B | Off, RRF fusion (when enabled: 18 to 6 rerank with RRF fallback) |
 | Dictionary | Read-only `.mdx` | Local `.mdx` only |
@@ -36,7 +36,18 @@ Eight capabilities route independently in **设置 -> 服务与模型**:
 
 Presets: `local_offline`, `hybrid_fast`, `cloud_lite`, and `custom`.
 
-When strict offline lock is enabled, outbound non-loopback HTTP requests are blocked on send and every redirect hop, proxies are disabled for loopback and Unix sockets, and local `mineru-api` is forced to `source: local`, `MINERU_MODEL_SOURCE=local`, and `HF_HUB_OFFLINE=1`.
+### Custom local gateway, free Google Translate, and global proxy
+
+- **Custom local gateway (`custom_local`)**: Configurable in **设置 -> 服务与模型 -> 引擎与供应商** with explicit protocol selection (`Chat Completions` `/chat/completions` or `Responses` `/responses`), live model list fetch (`GET /models`) plus dropdown picker and manual model ID input, custom HTTP request headers (validated key-value editor; sensitive headers are scrubbed on backup export), and an extra JSON object merged into chat/responses request bodies.
+- **Free Google Translate (`google_translate`)**: Built-in cloud translation provider requiring no API key. Auto-detects the source language, defaults to bidirectional Chinese↔English (`auto`), and allows selecting an explicit target language (`简体中文`, `繁體中文`, `English`, `日本語`, `한국어`, `Français`, `Deutsch`, `Español`, `Русский`) in Settings and the Reader toolbar. Protects LaTeX formulas, chunks long blocks safely, obeys the global proxy and offline lock, and is never silently auto-selected for unconfigured local routes.
+- **Global proxy (`设置 -> 服务与模型 -> 预设与概览`)**: Supports **直连** (`direct`), **系统代理** (`system`, honoring proxy environment variables plus macOS system HTTP/HTTPS and SOCKS5 proxies), and **自定义代理** (`custom`, HTTP or SOCKS5 with optional password stored in the encrypted `SecretVault`, never exported in backups). Applies to all external HTTP/HTTPS traffic (online model APIs, model downloads, free Google Translate, and MinerU install/runtime subprocesses) while loopback addresses (`127.0.0.1`, `localhost`, `[::1]`) always connect directly.
+- **Strict offline lock**: Blocks outbound non-loopback HTTP requests on send and every redirect hop, disables proxies for loopback and Unix sockets, and forces local `mineru-api` to `source: local`, `MINERU_MODEL_SOURCE=local`, and `HF_HUB_OFFLINE=1`.
+
+### Reader copy formats and workspace ergonomics
+
+- **Rich copy in Reader**: Per-block 1-click quick copy and format menu, text selection bar copy, and page-level copy supporting Plain Text, Markdown, raw LaTeX formulas, HTML tables converted to Markdown / TSV / sanitized HTML (preserving `colspan` and `rowspan`), and Bilingual output.
+- **Resizable companion pane**: Drag the vertical resize handle (or use `ArrowLeft`/`ArrowRight`/`Home`/`End` and double-click to reset) to adjust the companion Q&A pane width (`260px` to `720px`, dynamically clamped to the window and persisted in `localStorage`).
+- **Responsive tooltips and clear selection states**: UI tooltips appear after `100ms`, and active controls use stronger visual contrast across navigation, tabs, segmented switches, and provider lists.
 
 ## First launch
 
@@ -44,8 +55,8 @@ On startup, Folio checks host Python (3.11 to 3.14 across Homebrew, miniforge, c
 
 1. If Python, MinerU (`>= 4.5.0`), and the saved model pack are ready, Folio starts `mineru-api` in the background and opens the library immediately.
 2. If anything is missing, Folio opens **准备本地解析** with three steps inside the app: verify Python and `uv`, install `mineru==4.5.6` into `~/mineru-venv`, and download the selected model pack.
-3. **Mainland China defaults:** In-app MinerU installation defaults to the **Aliyun** PyPI mirror (`mirrors.aliyun.com/pypi/simple`), with **Tsinghua TUNA** and **PyPI Official** selectable in UI. Model downloads default to **ModelScope** (`modelscope.cn`), with **HF-Mirror** (`hf-mirror.com`) and **Hugging Face** selectable in the setup sheet, and **本地离线** available under **设置 -> 服务与模型** (**模型下载源**).
-4. Both MinerU installation and model downloads stream live progress inside the app and can be canceled at any time. A copyable shell command matching the selected Python and PyPI mirror is also available.
+3. **Download and mirror defaults:** Model downloads default to **Hugging Face** (`huggingface.co`), with UI source order **Hugging Face** → **hf-mirror** (`hf-mirror.com`) → **ModelScope** (`modelscope.cn`) (plus **本地离线** in **设置 -> 服务与模型**). Downloads strictly use the selected source without automatic fallback on failure. In-app MinerU installation defaults to the **Aliyun** PyPI mirror (`mirrors.aliyun.com/pypi/simple`), with **Tsinghua TUNA** and **PyPI Official** selectable in UI.
+4. Both MinerU installation and model downloads stream live aggregate progress inside the app and can be canceled at any time. In **设置 -> 服务与模型 -> 引擎与供应商**, the default model path (`~/Library/Application Support/com.folio-mac.app/models`) is displayed read-only, individual model filenames are hidden behind pack-level cards, and installed models provide a **在访达中查看** button to reveal the model directory in Finder. A copyable shell command matching the selected Python and PyPI mirror is also available.
 5. **稍后配置** closes the sheet and leaves **完成本地解析设置** on the library bar.
 
 Model packs:
@@ -98,7 +109,7 @@ xattr -cr /Applications/Folio.app
 ## Architecture
 
 - `crates/folio-core/`: Pure Rust domain core containing SQLite WAL + FTS5 + trigram storage, parse scheduler, MinerU v1 and cloud OCR drivers, LLM and Reranker gateways, hybrid RAG, EPUB and `.mdx` readers, memory guard, encrypted secret vault, backup, and read-only loopback MCP server.
-- `src-tauri/`: Thin Tauri 2 shell (`rlib`) exposing 65 IPC commands, 4 events, an async `folio://` tile protocol, a native CoreGraphics/PDFKit Swift bridge, and process-group lifecycle cleanup on `SIGTERM`/`SIGINT`.
+- `src-tauri/`: Thin Tauri 2 shell (`rlib`) exposing 66 IPC commands, 4 events, an async `folio://` tile protocol, a native CoreGraphics/PDFKit Swift bridge, and process-group lifecycle cleanup on `SIGTERM`/`SIGINT`.
 - `src/`: React 19, Vite 8 (`safari17` target with `.woff2`-only KaTeX fonts), and Tailwind CSS v4.
 
 ## Build from source
@@ -123,5 +134,5 @@ CI runs on `macos-15`. Pushing a `v*` tag builds and publishes the macOS `arm64`
 | [`docs/OCR_BENCHMARK.md`](docs/OCR_BENCHMARK.md) | MinerU 4.5.6 accuracy, latency, and RSS measurements on Apple Silicon |
 | [`docs/PACKAGING_MACOS.md`](docs/PACKAGING_MACOS.md) | Ad-hoc signing, Gatekeeper quarantine, notarization, and Keychain notes |
 | [`docs/RELEASE.md`](docs/RELEASE.md) | Version alignment checklist and macOS pre-release runbook |
-| [`docs/E2E_VERIFICATION_REPORT.md`](docs/E2E_VERIFICATION_REPORT.md) | Full end-to-end verification, optimization comparison, and release audit report |
+| [`docs/E2E_VERIFICATION_REPORT.md`](docs/E2E_VERIFICATION_REPORT.md) | Historical `v0.1.0-alpha.7` end-to-end verification, optimization comparison, and release audit record |
 | [`tests/ocr_cases/README.md`](tests/ocr_cases/README.md) | CC0-1.0 OCR fixtures and local reproduction commands |

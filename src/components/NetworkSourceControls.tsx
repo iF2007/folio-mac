@@ -41,20 +41,24 @@ export function ModelSourceSelector({
         <span className={layout === 'between' ? 'text-xs font-medium text-ink' : 'text-[11px] text-ink-muted'}>
           {label}
         </span>
-        <div className="flex flex-wrap items-center gap-1.5">
-          {options.map((src) => (
-            <Button
-              key={src.id}
-              type="button"
-              size="sm"
-              variant={value === src.id ? 'default' : 'secondary'}
-              disabled={disabled}
-              onClick={() => onChange(src.id)}
-              data-testid={testIdPrefix ? `${testIdPrefix}-${src.id}` : undefined}
-            >
-              {src.label}
-            </Button>
-          ))}
+        <div className="inline-flex flex-wrap items-center gap-1 rounded-md border border-hairline bg-canvas/70 p-0.5">
+          {options.map((src) => {
+            const active = value === src.id
+            return (
+              <Button
+                key={src.id}
+                type="button"
+                size="sm"
+                variant={active ? 'default' : 'ghost'}
+                aria-pressed={active}
+                disabled={disabled}
+                onClick={() => onChange(src.id)}
+                data-testid={testIdPrefix ? `${testIdPrefix}-${src.id}` : undefined}
+              >
+                {src.label}
+              </Button>
+            )
+          })}
         </div>
       </div>
 
@@ -86,19 +90,25 @@ export function PypiMirrorSelector({
   return (
     <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={label}>
       <span className="text-[11px] text-ink-muted">{label}</span>
-      {PYPI_MIRROR_META.map((mirror) => (
-        <Button
-          key={mirror.id}
-          type="button"
-          size="sm"
-          variant={value === mirror.id ? 'default' : 'secondary'}
-          disabled={disabled}
-          onClick={() => onChange(mirror.id)}
-          data-testid={testIdPrefix ? `${testIdPrefix}-${mirror.id}` : undefined}
-        >
-          {mirror.label}
-        </Button>
-      ))}
+      <div className="inline-flex flex-wrap items-center gap-1 rounded-md border border-hairline bg-canvas/70 p-0.5">
+        {PYPI_MIRROR_META.map((mirror) => {
+          const active = value === mirror.id
+          return (
+            <Button
+              key={mirror.id}
+              type="button"
+              size="sm"
+              variant={active ? 'default' : 'ghost'}
+              aria-pressed={active}
+              disabled={disabled}
+              onClick={() => onChange(mirror.id)}
+              data-testid={testIdPrefix ? `${testIdPrefix}-${mirror.id}` : undefined}
+            >
+              {mirror.label}
+            </Button>
+          )
+        })}
+      </div>
     </div>
   )
 }

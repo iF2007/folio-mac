@@ -11,7 +11,7 @@ Alpha tags use `v0.1.0-alpha.N` and publish as GitHub Pre-releases for Apple Sil
 
 ## Version alignment checklist
 
-Synchronize the version string (without the leading `v`, e.g., `0.1.0-alpha.7`) across all manifests and references before tagging:
+Synchronize the version string (without the leading `v`, e.g., `0.1.0-alpha.8`) across all manifests and references before tagging:
 
 | File | Field / reference |
 | :--- | :--- |
@@ -26,6 +26,7 @@ Synchronize the version string (without the leading `v`, e.g., `0.1.0-alpha.7`) 
 | `docs/RELEASE.md` | Current release tag examples |
 | `.github/workflows/release.yml` | `workflow_dispatch` `tag` description example |
 | `src/App.test.tsx` | Mocked app version string |
+| `src/challenger.regressions.test.tsx` | Mocked app version string |
 
 ## Automated release workflow
 
@@ -54,9 +55,9 @@ xattr -cr /Applications/Folio.app
 ## Pre-release gate checklist
 
 - [ ] Working tree is clean (`git status -s` empty; no stray logs, `.part`, `__pycache__`, or temporary files).
-- [ ] All version manifests match the release tag (e.g., `0.1.0-alpha.7` for `v0.1.0-alpha.7`).
+- [ ] All version manifests match the release tag (e.g., `0.1.0-alpha.8` for `v0.1.0-alpha.8`).
 - [ ] `.github/workflows/ci.yml` is green on `main` (`macos-15`).
-- [ ] Tag pushed (`git tag v0.1.0-alpha.7 && git push origin v0.1.0-alpha.7`) and `.github/workflows/release.yml` completed green.
+- [ ] Tag pushed (`git tag v0.1.0-alpha.8 && git push origin v0.1.0-alpha.8`) and `.github/workflows/release.yml` completed green.
 - [ ] Release page shows the **Pre-release** badge, all 3 macOS assets, and quarantine commands.
 - [ ] `gh repo view iF2007/folio-mac --json isPrivate` confirms `isPrivate: true`.
 

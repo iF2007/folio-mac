@@ -1,16 +1,28 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { useState } from 'react'
 import { describe, expect, it, vi } from 'vitest'
-import { BANNED_COPY_WORDS, EXCLUDED_SCOPE_TERMS, SERVICE_HUB_COPY } from '@/lib/copy'
-import type { AppSettings } from '@/lib/ipc'
-import { FALLBACK_PROVIDERS, filterModelsForProvider } from './defaults'
+import { TooltipProvider } from '@/components/ui/tooltip'
+import {
+  BANNED_COPY_WORDS,
+  EXCLUDED_SCOPE_TERMS,
+  MODEL_SOURCE_META,
+  SERVICE_HUB_COPY,
+} from '@/lib/copy'
+import { PROXY_PASSWORD_SECRET_ID, type AppSettings } from '@/lib/ipc'
+import {
+  createDefaultAppSettings,
+  DEFAULT_MODEL_DIR,
+  DEFAULT_PROXY_CONFIG,
+  FALLBACK_PROVIDERS,
+  filterModelsForProvider,
+} from './defaults'
 import { ServiceHub } from './ServiceHub'
 
 function Harness() {
   const [offlineLock, setOfflineLock] = useState(false)
   const [cloudCount, setCloudCount] = useState(0)
   return (
-    <div>
+    <TooltipProvider>
       <span data-testid="harness-lock">{offlineLock ? 'locked' : 'unlocked'}</span>
       <span data-testid="harness-cloud">{cloudCount}</span>
       <ServiceHub
@@ -18,15 +30,22 @@ function Harness() {
         onOfflineLockChange={setOfflineLock}
         onActiveCloudCountChange={setCloudCount}
       />
-    </div>
+    </TooltipProvider>
   )
 }
 
 describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
-  it('syncs all 29 provider presets and filters models per runtime', async () => {
+  it('syncs all 30 provider presets (including google_translate) and filters models per runtime', async () => {
     const { FALLBACK_MODELS } = await import('./defaults')
-    expect(FALLBACK_PROVIDERS).toHaveLength(29)
+    expect(FALLBACK_PROVIDERS).toHaveLength(30)
     expect(FALLBACK_PROVIDERS.some((p) => p.id === 'custom_local')).toBe(true)
+    const googleTranslate = FALLBACK_PROVIDERS.find((p) => p.id === 'google_translate')
+    expect(googleTranslate).toBeDefined()
+    expect(googleTranslate?.protocol).toBe('google_translate_free')
+    expect(googleTranslate?.requires_api_key).toBe(false)
+    expect(googleTranslate?.capabilities).toEqual(['translation'])
+    expect(googleTranslate?.default_models).toEqual(['google-translate-free'])
+
     expect(FALLBACK_MODELS).toHaveLength(9)
     expect(FALLBACK_MODELS.find((m) => m.entry.id === 'MinerU-4.5_models_torch')?.entry.default_files).toHaveLength(15)
     expect(FALLBACK_MODELS.find((m) => m.entry.id === 'MinerU-4.5_models_onnx')?.entry.default_files).toHaveLength(15)
@@ -38,15 +57,41 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     ).toBe(false)
   })
 
+  it('orders model download sources as Hugging Face -> hf-mirror -> ModelScope -> 本地离线 with Hugging Face default', () => {
+    expect(MODEL_SOURCE_META.map((m) => m.id)).toEqual([
+      'huggingface',
+      'hf_mirror',
+      'modelscope',
+      'local',
+    ])
+    expect(MODEL_SOURCE_META.map((m) => m.label)).toEqual([
+      'Hugging Face',
+      'hf-mirror',
+      'ModelScope',
+      '本地离线',
+    ])
+
+    render(<Harness />)
+    const group = screen.getByRole('group', { name: SERVICE_HUB_COPY.modelSourceTitle })
+    const buttons = Array.from(group.querySelectorAll('button')).map((b) => b.textContent)
+    expect(buttons).toEqual(['Hugging Face', 'hf-mirror', 'ModelScope', '本地离线'])
+    expect(screen.getByTestId('overview-model-source-huggingface')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+  })
+
   it('renders all 4 scene presets with descriptions and switches routes, offline lock, and memory bar dynamically', async () => {
     render(<Harness />)
 
     expect(screen.getByText('本地解析准备')).toBeInTheDocument()
-    expect(screen.getByTestId('overview-model-source-modelscope')).toBeInTheDocument()
+    expect(screen.getByTestId('overview-model-source-huggingface')).toBeInTheDocument()
     expect(screen.getByTestId('overview-model-source-hf_mirror')).toBeInTheDocument()
+    expect(screen.getByTestId('overview-model-source-modelscope')).toBeInTheDocument()
     expect(screen.getByTestId('overview-pypi-mirror-aliyun')).toBeInTheDocument()
     expect(screen.getByTestId('overview-pypi-mirror-tsinghua')).toBeInTheDocument()
     expect(screen.getByTestId('overview-pypi-mirror-official')).toBeInTheDocument()
+    expect(screen.getByTestId('proxy-settings-card')).toBeInTheDocument()
     expect(screen.getByTestId('preset-local_offline')).toBeInTheDocument()
     expect(screen.getByTestId('preset-hybrid_fast')).toBeInTheDocument()
     expect(screen.getByTestId('preset-cloud_lite')).toBeInTheDocument()
@@ -91,57 +136,73 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(screen.getByLabelText('OCR / 文档解析模型')).toBeInTheDocument()
   })
 
-  it('renders multi-file mmproj downloads, download sources, ModelScope fallback hint, and cloud controls via ProviderEditor', () => {
+  it('renders indented provider sidebar groups, read-only model path, hidden concrete files, and google_translate no-key badge', () => {
     render(<Harness />)
     fireEvent.click(screen.getByTestId('settings-tab-providers'))
 
-    // Default model_source is ModelScope: embeddinggemma-2 has no ModelScope repo -> shows one-click switch to HF-Mirror (B4)
+    // Sidebar indentation under category groups
+    for (const groupId of ['local', 'cn', 'us', 'ocr']) {
+      const container = screen.getByTestId(`provider-group-items-${groupId}`)
+      expect(container.className).toContain('ml-3')
+      expect(container.className).toContain('pl-3')
+    }
+
+    // Default provider mineru_local: read-only model dir, NO editable input, NO concrete filenames
+    const readOnlyDir = screen.getByTestId('readonly-model-dir')
+    expect(readOnlyDir).toHaveTextContent(DEFAULT_MODEL_DIR)
+    expect(readOnlyDir.tagName).toBe('CODE')
+    expect(screen.queryByRole('textbox', { name: SERVICE_HUB_COPY.modelDirLabel })).not.toBeInTheDocument()
+
+    // Concrete filenames and AlternateVersionDownload must NOT be rendered
+    expect(screen.queryByText(/mmproj-MinerU2\.5-Pro-2605-1\.2B-Q8_0\.gguf/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Table\/unet\.onnx/)).not.toBeInTheDocument()
+    expect(screen.queryByTestId('hf-repo-tencent/Hy-MT3-1.8B-GGUF')).not.toBeInTheDocument()
+
+    // Pack-level download button exists for MinerU packs
+    expect(screen.getByTestId('download-model-MinerU2.5-Pro-2605-1.2B-GGUF')).toBeInTheDocument()
+
+    // Switch to omlx + ModelScope: shows ModelScope missing repo hint with one-click switch to hf-mirror
     fireEvent.click(screen.getByTestId('provider-tab-omlx'))
+    fireEvent.click(screen.getByTestId('model-source-modelscope'))
     expect(screen.getByTestId('modelscope-missing-google/embeddinggemma-2')).toBeInTheDocument()
     fireEvent.click(screen.getByTestId('switch-hf-mirror-google/embeddinggemma-2'))
     expect(screen.queryByTestId('modelscope-missing-google/embeddinggemma-2')).not.toBeInTheDocument()
-
-    // With HF-Mirror active, alternate Hugging Face variant lookup is enabled
-    fireEvent.click(screen.getByTestId('provider-tab-llama_cpp'))
-    expect(screen.getByTestId('hf-repo-tencent/Hy-MT3-1.8B-GGUF')).toBeInTheDocument()
-    fireEvent.click(screen.getByTestId('provider-tab-mineru_local'))
-
-    // Multi-file download includes mmproj!
-    expect(
-      screen.getByTestId('download-MinerU2.5-Pro-2605-1.2B-GGUF-mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf'),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByTestId('download-MinerU2.5-Pro-2605-1.2B-GGUF-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf'),
-    ).toBeInTheDocument()
-
-    // Download source toggles
-    fireEvent.click(screen.getByTestId('model-source-hf_mirror'))
     expect(screen.getByText(SERVICE_HUB_COPY.hfMirrorEnvHint)).toBeInTheDocument()
 
+    // Back to mineru_local & local offline disables download buttons
+    fireEvent.click(screen.getByTestId('provider-tab-mineru_local'))
     fireEvent.click(screen.getByTestId('model-source-local'))
     expect(screen.getByText(SERVICE_HUB_COPY.localModeNoRemote)).toBeInTheDocument()
-    const dlButtons = screen.getAllByRole('button', { name: /下载/ })
-    expect(dlButtons.every((b) => (b as HTMLButtonElement).disabled)).toBe(true)
+    const dlBtn = screen.getByTestId('download-model-MinerU2.5-Pro-2605-1.2B-GGUF') as HTMLButtonElement
+    expect(dlBtn.disabled).toBe(true)
 
-    // Switch to Zhipu GLM -> renders API Key input + clear_thinking switch
+    // Zhipu GLM -> API key + clear_thinking switch
     fireEvent.click(screen.getByTestId('provider-tab-zhipu_glm'))
     expect(screen.getByPlaceholderText(SERVICE_HUB_COPY.apiKeyPlaceholder)).toBeInTheDocument()
     expect(
       screen.getByRole('switch', { name: SERVICE_HUB_COPY.clearThinkingLabel }),
     ).toBeInTheDocument()
 
-    // Switch to OpenRouter -> renders provider pin field
+    // OpenRouter -> provider pin field
     fireEvent.click(screen.getByTestId('provider-tab-openrouter'))
     expect(
       screen.getByPlaceholderText(SERVICE_HUB_COPY.providerPinPlaceholder),
     ).toBeInTheDocument()
 
-    // Custom local gateway exposes editable URL + optional API Key, without model downloads.
+    // Google Translate -> no API key badge, no API Key input
+    fireEvent.click(screen.getByTestId('provider-tab-google_translate'))
+    expect(screen.getByTestId('no-api-key-badge')).toHaveTextContent(SERVICE_HUB_COPY.noApiKeyRequired)
+    expect(screen.queryByPlaceholderText(SERVICE_HUB_COPY.apiKeyPlaceholder)).not.toBeInTheDocument()
+
+    // Custom local gateway exposes protocol, model input, headers, extra_body, without model storage
     fireEvent.click(screen.getByTestId('provider-tab-custom_local'))
     expect(screen.getByDisplayValue('http://127.0.0.1:1234/v1')).toBeInTheDocument()
-    expect(screen.getByPlaceholderText(SERVICE_HUB_COPY.apiKeyPlaceholder)).toBeInTheDocument()
-    expect(screen.queryByLabelText(SERVICE_HUB_COPY.modelDirLabel)).not.toBeInTheDocument()
-    expect(screen.queryByText(SERVICE_HUB_COPY.modelSourceTitle)).not.toBeInTheDocument()
+    expect(screen.getByTestId('custom-protocol-chat_completions')).toBeInTheDocument()
+    expect(screen.getByTestId('custom-protocol-responses')).toBeInTheDocument()
+    expect(screen.getByTestId('custom-gateway-model-input')).toBeInTheDocument()
+    expect(screen.getByTestId('custom-header-add')).toBeInTheDocument()
+    expect(screen.getByTestId('custom-extra-body-input')).toBeInTheDocument()
+    expect(screen.queryByTestId('readonly-model-dir')).not.toBeInTheDocument()
   })
 
   it('contains zero banned AI-fluff words and zero excluded scope terms across all 5 tabs', () => {
@@ -152,10 +213,10 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       textParts.push(container.textContent ?? '')
     }
     fireEvent.click(screen.getByTestId('settings-tab-providers'))
-    fireEvent.click(screen.getByTestId('provider-tab-zhipu_glm'))
-    textParts.push(container.textContent ?? '')
-    fireEvent.click(screen.getByTestId('provider-tab-openrouter'))
-    textParts.push(container.textContent ?? '')
+    for (const pid of ['zhipu_glm', 'openrouter', 'custom_local', 'google_translate']) {
+      fireEvent.click(screen.getByTestId(`provider-tab-${pid}`))
+      textParts.push(container.textContent ?? '')
+    }
 
     const combined = textParts.join('\n')
     for (const banned of BANNED_COPY_WORDS) {
@@ -166,26 +227,299 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     }
   })
 
-  it('persists model_dir, provider overrides, clear_thinking OFF, and avoids racing setOfflineLock writes', async () => {
+  it('supports Global Proxy configuration (direct/system/custom HTTP & SOCKS5) and encrypted proxy_password secret storage', async () => {
     const { FALLBACK_PRESETS, FALLBACK_MODELS } = await import('./defaults')
     const { ipc } = await import('@/lib/ipc')
 
-    let persistedSettings: AppSettings = {
-      theme: 'dark',
-      locale: 'zh-CN',
-      typography: {
-        font_family: 'sans',
-        font_size_px: 16,
-        line_height: 1.75,
-        measure_ch: 68,
-        preload_pages: 2,
-        original_dark_invert: false,
-        view_mode: 'split',
-      },
-      service_hub: structuredClone(FALLBACK_PRESETS.hybrid_fast),
-    }
-
+    let persistedSettings: AppSettings = createDefaultAppSettings('hybrid_fast')
     ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
+
+    const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockImplementation(async () =>
+      structuredClone(persistedSettings),
+    )
+    const spySaveSettings = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
+      persistedSettings = structuredClone(next)
+      return structuredClone(persistedSettings)
+    })
+    const spyGetPresets = vi.spyOn(ipc, 'getPresets').mockResolvedValue(structuredClone(FALLBACK_PRESETS))
+    const spyListProviders = vi.spyOn(ipc, 'listProviders').mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
+    const spyListModels = vi.spyOn(ipc, 'listModelCatalog').mockResolvedValue(structuredClone(FALLBACK_MODELS))
+    const spyGetMemory = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
+      device_profile: 'M1 Pro 16GB',
+      total_unified_memory_mb: 16384,
+      app_safe_limit_mb: 8704,
+      naive_sum_mb: 4180,
+      peak_active_mb: 4180,
+      resident_mb: 0,
+      active_local_providers: ['mineru_local', 'omlx', 'mdx_local'],
+      mutual_exclusion_groups: [],
+      over_safe_limit: false,
+      pressure_level: 'normal',
+      vlm_idle_unload_secs: 90,
+      translator_idle_unload_secs: 180,
+      summary: 'ok',
+    })
+    const spySecretStatus = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([
+      { key_id: PROXY_PASSWORD_SECRET_ID, configured: false },
+    ])
+    const spySetSecret = vi.spyOn(ipc, 'setSecret').mockResolvedValue({
+      key_id: PROXY_PASSWORD_SECRET_ID,
+      configured: true,
+    })
+    const spyDeleteSecret = vi.spyOn(ipc, 'deleteSecret').mockResolvedValue(true)
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: false,
+      status: 'stopped',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+
+    try {
+      render(<Harness />)
+      await waitFor(() => {
+        expect(spyGetSettings).toHaveBeenCalledTimes(1)
+      })
+      expect(spySecretStatus).toHaveBeenCalledWith(expect.arrayContaining([PROXY_PASSWORD_SECRET_ID]))
+
+      // Switch to Direct mode
+      fireEvent.click(screen.getByTestId('proxy-mode-direct'))
+      await waitFor(() => {
+        expect(persistedSettings.proxy?.mode).toBe('direct')
+      })
+
+      const saveCallsBeforeInvalid = spySaveSettings.mock.calls.length
+
+      // Switch to Custom mode -> validates empty host
+      fireEvent.click(screen.getByTestId('proxy-mode-custom'))
+      fireEvent.click(screen.getByTestId('proxy-save-btn'))
+      expect(screen.getByTestId('proxy-validation-error')).toBeInTheDocument()
+      expect(spySaveSettings).toHaveBeenCalledTimes(saveCallsBeforeInvalid)
+
+      // Rejects host:port pasted into host field
+      fireEvent.change(screen.getByTestId('proxy-host-input'), {
+        target: { value: '127.0.0.1:7890' },
+      })
+      fireEvent.change(screen.getByTestId('proxy-port-input'), {
+        target: { value: '7890' },
+      })
+      fireEvent.click(screen.getByTestId('proxy-save-btn'))
+      expect(screen.getByTestId('proxy-validation-error')).toHaveTextContent(/端口/)
+      expect(spySaveSettings).toHaveBeenCalledTimes(saveCallsBeforeInvalid)
+
+      // Rejects malformed ports ("1080abc", "7890.5", "", "0", "70000") without calling saveSettings
+      fireEvent.change(screen.getByTestId('proxy-host-input'), {
+        target: { value: '127.0.0.1' },
+      })
+      for (const badPort of ['1080abc', '7890.5', '', '0', '70000']) {
+        fireEvent.change(screen.getByTestId('proxy-port-input'), {
+          target: { value: badPort },
+        })
+        fireEvent.click(screen.getByTestId('proxy-save-btn'))
+        expect(screen.getByTestId('proxy-validation-error')).toBeInTheDocument()
+        expect(spySaveSettings).toHaveBeenCalledTimes(saveCallsBeforeInvalid)
+      }
+
+      // Configure SOCKS5 host/port/username and save
+      fireEvent.click(screen.getByTestId('proxy-protocol-socks5'))
+      fireEvent.change(screen.getByTestId('proxy-host-input'), {
+        target: { value: '127.0.0.1' },
+      })
+      fireEvent.change(screen.getByTestId('proxy-port-input'), {
+        target: { value: '1080' },
+      })
+      fireEvent.change(screen.getByTestId('proxy-username-input'), {
+        target: { value: 'alice' },
+      })
+      fireEvent.click(screen.getByTestId('proxy-save-btn'))
+
+      await waitFor(() => {
+        expect(persistedSettings.proxy).toEqual({
+          mode: 'custom',
+          protocol: 'socks5',
+          host: '127.0.0.1',
+          port: 1080,
+          username: 'alice',
+        })
+      })
+      // Password MUST NEVER be persisted on AppSettings.proxy
+      expect('password' in (persistedSettings.proxy ?? {})).toBe(false)
+
+      // Failed proxy password save preserves draft input instead of clearing it
+      spySetSecret.mockRejectedValueOnce(new Error('keychain locked'))
+      const pwdInput = screen.getByTestId('proxy-password-input') as HTMLInputElement
+      fireEvent.change(pwdInput, { target: { value: 's3cret-pass' } })
+      fireEvent.click(screen.getByTestId('proxy-password-save'))
+      await waitFor(() => {
+        expect(spySetSecret).toHaveBeenCalledWith(PROXY_PASSWORD_SECRET_ID, 's3cret-pass')
+      })
+      expect(pwdInput.value).toBe('s3cret-pass')
+
+      // Successful save clears draft input and updates badge
+      fireEvent.click(screen.getByTestId('proxy-password-save'))
+      await waitFor(() => {
+        expect(screen.getByTestId('proxy-password-status')).toHaveTextContent('已存密码')
+        expect(pwdInput.value).toBe('')
+      })
+
+      fireEvent.click(screen.getByTestId('proxy-password-delete'))
+      await waitFor(() => {
+        expect(spyDeleteSecret).toHaveBeenCalledWith(PROXY_PASSWORD_SECRET_ID)
+        expect(screen.getByTestId('proxy-password-status')).toHaveTextContent('未存密码')
+      })
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      spyGetSettings.mockRestore()
+      spySaveSettings.mockRestore()
+      spyGetPresets.mockRestore()
+      spyListProviders.mockRestore()
+      spyListModels.mockRestore()
+      spyGetMemory.mockRestore()
+      spySecretStatus.mockRestore()
+      spySetSecret.mockRestore()
+      spyDeleteSecret.mockRestore()
+      spyHealth.mockRestore()
+    }
+  })
+
+  it('persists custom_local protocol, custom headers, extra_body, fetched model selection, and manual model ID', async () => {
+    const { FALLBACK_PRESETS, FALLBACK_MODELS } = await import('./defaults')
+    const { ipc } = await import('@/lib/ipc')
+
+    let persistedSettings: AppSettings = createDefaultAppSettings('hybrid_fast')
+    persistedSettings.service_hub.routes = persistedSettings.service_hub.routes.map((r) =>
+      r.capability === 'chat'
+        ? { ...r, target: 'local', provider_id: 'custom_local', model_id: null }
+        : r,
+    )
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
+
+    const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockImplementation(async () =>
+      structuredClone(persistedSettings),
+    )
+    const spySaveSettings = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
+      persistedSettings = structuredClone(next)
+      return structuredClone(persistedSettings)
+    })
+    const spyGetPresets = vi.spyOn(ipc, 'getPresets').mockResolvedValue(structuredClone(FALLBACK_PRESETS))
+    const spyListProviders = vi.spyOn(ipc, 'listProviders').mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
+    const spyListModels = vi.spyOn(ipc, 'listModelCatalog').mockResolvedValue(structuredClone(FALLBACK_MODELS))
+    const spyGetMemory = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
+      device_profile: 'M1 Pro 16GB',
+      total_unified_memory_mb: 16384,
+      app_safe_limit_mb: 8704,
+      naive_sum_mb: 4180,
+      peak_active_mb: 4180,
+      resident_mb: 0,
+      active_local_providers: ['mineru_local', 'custom_local', 'mdx_local'],
+      mutual_exclusion_groups: [],
+      over_safe_limit: false,
+      pressure_level: 'normal',
+      vlm_idle_unload_secs: 90,
+      translator_idle_unload_secs: 180,
+      summary: 'ok',
+    })
+    const spySecrets = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: false,
+      status: 'stopped',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+    const spyTestConn = vi
+      .spyOn(ipc, 'testProviderConnection')
+      .mockResolvedValue(['qwen3-8b', 'gpt-4.1-mini'])
+
+    try {
+      render(<Harness />)
+      await waitFor(() => {
+        expect(spyGetSettings).toHaveBeenCalledTimes(1)
+      })
+
+      fireEvent.click(screen.getByTestId('settings-tab-providers'))
+      fireEvent.click(screen.getByTestId('provider-tab-custom_local'))
+
+      // Switch protocol to Responses
+      fireEvent.click(screen.getByTestId('custom-protocol-responses'))
+
+      // Add custom HTTP header
+      fireEvent.click(screen.getByTestId('custom-header-add'))
+      fireEvent.change(screen.getByTestId('custom-header-name-0'), {
+        target: { value: 'X-Tenant-Id' },
+      })
+      fireEvent.change(screen.getByTestId('custom-header-value-0'), {
+        target: { value: 'team-alpha' },
+      })
+
+      // Invalid extra body shows error & blocks save
+      fireEvent.change(screen.getByTestId('custom-extra-body-input'), {
+        target: { value: '[1, 2, 3]' },
+      })
+      expect(screen.getByTestId('custom-extra-body-error')).toBeInTheDocument()
+
+      // Valid JSON object extra_body
+      fireEvent.change(screen.getByTestId('custom-extra-body-input'), {
+        target: { value: '{"top_p": 0.9, "reasoning": {"effort": "medium"}}' },
+      })
+      expect(screen.queryByTestId('custom-extra-body-error')).not.toBeInTheDocument()
+
+      // Fetch model list passing draft options
+      fireEvent.click(screen.getByTestId('custom-gateway-fetch-models'))
+      await waitFor(() => {
+        expect(spyTestConn).toHaveBeenCalledWith('custom_local', 'http://127.0.0.1:1234/v1', {
+          apiProtocol: 'responses',
+          customHeaders: { 'X-Tenant-Id': 'team-alpha' },
+          extraBody: { top_p: 0.9, reasoning: { effort: 'medium' } },
+        })
+      })
+
+      // Pick a model from fetched pills, then verify manual override works too
+      const pill = await screen.findByRole('button', { name: 'qwen3-8b' })
+      fireEvent.click(pill)
+      expect(screen.getByTestId('custom-gateway-model-input')).toHaveValue('qwen3-8b')
+
+      fireEvent.change(screen.getByTestId('custom-gateway-model-input'), {
+        target: { value: 'custom-deployed-model' },
+      })
+
+      // Save configuration
+      fireEvent.click(screen.getByRole('button', { name: SERVICE_HUB_COPY.saveConfig }))
+      await waitFor(() => {
+        expect(persistedSettings.service_hub.provider_overrides?.custom_local).toEqual({
+          base_url: 'http://127.0.0.1:1234/v1',
+          clear_thinking_enabled: undefined,
+          provider_pin: undefined,
+          api_protocol: 'responses',
+          default_model: 'custom-deployed-model',
+          custom_headers: { 'X-Tenant-Id': 'team-alpha' },
+          extra_body: { top_p: 0.9, reasoning: { effort: 'medium' } },
+        })
+      })
+      // Empty chat route targeting custom_local receives the saved default model
+      expect(
+        persistedSettings.service_hub.routes.find((r) => r.capability === 'chat')?.model_id,
+      ).toBe('custom-deployed-model')
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      spyGetSettings.mockRestore()
+      spySaveSettings.mockRestore()
+      spyGetPresets.mockRestore()
+      spyListProviders.mockRestore()
+      spyListModels.mockRestore()
+      spyGetMemory.mockRestore()
+      spySecrets.mockRestore()
+      spyHealth.mockRestore()
+      spyTestConn.mockRestore()
+    }
+  })
+
+  it('reveals installed models in Finder via revealModelInFinder and persists provider overrides cleanly', async () => {
+    const { FALLBACK_PRESETS, FALLBACK_MODELS } = await import('./defaults')
+    const { ipc } = await import('@/lib/ipc')
+
+    let persistedSettings: AppSettings = createDefaultAppSettings('hybrid_fast')
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
+
+    const installedCatalog = FALLBACK_MODELS.map((m) =>
+      m.entry.id === 'MinerU-4.5_models_onnx' ? { ...m, installed: true } : m,
+    )
 
     const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockImplementation(async () =>
       structuredClone(persistedSettings),
@@ -200,7 +534,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     })
     const spyGetPresets = vi.spyOn(ipc, 'getPresets').mockResolvedValue(structuredClone(FALLBACK_PRESETS))
     const spyListProviders = vi.spyOn(ipc, 'listProviders').mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
-    const spyListModels = vi.spyOn(ipc, 'listModelCatalog').mockResolvedValue(structuredClone(FALLBACK_MODELS))
+    const spyListModels = vi.spyOn(ipc, 'listModelCatalog').mockResolvedValue(installedCatalog)
     const spyGetMemory = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
       device_profile: 'M1 Pro 16GB',
       total_unified_memory_mb: 16384,
@@ -222,20 +556,25 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       status: 'stopped',
       endpoint: 'http://127.0.0.1:8000/v1',
     })
+    const spyReveal = vi
+      .spyOn(ipc, 'revealModelInFinder')
+      .mockResolvedValue('/Users/test/Library/Application Support/com.folio-mac.app/models/MinerU-4.5_models_onnx')
 
     function DesktopHarness() {
       const [lock, setLock] = useState(false)
       const [, setCloud] = useState(0)
       return (
-        <ServiceHub
-          offlineLock={lock}
-          onOfflineLockChange={async (v) => {
-            await ipc.setOfflineLock(v)
-            setLock(v)
-          }}
-          onOfflineLockSync={setLock}
-          onActiveCloudCountChange={setCloud}
-        />
+        <TooltipProvider>
+          <ServiceHub
+            offlineLock={lock}
+            onOfflineLockChange={async (v) => {
+              await ipc.setOfflineLock(v)
+              setLock(v)
+            }}
+            onOfflineLockSync={setLock}
+            onActiveCloudCountChange={setCloud}
+          />
+        </TooltipProvider>
       )
     }
 
@@ -255,11 +594,12 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       expect(spySetOfflineLock).not.toHaveBeenCalled()
 
       fireEvent.click(screen.getByTestId('settings-tab-providers'))
-      const modelDirInput = screen.getByLabelText(SERVICE_HUB_COPY.modelDirLabel)
-      fireEvent.change(modelDirInput, { target: { value: '/Volumes/SSD/folio-models' } })
-      fireEvent.blur(modelDirInput)
+      // Reveal in Finder button is shown for installed MinerU ONNX pack, not for uninstalled GGUF
+      const revealBtn = screen.getByTestId('reveal-model-MinerU-4.5_models_onnx')
+      expect(screen.queryByTestId('reveal-model-MinerU2.5-Pro-2605-1.2B-GGUF')).not.toBeInTheDocument()
+      fireEvent.click(revealBtn)
       await waitFor(() => {
-        expect(persistedSettings.service_hub.model_dir).toBe('/Volumes/SSD/folio-models')
+        expect(spyReveal).toHaveBeenCalledWith('MinerU-4.5_models_onnx')
       })
 
       fireEvent.click(screen.getByTestId('provider-tab-zhipu_glm'))
@@ -307,6 +647,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       spyGetMemory.mockRestore()
       spyGetSecretStatus.mockRestore()
       spyMineruHealth.mockRestore()
+      spyReveal.mockRestore()
     }
   })
 
@@ -349,6 +690,9 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(pickDefaultModelForCapability(byId('openai'), 'chat')).toBe('gpt-6.3-astra')
     expect(pickDefaultModelForCapability(byId('openai'), 'embedding')).toBe('text-embedding-3-small')
     expect(pickDefaultModelForCapability(byId('mineru_local'), 'ocr')).toBe('MinerU-4.5-standard')
+    expect(pickDefaultModelForCapability(byId('google_translate'), 'translation')).toBe(
+      'google-translate-free',
+    )
   })
 
   it('clamps advanced tuning fields to Rust engine_config bounds on blur without blocking multi-digit typing (P0-7, U2)', () => {
@@ -387,20 +731,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
 
     ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
     const longErr = 'MinerU 尚未启动或本地端口不可达：请检查 ~/mineru-venv 环境后重试'
-    const baseSettings: AppSettings = {
-      theme: 'dark',
-      locale: 'zh-CN',
-      typography: {
-        font_family: 'sans',
-        font_size_px: 16,
-        line_height: 1.75,
-        measure_ch: 68,
-        preload_pages: 2,
-        original_dark_invert: false,
-        view_mode: 'split',
-      },
-      service_hub: structuredClone(FALLBACK_PRESETS.hybrid_fast),
-    }
+    const baseSettings: AppSettings = createDefaultAppSettings('hybrid_fast')
 
     const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockResolvedValue(baseSettings)
     const spyGetPresets = vi.spyOn(ipc, 'getPresets').mockResolvedValue(structuredClone(FALLBACK_PRESETS))
@@ -478,11 +809,17 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     const { applyPresetToConfig, hasLocalMineruOcrRoute, isMineruModelId, withSyncedParseTier } =
       await import('@/lib/ipc')
 
-    expect(FALLBACK_PRESETS.hybrid_fast.model_source).toBe('modelscope')
+    expect(FALLBACK_PRESETS.hybrid_fast.model_source).toBe('huggingface')
     expect(FALLBACK_PRESETS.hybrid_fast.pypi_mirror).toBe('aliyun')
-    expect(FALLBACK_PRESETS.hybrid_fast.model_dir).toBe(
-      '~/Library/Application Support/com.folio-mac.app/models',
-    )
+    expect(FALLBACK_PRESETS.hybrid_fast.translation_target_lang).toBe('auto')
+    expect(FALLBACK_PRESETS.hybrid_fast.model_dir).toBe(DEFAULT_MODEL_DIR)
+    expect(DEFAULT_PROXY_CONFIG).toEqual({
+      mode: 'system',
+      protocol: 'http',
+      host: '',
+      port: 7890,
+      username: null,
+    })
 
     expect(hasLocalMineruOcrRoute(FALLBACK_PRESETS.hybrid_fast)).toBe(true)
     expect(hasLocalMineruOcrRoute(FALLBACK_PRESETS.cloud_lite)).toBe(false)
@@ -504,6 +841,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
         model_dir: '/custom/models',
         model_source: 'hf_mirror',
         pypi_mirror: 'tsinghua',
+        translation_target_lang: 'ja',
         provider_overrides: { deepseek: { base_url: 'https://example.com/v1' } },
       },
       FALLBACK_PRESETS.local_offline,
@@ -512,6 +850,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(merged.model_dir).toBe('/custom/models')
     expect(merged.model_source).toBe('hf_mirror')
     expect(merged.pypi_mirror).toBe('tsinghua')
+    expect(merged.translation_target_lang).toBe('ja')
     expect(merged.provider_overrides?.deepseek?.base_url).toBe('https://example.com/v1')
 
     // >16GB host disables mutual exclusion (matching Rust memory_guard.rs)
@@ -551,7 +890,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(migrateLegacyModelId('deepseek-v4-pro')).toBe('deepseek-v4-pro')
   })
 
-  it('disables download-all against re-entry and restarts running MinerU only once after batch completion (P1-4)', async () => {
+  it('tracks aggregate pack download progress, supports batch cancel, and restarts running MinerU only once after completion (P1-4)', async () => {
     const { FALLBACK_MODELS } = await import('./defaults')
     const { ProviderEditor } = await import('./ProviderEditor')
     const { ipc } = await import('@/lib/ipc')
@@ -567,6 +906,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
           resolvers.push(() => resolve(true))
         }),
     )
+    const onCancelDownload = vi.fn()
     const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
       reachable: true,
       status: 'ok',
@@ -581,39 +921,41 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
 
     try {
       render(
-        <ProviderEditor
-          provider={mineruProvider}
-          keyConfigured={false}
-          modelDir="/tmp/models"
-          modelSource="huggingface"
-          models={[ggufModel]}
-          offlineLock={false}
-          onModelDirChange={vi.fn()}
-          onModelSourceChange={vi.fn()}
-          onSaveKey={vi.fn()}
-          onDeleteKey={vi.fn()}
-          onSaveConfig={vi.fn()}
-          onDownloadModel={onDownloadModel}
-          onTestConnection={vi.fn()}
-        />,
+        <TooltipProvider>
+          <ProviderEditor
+            provider={mineruProvider}
+            keyConfigured={false}
+            modelDir={DEFAULT_MODEL_DIR}
+            modelSource="huggingface"
+            models={[ggufModel]}
+            offlineLock={false}
+            onModelSourceChange={vi.fn()}
+            onSaveKey={vi.fn()}
+            onDeleteKey={vi.fn()}
+            onSaveConfig={vi.fn()}
+            onDownloadModel={onDownloadModel}
+            onCancelDownload={onCancelDownload}
+            onTestConnection={vi.fn()}
+          />
+        </TooltipProvider>,
       )
 
-      const btn = screen.getByTestId('download-all-MinerU2.5-Pro-2605-1.2B-GGUF') as HTMLButtonElement
+      const btn = screen.getByTestId('download-model-MinerU2.5-Pro-2605-1.2B-GGUF') as HTMLButtonElement
       expect(btn.disabled).toBe(false)
       fireEvent.click(btn)
 
       await waitFor(() => {
-        expect(btn.disabled).toBe(true)
         expect(onDownloadModel).toHaveBeenCalledTimes(2)
+        expect(screen.getByTestId('model-progress-MinerU2.5-Pro-2605-1.2B-GGUF')).toHaveTextContent(
+          '已完成 0 / 2',
+        )
+        expect(screen.getByTestId('cancel-model-MinerU2.5-Pro-2605-1.2B-GGUF')).toBeInTheDocument()
       })
-      // Second click while downloading is ignored
-      fireEvent.click(btn)
-      expect(onDownloadModel).toHaveBeenCalledTimes(2)
 
       for (const resolve of resolvers) resolve()
 
       await waitFor(() => {
-        expect(btn.disabled).toBe(false)
+        expect(screen.getByTestId('download-model-MinerU2.5-Pro-2605-1.2B-GGUF')).toBeInTheDocument()
       })
       expect(spyHealth).toHaveBeenCalledTimes(1)
       expect(spyStop).toHaveBeenCalledTimes(1)
@@ -624,5 +966,131 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       spyStop.mockRestore()
       spyStart.mockRestore()
     }
+  })
+
+  it('cancels all active files when clicking batch cancel on a model pack download', async () => {
+    const { FALLBACK_MODELS } = await import('./defaults')
+    const { ProviderEditor } = await import('./ProviderEditor')
+
+    const mineruProvider = FALLBACK_PROVIDERS.find((p) => p.id === 'mineru_local')!
+    const ggufModel = FALLBACK_MODELS.find((m) => m.entry.id === 'MinerU2.5-Pro-2605-1.2B-GGUF')!
+
+    const rejectors: Array<(err: Error) => void> = []
+    const onDownloadModel = vi.fn(
+      () =>
+        new Promise<boolean>((_, reject) => {
+          rejectors.push(reject)
+        }),
+    )
+    const onCancelDownload = vi.fn()
+
+    render(
+      <TooltipProvider>
+        <ProviderEditor
+          provider={mineruProvider}
+          keyConfigured={false}
+          modelDir={DEFAULT_MODEL_DIR}
+          modelSource="huggingface"
+          models={[ggufModel]}
+          offlineLock={false}
+          onModelSourceChange={vi.fn()}
+          onSaveKey={vi.fn()}
+          onDeleteKey={vi.fn()}
+          onSaveConfig={vi.fn()}
+          onDownloadModel={onDownloadModel}
+          onCancelDownload={onCancelDownload}
+          onTestConnection={vi.fn()}
+        />
+      </TooltipProvider>,
+    )
+
+    fireEvent.click(screen.getByTestId('download-model-MinerU2.5-Pro-2605-1.2B-GGUF'))
+    const cancelBtn = await screen.findByTestId('cancel-model-MinerU2.5-Pro-2605-1.2B-GGUF')
+    fireEvent.click(cancelBtn)
+
+    await waitFor(() => {
+      expect(onCancelDownload).toHaveBeenCalledTimes(2)
+      expect(onCancelDownload).toHaveBeenCalledWith(
+        'MinerU2.5-Pro-2605-1.2B-GGUF',
+        'MinerU2.5-Pro-2605-1.2B-Q8_0.gguf',
+      )
+      expect(onCancelDownload).toHaveBeenCalledWith(
+        'MinerU2.5-Pro-2605-1.2B-GGUF',
+        'mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf',
+      )
+    })
+
+    for (const reject of rejectors) reject(new Error('canceled'))
+    await waitFor(() => {
+      expect(screen.getByTestId('download-model-MinerU2.5-Pro-2605-1.2B-GGUF')).toBeInTheDocument()
+    })
+  })
+
+  it('validates proxy host/port strictly (accepts IPv6 literals, rejects host:port and non-integer ports)', async () => {
+    const { validateProxyDraft } = await import('@/components/ProxySettingsCard')
+
+    // Valid IPv4, domain, and IPv6 literals (bracketed & unbracketed)
+    expect(validateProxyDraft('custom', '127.0.0.1', '7890')).toEqual({ error: null, parsedPort: 7890 })
+    expect(validateProxyDraft('custom', 'proxy.example.com', '1080')).toEqual({ error: null, parsedPort: 1080 })
+    expect(validateProxyDraft('custom', '::1', '7890')).toEqual({ error: null, parsedPort: 7890 })
+    expect(validateProxyDraft('custom', '[::1]', '7890')).toEqual({ error: null, parsedPort: 7890 })
+    expect(validateProxyDraft('custom', 'fe80::1', '8080')).toEqual({ error: null, parsedPort: 8080 })
+    expect(validateProxyDraft('custom', '[2001:db8::1]', '8080')).toEqual({ error: null, parsedPort: 8080 })
+
+    // Rejects host:port pasted into host box
+    expect(validateProxyDraft('custom', '127.0.0.1:7890', '7890').error).toMatch(/端口/)
+    expect(validateProxyDraft('custom', 'proxy.local:8080', '8080').error).toMatch(/端口/)
+    expect(validateProxyDraft('custom', '[::1]:7890', '7890').error).toMatch(/端口/)
+
+    // Rejects non-integer / trailing-garbage / out-of-range ports
+    for (const badPort of ['1080abc', '7890.5', '', '0', '65536', '70000', '-1']) {
+      expect(validateProxyDraft('custom', '127.0.0.1', badPort).error).not.toBeNull()
+    }
+  })
+
+  it('awaits onSaveKey in ProviderEditor and only clears API Key draft when save succeeds', async () => {
+    const { ProviderEditor } = await import('./ProviderEditor')
+    const openai = FALLBACK_PROVIDERS.find((p) => p.id === 'openai')!
+    const onSaveKey = vi
+      .fn<(keyId: string, value: string) => Promise<boolean>>()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true)
+
+    render(
+      <TooltipProvider>
+        <ProviderEditor
+          provider={openai}
+          keyConfigured={false}
+          modelDir={DEFAULT_MODEL_DIR}
+          modelSource="huggingface"
+          models={[]}
+          offlineLock={false}
+          onModelSourceChange={vi.fn()}
+          onSaveKey={onSaveKey}
+          onDeleteKey={vi.fn()}
+          onSaveConfig={vi.fn()}
+          onDownloadModel={vi.fn()}
+          onTestConnection={vi.fn()}
+        />
+      </TooltipProvider>,
+    )
+
+    const input = screen.getByPlaceholderText(SERVICE_HUB_COPY.apiKeyPlaceholder) as HTMLInputElement
+    const saveBtn = screen.getByRole('button', { name: SERVICE_HUB_COPY.saveKey })
+    fireEvent.change(input, { target: { value: 'sk-test-12345' } })
+
+    // Failed save preserves the draft
+    fireEvent.click(saveBtn)
+    await waitFor(() => {
+      expect(onSaveKey).toHaveBeenCalledTimes(1)
+    })
+    expect(input.value).toBe('sk-test-12345')
+
+    // Successful save clears the draft
+    fireEvent.click(saveBtn)
+    await waitFor(() => {
+      expect(onSaveKey).toHaveBeenCalledTimes(2)
+      expect(input.value).toBe('')
+    })
   })
 })

@@ -68,7 +68,7 @@ export function Select<T extends string = string>({
                 key={opt.value}
                 value={opt.value}
                 disabled={opt.disabled}
-                className="flex cursor-pointer items-center justify-between gap-3 rounded-md px-2.5 py-1.5 text-xs text-ink outline-none select-none data-[highlighted]:bg-accent-blue-soft data-[highlighted]:text-accent-blue data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
+                className="flex cursor-pointer items-center justify-between gap-3 rounded-md px-2.5 py-1.5 text-xs text-ink outline-none select-none data-[selected]:bg-accent-blue-soft/80 data-[selected]:font-semibold data-[selected]:text-accent-blue data-[highlighted]:bg-accent-blue-soft data-[highlighted]:text-accent-blue data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
               >
                 <BaseSelect.ItemText>{opt.label}</BaseSelect.ItemText>
                 <BaseSelect.ItemIndicator>

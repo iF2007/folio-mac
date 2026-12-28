@@ -11,6 +11,7 @@ import {
 } from 'lucide-react'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Toaster, toast } from 'sonner'
+import { QuickRoutingPopover } from '@/components/QuickRoutingPopover'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
@@ -18,6 +19,7 @@ import { Tooltip, TooltipProvider } from '@/components/ui/tooltip'
 import type { CompanionMessage } from '@/features/companion/CompanionPanel'
 import { LibraryView } from '@/features/library/LibraryView'
 import type { DictLookupResult } from '@/features/reader/DictPopover'
+import { createDefaultAppSettings, FALLBACK_PRESETS, FALLBACK_PROVIDERS } from '@/features/settings/defaults'
 import { formatRegionLabel } from '@/lib/bbox'
 import {
   APP_TITLE,
@@ -43,6 +45,8 @@ import {
   normalizeParseTier,
   type AppSettings,
   type BookRecord,
+  type CapabilityId,
+  type CapabilityRoute,
   type ChatReadinessStatus,
   type CitationCandidate,
   type CompanionStreamEvent,
@@ -53,6 +57,7 @@ import {
   type ParseTier,
   type PdfTocEntry,
   type PresetId,
+  type ProviderProfile,
   type ReaderTypography,
   type SetupStatus,
   type SnapshotMeta,
@@ -102,9 +107,37 @@ const THEME_ICONS: Record<ThemeMode, typeof Moon> = {
 
 function formatChatRouteLabel(settings: AppSettings): string {
   const chatRoute = settings.service_hub.routes.find((r) => r.capability === 'chat')
-  return chatRoute?.enabled
-    ? `${chatRoute.provider_id ?? '未指定'} · ${chatRoute.model_id ?? '默认'}`
-    : '未启用'
+  if (!chatRoute?.enabled) return '未启用'
+  const effectiveModel =
+    chatRoute.model_id?.trim() ||
+    (chatRoute.provider_id
+      ? settings.service_hub.provider_overrides?.[chatRoute.provider_id]?.default_model?.trim()
+      : null)
+  return `${chatRoute.provider_id ?? '未指定'} · ${effectiveModel || '默认'}`
+}
+
+function computeTranslationRouteKey(settings: AppSettings | null): string {
+  if (!settings) return ''
+  const trRoute = settings.service_hub.routes.find((r) => r.capability === 'translation')
+  const chatRoute = settings.service_hub.routes.find((r) => r.capability === 'chat')
+  const trPart = trRoute
+    ? `${trRoute.enabled ? '1' : '0'}:${trRoute.target}:${trRoute.provider_id ?? ''}:${trRoute.model_id ?? ''}`
+    : ''
+  const chatPart =
+    trRoute?.target === 'follow_chat' && chatRoute
+      ? `::${chatRoute.target}:${chatRoute.provider_id ?? ''}:${chatRoute.model_id ?? ''}`
+      : ''
+  const effectiveProviderId =
+    trRoute?.target === 'follow_chat'
+      ? chatRoute?.provider_id ?? null
+      : trRoute?.provider_id ?? null
+  const ov = effectiveProviderId
+    ? settings.service_hub.provider_overrides?.[effectiveProviderId]
+    : undefined
+  const ovPart = ov
+    ? `::ov:${ov.default_model ?? ''}:${ov.api_protocol ?? ''}:${ov.base_url ?? ''}`
+    : ''
+  return `${trPart}${chatPart}${ovPart}`
 }
 
 function setupSyncKey(settings: AppSettings): string {
@@ -132,9 +165,18 @@ export function App() {
   const desktopConnected = isTauriRuntime()
 
   // Workspace & reader state
-  const [appSettings, setAppSettings] = useState<AppSettings | null>(null)
-  const appSettingsRef = useRef<AppSettings | null>(null)
+  const [appSettings, setAppSettings] = useState<AppSettings | null>(() =>
+    isTauriRuntime() ? null : createDefaultAppSettings('hybrid_fast'),
+  )
+  const appSettingsRef = useRef<AppSettings | null>(appSettings)
   appSettingsRef.current = appSettings
+  const [providers, setProviders] = useState<ProviderProfile[]>(FALLBACK_PROVIDERS)
+  const [quickRoutingSaving, setQuickRoutingSaving] = useState(false)
+  const [translationTargetLang, setTranslationTargetLang] = useState<string>('auto')
+  const translationTargetLangRef = useRef(translationTargetLang)
+  translationTargetLangRef.current = translationTargetLang
+  const [translationRouteVersion, setTranslationRouteVersion] = useState(0)
+  const lastTranslationRouteKeyRef = useRef<string>('')
   const [typography, setTypography] = useState<ReaderTypography>(DEFAULT_TYPOGRAPHY)
   const typographyRef = useRef(typography)
   typographyRef.current = typography
@@ -268,10 +310,27 @@ export function App() {
     setActivePreset(settings.service_hub.preset)
     setActiveCloudCount(computeActiveCloudCount(settings.service_hub))
     setTypography(settings.typography)
+    const nextLang = settings.service_hub.translation_target_lang?.trim() || 'auto'
+    if (nextLang !== translationTargetLangRef.current) {
+      translationTargetLangRef.current = nextLang
+      setTranslationTargetLang(nextLang)
+      setTranslations({})
+    }
+    const nextTrKey = computeTranslationRouteKey(settings)
+    if (lastTranslationRouteKeyRef.current && lastTranslationRouteKeyRef.current !== nextTrKey) {
+      setTranslations({})
+      setTranslationRouteVersion((v) => v + 1)
+    }
+    lastTranslationRouteKeyRef.current = nextTrKey
+
     const chatRoute = settings.service_hub.routes.find((r) => r.capability === 'chat')
     setChatModelLabel(formatChatRouteLabel(settings))
+    const customLocalDefaultModel =
+      settings.service_hub.provider_overrides?.custom_local?.default_model?.trim()
     const customGatewayNeedsModel =
-      chatRoute?.provider_id === 'custom_local' && !chatRoute.model_id
+      chatRoute?.provider_id === 'custom_local' &&
+      !chatRoute.model_id?.trim() &&
+      !customLocalDefaultModel
     setChatModelConfigured(
       Boolean(
         chatRoute?.enabled &&
@@ -744,11 +803,10 @@ export function App() {
   async function handleApplyPreset(presetId: PresetId) {
     if (presetId === 'custom') return
     if (!desktopConnected) {
-      const { FALLBACK_PRESETS } = await import('@/features/settings/defaults')
       const tmpl = FALLBACK_PRESETS[presetId]
-      setOfflineLock(tmpl.offline_lock)
-      setActivePreset(presetId)
-      setActiveCloudCount(computeActiveCloudCount(tmpl))
+      const current = appSettingsRef.current ?? createDefaultAppSettings(activePreset)
+      const nextHub = applyPresetToConfig(current.service_hub, tmpl, presetId)
+      syncSettingsSummary({ ...current, service_hub: nextHub })
       toast.success('已切换场景预设（预览模式）')
       return
     }
@@ -826,19 +884,128 @@ export function App() {
     }
   }
 
+  const handleQuickRoutingOpenChange = useCallback(
+    (isOpen: boolean) => {
+      if (!isOpen || !desktopConnected) return
+      void ipc
+        .listProviders()
+        .then((list) => {
+          if (list.length > 0) setProviders(list)
+        })
+        .catch(() => {})
+    },
+    [desktopConnected],
+  )
+
+  const resolveLatestSettingsForWrite = useCallback(async (): Promise<AppSettings | null> => {
+    if (appSettingsRef.current) return appSettingsRef.current
+    if (!desktopConnected) return createDefaultAppSettings(activePreset)
+    try {
+      const loaded = await ipc.getSettings()
+      appSettingsRef.current = loaded
+      setAppSettings(loaded)
+      return loaded
+    } catch {
+      return null
+    }
+  }, [activePreset, desktopConnected])
+
+  const handleQuickRouteUpdate = useCallback(
+    async (capability: CapabilityId, nextRoute: CapabilityRoute) => {
+      if (desktopConnected) setQuickRoutingSaving(true)
+      try {
+        const current = await resolveLatestSettingsForWrite()
+        if (!current) {
+          toast.error('当前配置尚未加载完成，请稍后重试。')
+          return
+        }
+        const existingIdx = current.service_hub.routes.findIndex(
+          (r) => r.capability === capability,
+        )
+        const nextRoutes =
+          existingIdx >= 0
+            ? current.service_hub.routes.map((r) =>
+                r.capability === capability ? nextRoute : r,
+              )
+            : [...current.service_hub.routes, nextRoute]
+        const nextSettings: AppSettings = {
+          ...current,
+          service_hub: {
+            ...current.service_hub,
+            preset: 'custom',
+            routes: nextRoutes,
+          },
+        }
+
+        if (!desktopConnected) {
+          syncSettingsSummary(nextSettings)
+          return
+        }
+
+        const saved = await ipc.saveSettings(nextSettings)
+        syncSettingsAndRefreshSetup(saved)
+      } catch (err: unknown) {
+        toast.error(ipcErrorMessage(err, '更新能力路由失败。'))
+      } finally {
+        if (desktopConnected) setQuickRoutingSaving(false)
+      }
+    },
+    [desktopConnected, resolveLatestSettingsForWrite, syncSettingsAndRefreshSetup, syncSettingsSummary],
+  )
+
+  const handleTranslationTargetLangChange = useCallback(
+    async (nextLang: string) => {
+      const normalized = nextLang.trim() || 'auto'
+      translationTargetLangRef.current = normalized
+      setTranslationTargetLang(normalized)
+      setTranslations({})
+
+      const current = await resolveLatestSettingsForWrite()
+      if (!current) {
+        toast.error('当前配置尚未加载完成，请稍后重试。')
+        return
+      }
+      const nextSettings: AppSettings = {
+        ...current,
+        service_hub: {
+          ...current.service_hub,
+          translation_target_lang: normalized,
+        },
+      }
+      appSettingsRef.current = nextSettings
+      setAppSettings(nextSettings)
+      if (!desktopConnected) return
+      try {
+        const saved = await ipc.saveSettings(nextSettings)
+        syncSettingsSummary(saved)
+      } catch (err: unknown) {
+        toast.error(ipcErrorMessage(err, '保存翻译目标语言失败。'))
+      }
+    },
+    [desktopConnected, resolveLatestSettingsForWrite, syncSettingsSummary],
+  )
+
   const handleRequestTranslateVisible = useCallback(
     async (visibleBlocks: ParsedBlockRow[]): Promise<boolean> => {
       const targetBook = activeBookRef.current
       if (!desktopConnected || !targetBook || visibleBlocks.length === 0) return false
       const targetBookId = targetBook.id
+      const requestedTargetLang = translationTargetLangRef.current || 'auto'
+      const requestedRouteKey = lastTranslationRouteKeyRef.current
       try {
         const res = await ipc.translateBlocks(
           targetBookId,
           visibleBlocks.map((b) => ({ block_id: b.id, page_idx: b.page_idx, text: b.text })),
-          'en',
-          'zh',
+          'auto',
+          requestedTargetLang,
         )
-        if (activeBookRef.current?.id !== targetBookId) return false
+        if (
+          activeBookRef.current?.id !== targetBookId ||
+          translationTargetLangRef.current !== requestedTargetLang ||
+          lastTranslationRouteKeyRef.current !== requestedRouteKey
+        ) {
+          return false
+        }
         setTranslations((prev) => {
           const next = { ...prev }
           for (const item of res) next[item.block_id] = item
@@ -1181,6 +1348,15 @@ export function App() {
         : null,
     [activeBook],
   )
+  const effectiveServiceHubConfig = useMemo(
+    () =>
+      appSettings?.service_hub ?? {
+        ...createDefaultAppSettings(activePreset).service_hub,
+        offline_lock: offlineLock,
+      },
+    [appSettings, activePreset, offlineLock],
+  )
+  const translationRouteKey = `${computeTranslationRouteKey(appSettings)}::v${translationRouteVersion}`
 
   return (
     <TooltipProvider>
@@ -1199,6 +1375,19 @@ export function App() {
           </div>
 
           <div className="flex items-center gap-2">
+            <QuickRoutingPopover
+              config={effectiveServiceHubConfig}
+              providers={providers}
+              offlineLock={offlineLock}
+              saving={quickRoutingSaving}
+              onOpenChange={handleQuickRoutingOpenChange}
+              onUpdateRoute={handleQuickRouteUpdate}
+              onOpenDetailedSettings={() => {
+                setSettingsTab('routing')
+                setActiveNav('settings')
+              }}
+            />
+
             <Badge
               tone={activeCloudCount > 0 ? 'amber' : 'neutral'}
               data-testid="cloud-count-badge"
@@ -1228,16 +1417,18 @@ export function App() {
               />
             </div>
 
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={handleCycleTheme}
-              aria-label={`切换外观（当前：${THEME_LABELS[theme]}）`}
-              data-testid="theme-toggle"
-            >
-              <ThemeIcon className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{THEME_LABELS[theme]}</span>
-            </Button>
+            <Tooltip content={`切换外观（当前：${THEME_LABELS[theme]}）`} side="bottom">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={handleCycleTheme}
+                aria-label={`切换外观（当前：${THEME_LABELS[theme]}）`}
+                data-testid="theme-toggle"
+              >
+                <ThemeIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{THEME_LABELS[theme]}</span>
+              </Button>
+            </Tooltip>
           </div>
         </header>
 
@@ -1259,13 +1450,19 @@ export function App() {
                       aria-label={item.label}
                       aria-current={isActive ? 'page' : undefined}
                       className={cn(
-                        'relative flex h-9 w-9 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue cursor-pointer',
+                        'relative flex h-9 w-9 items-center justify-center rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue cursor-pointer',
                         isActive
-                          ? 'bg-accent-blue-soft text-accent-blue'
-                          : 'text-ink-muted hover:bg-surface-elevated hover:text-ink',
+                          ? 'border-accent-blue-border bg-accent-blue-soft font-semibold text-accent-blue'
+                          : 'border-transparent text-ink-muted hover:bg-surface-elevated hover:text-ink',
                       )}
                     >
-                      <Icon className="h-4 w-4" strokeWidth={1.75} aria-hidden="true" />
+                      {isActive && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute -left-1.5 top-1.5 bottom-1.5 w-0.5 rounded-full bg-accent-blue"
+                        />
+                      )}
+                      <Icon className="h-4 w-4" strokeWidth={isActive ? 2.1 : 1.75} aria-hidden="true" />
                     </button>
                   </Tooltip>
                 )
@@ -1363,6 +1560,8 @@ export function App() {
                     }
                     translations={translations}
                     bilingualEnabled={bilingualEnabled}
+                    translationTargetLang={translationTargetLang}
+                    translationRouteKey={translationRouteKey}
                     typography={typography}
                     companionOpen={companionOpen}
                     reparsing={reparsing}
@@ -1375,6 +1574,7 @@ export function App() {
                       if (b.page_idx !== pageIdx) void handleChangePage(b.page_idx)
                     }}
                     onToggleBilingual={handleToggleBilingual}
+                    onTranslationTargetLangChange={(lang) => void handleTranslationTargetLangChange(lang)}
                     onTypographyChange={handleTypographyChange}
                     onToggleCompanion={() => setCompanionOpen((v) => !v)}
                     onReparsePage={(tier) => void handleReparsePage(tier)}

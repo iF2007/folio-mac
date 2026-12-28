@@ -5,6 +5,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Select } from '@/components/ui/select'
+import { Tooltip } from '@/components/ui/tooltip'
 import type { CitationCandidate, CompanionReply, ConversationRecord } from '@/lib/ipc'
 
 export interface CompanionMessage {
@@ -107,30 +108,32 @@ export function CompanionPanel({
 
         <div className="flex shrink-0 items-center gap-1">
           {onNewConversation && (
-            <button
-              type="button"
-              onClick={onNewConversation}
-              aria-label="新对话"
-              title="新对话"
-              className="shrink-0 rounded p-1 text-ink-muted hover:bg-surface-elevated hover:text-ink cursor-pointer"
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
+            <Tooltip content="新对话" side="bottom">
+              <button
+                type="button"
+                onClick={onNewConversation}
+                aria-label="新对话"
+                className="shrink-0 rounded p-1 text-ink-muted hover:bg-surface-elevated hover:text-ink cursor-pointer"
+              >
+                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </Tooltip>
           )}
           {onSelectConversation && (
             <Popover open={historyOpen} onOpenChange={setHistoryOpen}>
-              <PopoverTrigger
-                render={
-                  <button
-                    type="button"
-                    aria-label="历史对话"
-                    title="历史对话"
-                    className="shrink-0 rounded p-1 text-ink-muted hover:bg-surface-elevated hover:text-ink cursor-pointer"
-                  >
-                    <History className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
-                }
-              />
+              <Tooltip content="历史对话" side="bottom">
+                <PopoverTrigger
+                  render={
+                    <button
+                      type="button"
+                      aria-label="历史对话"
+                      className="shrink-0 rounded p-1 text-ink-muted hover:bg-surface-elevated hover:text-ink cursor-pointer"
+                    >
+                      <History className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  }
+                />
+              </Tooltip>
               <PopoverContent className="w-64 p-2">
                 <p className="px-2 pb-1.5 text-[11px] font-semibold text-ink">历史对话</p>
                 {conversations.length === 0 ? (
@@ -186,14 +189,16 @@ export function CompanionPanel({
             onValueChange={setThinkingMode}
           />
           {onClose && (
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="关闭伴读面板"
-              className="shrink-0 rounded p-1 text-ink-muted hover:bg-surface-elevated hover:text-ink cursor-pointer"
-            >
-              <X className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
+            <Tooltip content="关闭伴读面板" side="bottom">
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="关闭伴读面板"
+                className="shrink-0 rounded p-1 text-ink-muted hover:bg-surface-elevated hover:text-ink cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </Tooltip>
           )}
         </div>
       </div>

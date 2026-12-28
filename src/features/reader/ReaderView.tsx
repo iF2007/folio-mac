@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Copy,
   Crop,
   Highlighter,
   Languages,
@@ -15,7 +16,7 @@ import {
   MoreHorizontal,
   RefreshCw,
 } from 'lucide-react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Group, Panel, Separator } from 'react-resizable-panels'
 import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
@@ -26,11 +27,19 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs'
+import { Tooltip } from '@/components/ui/tooltip'
+import {
+  extractBlockLatex,
+  formatBlockCopy,
+  formatPageBlocks,
+  type PageCopyFormat,
+} from '@/lib/blockCopy'
 import {
   FONT_LABELS,
   getTierMeta,
   SECTION_EMPTY_STATES,
   TIER_META,
+  TRANSLATION_TARGET_LANGS,
   VIEW_MODE_LABELS,
 } from '@/lib/copy'
 import {
@@ -72,6 +81,8 @@ interface ReaderViewProps {
   packChoice?: MinerUPackChoice
   translations: Record<string, TranslateBlockResult>
   bilingualEnabled: boolean
+  translationTargetLang?: string
+  translationRouteKey?: string
   typography: ReaderTypography
   companionOpen: boolean
   reparsing?: boolean
@@ -87,6 +98,7 @@ interface ReaderViewProps {
   onChangePage: (pageIdx: number) => void
   onSelectBlock: (block: ParsedBlockRow) => void
   onToggleBilingual: () => void
+  onTranslationTargetLangChange?: (lang: string) => void
   onTypographyChange: (patch: Partial<ReaderTypography>) => void
   onToggleCompanion: () => void
   onReparsePage: (tier: ParseTier) => void
@@ -141,6 +153,61 @@ function TocTree({
   )
 }
 
+export const MIN_COMPANION_WIDTH = 260
+export const DEFAULT_COMPANION_WIDTH = 340
+export const MAX_COMPANION_WIDTH = 720
+export const MIN_READER_MAIN_WIDTH = 320
+export const DRAWER_WIDTH = 256
+export const COMPANION_WIDTH_STORAGE_KEY = 'folio:companion-width'
+
+export function computeMaxCompanionWidth(
+  containerWidthPx: number,
+  drawerOpen = false,
+): number {
+  if (!Number.isFinite(containerWidthPx) || containerWidthPx <= 0) {
+    return MAX_COMPANION_WIDTH
+  }
+  const availableForCompanion =
+    containerWidthPx - (drawerOpen ? DRAWER_WIDTH : 0) - MIN_READER_MAIN_WIDTH
+  return Math.max(
+    MIN_COMPANION_WIDTH,
+    Math.min(MAX_COMPANION_WIDTH, Math.floor(containerWidthPx * 0.6), availableForCompanion),
+  )
+}
+
+/** Clamp companion pane width inside safe bounds so the main reader pane keeps >= 320px. */
+export function clampCompanionWidth(
+  widthPx: number,
+  containerWidthPx: number,
+  drawerOpen = false,
+): number {
+  const safeWidth = Number.isFinite(widthPx) ? widthPx : DEFAULT_COMPANION_WIDTH
+  const maxWidth = computeMaxCompanionWidth(containerWidthPx, drawerOpen)
+  return Math.round(Math.max(MIN_COMPANION_WIDTH, Math.min(maxWidth, safeWidth)))
+}
+
+function loadStoredCompanionWidth(): number {
+  try {
+    const raw = window.localStorage.getItem(COMPANION_WIDTH_STORAGE_KEY)
+    if (!raw) return DEFAULT_COMPANION_WIDTH
+    const parsed = Number.parseInt(raw, 10)
+    if (Number.isFinite(parsed) && parsed >= MIN_COMPANION_WIDTH && parsed <= MAX_COMPANION_WIDTH) {
+      return parsed
+    }
+  } catch {
+    // ignore storage failures
+  }
+  return DEFAULT_COMPANION_WIDTH
+}
+
+function saveStoredCompanionWidth(widthPx: number) {
+  try {
+    window.localStorage.setItem(COMPANION_WIDTH_STORAGE_KEY, String(Math.round(widthPx)))
+  } catch {
+    // ignore storage failures
+  }
+}
+
 /** Compute the next parse tier when upgrading a formula card from its original image. */
 export function resolveFormulaUpgradeTier(
   currentTier: ParseTier,
@@ -165,6 +232,8 @@ export function ReaderView({
   packChoice = 'recommended',
   translations,
   bilingualEnabled,
+  translationTargetLang = 'auto',
+  translationRouteKey = '',
   typography,
   companionOpen,
   reparsing = false,
@@ -174,6 +243,7 @@ export function ReaderView({
   onChangePage,
   onSelectBlock,
   onToggleBilingual,
+  onTranslationTargetLangChange,
   onTypographyChange,
   onToggleCompanion,
   onReparsePage,
@@ -208,9 +278,139 @@ export function ReaderView({
     meta: SnapshotMeta
     payload: string
   } | null>(null)
+  const [pageCopyOpen, setPageCopyOpen] = useState(false)
+  const [companionWidth, setCompanionWidth] = useState<number>(() => loadStoredCompanionWidth())
+  const [containerWidth, setContainerWidth] = useState<number>(1280)
+  const [resizingCompanion, setResizingCompanion] = useState(false)
+
   const selectionBarRef = useRef<HTMLDivElement | null>(null)
+  const workspaceContainerRef = useRef<HTMLDivElement | null>(null)
+  const companionWidthRef = useRef(companionWidth)
+  companionWidthRef.current = companionWidth
+  const drawerOpenRef = useRef(drawerOpen)
+  drawerOpenRef.current = drawerOpen
+  const dragCleanupRef = useRef<(() => void) | null>(null)
 
   const { view_mode: viewMode, font_family: fontFamily, original_dark_invert: darkInvert } = typography
+
+  const measureWorkspaceWidth = useCallback((): number => {
+    const rectWidth = workspaceContainerRef.current?.getBoundingClientRect().width ?? 0
+    if (rectWidth > 0) return rectWidth
+    if (typeof window !== 'undefined' && window.innerWidth > 0) {
+      return window.innerWidth
+    }
+    return 1280
+  }, [])
+
+  // Track workspace width via ResizeObserver + window resize and re-clamp companion width dynamically.
+  useEffect(() => {
+    const updateWidth = () => {
+      const measured = measureWorkspaceWidth()
+      setContainerWidth(measured)
+      setCompanionWidth((prev) => clampCompanionWidth(prev, measured, drawerOpenRef.current))
+    }
+    updateWidth()
+
+    let observer: ResizeObserver | null = null
+    if (typeof ResizeObserver !== 'undefined' && workspaceContainerRef.current) {
+      observer = new ResizeObserver(() => {
+        updateWidth()
+      })
+      observer.observe(workspaceContainerRef.current)
+    }
+    window.addEventListener('resize', updateWidth)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', updateWidth)
+    }
+  }, [measureWorkspaceWidth, book?.id, companionOpen])
+
+  // Re-clamp companion width whenever TOC drawer opens/closes.
+  useEffect(() => {
+    const measured = measureWorkspaceWidth()
+    setContainerWidth(measured)
+    setCompanionWidth((prev) => clampCompanionWidth(prev, measured, drawerOpen))
+  }, [drawerOpen, measureWorkspaceWidth])
+
+  // Ensure any in-flight drag listeners are always cleaned up on unmount.
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.()
+      dragCleanupRef.current = null
+    }
+  }, [])
+
+  const applyCompanionWidth = useCallback(
+    (nextRaw: number) => {
+      const measured = measureWorkspaceWidth()
+      setContainerWidth(measured)
+      const clamped = clampCompanionWidth(nextRaw, measured, drawerOpenRef.current)
+      companionWidthRef.current = clamped
+      setCompanionWidth(clamped)
+      saveStoredCompanionWidth(clamped)
+    },
+    [measureWorkspaceWidth],
+  )
+
+  const handleCompanionResizeStart = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return
+      e.preventDefault()
+      dragCleanupRef.current?.()
+
+      const startX = e.clientX
+      const startWidth = companionWidthRef.current
+      const prevUserSelect = document.body.style.userSelect
+      document.body.style.userSelect = 'none'
+      setResizingCompanion(true)
+
+      const onPointerMove = (moveEvt: PointerEvent) => {
+        const deltaX = startX - moveEvt.clientX
+        const measured = measureWorkspaceWidth()
+        const clamped = clampCompanionWidth(startWidth + deltaX, measured, drawerOpenRef.current)
+        companionWidthRef.current = clamped
+        setContainerWidth(measured)
+        setCompanionWidth(clamped)
+      }
+
+      const finish = () => {
+        window.removeEventListener('pointermove', onPointerMove)
+        window.removeEventListener('pointerup', finish)
+        window.removeEventListener('pointercancel', finish)
+        document.body.style.userSelect = prevUserSelect
+        setResizingCompanion(false)
+        saveStoredCompanionWidth(companionWidthRef.current)
+        dragCleanupRef.current = null
+      }
+
+      dragCleanupRef.current = finish
+      window.addEventListener('pointermove', onPointerMove)
+      window.addEventListener('pointerup', finish)
+      window.addEventListener('pointercancel', finish)
+    },
+    [measureWorkspaceWidth],
+  )
+
+  const handleCompanionResizeKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      const measured = measureWorkspaceWidth()
+      const maxWidth = computeMaxCompanionWidth(measured, drawerOpenRef.current)
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault()
+        applyCompanionWidth(companionWidthRef.current + 24)
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault()
+        applyCompanionWidth(companionWidthRef.current - 24)
+      } else if (e.key === 'Home') {
+        e.preventDefault()
+        applyCompanionWidth(MIN_COMPANION_WIDTH)
+      } else if (e.key === 'End') {
+        e.preventDefault()
+        applyCompanionWidth(maxWidth)
+      }
+    },
+    [applyCompanionWidth, measureWorkspaceWidth],
+  )
 
   useEffect(() => {
     setPageInput(String(pageIdx + 1))
@@ -274,6 +474,14 @@ export function ReaderView({
   const pageBlocks = useMemo(
     () => blocks.filter((b) => b.page_idx === pageIdx),
     [blocks, pageIdx],
+  )
+  const pageHasTranslations = useMemo(
+    () => pageBlocks.some((b) => Boolean(translations[b.id]?.translated_text?.trim())),
+    [pageBlocks, translations],
+  )
+  const pageHasLatex = useMemo(
+    () => pageBlocks.some((b) => Boolean(extractBlockLatex(b))),
+    [pageBlocks],
   )
 
   const searchHits = useMemo(() => {
@@ -361,6 +569,25 @@ export function ReaderView({
     }
   }
 
+  const copyTextToClipboard = async (text: string, label: string) => {
+    if (!text.trim()) {
+      toast.info('当前无可复制内容。')
+      return
+    }
+    try {
+      await navigator.clipboard.writeText(text)
+      toast.success(`已复制：${label}`)
+    } catch {
+      toast.error('无法访问剪贴板。')
+    }
+  }
+
+  const handleCopyPage = async (format: PageCopyFormat, label: string) => {
+    const content = formatPageBlocks(pageBlocks, translations, format)
+    await copyTextToClipboard(content, label)
+    setPageCopyOpen(false)
+  }
+
   const renderReflow = () => (
     <ReflowPane
       bookId={book.id}
@@ -368,6 +595,8 @@ export function ReaderView({
       activeBlockId={activeBlockId}
       bilingualEnabled={bilingualEnabled}
       translations={translations}
+      translationTargetLang={translationTargetLang}
+      translationRouteKey={translationRouteKey}
       fontFamily={fontFamily}
       fontSizePx={typography.font_size_px}
       lineHeight={typography.line_height}
@@ -429,18 +658,29 @@ export function ReaderView({
       <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-hairline bg-surface px-3">
         {/* Left: Drawer + Book Title + Tier */}
         <div className="flex min-w-0 items-center gap-2">
-          <Button
-            size="sm"
-            variant={drawerOpen ? 'secondary' : 'ghost'}
-            onClick={() => setDrawerOpen((v) => !v)}
-            aria-label="切换目录与摘录抽屉"
-          >
-            <ListTree className="h-3.5 w-3.5" aria-hidden="true" />
-            目录
-          </Button>
-          <span className="max-w-[140px] truncate text-xs font-medium text-ink lg:max-w-[220px]" title={book.title}>
-            {book.title}
-          </span>
+          <Tooltip content="切换目录与摘录侧栏" side="bottom">
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-pressed={drawerOpen}
+              onClick={() => setDrawerOpen((v) => !v)}
+              aria-label="切换目录与摘录抽屉"
+              className={cn(
+                'border',
+                drawerOpen
+                  ? 'border-accent-blue-border bg-accent-blue-soft font-semibold text-accent-blue hover:bg-accent-blue-soft hover:text-accent-blue'
+                  : 'border-transparent',
+              )}
+            >
+              <ListTree className="h-3.5 w-3.5" aria-hidden="true" />
+              目录
+            </Button>
+          </Tooltip>
+          <Tooltip content={book.title} side="bottom">
+            <span className="max-w-[120px] truncate text-xs font-medium text-ink lg:max-w-[200px]">
+              {book.title}
+            </span>
+          </Tooltip>
           <Badge tone={!isEpub && normalizedTier === 'flash' ? 'amber' : 'neutral'} className="hidden sm:inline-flex">
             {isEpub ? '已索引' : tierInfo.short}
           </Badge>
@@ -448,15 +688,17 @@ export function ReaderView({
 
         {/* Center: Page Jump */}
         <div className="flex shrink-0 items-center gap-1 tabular-nums">
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={pageIdx <= 0}
-            onClick={() => onChangePage(Math.max(0, pageIdx - 1))}
-            aria-label="上一页"
-          >
-            <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
-          </Button>
+          <Tooltip content="上一页" side="bottom">
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={pageIdx <= 0}
+              onClick={() => onChangePage(Math.max(0, pageIdx - 1))}
+              aria-label="上一页"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+            </Button>
+          </Tooltip>
           <input
             type="text"
             inputMode="numeric"
@@ -473,18 +715,20 @@ export function ReaderView({
             className="h-6 w-10 rounded border border-hairline bg-canvas text-center text-xs text-ink focus:border-accent-blue focus:outline-none"
           />
           <span className="text-xs text-ink-muted">/ {totalPages}</span>
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={pageIdx >= totalPages - 1}
-            onClick={() => onChangePage(Math.min(totalPages - 1, pageIdx + 1))}
-            aria-label="下一页"
-          >
-            <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-          </Button>
+          <Tooltip content="下一页" side="bottom">
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={pageIdx >= totalPages - 1}
+              onClick={() => onChangePage(Math.min(totalPages - 1, pageIdx + 1))}
+              aria-label="下一页"
+            >
+              <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </Button>
+          </Tooltip>
         </div>
 
-        {/* Right: Segmented View Modes + Bilingual + Companion + Overflow Popover */}
+        {/* Right: Segmented View Modes + Bilingual + Target Lang + Page Copy + Companion + Overflow Popover */}
         <div className="flex shrink-0 items-center gap-1">
           {!isEpub && (
             <>
@@ -505,7 +749,7 @@ export function ReaderView({
                       className={cn(
                         'rounded px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer',
                         active
-                          ? 'bg-surface-elevated text-ink shadow-xs'
+                          ? 'bg-accent-blue-btn text-white shadow-xs'
                           : 'text-ink-muted hover:text-ink',
                       )}
                     >
@@ -515,37 +759,144 @@ export function ReaderView({
                 })}
               </div>
 
-              <Button
-                size="sm"
-                variant={bilingualEnabled ? 'secondary' : 'ghost'}
-                onClick={onToggleBilingual}
-                aria-label="切换双语对照"
-              >
-                <Languages className="h-3.5 w-3.5" aria-hidden="true" />
-                双语
-              </Button>
+              <Tooltip content="切换交错双语翻译" side="bottom">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-pressed={bilingualEnabled}
+                  onClick={onToggleBilingual}
+                  aria-label="切换双语对照"
+                  className={cn(
+                    'border',
+                    bilingualEnabled
+                      ? 'border-accent-blue-border bg-accent-blue-soft font-semibold text-accent-blue hover:bg-accent-blue-soft hover:text-accent-blue'
+                      : 'border-transparent',
+                  )}
+                >
+                  <Languages className="h-3.5 w-3.5" aria-hidden="true" />
+                  双语
+                </Button>
+              </Tooltip>
+
+              {bilingualEnabled && onTranslationTargetLangChange && (
+                <Select
+                  ariaLabel="翻译目标语言"
+                  testId="reader-translation-target-lang"
+                  size="sm"
+                  value={translationTargetLang}
+                  className="w-[106px] shrink-0"
+                  options={TRANSLATION_TARGET_LANGS.map((lang) => ({
+                    value: lang.code,
+                    label: lang.label,
+                  }))}
+                  onValueChange={onTranslationTargetLangChange}
+                />
+              )}
+
+              <Popover open={pageCopyOpen} onOpenChange={setPageCopyOpen}>
+                <Tooltip content="复制本页识别内容" side="bottom">
+                  <PopoverTrigger
+                    render={
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        disabled={pageBlocks.length === 0}
+                        aria-label="复制本页"
+                        data-testid="page-copy-trigger"
+                        className={cn(
+                          'border px-2',
+                          pageCopyOpen
+                            ? 'border-accent-blue-border bg-accent-blue-soft font-semibold text-accent-blue hover:bg-accent-blue-soft hover:text-accent-blue'
+                            : 'border-transparent',
+                        )}
+                      >
+                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span className="hidden xl:inline">复制本页</span>
+                      </Button>
+                    }
+                  />
+                </Tooltip>
+                <PopoverContent
+                  align="end"
+                  sideOffset={6}
+                  data-testid="page-copy-popover"
+                  className="w-48 space-y-0.5 p-1.5"
+                >
+                  <p className="px-2 py-1 text-[10px] font-semibold text-ink-muted">
+                    第 {pageIdx + 1} 页批量复制
+                  </p>
+                  <button
+                    type="button"
+                    data-testid="page-copy-plain"
+                    onClick={() => void handleCopyPage('plain', '本页纯文本')}
+                    className="flex w-full items-center rounded-md px-2 py-1.5 text-left text-xs text-ink hover:bg-accent-blue-soft hover:text-accent-blue cursor-pointer"
+                  >
+                    复制本页纯文本
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="page-copy-markdown"
+                    onClick={() => void handleCopyPage('markdown', '本页 Markdown')}
+                    className="flex w-full items-center rounded-md px-2 py-1.5 text-left text-xs text-ink hover:bg-accent-blue-soft hover:text-accent-blue cursor-pointer"
+                  >
+                    复制本页 Markdown
+                  </button>
+                  {pageHasTranslations && (
+                    <button
+                      type="button"
+                      data-testid="page-copy-bilingual"
+                      onClick={() => void handleCopyPage('bilingual', '本页双语')}
+                      className="flex w-full items-center rounded-md px-2 py-1.5 text-left text-xs text-ink hover:bg-accent-blue-soft hover:text-accent-blue cursor-pointer"
+                    >
+                      复制本页双语
+                    </button>
+                  )}
+                  {pageHasLatex && (
+                    <button
+                      type="button"
+                      data-testid="page-copy-latex"
+                      onClick={() => void handleCopyPage('latex', '本页公式 LaTeX')}
+                      className="flex w-full items-center rounded-md px-2 py-1.5 text-left text-xs text-ink hover:bg-accent-blue-soft hover:text-accent-blue cursor-pointer"
+                    >
+                      复制本页公式 LaTeX
+                    </button>
+                  )}
+                </PopoverContent>
+              </Popover>
             </>
           )}
 
-          <Button
-            size="sm"
-            variant={companionOpen ? 'secondary' : 'ghost'}
-            onClick={onToggleCompanion}
-            aria-label="开关伴读面板"
-          >
-            <MessageSquareText className="h-3.5 w-3.5" aria-hidden="true" />
-            伴读
-          </Button>
+          <Tooltip content="打开或关闭伴读面板" side="bottom">
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-pressed={companionOpen}
+              onClick={onToggleCompanion}
+              aria-label="开关伴读面板"
+              className={cn(
+                'border',
+                companionOpen
+                  ? 'border-accent-blue-border bg-accent-blue-soft font-semibold text-accent-blue hover:bg-accent-blue-soft hover:text-accent-blue'
+                  : 'border-transparent',
+              )}
+            >
+              <MessageSquareText className="h-3.5 w-3.5" aria-hidden="true" />
+              伴读
+            </Button>
+          </Tooltip>
 
           {/* Overflow Popover (⋯): Zoom, Parse/Reparse, Dark Invert, Typography, Region Crop */}
           <Popover>
-            <PopoverTrigger
-              render={
-                <Button size="sm" variant="ghost" aria-label="更多阅读选项" data-testid="reader-more-trigger">
-                  <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
-                </Button>
-              }
-            />
+            <Tooltip content="更多阅读与排版选项" side="bottom">
+              <PopoverTrigger
+                render={
+                  <Button size="sm" variant="ghost" aria-label="更多阅读选项" data-testid="reader-more-trigger">
+                    <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
+                  </Button>
+                }
+              />
+            </Tooltip>
             <PopoverContent className="w-72 space-y-3 p-3.5">
               {/* Parse Tier & Reparse */}
               {!isEpub && (
@@ -757,7 +1108,7 @@ export function ReaderView({
       )}
 
       {/* Workspace Area */}
-      <div className="relative flex min-h-0 flex-1">
+      <div ref={workspaceContainerRef} className="relative flex min-h-0 flex-1">
         {/* Left TOC / Excerpts Drawer with proper WAI-ARIA Tabs */}
         {drawerOpen && (
           <aside className="flex w-64 shrink-0 flex-col border-r border-hairline bg-surface">
@@ -871,7 +1222,7 @@ export function ReaderView({
               role="toolbar"
               aria-label="划词操作"
               data-testid="ask-on-select-bar"
-              className="absolute bottom-5 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1 rounded-full border border-hairline bg-surface-elevated px-2.5 py-1 shadow-xl"
+              className="absolute bottom-5 left-1/2 z-30 flex -translate-x-1/2 flex-wrap items-center gap-1 rounded-full border border-hairline bg-surface-elevated px-2.5 py-1 shadow-xl"
             >
               <Button
                 size="sm"
@@ -905,6 +1256,60 @@ export function ReaderView({
               >
                 查词
               </Button>
+              <span className="h-3.5 w-px bg-hairline" aria-hidden="true" />
+              <Button
+                size="sm"
+                variant="ghost"
+                data-testid="selection-copy-plain"
+                onClick={() => {
+                  void copyTextToClipboard(selectionBar.text, '选区纯文本')
+                  setSelectionBar(null)
+                }}
+              >
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                复制
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                data-testid="selection-copy-markdown"
+                onClick={() => {
+                  const md = formatBlockCopy(
+                    {
+                      ...selectionBar.block,
+                      block_type:
+                        selectionBar.block.block_type === 'doc_title' ||
+                        selectionBar.block.block_type === 'paragraph_title' ||
+                        selectionBar.block.block_type === 'heading'
+                          ? selectionBar.block.block_type
+                          : 'text',
+                      text: selectionBar.text,
+                      content_html: null,
+                      latex: null,
+                    },
+                    'markdown',
+                    translations[selectionBar.block.id],
+                  )
+                  void copyTextToClipboard(md || selectionBar.text, '选区 Markdown')
+                  setSelectionBar(null)
+                }}
+              >
+                复制 Markdown
+              </Button>
+              {translations[selectionBar.block.id]?.translated_text?.trim() && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  data-testid="selection-copy-bilingual"
+                  onClick={() => {
+                    const bilingual = `${selectionBar.text}\n\n${translations[selectionBar.block.id].translated_text.trim()}`
+                    void copyTextToClipboard(bilingual, '选区双语')
+                    setSelectionBar(null)
+                  }}
+                >
+                  复制双语
+                </Button>
+              )}
             </div>
           )}
 
@@ -923,11 +1328,46 @@ export function ReaderView({
           )}
         </div>
 
-        {/* Right Companion Sidebar */}
+        {/* Draggable Companion Resize Handle & Right Companion Sidebar */}
         {companionOpen && companionSlot && (
-          <aside className="flex w-80 shrink-0 flex-col border-l border-hairline bg-surface">
-            {companionSlot}
-          </aside>
+          <>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="调整伴读区域宽度"
+              aria-valuemin={MIN_COMPANION_WIDTH}
+              aria-valuemax={computeMaxCompanionWidth(containerWidth, drawerOpen)}
+              aria-valuenow={companionWidth}
+              tabIndex={0}
+              data-testid="companion-resize-handle"
+              onPointerDown={handleCompanionResizeStart}
+              onKeyDown={handleCompanionResizeKeyDown}
+              onDoubleClick={() => applyCompanionWidth(DEFAULT_COMPANION_WIDTH)}
+              className={cn(
+                'group/resize relative z-10 w-1.5 shrink-0 cursor-col-resize select-none border-l border-hairline bg-surface transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue',
+                resizingCompanion
+                  ? 'bg-accent-blue/35'
+                  : 'hover:bg-accent-blue/25',
+              )}
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'pointer-events-none absolute left-1/2 top-1/2 h-8 w-0.5 -translate-x-1/2 -translate-y-1/2 rounded-full transition-colors',
+                  resizingCompanion
+                    ? 'bg-accent-blue'
+                    : 'bg-ink-muted/40 group-hover/resize:bg-accent-blue',
+                )}
+              />
+            </div>
+            <aside
+              data-testid="companion-sidebar"
+              style={{ width: `${companionWidth}px` }}
+              className="flex shrink-0 flex-col bg-surface"
+            >
+              {companionSlot}
+            </aside>
+          </>
         )}
       </div>
 

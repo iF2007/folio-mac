@@ -18,6 +18,7 @@
   --color-accent-blue: var(--folio-blue);
   --color-accent-blue-btn: var(--folio-blue-btn);
   --color-accent-blue-soft: var(--folio-blue-soft);
+  --color-accent-blue-border: var(--folio-blue-border);
   --color-status-ok: var(--folio-ok);
   --color-status-warn: var(--folio-warn);
   --color-danger: var(--folio-danger);
@@ -42,7 +43,8 @@
   --folio-amber-soft: oklch(0.72 0.12 72 / 0.16);
   --folio-blue: #4f8ef7;
   --folio-blue-btn: #2860c8;
-  --folio-blue-soft: oklch(0.65 0.16 258 / 0.18);
+  --folio-blue-soft: oklch(0.65 0.17 258 / 0.24);
+  --folio-blue-border: oklch(0.68 0.16 258 / 0.60);
 
   --folio-ok: #4cb782;
   --folio-warn: #d99b43;
@@ -72,7 +74,8 @@
   --folio-amber-soft: oklch(0.72 0.14 70 / 0.15);
   --folio-blue: #1d56d8;
   --folio-blue-btn: #1d56d8;
-  --folio-blue-soft: oklch(0.55 0.2 260 / 0.11);
+  --folio-blue-soft: oklch(0.55 0.2 260 / 0.16);
+  --folio-blue-border: oklch(0.52 0.2 260 / 0.50);
   --folio-ok: #1b6f44;
   --folio-warn: #8f5608;
   --folio-danger: #b4232c;

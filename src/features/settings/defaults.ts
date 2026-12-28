@@ -1,12 +1,35 @@
-import type {
-  CapabilityId,
-  CapabilityRoute,
-  ModelCatalogStatus,
-  PresetBundle,
-  PresetId,
-  ProviderProfile,
-  ServiceHubConfig,
+import {
+  DEFAULT_TYPOGRAPHY,
+  type AppSettings,
+  type CapabilityId,
+  type CapabilityRoute,
+  type ModelCatalogStatus,
+  type PresetBundle,
+  type PresetId,
+  type ProviderProfile,
+  type ProxyConfig,
+  type ServiceHubConfig,
 } from '@/lib/ipc'
+
+export const DEFAULT_MODEL_DIR = '~/Library/Application Support/com.folio-mac.app/models'
+
+export const DEFAULT_PROXY_CONFIG: ProxyConfig = {
+  mode: 'system',
+  protocol: 'http',
+  host: '',
+  port: 7890,
+  username: null,
+}
+
+export function createDefaultAppSettings(preset: PresetId = 'hybrid_fast'): AppSettings {
+  return {
+    theme: 'dark',
+    locale: 'zh-CN',
+    typography: { ...DEFAULT_TYPOGRAPHY },
+    service_hub: createDefaultServiceHubConfig(preset),
+    proxy: { ...DEFAULT_PROXY_CONFIG },
+  }
+}
 
 function route(
   capability: CapabilityId,
@@ -29,9 +52,10 @@ export function createDefaultServiceHubConfig(preset: PresetId = 'hybrid_fast'):
   const base: ServiceHubConfig = {
     preset,
     offline_lock: preset === 'local_offline',
-    model_dir: '~/Library/Application Support/com.folio-mac.app/models',
-    model_source: 'modelscope',
+    model_dir: DEFAULT_MODEL_DIR,
+    model_source: 'huggingface',
     pypi_mirror: 'aliyun',
+    translation_target_lang: 'auto',
     default_parse_tier: 'standard',
     default_parse_mode: 'auto',
     image_analysis_enabled: true,
@@ -160,7 +184,7 @@ function cloudPreset(
   }
 }
 
-/** Synced 1:1 with `crates/folio-core/src/core/presets.rs` (29 providers). */
+/** Synced 1:1 with `crates/folio-core/src/core/presets.rs` (30 providers). */
 export const FALLBACK_PROVIDERS: ProviderProfile[] = [
   // 8 local Apple Silicon runtimes
   localPreset('mineru_local', 'MinerU 4.5.6（本地 ONNX）', 'mineru_local_v1', 'http://127.0.0.1:8000/v1', ['ocr'], ['MinerU-4.5-standard', 'MinerU-4.5-basic', 'MinerU-4.5-flash', 'MinerU-4.5-advanced'], 3900, 'ONNX 小模型（433 MB）+ Q8_0 视觉模型，窗口 16 页，空闲 90 秒卸载。', 'mineru_local_api_key'),
@@ -169,7 +193,7 @@ export const FALLBACK_PROVIDERS: ProviderProfile[] = [
   localPreset('mlx_lm', 'mlx-lm', 'openai_compat', 'http://127.0.0.1:8081/v1', ['chat', 'translation', 'postprocess'], ['Hy-MT3-1.8B-8bit'], 1900, 'Apple Silicon MLX 8-bit 文本推理服务。'),
   localPreset('mlx_vlm', 'mlx-vlm', 'openai_compat', 'http://127.0.0.1:8080/v1', ['ocr', 'vision_qa'], ['MinerU2.5-Pro-2605-1.2B-8bit'], 1800, '进阶 8-bit 视觉模型后端，约占 1.76 GB 内存。'),
   localPreset('ollama', 'Ollama', 'ollama', 'http://127.0.0.1:11434/v1', ['chat', 'vision_qa', 'translation', 'embedding'], [], 0, '复用本机 Ollama 服务；无原生 /rerank 接口。'),
-  localPreset('custom_local', '自定义本地网关', 'openai_compat', 'http://127.0.0.1:1234/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], [], 0, '填写本机或局域网 OpenAI 兼容网关的 URL、模型名和可选 API Key。', 'custom_local_api_key'),
+  localPreset('custom_local', '自定义本地网关', 'openai_compat', 'http://127.0.0.1:1234/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], [], 0, '支持 Chat Completions 与 Responses 协议，可配置端点 URL、模型、可选 API Key、自定义请求头与额外请求体。', 'custom_local_api_key'),
   localPreset('mdx_local', '本地 .mdx 词典', 'local_mdx', 'file://local-mdx', ['dictionary'], [], 24, 'memmap2 只读映射，支持 MDict v1.2 / v2.0 词库。'),
 
   // 7 CN cloud LLM/API providers
@@ -190,6 +214,7 @@ export const FALLBACK_PROVIDERS: ProviderProfile[] = [
   cloudPreset('fireworks', 'Fireworks AI', 'us', 'openai_compat', 'https://api.fireworks.ai/inference/v1', ['chat', 'vision_qa', 'translation', 'postprocess'], [], '开放权重高速推理，OpenAI 兼容。'),
   cloudPreset('together', 'Together AI', 'us', 'openai_compat', 'https://api.together.xyz/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], [], '开放权重推理与向量服务。'),
   cloudPreset('mistral', 'Mistral AI', 'us', 'openai_compat', 'https://api.mistral.ai/v1', ['ocr', 'chat', 'translation', 'postprocess'], ['mistral-ocr-4-1', 'mistral-ocr-latest'], 'OCR 使用 mistral-ocr-4-1（美国区勿用 mistral-ocr-4 别名）。'),
+  cloudPreset('google_translate', 'Google 翻译（免 API Key）', 'us', 'google_translate_free', 'https://translate.googleapis.com/translate_a/single', ['translation'], ['google-translate-free'], '免 API Key，支持自动探测源语言、默认中英互译与显式目标语言，遵循全局代理与离线锁。', { secret_key_id: null, requires_api_key: false }),
 
   // 6 dedicated structured OCR cloud presets
   cloudPreset('mineru_cloud', 'MinerU Cloud（/api/v4）', 'cn', 'mineru_cloud_v4', 'https://mineru.net/api/v4', ['ocr'], ['vlm', 'pipeline'], 'JWT 鉴权，本地文件经 /file-urls/batch 预签名上传。'),
@@ -216,11 +241,9 @@ function modelStatus(
   return {
     entry: { id, display_name, purpose, hf_repo, modelscope_repo, file_count, total_size_bytes, default_files, notes },
     installed: false,
-    local_path: `~/Library/Application Support/com.folio-mac.app/models/${slug}`,
-    resolved_sample_url: modelscope_repo
-      ? `https://modelscope.cn/models/${modelscope_repo}/resolve/master/${sampleFile}`
-      : `https://huggingface.co/${hf_repo}/resolve/main/${sampleFile}`,
-    mirror_env: [['MINERU_MODEL_SOURCE', 'modelscope']],
+    local_path: `${DEFAULT_MODEL_DIR}/${slug}`,
+    resolved_sample_url: `https://huggingface.co/${hf_repo}/resolve/main/${sampleFile}`,
+    mirror_env: [['MINERU_MODEL_SOURCE', 'huggingface']],
   }
 }
 
@@ -269,7 +292,7 @@ export const FALLBACK_MODELS: ModelCatalogStatus[] = [
   modelStatus('google/embeddinggemma-2', 'EmbeddingGemma 2（768d）', 'embedding', 'google/embeddinggemma-2', null, null, null, [], '740M 参数，768 维原生（纯文本约占 191 MB）。'),
   modelStatus('Qwen/Qwen3-Embedding-0.6B', 'Qwen3-Embedding-0.6B（1024d）', 'embedding', 'Qwen/Qwen3-Embedding-0.6B', 'Qwen/Qwen3-Embedding-0.6B', null, null, [], '32K 上下文，1024 维原生，支持多语言 MRL。'),
   modelStatus('Qwen/Qwen3-Reranker-0.6B', 'Qwen3-Reranker-0.6B', 'reranker', 'Qwen/Qwen3-Reranker-0.6B', 'Qwen/Qwen3-Reranker-0.6B', null, null, [], '0.6B 可选重排模型，默认关闭（优先 RRF 融合）。'),
-  modelStatus('tencent/Hy-MT3-1.8B-GGUF', 'Hy-MT3 1.8B 翻译（GGUF）', 'translation', 'tencent/Hy-MT3-1.8B-GGUF', 'Tencent-Hunyuan/Hy-MT3-1.8B-GGUF', 1, 1_908_528_448, [{ filename: 'Hy-MT3-1.8B-Q8_0.gguf', size_bytes: 1_908_528_448, sha256: '03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8' }], 'Hy-MT3 最小规格，默认 Q8_0。其他参数量或量化可以从 Hugging Face 或 HF-Mirror 下载。'),
+  modelStatus('tencent/Hy-MT3-1.8B-GGUF', 'Hy-MT3 1.8B 翻译（GGUF）', 'translation', 'tencent/Hy-MT3-1.8B-GGUF', 'Tencent-Hunyuan/Hy-MT3-1.8B-GGUF', 1, 1_908_528_448, [{ filename: 'Hy-MT3-1.8B-Q8_0.gguf', size_bytes: 1_908_528_448, sha256: '03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8' }], 'Hy-MT3 1.8B 本地翻译权重（Q8_0），支持从 Hugging Face、hf-mirror 或 ModelScope 下载。'),
   modelStatus('ggml-org/GLM-OCR-GGUF', 'GLM-OCR（GGUF Q8_0）', 'ocr_vlm_alt', 'ggml-org/GLM-OCR-GGUF', 'ggml-org/GLM-OCR-GGUF', 2, null, [{ filename: 'GLM-OCR-Q8_0.gguf' }, { filename: 'mmproj-GLM-OCR-Q8_0.gguf' }], '可选本地 GGUF 视觉 OCR 后端。'),
 ]
 

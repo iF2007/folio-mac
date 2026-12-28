@@ -6,7 +6,14 @@ import { LibraryView } from '@/features/library/LibraryView'
 import { DictPopover } from '@/features/reader/DictPopover'
 import { EpubSandbox } from '@/features/reader/EpubSandbox'
 import { OriginalPdfPane } from '@/features/reader/OriginalPdfPane'
-import { ReaderView, resolveFormulaUpgradeTier } from '@/features/reader/ReaderView'
+import {
+  clampCompanionWidth,
+  COMPANION_WIDTH_STORAGE_KEY,
+  DEFAULT_COMPANION_WIDTH,
+  MIN_COMPANION_WIDTH,
+  ReaderView,
+  resolveFormulaUpgradeTier,
+} from '@/features/reader/ReaderView'
 import { ReflowPane, resolveBlockImageUrl } from '@/features/reader/ReflowPane'
 import { BANNED_COPY_WORDS, EXCLUDED_SCOPE_TERMS } from '@/lib/copy'
 import type { BookRecord, ExcerptRecord, ReaderTypography } from '@/lib/ipc'
@@ -650,5 +657,627 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
       else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight
       rectSpy.mockRestore()
     }
+  })
+
+  it('supports per-block 1-click quick copy with stopPropagation and portal format menu in ReflowPane (R1.7)', async () => {
+    const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { configurable: true, value: 800 })
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, value: 800 })
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      width: 640,
+      height: 800,
+      top: 0,
+      left: 0,
+      bottom: 800,
+      right: 640,
+      toJSON: () => {},
+    })
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    const onSelect = vi.fn()
+    const onTextSelection = vi.fn()
+
+    try {
+      render(
+        <ReflowPane
+          bookId="bk_1"
+          blocks={[
+            {
+              id: 'blk_eq',
+              book_id: 'bk_1',
+              page_idx: 0,
+              block_index: 0,
+              block_type: 'equation',
+              bbox_json: '{"x0":0.1,"y0":0.05,"x1":0.9,"y1":0.15}',
+              text: '',
+              tokenized_text: '',
+              latex: 'E = mc^2',
+            },
+            {
+              id: 'blk_tbl',
+              book_id: 'bk_1',
+              page_idx: 0,
+              block_index: 1,
+              block_type: 'table',
+              bbox_json: '{"x0":0.1,"y0":0.2,"x1":0.9,"y1":0.4}',
+              text: '',
+              tokenized_text: '',
+              content_html:
+                '<table><thead><tr><th>Model</th><th>BLEU</th></tr></thead><tbody><tr><td>Base</td><td>27.3</td></tr></tbody></table>',
+            },
+          ]}
+          activeBlockId="blk_eq"
+          bilingualEnabled={false}
+          translations={{}}
+          fontFamily="sans"
+          fontSizePx={16}
+          lineHeight={1.75}
+          measureCh={68}
+          onSelectBlock={onSelect}
+          onUpgradeAdvanced={vi.fn()}
+          onTextSelection={onTextSelection}
+        />,
+      )
+
+      // 1-click primary quick copy on equation copies raw LaTeX without selecting block
+      const quickCopyEq = screen.getByTestId('quick-copy-blk_eq')
+      fireEvent.pointerDown(quickCopyEq)
+      fireEvent.mouseUp(quickCopyEq)
+      fireEvent.click(quickCopyEq)
+      await waitFor(() => {
+        expect(writeText).toHaveBeenCalledWith('E = mc^2')
+      })
+      expect(onSelect).not.toHaveBeenCalled()
+      expect(onTextSelection).not.toHaveBeenCalled()
+
+      // Portal Popover menu on table copies TSV cleanly without triggering block select
+      fireEvent.click(screen.getByTestId('copy-menu-blk_tbl'))
+      const tsvOpt = await screen.findByTestId('copy-option-blk_tbl-table_tsv')
+      fireEvent.click(tsvOpt)
+      await waitFor(() => {
+        expect(writeText).toHaveBeenLastCalledWith('Model\tBLEU\nBase\t27.3')
+      })
+      expect(onSelect).not.toHaveBeenCalled()
+    } finally {
+      if (origOffsetHeight) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).offsetHeight
+      if (origClientHeight) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight
+      rectSpy.mockRestore()
+    }
+  })
+
+  it('supports page copy popover and selection bar copy formats in ReaderView (R1.7)', async () => {
+    const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { configurable: true, value: 800 })
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, value: 800 })
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      width: 1200,
+      height: 800,
+      top: 0,
+      left: 0,
+      bottom: 800,
+      right: 1200,
+      toJSON: () => {},
+    })
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    const selSpy = vi
+      .spyOn(window, 'getSelection')
+      .mockReturnValue({ toString: () => 'Attention mechanism' } as Selection)
+
+    const blocks = [
+      {
+        id: 'b_title',
+        book_id: 'bk_1',
+        page_idx: 0,
+        block_index: 0,
+        block_type: 'doc_title',
+        bbox_json: '{"x0":0.1,"y0":0.05,"x1":0.9,"y1":0.12}',
+        text: 'Attention mechanism',
+        tokenized_text: 'Attention mechanism',
+      },
+      {
+        id: 'b_eq',
+        book_id: 'bk_1',
+        page_idx: 0,
+        block_index: 1,
+        block_type: 'equation',
+        bbox_json: '{"x0":0.1,"y0":0.15,"x1":0.9,"y1":0.25}',
+        text: '',
+        tokenized_text: '',
+        latex: '\\alpha = \\beta',
+      },
+    ]
+    const translations = {
+      b_title: {
+        block_id: 'b_title',
+        source_text: 'Attention mechanism',
+        translated_text: '注意力机制',
+        from_cache: false,
+        shield_fallback: false,
+      },
+    }
+
+    try {
+      render(
+        <ReaderView
+          book={sampleBook}
+          pageIdx={0}
+          blocks={blocks}
+          toc={[]}
+          excerpts={[]}
+          snapshots={[]}
+          nativePdfAvailable={false}
+          fileUrl={null}
+          translations={translations}
+          bilingualEnabled
+          typography={{ ...defaultTypography, view_mode: 'reflow' }}
+          companionOpen={false}
+          activeBlockId={null}
+          dictState={{ open: false, query: '', loading: false, result: null, error: null }}
+          onChangePage={vi.fn()}
+          onSelectBlock={vi.fn()}
+          onToggleBilingual={vi.fn()}
+          onTypographyChange={vi.fn()}
+          onToggleCompanion={vi.fn()}
+          onReparsePage={vi.fn()}
+          onRequestTranslateVisible={vi.fn()}
+          onAskSelection={vi.fn()}
+          onSaveExcerptSelection={vi.fn()}
+          onLookupWord={vi.fn()}
+          onCloseDict={vi.fn()}
+          onExplainWordWithCompanion={vi.fn()}
+          onJumpToExcerpt={vi.fn()}
+          onBackToLibrary={vi.fn()}
+        />,
+      )
+
+      // Page copy popover offers plain, markdown, bilingual, and latex
+      fireEvent.click(screen.getByTestId('page-copy-trigger'))
+      fireEvent.click(await screen.findByTestId('page-copy-markdown'))
+      await waitFor(() => {
+        expect(writeText).toHaveBeenCalledWith('# Attention mechanism\n\n$$\n\\alpha = \\beta\n$$')
+      })
+
+      // Selection floating bar offers copy plain, markdown, and bilingual
+      fireEvent.mouseUp(screen.getByTestId('reflow-block-b_title'))
+      expect(await screen.findByTestId('ask-on-select-bar')).toBeInTheDocument()
+      fireEvent.click(screen.getByTestId('selection-copy-bilingual'))
+      await waitFor(() => {
+        expect(writeText).toHaveBeenLastCalledWith('Attention mechanism\n\n注意力机制')
+      })
+    } finally {
+      selSpy.mockRestore()
+      if (origOffsetHeight) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).offsetHeight
+      if (origClientHeight) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight
+      rectSpy.mockRestore()
+    }
+  })
+
+  it('clamps and drags companion pane width via pointer, keyboard, and double-click reset (R1.7)', () => {
+    window.localStorage.removeItem(COMPANION_WIDTH_STORAGE_KEY)
+    // Pure helper bounds checks
+    expect(clampCompanionWidth(100, 1280, false)).toBe(MIN_COMPANION_WIDTH)
+    expect(clampCompanionWidth(900, 1280, false)).toBe(720)
+    // With 960px container and TOC drawer open (256px) + min main (320px) => max 384px
+    expect(clampCompanionWidth(600, 960, true)).toBe(384)
+    expect(clampCompanionWidth(Number.NaN, 1280, false)).toBe(DEFAULT_COMPANION_WIDTH)
+
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      width: 1280,
+      height: 800,
+      top: 0,
+      left: 0,
+      bottom: 800,
+      right: 1280,
+      toJSON: () => {},
+    })
+
+    try {
+      render(
+        <ReaderView
+          book={sampleBook}
+          pageIdx={0}
+          blocks={[]}
+          toc={[]}
+          excerpts={[]}
+          snapshots={[]}
+          nativePdfAvailable={false}
+          fileUrl={null}
+          translations={{}}
+          bilingualEnabled={false}
+          typography={{ ...defaultTypography, view_mode: 'reflow' }}
+          companionOpen
+          companionSlot={<div data-testid="mock-companion-slot">Companion</div>}
+          activeBlockId={null}
+          dictState={{ open: false, query: '', loading: false, result: null, error: null }}
+          onChangePage={vi.fn()}
+          onSelectBlock={vi.fn()}
+          onToggleBilingual={vi.fn()}
+          onTypographyChange={vi.fn()}
+          onToggleCompanion={vi.fn()}
+          onReparsePage={vi.fn()}
+          onRequestTranslateVisible={vi.fn()}
+          onAskSelection={vi.fn()}
+          onSaveExcerptSelection={vi.fn()}
+          onLookupWord={vi.fn()}
+          onCloseDict={vi.fn()}
+          onExplainWordWithCompanion={vi.fn()}
+          onJumpToExcerpt={vi.fn()}
+          onBackToLibrary={vi.fn()}
+        />,
+      )
+
+      const handle = screen.getByTestId('companion-resize-handle')
+      const sidebar = screen.getByTestId('companion-sidebar')
+      expect(handle).toHaveAttribute('role', 'separator')
+      expect(handle).toHaveAttribute('aria-valuenow', String(DEFAULT_COMPANION_WIDTH))
+      expect(sidebar.style.width).toBe(`${DEFAULT_COMPANION_WIDTH}px`)
+
+      // Drag left by 80px -> widens to 420px
+      fireEvent.pointerDown(handle, { clientX: 800 })
+      fireEvent.pointerMove(window, { clientX: 720 })
+      fireEvent.pointerUp(window)
+      expect(sidebar.style.width).toBe('420px')
+      expect(window.localStorage.getItem(COMPANION_WIDTH_STORAGE_KEY)).toBe('420')
+
+      // Keyboard ArrowLeft (+24) -> 444px, ArrowRight (-24) -> 420px, Home -> 260px
+      fireEvent.keyDown(handle, { key: 'ArrowLeft' })
+      expect(sidebar.style.width).toBe('444px')
+      fireEvent.keyDown(handle, { key: 'ArrowRight' })
+      expect(sidebar.style.width).toBe('420px')
+      fireEvent.keyDown(handle, { key: 'Home' })
+      expect(sidebar.style.width).toBe(`${MIN_COMPANION_WIDTH}px`)
+
+      // Double-click resets to DEFAULT_COMPANION_WIDTH (340px)
+      fireEvent.doubleClick(handle)
+      expect(sidebar.style.width).toBe(`${DEFAULT_COMPANION_WIDTH}px`)
+      expect(window.localStorage.getItem(COMPANION_WIDTH_STORAGE_KEY)).toBe(
+        String(DEFAULT_COMPANION_WIDTH),
+      )
+    } finally {
+      window.localStorage.removeItem(COMPANION_WIDTH_STORAGE_KEY)
+      rectSpy.mockRestore()
+    }
+  })
+
+  it('re-triggers translation immediately when target language or translationRouteKey changes (R1.8)', async () => {
+    const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { configurable: true, value: 800 })
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, value: 800 })
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      width: 1100,
+      height: 800,
+      top: 0,
+      left: 0,
+      bottom: 800,
+      right: 1100,
+      toJSON: () => {},
+    })
+    const onTranslate = vi.fn().mockResolvedValue(true)
+    const onLangChange = vi.fn()
+    const blocks = [
+      {
+        id: 'blk_tr_1',
+        book_id: 'bk_1',
+        page_idx: 0,
+        block_index: 0,
+        block_type: 'text',
+        bbox_json: '{"x0":0.1,"y0":0.1,"x1":0.9,"y1":0.2}',
+        text: 'Self-attention connects all positions.',
+        tokenized_text: 'Self-attention connects all positions.',
+      },
+    ]
+
+    const baseProps = {
+      book: sampleBook,
+      pageIdx: 0,
+      blocks,
+      toc: [],
+      excerpts: [],
+      snapshots: [],
+      nativePdfAvailable: false,
+      fileUrl: null,
+      translations: {},
+      bilingualEnabled: true,
+      typography: { ...defaultTypography, view_mode: 'reflow' as const },
+      companionOpen: false,
+      activeBlockId: null,
+      dictState: { open: false, query: '', loading: false, result: null, error: null },
+      onChangePage: vi.fn(),
+      onSelectBlock: vi.fn(),
+      onToggleBilingual: vi.fn(),
+      onTranslationTargetLangChange: onLangChange,
+      onTypographyChange: vi.fn(),
+      onToggleCompanion: vi.fn(),
+      onReparsePage: vi.fn(),
+      onRequestTranslateVisible: onTranslate,
+      onAskSelection: vi.fn(),
+      onSaveExcerptSelection: vi.fn(),
+      onLookupWord: vi.fn(),
+      onCloseDict: vi.fn(),
+      onExplainWordWithCompanion: vi.fn(),
+      onJumpToExcerpt: vi.fn(),
+      onBackToLibrary: vi.fn(),
+    }
+
+    try {
+      const { rerender } = render(
+        <ReaderView
+          {...baseProps}
+          translationTargetLang="auto"
+          translationRouteKey="1:cloud:google_translate:google-translate-free::v0"
+        />,
+      )
+
+      await waitFor(() => {
+        expect(onTranslate).toHaveBeenCalledTimes(1)
+      })
+
+      // Select 日本語 from toolbar target-language selector
+      fireEvent.click(screen.getByTestId('reader-translation-target-lang'))
+      const jaOpt = await screen.findByRole('option', { name: '日本語' })
+      fireEvent.pointerDown(jaOpt)
+      fireEvent.mouseDown(jaOpt)
+      fireEvent.pointerUp(jaOpt)
+      fireEvent.mouseUp(jaOpt)
+      fireEvent.click(jaOpt)
+      expect(onLangChange).toHaveBeenCalledWith('ja')
+
+      // Rerender with updated target lang -> ReflowPane clears requestedTranslateRef and re-translates immediately
+      rerender(
+        <ReaderView
+          {...baseProps}
+          translationTargetLang="ja"
+          translationRouteKey="1:cloud:google_translate:google-translate-free::v0"
+        />,
+      )
+      await waitFor(() => {
+        expect(onTranslate).toHaveBeenCalledTimes(2)
+      })
+
+      // Rerender with updated translationRouteKey (e.g. switched provider via QuickRoutingPopover) -> re-translates immediately
+      rerender(
+        <ReaderView
+          {...baseProps}
+          translationTargetLang="ja"
+          translationRouteKey="1:cloud:deepseek:deepseek-flash::v1"
+        />,
+      )
+      await waitFor(() => {
+        expect(onTranslate).toHaveBeenCalledTimes(3)
+      })
+    } finally {
+      if (origOffsetHeight) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).offsetHeight
+      if (origClientHeight) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight
+      rectSpy.mockRestore()
+    }
+  })
+
+  it('transitions ReaderView cleanly between book=null and non-null book without violating React Rules of Hooks', () => {
+    const consoleErr = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const sharedProps = {
+      pageIdx: 0,
+      blocks: [],
+      toc: [],
+      excerpts: [],
+      snapshots: [],
+      nativePdfAvailable: false,
+      fileUrl: null,
+      translations: {},
+      bilingualEnabled: false,
+      typography: { ...defaultTypography, view_mode: 'reflow' as const },
+      companionOpen: false,
+      activeBlockId: null,
+      dictState: { open: false, query: '', loading: false, result: null, error: null },
+      onChangePage: vi.fn(),
+      onSelectBlock: vi.fn(),
+      onToggleBilingual: vi.fn(),
+      onTypographyChange: vi.fn(),
+      onToggleCompanion: vi.fn(),
+      onReparsePage: vi.fn(),
+      onRequestTranslateVisible: vi.fn(),
+      onAskSelection: vi.fn(),
+      onSaveExcerptSelection: vi.fn(),
+      onLookupWord: vi.fn(),
+      onCloseDict: vi.fn(),
+      onExplainWordWithCompanion: vi.fn(),
+      onJumpToExcerpt: vi.fn(),
+      onBackToLibrary: vi.fn(),
+    }
+
+    try {
+      const { rerender } = render(<ReaderView {...sharedProps} book={null} />)
+      expect(screen.getByText('当前无打开文档')).toBeInTheDocument()
+
+      rerender(<ReaderView {...sharedProps} book={sampleBook} />)
+      expect(screen.getByText(sampleBook.title)).toBeInTheDocument()
+
+      rerender(<ReaderView {...sharedProps} book={null} />)
+      expect(screen.getByText('当前无打开文档')).toBeInTheDocument()
+
+      const hookErrors = consoleErr.mock.calls.filter((args) =>
+        args.some((a) => typeof a === 'string' && /hook/i.test(a)),
+      )
+      expect(hookErrors).toEqual([])
+    } finally {
+      consoleErr.mockRestore()
+    }
+  })
+
+  it('copies only the highlighted substring when clicking selection-copy-markdown on table and equation blocks', async () => {
+    const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { configurable: true, value: 800 })
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, value: 800 })
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      width: 1200,
+      height: 800,
+      top: 0,
+      left: 0,
+      bottom: 800,
+      right: 1200,
+      toJSON: () => {},
+    })
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    let activeSelection = 'R1C1'
+    const selSpy = vi
+      .spyOn(window, 'getSelection')
+      .mockImplementation(() => ({ toString: () => activeSelection }) as Selection)
+
+    const blocks = [
+      {
+        id: 'b_tbl_sel',
+        book_id: 'bk_1',
+        page_idx: 0,
+        block_index: 0,
+        block_type: 'table',
+        bbox_json: '{"x0":0.1,"y0":0.05,"x1":0.9,"y1":0.2}',
+        text: 'R1C1 R1C2',
+        tokenized_text: 'R1C1 R1C2',
+        content_html: '<table><tr><td>R1C1</td><td>R1C2</td></tr></table>',
+      },
+      {
+        id: 'b_eq_sel',
+        book_id: 'bk_1',
+        page_idx: 0,
+        block_index: 1,
+        block_type: 'equation',
+        bbox_json: '{"x0":0.1,"y0":0.25,"x1":0.9,"y1":0.35}',
+        text: 'a+b=c',
+        tokenized_text: 'a+b=c',
+        latex: 'a + b = c',
+      },
+    ]
+
+    try {
+      render(
+        <ReaderView
+          book={sampleBook}
+          pageIdx={0}
+          blocks={blocks}
+          toc={[]}
+          excerpts={[]}
+          snapshots={[]}
+          nativePdfAvailable={false}
+          fileUrl={null}
+          translations={{}}
+          bilingualEnabled={false}
+          typography={{ ...defaultTypography, view_mode: 'reflow' }}
+          companionOpen={false}
+          activeBlockId={null}
+          dictState={{ open: false, query: '', loading: false, result: null, error: null }}
+          onChangePage={vi.fn()}
+          onSelectBlock={vi.fn()}
+          onToggleBilingual={vi.fn()}
+          onTypographyChange={vi.fn()}
+          onToggleCompanion={vi.fn()}
+          onReparsePage={vi.fn()}
+          onRequestTranslateVisible={vi.fn()}
+          onAskSelection={vi.fn()}
+          onSaveExcerptSelection={vi.fn()}
+          onLookupWord={vi.fn()}
+          onCloseDict={vi.fn()}
+          onExplainWordWithCompanion={vi.fn()}
+          onJumpToExcerpt={vi.fn()}
+          onBackToLibrary={vi.fn()}
+        />,
+      )
+
+      // Table selection copies only highlighted substring "R1C1" (NOT full markdown table)
+      fireEvent.mouseUp(screen.getByTestId('reflow-block-b_tbl_sel'))
+      fireEvent.click(await screen.findByTestId('selection-copy-markdown'))
+      await waitFor(() => {
+        expect(writeText).toHaveBeenLastCalledWith('R1C1')
+      })
+
+      // Equation selection copies only highlighted substring "a+b" (NOT full $$ a + b = c $$ block)
+      activeSelection = 'a+b'
+      fireEvent.mouseUp(screen.getByTestId('reflow-block-b_eq_sel'))
+      fireEvent.click(await screen.findByTestId('selection-copy-markdown'))
+      await waitFor(() => {
+        expect(writeText).toHaveBeenLastCalledWith('a+b')
+      })
+    } finally {
+      selSpy.mockRestore()
+      if (origOffsetHeight) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).offsetHeight
+      if (origClientHeight) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight
+      rectSpy.mockRestore()
+    }
+  })
+
+  it('ignores non-primary mouse buttons on companion resize handle', () => {
+    window.localStorage.removeItem(COMPANION_WIDTH_STORAGE_KEY)
+    render(
+      <ReaderView
+        book={sampleBook}
+        pageIdx={0}
+        blocks={[]}
+        toc={[]}
+        excerpts={[]}
+        snapshots={[]}
+        nativePdfAvailable={false}
+        fileUrl={null}
+        translations={{}}
+        bilingualEnabled={false}
+        typography={{ ...defaultTypography, view_mode: 'reflow' }}
+        companionOpen
+        companionSlot={<div>Companion</div>}
+        activeBlockId={null}
+        dictState={{ open: false, query: '', loading: false, result: null, error: null }}
+        onChangePage={vi.fn()}
+        onSelectBlock={vi.fn()}
+        onToggleBilingual={vi.fn()}
+        onTypographyChange={vi.fn()}
+        onToggleCompanion={vi.fn()}
+        onReparsePage={vi.fn()}
+        onRequestTranslateVisible={vi.fn()}
+        onAskSelection={vi.fn()}
+        onSaveExcerptSelection={vi.fn()}
+        onLookupWord={vi.fn()}
+        onCloseDict={vi.fn()}
+        onExplainWordWithCompanion={vi.fn()}
+        onJumpToExcerpt={vi.fn()}
+        onBackToLibrary={vi.fn()}
+      />,
+    )
+
+    const handle = screen.getByTestId('companion-resize-handle')
+    const sidebar = screen.getByTestId('companion-sidebar')
+    fireEvent.pointerDown(handle, { button: 2, clientX: 800 })
+    fireEvent.pointerMove(window, { clientX: 600 })
+    expect(sidebar.style.width).toBe(`${DEFAULT_COMPANION_WIDTH}px`)
+    expect(document.body.style.userSelect).not.toBe('none')
   })
 })

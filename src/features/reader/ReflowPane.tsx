@@ -1,9 +1,18 @@
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { Image as ImageIcon, Languages, Sparkles } from 'lucide-react'
+import { Check, ChevronDown, Copy, Image as ImageIcon, Languages, Sparkles } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { toast } from 'sonner'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { Tooltip } from '@/components/ui/tooltip'
 import { parseBboxOrDefault } from '@/lib/bbox'
+import {
+  formatBlockCopy,
+  getBlockCopyOptions,
+  getPrimaryBlockCopyOption,
+  type BlockCopyFormat,
+} from '@/lib/blockCopy'
 import type { ParsedBlockRow, TranslateBlockResult } from '@/lib/ipc'
 import {
   estimateBlockHeightPx,
@@ -19,6 +28,8 @@ interface ReflowPaneProps {
   activeBlockId: string | null
   bilingualEnabled: boolean
   translations: Record<string, TranslateBlockResult>
+  translationTargetLang?: string
+  translationRouteKey?: string
   fontFamily: 'sans' | 'serif'
   fontSizePx: number
   lineHeight: number
@@ -138,12 +149,169 @@ function FormulaBlock({
         <button
           type="button"
           onClick={() => setShowOriginalImage(true)}
-          className="absolute right-1 top-1 hidden items-center gap-1 rounded border border-hairline bg-surface-elevated px-1.5 py-0.5 text-[10px] text-ink-secondary hover:text-ink group-hover/eq:flex cursor-pointer"
+          className="absolute bottom-1 right-1 hidden items-center gap-1 rounded border border-hairline bg-surface-elevated px-1.5 py-0.5 text-[10px] text-ink-secondary hover:text-ink group-hover/eq:flex cursor-pointer"
         >
           <ImageIcon className="h-3 w-3" aria-hidden="true" />
           用原图查看
         </button>
       )}
+    </div>
+  )
+}
+
+async function writeClipboardText(text: string): Promise<boolean> {
+  if (!text) return false
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    return false
+  }
+  return false
+}
+
+function stopBlockEvent(e: React.SyntheticEvent) {
+  e.stopPropagation()
+}
+
+function BlockCopyToolbar({
+  block,
+  bilingualEnabled,
+  translation,
+  isActive,
+}: {
+  block: ParsedBlockRow
+  bilingualEnabled: boolean
+  translation?: TranslateBlockResult
+  isActive: boolean
+}) {
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [copiedKey, setCopiedKey] = useState<string | null>(null)
+  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (resetTimerRef.current) clearTimeout(resetTimerRef.current)
+    }
+  }, [])
+
+  const primary = useMemo(
+    () => getPrimaryBlockCopyOption(block, { bilingualEnabled, translation }),
+    [block, bilingualEnabled, translation],
+  )
+  const options = useMemo(
+    () => getBlockCopyOptions(block, translation),
+    [block, translation],
+  )
+
+  const handleCopy = async (format: BlockCopyFormat, label: string) => {
+    const payload = formatBlockCopy(block, format, translation)
+    if (!payload) {
+      toast.info('当前内容块暂无可复制文本。')
+      return
+    }
+    const ok = await writeClipboardText(payload)
+    if (ok) {
+      setCopiedKey(format)
+      if (resetTimerRef.current) clearTimeout(resetTimerRef.current)
+      resetTimerRef.current = setTimeout(() => setCopiedKey(null), 1500)
+      toast.success(`已复制：${label}`)
+      setMenuOpen(false)
+    } else {
+      toast.error('无法访问剪贴板。')
+    }
+  }
+
+  return (
+    <div
+      data-testid={`block-copy-bar-${block.id}`}
+      onClick={stopBlockEvent}
+      onMouseUp={stopBlockEvent}
+      onPointerDown={stopBlockEvent}
+      className={cn(
+        'absolute right-2 top-1.5 z-10 inline-flex items-center overflow-hidden rounded-md border border-hairline bg-surface-elevated/95 shadow-sm transition-opacity',
+        isActive || menuOpen
+          ? 'opacity-100'
+          : 'opacity-0 group-hover/block:opacity-100 group-focus-within/block:opacity-100',
+      )}
+    >
+      <Tooltip content={primary.label} side="top">
+        <button
+          type="button"
+          data-testid={`quick-copy-${block.id}`}
+          aria-label={primary.label}
+          onClick={(e) => {
+            e.stopPropagation()
+            void handleCopy(primary.format, primary.label.replace(/^复制\s*/, ''))
+          }}
+          onMouseUp={stopBlockEvent}
+          onPointerDown={stopBlockEvent}
+          className="inline-flex h-6 items-center gap-1 px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:bg-accent-blue-soft hover:text-accent-blue cursor-pointer"
+        >
+          {copiedKey === primary.format ? (
+            <Check className="h-3 w-3 text-status-ok" aria-hidden="true" />
+          ) : (
+            <Copy className="h-3 w-3" aria-hidden="true" />
+          )}
+          <span className="hidden sm:inline">{primary.label.replace(/^复制\s*/, '')}</span>
+        </button>
+      </Tooltip>
+
+      <Popover open={menuOpen} onOpenChange={setMenuOpen}>
+        <Tooltip content="更多复制格式" side="top">
+          <PopoverTrigger
+            render={
+              <button
+                type="button"
+                data-testid={`copy-menu-${block.id}`}
+                aria-label="选择复制格式"
+                onClick={stopBlockEvent}
+                onMouseUp={stopBlockEvent}
+                onPointerDown={stopBlockEvent}
+                className={cn(
+                  'inline-flex h-6 items-center justify-center border-l border-hairline px-1.5 text-ink-muted transition-colors hover:bg-accent-blue-soft hover:text-accent-blue cursor-pointer',
+                  menuOpen && 'bg-accent-blue-soft text-accent-blue',
+                )}
+              >
+                <ChevronDown className="h-3 w-3" aria-hidden="true" />
+              </button>
+            }
+          />
+        </Tooltip>
+        <PopoverContent
+          align="end"
+          side="bottom"
+          sideOffset={4}
+          onClick={stopBlockEvent}
+          onMouseUp={stopBlockEvent}
+          onPointerDown={stopBlockEvent}
+          data-testid={`copy-menu-popover-${block.id}`}
+          className="w-44 space-y-0.5 p-1.5"
+        >
+          <p className="px-2 py-1 text-[10px] font-semibold text-ink-muted">复制此块为</p>
+          {options.map((opt) => (
+            <button
+              key={opt.format}
+              type="button"
+              data-testid={`copy-option-${block.id}-${opt.format}`}
+              onClick={(e) => {
+                e.stopPropagation()
+                void handleCopy(opt.format, opt.label)
+              }}
+              onMouseUp={stopBlockEvent}
+              onPointerDown={stopBlockEvent}
+              className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs text-ink transition-colors hover:bg-accent-blue-soft hover:text-accent-blue cursor-pointer"
+            >
+              <span>{opt.label}</span>
+              {copiedKey === opt.format && (
+                <Check className="h-3.5 w-3.5 text-status-ok" aria-hidden="true" />
+              )}
+            </button>
+          ))}
+        </PopoverContent>
+      </Popover>
     </div>
   )
 }
@@ -154,6 +322,8 @@ export function ReflowPane({
   activeBlockId,
   bilingualEnabled,
   translations,
+  translationTargetLang = 'auto',
+  translationRouteKey = '',
   fontFamily,
   fontSizePx,
   lineHeight,
@@ -168,7 +338,7 @@ export function ReflowPane({
 
   useEffect(() => {
     requestedTranslateRef.current.clear()
-  }, [bookId])
+  }, [bookId, translationTargetLang, translationRouteKey])
 
   const baseHeights = useMemo(
     () =>
@@ -240,7 +410,15 @@ export function ReflowPane({
       }
     }, 120)
     return () => clearTimeout(timer)
-  }, [bilingualEnabled, blocks, onRequestTranslateVisible, translations, visibleRangeKey])
+  }, [
+    bilingualEnabled,
+    blocks,
+    onRequestTranslateVisible,
+    translations,
+    visibleRangeKey,
+    translationTargetLang,
+    translationRouteKey,
+  ])
 
   // Auto-scroll to active block when jumping from citation or original highlight
   useEffect(() => {
@@ -317,12 +495,18 @@ export function ReflowPane({
                   }
                 }}
                 className={cn(
-                  'rounded-md border px-3 py-2 transition-colors cursor-pointer',
+                  'group/block relative rounded-md border px-3 py-2 transition-colors cursor-pointer',
                   isActive
                     ? 'folio-active-pulse border-amber-highlight/70 bg-amber-soft'
                     : 'border-transparent hover:border-hairline hover:bg-surface/60',
                 )}
               >
+                <BlockCopyToolbar
+                  block={block}
+                  bilingualEnabled={bilingualEnabled}
+                  translation={translations[block.id]}
+                  isActive={isActive}
+                />
                 {block.block_type === 'doc_title' ? (
                   <h1 className="text-[1.45em] font-semibold tracking-tight text-ink">
                     <RichText text={block.text} />

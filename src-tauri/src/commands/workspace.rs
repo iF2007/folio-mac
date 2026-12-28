@@ -1,23 +1,26 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use folio_core::{
-    build_llm_gateway, compare_backends, enqueue_flash_then_refine, export_library_backup,
-    extract_epub_chapter_at, extract_epub_chapters, handle_mcp_jsonrpc, hybrid_retrieve,
-    list_mineru_tiers_endpoint, parse_mineru_profile_stages, persist_parsed_document,
-    provider_presets, repair_parsed_document_from_native, repair_parsed_document_ocr_text,
-    restore_library_backup_staged, start_mcp_http_server, tokenize_for_fts,
-    translate_blocks_cached, unix_now_ms, validate_citations, validate_doc_id, AppSettings,
-    BackendBenchmarkReport, BackupManifest, BenchmarkComparison, BookRecord, CapabilityId,
-    CapabilityRoute, ChatMessage, ChatRequest, ChatRole, CitationCandidate, ConversationRecord,
-    DbHandle, DictionaryRecord, DocumentParser, EmbeddingSpace, ExcerptRecord, McpServerConfig,
-    MdxDictionary, MessageRecord, MinerUV1Driver, OcrRequest, OverrideLlmGateway, ParseMode,
-    ParseSnapshotRecord, ParseTier, ParsedBlockRow, PdfPageInfo, PdfTocEntry, ProviderKind,
-    ProviderProfile, RerankItem, RouteTargetKind, SnapshotMeta, StageTiming, StreamEvent,
+    build_llm_gateway_with_override, compare_backends, enqueue_flash_then_refine,
+    export_library_backup, extract_epub_chapter_at, extract_epub_chapters, handle_mcp_jsonrpc,
+    hybrid_retrieve, list_mineru_tiers_endpoint, parse_mineru_profile_stages,
+    persist_parsed_document, provider_presets, repair_parsed_document_from_native,
+    repair_parsed_document_ocr_text, restore_library_backup_staged, start_mcp_http_server,
+    tokenize_for_fts, translate_blocks_cached, translate_blocks_google_free_cached,
+    translate_via_google_free, unix_now_ms, validate_citations, validate_custom_headers,
+    validate_doc_id, AppSettings, BackendBenchmarkReport, BackupManifest, BenchmarkComparison,
+    BookRecord, CapabilityId, CapabilityRoute, ChatMessage, ChatRequest, ChatRole,
+    CitationCandidate, ConversationRecord, CustomGatewayProtocol, DbHandle, DictionaryRecord,
+    DocumentParser, EmbeddingSpace, ExcerptRecord, McpServerConfig, MdxDictionary, MessageRecord,
+    MinerUV1Driver, OcrRequest, OverrideLlmGateway, ParseMode, ParseSnapshotRecord, ParseTier,
+    ParsedBlockRow, PdfPageInfo, PdfTocEntry, ProviderKind, ProviderOverride, ProviderProfile,
+    ProviderProtocol, RerankItem, RouteTargetKind, SnapshotMeta, StageTiming, StreamEvent,
     StructuredDocApiDriver, StructuredOcrKind, ThinkingMode, TileRequest, TranslateBlockInput,
-    TranslateBlockResult, VisionLlmOcrDriver,
+    TranslateBlockResult, VisionLlmOcrDriver, GOOGLE_TRANSLATE_FREE_BASE_URL,
+    GOOGLE_TRANSLATE_FREE_MODEL_ID,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
@@ -26,7 +29,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     apply_runtime_settings, compute_effective_mineru_ceiling, load_app_settings,
-    restart_mineru_and_wait, start_mineru_and_wait, AppState, MCP_CONFIG_DB_KEY, SETTINGS_DB_KEY,
+    reload_http_proxy_from_settings, restart_mineru_and_wait, start_mineru_and_wait, AppState,
+    MCP_CONFIG_DB_KEY, SETTINGS_DB_KEY,
 };
 
 const MAX_REPARSE_FILE_BYTES: u64 = 200 * 1024 * 1024; // 200 MiB cap for HTTP upload
@@ -47,10 +51,18 @@ fn is_auto_generation_candidate(model_id: &str) -> bool {
 
 fn resolve_generation_model_id(
     route_model: Option<String>,
+    provider_override: Option<&ProviderOverride>,
     profile: &ProviderProfile,
 ) -> Option<String> {
     if let Some(model_id) = route_model.filter(|id| !id.trim().is_empty()) {
         return (!is_embedding_model_id(&model_id)).then_some(model_id);
+    }
+    if let Some(model_id) = provider_override
+        .and_then(|o| o.default_model.as_deref())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        return (!is_embedding_model_id(model_id)).then(|| model_id.to_string());
     }
     profile
         .default_models
@@ -77,6 +89,10 @@ fn pick_fallback_cloud_provider(
         return None;
     }
     for profile in providers {
+        // NeverEscalateToCloud: keyless Google Translate must only run when explicitly routed.
+        if profile.protocol == ProviderProtocol::GoogleTranslateFree {
+            continue;
+        }
         if profile.kind != ProviderKind::Cloud || !profile.capabilities.contains(&capability) {
             continue;
         }
@@ -97,7 +113,7 @@ struct ResolvedGenerationTarget {
     provider_id: String,
     profile: ProviderProfile,
     api_key: Option<String>,
-    base_override: Option<String>,
+    provider_override: Option<ProviderOverride>,
     model_id: String,
 }
 
@@ -141,12 +157,16 @@ async fn probe_local_generation_model(
     } else {
         None
     };
-    let base_override = settings
+    let provider_override = settings
         .service_hub
         .provider_overrides
         .get(&profile.id)
-        .and_then(|o| o.base_url.clone());
-    let gw = build_llm_gateway(profile.clone(), api_key.clone(), base_override.clone());
+        .cloned();
+    let gw = build_llm_gateway_with_override(
+        profile.clone(),
+        api_key.clone(),
+        provider_override.as_ref(),
+    );
     let models = tokio::time::timeout(LOCAL_PROBE_TIMEOUT, gw.list_models(&state.http))
         .await
         .ok()?
@@ -156,7 +176,7 @@ async fn probe_local_generation_model(
         provider_id: profile.id.clone(),
         profile: profile.clone(),
         api_key,
-        base_override,
+        provider_override,
         model_id,
     })
 }
@@ -180,10 +200,11 @@ async fn resolve_generation_target(
         let provider_id = explicit_provider
             .or_else(|| effective_route.and_then(|r| r.provider_id.clone()))
             .unwrap_or_else(|| "omlx".to_string());
-        let (profile, api_key, base_override) =
+        let (profile, api_key, provider_override) =
             resolve_provider_and_key(state, settings, &provider_id).await?;
         let Some(model_id) = resolve_generation_model_id(
             explicit_model.or_else(|| effective_route.and_then(|r| r.model_id.clone())),
+            provider_override.as_ref(),
             &profile,
         ) else {
             return Ok(None);
@@ -192,7 +213,7 @@ async fn resolve_generation_target(
             provider_id,
             profile,
             api_key,
-            base_override,
+            provider_override,
             model_id,
         }));
     }
@@ -219,7 +240,7 @@ async fn resolve_generation_target(
         return Ok(None);
     }
 
-    if let Ok((profile, api_key, base_override)) =
+    if let Ok((profile, api_key, provider_override)) =
         resolve_provider_and_key(state, settings, &configured_provider_id).await
     {
         if let Some(model_id) = configured_model {
@@ -228,7 +249,11 @@ async fn resolve_generation_target(
                     return Ok(None);
                 }
             } else if probe_configured_local {
-                let gw = build_llm_gateway(profile.clone(), api_key.clone(), base_override.clone());
+                let gw = build_llm_gateway_with_override(
+                    profile.clone(),
+                    api_key.clone(),
+                    provider_override.as_ref(),
+                );
                 if !matches!(
                     tokio::time::timeout(LOCAL_PROBE_TIMEOUT, gw.list_models(&state.http)).await,
                     Ok(Ok(_))
@@ -240,15 +265,18 @@ async fn resolve_generation_target(
                 provider_id: configured_provider_id,
                 profile,
                 api_key,
-                base_override,
+                provider_override,
                 model_id,
             }));
         }
 
-        // Route has no explicit model_id: prefer a non-embedding default on the configured
-        // provider when usable (e.g. cloud provider with key, or llama_cpp/mlx_lm).
+        // Route has no explicit model_id: prefer override.default_model or a non-embedding
+        // default on the configured provider when usable (e.g. cloud provider with key, or
+        // custom_local / llama_cpp / mlx_lm).
         let mut configured_local_probed = false;
-        if let Some(model_id) = resolve_generation_model_id(None, &profile) {
+        if let Some(model_id) =
+            resolve_generation_model_id(None, provider_override.as_ref(), &profile)
+        {
             let cloud_ready = profile.kind == ProviderKind::Cloud
                 && !offline_locked
                 && (!profile.requires_api_key || api_key.is_some());
@@ -258,12 +286,16 @@ async fn resolve_generation_target(
                         provider_id: configured_provider_id,
                         profile,
                         api_key,
-                        base_override,
+                        provider_override,
                         model_id,
                     }));
                 }
                 configured_local_probed = true;
-                let gw = build_llm_gateway(profile.clone(), api_key.clone(), base_override.clone());
+                let gw = build_llm_gateway_with_override(
+                    profile.clone(),
+                    api_key.clone(),
+                    provider_override.as_ref(),
+                );
                 if matches!(
                     tokio::time::timeout(LOCAL_PROBE_TIMEOUT, gw.list_models(&state.http)).await,
                     Ok(Ok(_))
@@ -272,7 +304,7 @@ async fn resolve_generation_target(
                         provider_id: configured_provider_id,
                         profile,
                         api_key,
-                        base_override,
+                        provider_override,
                         model_id,
                     }));
                 }
@@ -309,16 +341,16 @@ async fn resolve_generation_target(
             } else {
                 None
             };
-            let base_override = settings
+            let provider_override = settings
                 .service_hub
                 .provider_overrides
                 .get(&profile.id)
-                .and_then(|o| o.base_url.clone());
+                .cloned();
             return Ok(Some(ResolvedGenerationTarget {
                 provider_id: profile.id.clone(),
                 profile,
                 api_key,
-                base_override,
+                provider_override,
                 model_id,
             }));
         }
@@ -346,20 +378,20 @@ async fn resolve_generation_target(
         } else {
             None
         };
-        let base_override = settings
+        let provider_override = settings
             .service_hub
             .provider_overrides
             .get(&profile.id)
-            .and_then(|o| o.base_url.clone());
+            .cloned();
         let http = state.http.clone();
         let profile_owned = profile.clone();
         let idx = priority_idx;
         priority_idx += 1;
         probe_tasks.spawn(async move {
-            let gw = build_llm_gateway(
+            let gw = build_llm_gateway_with_override(
                 profile_owned.clone(),
                 api_key.clone(),
-                base_override.clone(),
+                provider_override.as_ref(),
             );
             let models = tokio::time::timeout(LOCAL_PROBE_TIMEOUT, gw.list_models(&http))
                 .await
@@ -372,7 +404,7 @@ async fn resolve_generation_target(
                     provider_id: profile_owned.id.clone(),
                     profile: profile_owned,
                     api_key,
-                    base_override,
+                    provider_override,
                     model_id,
                 },
             ))
@@ -1261,8 +1293,9 @@ pub async fn reparse_page_inner(
         .or_else(|| ocr_route.and_then(|r| r.provider_id.clone()))
         .unwrap_or_else(|| "mineru_local".to_string());
     let chosen_provider = canonical_ocr_provider_id(&raw_provider).to_string();
-    let (profile, api_key, base_override) =
+    let (profile, api_key, provider_override) =
         resolve_provider_and_key(state, &settings, &chosen_provider).await?;
+    let base_override = provider_override.as_ref().and_then(|o| o.base_url.clone());
 
     let meta = tokio::fs::metadata(&book.file_path)
         .await
@@ -1376,7 +1409,7 @@ pub async fn reparse_page_inner(
                     mime_for_book_format(&book.file_format),
                 )
             };
-            let gw = build_llm_gateway(profile, api_key, base_override);
+            let gw = build_llm_gateway_with_override(profile, api_key, provider_override.as_ref());
             let drv = VisionLlmOcrDriver::new(gw, model, chosen_provider.clone());
             let req = OcrRequest {
                 doc_id: book_id.clone(),
@@ -1770,7 +1803,7 @@ async fn resolve_provider_and_key(
     state: &AppState,
     settings: &AppSettings,
     provider_id: &str,
-) -> Result<(ProviderProfile, Option<String>, Option<String>), String> {
+) -> Result<(ProviderProfile, Option<String>, Option<ProviderOverride>), String> {
     let profile = provider_presets()
         .into_iter()
         .find(|p| p.id == provider_id)
@@ -1784,12 +1817,12 @@ async fn resolve_provider_and_key(
     } else {
         None
     };
-    let base_override = settings
+    let provider_override = settings
         .service_hub
         .provider_overrides
         .get(provider_id)
-        .and_then(|o| o.base_url.clone());
-    Ok((profile, api_key, base_override))
+        .cloned();
+    Ok((profile, api_key, provider_override))
 }
 
 #[tauri::command]
@@ -1797,14 +1830,73 @@ pub async fn test_provider_connection(
     state: State<'_, AppState>,
     provider_id: String,
     base_url: Option<String>,
+    api_protocol: Option<CustomGatewayProtocol>,
+    custom_headers: Option<BTreeMap<String, String>>,
+    extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<Vec<String>, String> {
-    let settings = load_app_settings(&state).await?;
-    let (profile, api_key, base_override) =
-        resolve_provider_and_key(&state, &settings, &provider_id).await?;
-    let draft = base_url
+    test_provider_connection_inner(
+        &state,
+        &provider_id,
+        base_url,
+        api_protocol,
+        custom_headers,
+        extra_body,
+    )
+    .await
+}
+
+pub(crate) async fn test_provider_connection_inner(
+    state: &AppState,
+    provider_id: &str,
+    base_url: Option<String>,
+    api_protocol: Option<CustomGatewayProtocol>,
+    custom_headers: Option<BTreeMap<String, String>>,
+    extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+) -> Result<Vec<String>, String> {
+    let settings = load_app_settings(state).await?;
+    let (profile, api_key, saved_override) =
+        resolve_provider_and_key(state, &settings, provider_id).await?;
+
+    let mut effective_override = saved_override.unwrap_or_default();
+    if let Some(draft_url) = base_url
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let gw = build_llm_gateway(profile, api_key, draft.or(base_override));
+        .filter(|s| !s.is_empty())
+    {
+        effective_override.base_url = Some(draft_url);
+    }
+    if let Some(proto) = api_protocol {
+        effective_override.api_protocol = Some(proto);
+    }
+    if let Some(headers) = custom_headers {
+        validate_custom_headers(&headers).map_err(|e| e.to_string())?;
+        effective_override.custom_headers = headers;
+    } else if !effective_override.custom_headers.is_empty() {
+        validate_custom_headers(&effective_override.custom_headers).map_err(|e| e.to_string())?;
+    }
+    if let Some(extra) = extra_body {
+        effective_override.extra_body = Some(extra);
+    }
+
+    if profile.protocol == ProviderProtocol::GoogleTranslateFree {
+        let probe_url = effective_override
+            .base_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&profile.base_url);
+        translate_via_google_free(
+            &state.http,
+            probe_url,
+            "hello",
+            "auto",
+            "zh-CN",
+            CancellationToken::new(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        return Ok(vec![GOOGLE_TRANSLATE_FREE_MODEL_ID.to_string()]);
+    }
+
+    let gw = build_llm_gateway_with_override(profile, api_key, Some(&effective_override));
     gw.list_models(&state.http).await.map_err(|e| e.to_string())
 }
 
@@ -1880,11 +1972,11 @@ async fn try_embed_query(
     let (_, dim, space_version, _) = spaces
         .into_iter()
         .find(|(m, _, _, cnt)| m == emb_model_id && *cnt > 0)?;
-    let (profile, api_key, base_override) =
+    let (profile, api_key, provider_override) =
         resolve_provider_and_key(state, settings, emb_provider_id)
             .await
             .ok()?;
-    let gw = build_llm_gateway(profile, api_key, base_override);
+    let gw = build_llm_gateway_with_override(profile, api_key, provider_override.as_ref());
     let vecs = gw
         .embed(emb_model_id, &[query.to_string()], &state.http)
         .await
@@ -1913,7 +2005,7 @@ struct ResolvedRerankerTarget {
     provider_id: String,
     profile: ProviderProfile,
     api_key: Option<String>,
-    base_override: Option<String>,
+    provider_override: Option<ProviderOverride>,
     model_id: String,
 }
 
@@ -1933,7 +2025,7 @@ async fn resolve_reranker_target(
         tracing::warn!("Reranker 路由已启用但未指定供应商，回退至 RRF 顺序");
         return None;
     };
-    let (profile, api_key, base_override) = match resolve_provider_and_key(
+    let (profile, api_key, provider_override) = match resolve_provider_and_key(
         state,
         settings,
         provider_id,
@@ -1978,7 +2070,7 @@ async fn resolve_reranker_target(
         provider_id: provider_id.to_string(),
         profile,
         api_key,
-        base_override,
+        provider_override,
         model_id,
     })
 }
@@ -2077,7 +2169,7 @@ pub async fn ask_companion(
         provider_id,
         profile,
         api_key,
-        base_override,
+        provider_override,
         model_id,
     } = resolved;
 
@@ -2120,7 +2212,11 @@ pub async fn ask_companion(
     let citations = if let Some(rr) = reranker {
         if raw_citations.len() > 1 {
             let docs: Vec<String> = raw_citations.iter().map(|c| c.snippet.clone()).collect();
-            let rr_gw = build_llm_gateway(rr.profile, rr.api_key, rr.base_override);
+            let rr_gw = build_llm_gateway_with_override(
+                rr.profile,
+                rr.api_key,
+                rr.provider_override.as_ref(),
+            );
             match rr_gw
                 .rerank(
                     &rr.model_id,
@@ -2254,7 +2350,7 @@ pub async fn ask_companion(
         }
     });
 
-    let gw = build_llm_gateway(profile, api_key, base_override);
+    let gw = build_llm_gateway_with_override(profile, api_key, provider_override.as_ref());
     let resp_res = gw
         .stream_chat(req, &state.http, tx, CancellationToken::new())
         .await;
@@ -2338,8 +2434,27 @@ pub async fn translate_blocks(
     target_lang: String,
     glossary_hash: Option<String>,
 ) -> Result<Vec<TranslateBlockResult>, String> {
+    translate_blocks_inner(
+        &state,
+        book_id,
+        blocks,
+        source_lang,
+        target_lang,
+        glossary_hash,
+    )
+    .await
+}
+
+pub(crate) async fn translate_blocks_inner(
+    state: &AppState,
+    book_id: Option<String>,
+    blocks: Vec<TranslateBlockInput>,
+    source_lang: String,
+    target_lang: String,
+    glossary_hash: Option<String>,
+) -> Result<Vec<TranslateBlockResult>, String> {
     let db = state.db_handle().await?;
-    let settings = load_app_settings(&state).await?;
+    let settings = load_app_settings(state).await?;
     let tr_route = settings
         .service_hub
         .routes
@@ -2354,8 +2469,46 @@ pub async fn translate_blocks(
         Some(RouteTargetKind::FollowChat) | None => chat_route,
         _ => tr_route,
     };
+
+    let effective_target_lang = if target_lang.trim().is_empty() {
+        settings.service_hub.translation_target_lang.clone()
+    } else {
+        target_lang
+    };
+
+    // Route explicitly configured to keyless Google Translate runs directly via HttpClient.
+    if let Some(route) = effective {
+        if route.enabled
+            && route.target != RouteTargetKind::Disabled
+            && route.provider_id.as_deref() == Some("google_translate")
+        {
+            let base_url = settings
+                .service_hub
+                .provider_overrides
+                .get("google_translate")
+                .and_then(|o| o.base_url.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(GOOGLE_TRANSLATE_FREE_BASE_URL);
+            return translate_blocks_google_free_cached(
+                &db,
+                &state.http,
+                base_url,
+                book_id.as_deref(),
+                &source_lang,
+                &effective_target_lang,
+                glossary_hash.as_deref().unwrap_or(""),
+                settings.service_hub.latex_shield_enabled,
+                blocks,
+                CancellationToken::new(),
+            )
+            .await
+            .map_err(|e| e.to_string());
+        }
+    }
+
     let resolved = resolve_generation_target(
-        &state,
+        state,
         &settings,
         CapabilityId::Translation,
         effective,
@@ -2370,11 +2523,37 @@ pub async fn translate_blocks(
         provider_id,
         profile,
         api_key,
-        base_override,
+        provider_override,
         model_id,
     } = resolved;
-    let inner_gw = build_llm_gateway(profile, api_key, base_override);
-    let ov = settings.service_hub.provider_overrides.get(&provider_id);
+
+    if profile.protocol == ProviderProtocol::GoogleTranslateFree {
+        let base_url = provider_override
+            .as_ref()
+            .and_then(|o| o.base_url.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&profile.base_url);
+        return translate_blocks_google_free_cached(
+            &db,
+            &state.http,
+            base_url,
+            book_id.as_deref(),
+            &source_lang,
+            &effective_target_lang,
+            glossary_hash.as_deref().unwrap_or(""),
+            settings.service_hub.latex_shield_enabled,
+            blocks,
+            CancellationToken::new(),
+        )
+        .await
+        .map_err(|e| e.to_string());
+    }
+
+    let inner_gw = build_llm_gateway_with_override(profile, api_key, provider_override.as_ref());
+    let ov = provider_override
+        .as_ref()
+        .or_else(|| settings.service_hub.provider_overrides.get(&provider_id));
     let gw = OverrideLlmGateway {
         inner: inner_gw,
         clear_thinking: ov.and_then(|o| o.clear_thinking_enabled),
@@ -2388,7 +2567,7 @@ pub async fn translate_blocks(
         book_id.as_deref(),
         &model_id,
         &source_lang,
-        &target_lang,
+        &effective_target_lang,
         glossary_hash.as_deref().unwrap_or(""),
         settings.service_hub.latex_shield_enabled,
         blocks,
@@ -3040,7 +3219,8 @@ where
     })
     .await;
 
-    // Sync offline lock state & runtime settings from restored DB, update SecretVault handle.
+    // Sync offline lock state, proxy settings, & runtime settings from restored DB,
+    // and update SecretVault handle.
     let restored_settings = match reopened.get_setting(SETTINGS_DB_KEY.to_string()).await {
         Ok(Some(raw)) => serde_json::from_str::<AppSettings>(&raw).ok(),
         _ => None,
@@ -3053,10 +3233,14 @@ where
     drop(db_guard);
 
     if let Some(ref s) = restored_settings {
+        let _ = reload_http_proxy_from_settings(state, &s.proxy, true).await;
         apply_runtime_settings(state, s).await;
         if s.service_hub.offline_lock {
             super::restart_running_mineru_if_active(state).await;
         }
+    } else {
+        let _ =
+            reload_http_proxy_from_settings(state, &folio_core::ProxyConfig::default(), true).await;
     }
 
     // Restore MCP config and restart loopback MCP listener when enabled.
@@ -3183,14 +3367,22 @@ mod tests {
             .into_iter()
             .find(|item| item.id == "omlx")
             .expect("omlx preset");
-        assert_eq!(resolve_generation_model_id(None, &profile), None);
+        assert_eq!(resolve_generation_model_id(None, None, &profile), None);
         assert_eq!(
-            resolve_generation_model_id(Some("embeddinggemma-2".into()), &profile),
+            resolve_generation_model_id(Some("embeddinggemma-2".into()), None, &profile),
             None
         );
         assert_eq!(
-            resolve_generation_model_id(Some("qwen3-chat".into()), &profile).as_deref(),
+            resolve_generation_model_id(Some("qwen3-chat".into()), None, &profile).as_deref(),
             Some("qwen3-chat")
+        );
+        let custom_ov = ProviderOverride {
+            default_model: Some("qwen3-custom-gw".into()),
+            ..ProviderOverride::default()
+        };
+        assert_eq!(
+            resolve_generation_model_id(None, Some(&custom_ov), &profile).as_deref(),
+            Some("qwen3-custom-gw")
         );
         let refused = localize_model_runtime_error(
             "omlx",
@@ -4318,6 +4510,238 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.scheduler.list_jobs().len(), jobs_before);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn google_translate_is_excluded_from_cloud_fallback_escalation() {
+        let providers = provider_presets();
+        let empty_keys = HashSet::new();
+        assert!(
+            pick_fallback_cloud_provider(CapabilityId::Translation, &providers, &empty_keys, false)
+                .is_none(),
+            "keyless google_translate must never be auto-selected by cloud fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_secret_hot_reload_and_backup_restore_reloads_http_proxy() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("m1_proxy_lifecycle_{}", folio_core::new_uuid()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let spy = Arc::new(SpyPdfBackend {
+            close_all_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let state = build_test_app_state(&root, spy);
+
+        // 1. Save Custom SOCKS5 proxy + set_secret("proxy_password") hot-reloads subprocess env
+        let mut settings = folio_core::default_app_settings();
+        settings.service_hub.model_dir = root.join("models").to_string_lossy().into_owned();
+        settings.proxy = folio_core::ProxyConfig {
+            mode: folio_core::ProxyMode::Custom,
+            protocol: folio_core::CustomProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 10808,
+            username: Some("alice".into()),
+        };
+        super::super::save_settings_inner(&state, settings.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            state.http.proxy_config().mode,
+            folio_core::ProxyMode::Custom
+        );
+
+        super::super::set_secret_inner(&state, folio_core::PROXY_PASSWORD_SECRET_ID, "pw@1")
+            .await
+            .unwrap();
+        let env_with_pw = state.http.subprocess_proxy_env();
+        assert!(env_with_pw
+            .set_vars
+            .iter()
+            .any(|(k, v)| k == "ALL_PROXY" && v == "socks5h://alice:pw%401@127.0.0.1:10808"));
+        // Verify MinerU launch config also picked up proxy env
+        assert!(state
+            .mineru
+            .lock()
+            .await
+            .config()
+            .proxy_env
+            .set_vars
+            .iter()
+            .any(|(k, v)| k == "ALL_PROXY" && v == "socks5h://alice:pw%401@127.0.0.1:10808"));
+
+        // Export backup while proxy is Custom SOCKS5 + password saved
+        let zip_path = root.join("backup_proxy.zip");
+        export_backup_inner(&state, &zip_path).await.unwrap();
+
+        // Delete proxy password -> hot-reloads without password
+        super::super::delete_secret_inner(&state, folio_core::PROXY_PASSWORD_SECRET_ID)
+            .await
+            .unwrap();
+        let env_no_pw = state.http.subprocess_proxy_env();
+        assert!(env_no_pw
+            .set_vars
+            .iter()
+            .any(|(k, v)| k == "ALL_PROXY" && v == "socks5h://alice@127.0.0.1:10808"));
+
+        // Switch live settings to Direct mode
+        let mut direct_settings = settings;
+        direct_settings.proxy = folio_core::ProxyConfig {
+            mode: folio_core::ProxyMode::Direct,
+            ..folio_core::ProxyConfig::default()
+        };
+        super::super::save_settings_inner(&state, direct_settings)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.http.proxy_config().mode,
+            folio_core::ProxyMode::Direct
+        );
+        assert_eq!(
+            state.http.subprocess_proxy_env().remove_vars,
+            folio_core::PROXY_ENV_VARS.to_vec()
+        );
+
+        // Restore backup -> HttpClient MUST reload Custom SOCKS5 proxy from restored DB (with password stripped)
+        restore_backup_inner(&state, &zip_path).await.unwrap();
+        assert_eq!(
+            state.http.proxy_config().mode,
+            folio_core::ProxyMode::Custom
+        );
+        assert_eq!(state.http.proxy_config().port, 10808);
+        assert!(state
+            .http
+            .subprocess_proxy_env()
+            .set_vars
+            .iter()
+            .any(|(k, v)| k == "ALL_PROXY" && v == "socks5h://alice@127.0.0.1:10808"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_provider_connection_and_translate_blocks_work_for_custom_gateway_and_google_free()
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("m1_ipc_gw_tr_{}", folio_core::new_uuid()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let spy = Arc::new(SpyPdfBackend {
+            close_all_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let state = build_test_app_state(&root, spy);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_headers = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_bg = Arc::clone(&seen_headers);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                seen_bg.lock().unwrap().push(req.clone());
+                let body = if req.starts_with("GET /v1/models ") {
+                    r#"{"data":[{"id":"draft-model-1"}]}"#.to_string()
+                } else {
+                    r#"[[["你好世界","Hello world",null,null,1]],null,"en"]"#.to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // 1. Draft custom_headers on test_provider_connection("custom_local", ...)
+        let mut draft_headers = BTreeMap::new();
+        draft_headers.insert("X-Draft-Probe".into(), "probe-ok".into());
+        let models = test_provider_connection_inner(
+            &state,
+            "custom_local",
+            Some(format!("http://{addr}/v1")),
+            Some(CustomGatewayProtocol::Responses),
+            Some(draft_headers),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(models, vec!["draft-model-1"]);
+
+        // 2. test_provider_connection("google_translate", ...) probes free endpoint
+        let gt_models = test_provider_connection_inner(
+            &state,
+            "google_translate",
+            Some(format!("http://{addr}/translate_a/single")),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(gt_models, vec!["google-translate-free"]);
+
+        // 3. Route translation to google_translate and call translate_blocks_inner
+        let mut settings = folio_core::default_app_settings();
+        settings.service_hub.model_dir = root.join("models").to_string_lossy().into_owned();
+        settings.service_hub.provider_overrides.insert(
+            "google_translate".into(),
+            ProviderOverride {
+                base_url: Some(format!("http://{addr}/translate_a/single")),
+                ..ProviderOverride::default()
+            },
+        );
+        for r in &mut settings.service_hub.routes {
+            if r.capability == CapabilityId::Translation {
+                r.enabled = true;
+                r.target = RouteTargetKind::Cloud;
+                r.provider_id = Some("google_translate".into());
+                r.model_id = Some("google-translate-free".into());
+            }
+        }
+        super::super::save_settings_inner(&state, settings)
+            .await
+            .unwrap();
+
+        let translated = translate_blocks_inner(
+            &state,
+            None,
+            vec![TranslateBlockInput {
+                block_id: "b1".into(),
+                page_idx: 0,
+                text: "Hello world".into(),
+            }],
+            "auto".into(),
+            "auto".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(translated.len(), 1);
+        assert_eq!(translated[0].translated_text, "你好世界");
+        assert_eq!(translated[0].detected_source_lang.as_deref(), Some("en"));
+        assert_eq!(translated[0].resolved_target_lang.as_deref(), Some("zh-CN"));
+
+        srv.await.unwrap();
+        let reqs = seen_headers.lock().unwrap();
+        assert!(
+            reqs[0]
+                .to_ascii_lowercase()
+                .contains("x-draft-probe: probe-ok"),
+            "draft header missing from request: {}",
+            reqs[0]
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
