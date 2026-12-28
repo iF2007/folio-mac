@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/dialog'
 import { EmptyState } from '@/components/ui/empty-state'
 import { Select } from '@/components/ui/select'
+import { Tooltip } from '@/components/ui/tooltip'
 import { SECTION_EMPTY_STATES } from '@/lib/copy'
 import type { BookRecord, ExcerptRecord } from '@/lib/ipc'
 
@@ -109,20 +110,24 @@ export function ExcerptsView({
             onValueChange={setBookFilter}
           />
 
-          <Button
-            variant="secondary"
-            data-testid="export-excerpts-btn"
-            title={
+          <Tooltip
+            content={
               selectedBookTitle
                 ? `导出《${selectedBookTitle}》的 ${bookScopedCount} 条摘录`
                 : `导出全部文档的 ${bookScopedCount} 条摘录`
             }
-            onClick={() => onExportMarkdown(targetBookId)}
-            disabled={bookScopedCount === 0}
+            side="bottom"
           >
-            <Download className="h-3.5 w-3.5" aria-hidden="true" />
-            {exportLabel}
-          </Button>
+            <Button
+              variant="secondary"
+              data-testid="export-excerpts-btn"
+              onClick={() => onExportMarkdown(targetBookId)}
+              disabled={bookScopedCount === 0}
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              {exportLabel}
+            </Button>
+          </Tooltip>
         </div>
       </div>
 

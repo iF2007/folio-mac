@@ -31,6 +31,8 @@ pub enum ModelHubError {
     ModelScopeUnavailable { model_id: String },
     #[error("未知模型标识: {0}")]
     UnknownModel(String),
+    #[error("模型 {0} 尚未安装，无法在访达中查看。")]
+    NotInstalled(String),
     #[error("非法模型文件名: {0}")]
     InvalidModelFilename(String),
     #[error("非法模型标识: {0}")]
@@ -1662,6 +1664,132 @@ pub fn mirror_env_vars(source: ModelSource) -> Vec<(String, String)> {
     }
 }
 
+fn is_disallowed_reveal_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "app"
+            | "bundle"
+            | "workflow"
+            | "pkg"
+            | "mpkg"
+            | "command"
+            | "action"
+            | "prefpane"
+            | "scpt"
+            | "scptd"
+            | "dmg"
+            | "tool"
+            | "sh"
+    )
+}
+
+fn dir_matches_installed_entry(dir: &Path, entry: &ModelEntry) -> bool {
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return false;
+    }
+    if !entry.default_files.is_empty() {
+        if dir_contains_part_file(dir).unwrap_or(true) {
+            return false;
+        }
+        return verified_pinned_manifest_files(dir, &entry.default_files).is_some();
+    }
+    if is_mineru_manifest_pack(&entry.id) {
+        if dir_contains_part_file(dir).unwrap_or(true) {
+            return false;
+        }
+        return verify_mineru_complete_manifest(dir).is_some()
+            && verified_full_repo_manifest_files(dir)
+                .ok()
+                .flatten()
+                .is_some();
+    }
+    let (file_count, total_bytes) = scan_regular_model_files(dir);
+    let count_ok = entry
+        .file_count
+        .map(|c| file_count >= c)
+        .unwrap_or(file_count >= 1);
+    let size_ok = entry
+        .total_size_bytes
+        .map(|sz| total_bytes >= sz)
+        .unwrap_or(total_bytes >= 1024);
+    count_ok && size_ok
+}
+
+/// Resolve the canonical directory of an installed catalog model safely for Finder reveal.
+///
+/// Validates `model_id` via the authoritative registry and [`safe_model_dir_name`],
+/// rejects symlinks, path traversal, and disallowed executable/bundle extensions,
+/// verifies canonical containment within `model_dir` (or `mineru_models` for MinerU packs),
+/// and confirms the directory actually satisfies [`is_model_installed`].
+pub fn resolve_installed_model_dir(
+    model_dir: &Path,
+    mineru_models: &Path,
+    model_id: &str,
+) -> Result<PathBuf, ModelHubError> {
+    let dir_name = safe_model_dir_name(model_id)?;
+    let entry =
+        find_model_entry(model_id).ok_or_else(|| ModelHubError::UnknownModel(model_id.into()))?;
+
+    let mut roots: Vec<&Path> = vec![model_dir];
+    if is_mineru_pack(&entry.id) && mineru_models != model_dir {
+        roots.push(mineru_models);
+    }
+
+    let mut saw_symlink_escape = false;
+    for root in roots {
+        let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+            continue;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+            continue;
+        }
+        let Ok(canonical_root) = std::fs::canonicalize(root) else {
+            continue;
+        };
+
+        let candidates = if dir_name == entry.id {
+            vec![root.join(&dir_name)]
+        } else {
+            vec![root.join(&dir_name), root.join(&entry.id)]
+        };
+
+        for candidate in candidates {
+            let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                saw_symlink_escape = true;
+                continue;
+            }
+            if !meta.is_dir() {
+                continue;
+            }
+            if is_disallowed_reveal_extension(&candidate) {
+                return Err(ModelHubError::PathEscape(candidate.display().to_string()));
+            }
+            let canonical = std::fs::canonicalize(&candidate)?;
+            if !canonical.starts_with(&canonical_root) || is_disallowed_reveal_extension(&canonical)
+            {
+                return Err(ModelHubError::PathEscape(candidate.display().to_string()));
+            }
+            if dir_matches_installed_entry(&candidate, &entry) {
+                return Ok(canonical);
+            }
+        }
+    }
+
+    if saw_symlink_escape {
+        return Err(ModelHubError::PathEscape(model_id.to_string()));
+    }
+    Err(ModelHubError::NotInstalled(entry.id))
+}
+
 /// Check if a model directory appears genuinely installed (ignores empty subdirs,
 /// `.part` temp files, forged `.mineru_complete` markers, symlinks, and tiny stub files).
 pub fn is_model_installed(model_dir: &Path, entry: &ModelEntry) -> bool {
@@ -1669,45 +1797,7 @@ pub fn is_model_installed(model_dir: &Path, entry: &ModelEntry) -> bool {
     let candidate_a = model_dir.join(&entry.id);
     let candidate_b = model_dir.join(&dir_name);
     for dir in [candidate_a, candidate_b] {
-        let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
-            continue;
-        };
-        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-            continue;
-        }
-        if !entry.default_files.is_empty() {
-            if dir_contains_part_file(&dir).unwrap_or(true) {
-                continue;
-            }
-            if verified_pinned_manifest_files(&dir, &entry.default_files).is_some() {
-                return true;
-            }
-            continue;
-        }
-        if is_mineru_manifest_pack(&entry.id) {
-            if dir_contains_part_file(&dir).unwrap_or(true) {
-                continue;
-            }
-            if verify_mineru_complete_manifest(&dir).is_some()
-                && verified_full_repo_manifest_files(&dir)
-                    .ok()
-                    .flatten()
-                    .is_some()
-            {
-                return true;
-            }
-            continue;
-        }
-        let (file_count, total_bytes) = scan_regular_model_files(&dir);
-        let count_ok = entry
-            .file_count
-            .map(|c| file_count >= c)
-            .unwrap_or(file_count >= 1);
-        let size_ok = entry
-            .total_size_bytes
-            .map(|sz| total_bytes >= sz)
-            .unwrap_or(total_bytes >= 1024);
-        if count_ok && size_ok {
+        if dir_matches_installed_entry(&dir, entry) {
             return true;
         }
     }

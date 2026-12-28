@@ -104,7 +104,7 @@ describe('SetupDialog', () => {
     expect(screen.getByRole('button', { name: '下载所选模型' })).toBeDisabled()
   })
 
-  it('lets the user switch download source and pack size before MinerU is installed', () => {
+  it('lets the user switch download source in Hugging Face -> hf-mirror -> ModelScope order and shows read-only default model path', () => {
     render(
       <SetupDialog
         open
@@ -116,7 +116,12 @@ describe('SetupDialog', () => {
         onSettingsChange={vi.fn()}
       />,
     )
-    expect(screen.getByRole('button', { name: 'Hugging Face' })).toBeInTheDocument()
+    const group = screen.getByRole('group', { name: SETUP_COPY.downloadSource })
+    const buttons = Array.from(group.querySelectorAll('button')).map((b) => b.textContent)
+    expect(buttons).toEqual(['Hugging Face', 'hf-mirror', 'ModelScope'])
+    expect(screen.getByTestId('setup-readonly-model-dir')).toHaveTextContent(
+      '~/Library/Application Support/com.folio-mac.app/models',
+    )
     fireEvent.click(screen.getByRole('radio', { name: /仅小模型/ }))
     expect(screen.getByText('约 433 MB。适合 flash 和 basic。之后仍可再下载视觉模型。')).toBeInTheDocument()
   })
@@ -452,7 +457,10 @@ describe('SetupDialog', () => {
       )
       fireEvent.click(screen.getByRole('button', { name: SETUP_COPY.download }))
       const cancelBtn = await screen.findByTestId('setup-cancel-download')
-      expect(screen.getByTestId('setup-download-progress')).toBeInTheDocument()
+      const progressBanner = screen.getByTestId('setup-download-progress')
+      expect(progressBanner).toBeInTheDocument()
+      // Concrete model filename must NOT be exposed in SetupDialog download progress
+      expect(progressBanner.textContent).not.toContain('Table/unet.onnx')
       fireEvent.click(cancelBtn)
       await waitFor(() => {
         expect(spyCancel).toHaveBeenCalledWith('MinerU-4.5_models_onnx', 'Table/unet.onnx')

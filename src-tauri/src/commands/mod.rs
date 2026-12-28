@@ -16,16 +16,18 @@ use folio_core::{
     list_hf_repo_files, list_model_catalog_status_with_mineru, load_or_create_engine_config,
     loose_series_match, migrate_legacy_model_id, mineru_models_dir, mineru_version_near,
     mineru_version_supported, normalize_hf_repo, provider_presets, reclaim_mineru_listener,
-    recommended_app_safe_limit_mb, required_mineru_model_ids, resolve_download_url,
-    resolve_hf_repo_file_url, resolve_install_command_spec, resolve_model_target_path,
-    sample_system_pressure, save_engine_config, scene_preset_config, sync_mineru_packs,
-    validate_model_filename, wait_mineru_ready_unlocked, AppSettings, CapabilityId, DbHandle,
-    DownloadOutcome, FolioEngineConfig, HfModelPreview, HttpClient, JobSnapshot, KeyStatus,
-    LocalRuntimeStatus, McpServerConfig, McpServerHandle, MdxDictionary, MemoryBudgetReport,
-    MemoryGuard, MinerUError, MinerUHealthStatus, MinerUInstallPlan, MinerULaunchConfig,
-    MinerUManager, MinerUPackChoice, MinerUSmallBackend, MinerUVlmEngine, ModelCatalogStatus,
-    ModelSource, NativePdfBackend, ParseTier, PresetId, PriorityScheduler, ProviderProfile,
-    PypiMirror, RouteTargetKind, SecretVault, ServiceHubConfig, TileCache,
+    recommended_app_safe_limit_mb, redact_proxy_credentials, required_mineru_model_ids,
+    resolve_download_url, resolve_hf_repo_file_url, resolve_install_command_spec,
+    resolve_installed_model_dir, resolve_model_target_path, sample_system_pressure,
+    save_engine_config, scene_preset_config, sync_mineru_packs, validate_custom_headers,
+    validate_model_filename, validate_proxy_config, wait_mineru_ready_unlocked, AppSettings,
+    CapabilityId, DbHandle, DownloadOutcome, FolioEngineConfig, HfModelPreview, HttpClient,
+    JobSnapshot, KeyStatus, LocalRuntimeStatus, McpServerConfig, McpServerHandle, MdxDictionary,
+    MemoryBudgetReport, MemoryGuard, MinerUError, MinerUHealthStatus, MinerUInstallPlan,
+    MinerULaunchConfig, MinerUManager, MinerUPackChoice, MinerUSmallBackend, MinerUVlmEngine,
+    ModelCatalogStatus, ModelSource, NativePdfBackend, ParseTier, PresetId, PriorityScheduler,
+    ProviderProfile, ProxyConfig, ProxyMode, PypiMirror, RouteTargetKind, SecretVault,
+    ServiceHubConfig, SubprocessProxyEnv, TileCache, PROXY_PASSWORD_SECRET_ID,
 };
 use serde::Serialize;
 use tauri::{Emitter, State};
@@ -36,6 +38,8 @@ use tokio_util::sync::CancellationToken;
 
 pub const SETTINGS_DB_KEY: &str = "app_settings_v1";
 pub const MCP_CONFIG_DB_KEY: &str = "mcp_config_v1";
+pub const DEFAULT_MODEL_DIR_DISPLAY: &str =
+    "~/Library/Application Support/com.folio-mac.app/models";
 
 const MODEL_PROGRESS_MIN_BYTES: u64 = 256 * 1024;
 const MODEL_PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(150);
@@ -407,9 +411,13 @@ pub async fn load_app_settings(state: &AppState) -> Result<AppSettings, String> 
     {
         Some(raw) => match serde_json::from_str::<AppSettings>(&raw) {
             Ok(mut parsed) => {
-                let migrated = migrate_legacy_route_models(&mut parsed);
-                let synced = sync_local_ocr_route_model_id(&mut parsed);
-                if migrated || synced {
+                let mut changed = migrate_legacy_route_models(&mut parsed);
+                changed |= sync_local_ocr_route_model_id(&mut parsed);
+                if parsed.service_hub.model_dir.trim().is_empty() {
+                    parsed.service_hub.model_dir = DEFAULT_MODEL_DIR_DISPLAY.to_string();
+                    changed = true;
+                }
+                if changed {
                     let json = serde_json::to_string(&parsed).map_err(|e| e.to_string())?;
                     db.set_setting(SETTINGS_DB_KEY.to_string(), json)
                         .await
@@ -504,6 +512,7 @@ fn has_allowed_external_vlm_url(vlm_server_url: Option<&str>, offline_lock: bool
         small_backend: MinerUSmallBackend::Onnx,
         vlm_engine: MinerUVlmEngine::LlamaCpp,
         offline_lock: true,
+        proxy_env: SubprocessProxyEnv::default(),
     };
     build_mineru_api_args(&probe)
         .iter()
@@ -575,18 +584,56 @@ pub async fn save_settings(
     save_settings_inner(&state, settings).await
 }
 
+pub(crate) async fn reload_http_proxy_from_settings(
+    state: &AppState,
+    proxy: &ProxyConfig,
+    fallback_to_system_on_error: bool,
+) -> Result<(), String> {
+    let proxy_password = state
+        .secrets
+        .get_key(PROXY_PASSWORD_SECRET_ID)
+        .await
+        .map_err(|e| e.to_string())?;
+    match state.http.set_proxy(proxy.clone(), proxy_password) {
+        Ok(()) => Ok(()),
+        Err(err) if fallback_to_system_on_error => {
+            tracing::warn!(
+                error = %redact_proxy_credentials(&err.to_string()),
+                "代理配置无效，回退为系统代理模式"
+            );
+            state
+                .http
+                .set_proxy(ProxyConfig::default(), None)
+                .map_err(|e| e.to_string())
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
 pub(crate) async fn save_settings_inner(
     state: &AppState,
     mut settings: AppSettings,
 ) -> Result<AppSettings, String> {
     let db = state.db_handle().await?;
     let was_locked = state.http.is_offline_locked();
+    let prev_proxy = state.http.proxy_config();
     let (prev_tier_ceiling, existing_vlm_url) = {
         let mgr = state.mineru.lock().await;
         let cfg = mgr.config();
         (cfg.tier_ceiling, cfg.vlm_server_url.clone())
     };
+    if settings.service_hub.model_dir.trim().is_empty() {
+        settings.service_hub.model_dir = DEFAULT_MODEL_DIR_DISPLAY.to_string();
+    }
     sync_local_ocr_route_model_id(&mut settings);
+
+    // Validate global proxy configuration and provider override custom headers BEFORE
+    // writing SQLite or mutating any runtime state.
+    validate_proxy_config(&settings.proxy).map_err(|e| e.to_string())?;
+    for (pid, ov) in &settings.service_hub.provider_overrides {
+        validate_custom_headers(&ov.custom_headers).map_err(|e| format!("供应商 {pid} {e}"))?;
+    }
+
     let target_lock = settings.service_hub.offline_lock;
     let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
     // Validate and persist engine fields BEFORE mutating SQLite or offline-lock state so
@@ -605,6 +652,17 @@ pub(crate) async fn save_settings_inner(
     .await
     .map_err(|e| format!("保存引擎配置任务失败：{e}"))??;
 
+    // Validate and apply the new proxy configuration onto HttpClient atomically.
+    let proxy_password = state
+        .secrets
+        .get_key(PROXY_PASSWORD_SECRET_ID)
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .http
+        .set_proxy(settings.proxy.clone(), proxy_password.clone())
+        .map_err(|e| e.to_string())?;
+
     if target_lock {
         state.http.set_offline_lock(true);
         // Immediately preempt any in-progress network installation or model download (B4).
@@ -613,6 +671,7 @@ pub(crate) async fn save_settings_inner(
     }
     if let Err(err) = db.set_setting(SETTINGS_DB_KEY.to_string(), json).await {
         state.http.set_offline_lock(was_locked);
+        let _ = state.http.set_proxy(prev_proxy, proxy_password);
         return Err(err.to_string());
     }
     if !target_lock {
@@ -622,7 +681,8 @@ pub(crate) async fn save_settings_inner(
     let next_tier_ceiling = { state.mineru.lock().await.config().tier_ceiling };
     let locked_now = !was_locked && target_lock;
     let tier_changed = next_tier_ceiling != prev_tier_ceiling;
-    if locked_now || tier_changed {
+    let proxy_changed = settings.proxy != prev_proxy;
+    if locked_now || tier_changed || proxy_changed {
         restart_running_mineru_if_active(state).await;
     }
     Ok(settings)
@@ -633,18 +693,21 @@ pub async fn apply_runtime_settings(state: &AppState, settings: &AppSettings) {
         .scheduler
         .set_preload_radius(u32::from(settings.typography.preload_pages));
     let existing_vlm_url = { state.mineru.lock().await.config().vlm_server_url.clone() };
+    let proxy_env = state.http.subprocess_proxy_env();
     let mineru_home = state.data_dir.join("mineru");
     let data_dir = state.data_dir.clone();
     let mineru_models_root = state.mineru_models_root.clone();
     let settings_owned = settings.clone();
     let cfg = match tokio::task::spawn_blocking(move || {
-        mineru_launch_config_with_context(
+        let mut cfg = mineru_launch_config_with_context(
             mineru_home,
             &settings_owned,
             &data_dir,
             existing_vlm_url,
             &mineru_models_root,
-        )
+        );
+        cfg.proxy_env = proxy_env;
+        cfg
     })
     .await
     {
@@ -809,11 +872,10 @@ pub async fn get_secret_status(
         .map_err(|e| e.to_string())
 }
 
-#[tauri::command]
-pub async fn set_secret(
-    state: State<'_, AppState>,
-    key_id: String,
-    value: String,
+pub(crate) async fn set_secret_inner(
+    state: &AppState,
+    key_id: &str,
+    value: &str,
 ) -> Result<KeyStatus, String> {
     let trimmed_id = key_id.trim();
     if trimmed_id.is_empty() {
@@ -824,9 +886,17 @@ pub async fn set_secret(
     }
     state
         .secrets
-        .set_key(trimmed_id, &value)
+        .set_key(trimmed_id, value)
         .await
         .map_err(|e| e.to_string())?;
+    if trimmed_id == PROXY_PASSWORD_SECRET_ID {
+        let settings = load_app_settings(state).await?;
+        reload_http_proxy_from_settings(state, &settings.proxy, true).await?;
+        apply_runtime_settings(state, &settings).await;
+        if settings.proxy.mode == ProxyMode::Custom {
+            restart_running_mineru_if_active(state).await;
+        }
+    }
     Ok(KeyStatus {
         key_id: trimmed_id.to_string(),
         configured: true,
@@ -834,12 +904,35 @@ pub async fn set_secret(
 }
 
 #[tauri::command]
-pub async fn delete_secret(state: State<'_, AppState>, key_id: String) -> Result<bool, String> {
-    state
+pub async fn set_secret(
+    state: State<'_, AppState>,
+    key_id: String,
+    value: String,
+) -> Result<KeyStatus, String> {
+    set_secret_inner(&state, &key_id, &value).await
+}
+
+pub(crate) async fn delete_secret_inner(state: &AppState, key_id: &str) -> Result<bool, String> {
+    let trimmed_id = key_id.trim();
+    let deleted = state
         .secrets
-        .delete_key(key_id.trim())
+        .delete_key(trimmed_id)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    if trimmed_id == PROXY_PASSWORD_SECRET_ID {
+        let settings = load_app_settings(state).await?;
+        reload_http_proxy_from_settings(state, &settings.proxy, true).await?;
+        apply_runtime_settings(state, &settings).await;
+        if settings.proxy.mode == ProxyMode::Custom {
+            restart_running_mineru_if_active(state).await;
+        }
+    }
+    Ok(deleted)
+}
+
+#[tauri::command]
+pub async fn delete_secret(state: State<'_, AppState>, key_id: String) -> Result<bool, String> {
+    delete_secret_inner(&state, &key_id).await
 }
 
 #[tauri::command]
@@ -1009,6 +1102,34 @@ pub async fn open_model_dir(
     let open_res = app.opener().open_path(&dir_str, None::<&str>);
     open_res.map_err(|e| format!("无法在访达中打开模型目录：{e}"))?;
     Ok(dir_str)
+}
+
+#[tauri::command]
+pub async fn reveal_model_in_finder(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<String, String> {
+    let settings = load_app_settings(&state).await?;
+    let model_dir = expand_user_path(&settings.service_hub.model_dir);
+    let mineru_models = state.mineru_models_root.clone();
+    let pack_sync = Arc::clone(&state.pack_sync);
+    let canonical = tokio::task::spawn_blocking(move || {
+        if is_mineru_pack(&model_id) {
+            let _sync = pack_sync.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = sync_mineru_packs(&mineru_models, &model_dir);
+        }
+        resolve_installed_model_dir(&model_dir, &mineru_models, &model_id)
+    })
+    .await
+    .map_err(|e| format!("解析模型目录任务失败：{e}"))?
+    .map_err(|e| e.to_string())?;
+
+    let path_str = canonical.to_string_lossy().into_owned();
+    app.opener()
+        .reveal_item_in_dir(&canonical)
+        .map_err(|e| format!("无法在访达中显示模型目录：{e}"))?;
+    Ok(path_str)
 }
 
 struct TrackedDownloadSpec<'a> {
@@ -1375,12 +1496,13 @@ fn sanitize_install_line(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.chars().count() > MAX_INSTALL_LINE_CHARS {
-        let mut s: String = trimmed.chars().take(MAX_INSTALL_LINE_CHARS).collect();
+    let redacted = redact_proxy_credentials(trimmed);
+    if redacted.chars().count() > MAX_INSTALL_LINE_CHARS {
+        let mut s: String = redacted.chars().take(MAX_INSTALL_LINE_CHARS).collect();
         s.push('…');
         Some(s)
     } else {
-        Some(trimmed.to_string())
+        Some(redacted)
     }
 }
 
@@ -1463,6 +1585,7 @@ async fn run_install_step<F>(
     program: &Path,
     args: &[String],
     envs: &[(&str, &str)],
+    proxy_env: &SubprocessProxyEnv,
     emit: &Arc<F>,
 ) -> Result<(), InstallStepError>
 where
@@ -1479,8 +1602,17 @@ where
     });
 
     let mut cmd = Command::new(program);
+    for var in &proxy_env.remove_vars {
+        cmd.env_remove(var);
+    }
     cmd.args(args)
         .envs(envs.iter().copied())
+        .envs(
+            proxy_env
+                .set_vars
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -1691,6 +1823,8 @@ where
         )
     };
 
+    let proxy_env = state.http.subprocess_proxy_env();
+
     run_install_step(
         &control,
         "creating_venv",
@@ -1698,6 +1832,7 @@ where
         &venv_prog,
         &venv_args,
         &common_envs,
+        &proxy_env,
         &emit,
     )
     .await
@@ -1741,6 +1876,7 @@ where
         mirror_display_name(plan.pypi_mirror),
         plan.mineru_version
     );
+    let pip_proxy_env = state.http.subprocess_proxy_env();
     run_install_step(
         &control,
         "installing_packages",
@@ -1748,6 +1884,7 @@ where
         &pip_prog,
         &pip_args,
         &common_envs,
+        &pip_proxy_env,
         &emit,
     )
     .await

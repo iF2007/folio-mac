@@ -1,5 +1,7 @@
 # folio-mac v0.1.0-alpha.7 端到端实测、优化与发布验收报告
 
+> **历史实测记录说明**：本报告完整保留 `v0.1.0-alpha.6` 升级至 `v0.1.0-alpha.7` 期间在实机上采集的端到端实测、基准数据与发布验收记录。当前工作区已演进至 `v0.1.0-alpha.8`（最新功能、66 项 IPC、30 个内置供应商、默认 `Hugging Face` 下载源顺序、应用全局代理、自定义网关协议与阅读页复制/伴读交互说明请以 [`README.md`](../README.md) 与 [`PROJECT.md`](../PROJECT.md) 为准）。
+
 本报告记录 `folio-mac` 从 `v0.1.0-alpha.6`（`main @ 7cc2528`）升级至 `v0.1.0-alpha.7` 的全链路收敛过程与最终验收数据，覆盖从零清空重装实测、中国大陆网络配置化、代码精简与全链路性能优化、双分辨率界面核验、全仓代码审查及边界并发回归验证。
 
 所有实测数据均采集自 Apple Silicon macOS 实机与最终发布产物。相关终态文档见 [`README.md`](../README.md)、[`PROJECT.md`](../PROJECT.md)、[`docs/OCR_BENCHMARK.md`](OCR_BENCHMARK.md)、[`docs/PACKAGING_MACOS.md`](PACKAGING_MACOS.md) 与 [`docs/RELEASE.md`](RELEASE.md)。

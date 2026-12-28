@@ -1,5 +1,7 @@
 # OCR benchmark: MinerU 4.5.6 on Apple Silicon
 
+> **Historical benchmark record:** All measurements in this file were captured on Apple M5 (16 GB, macOS `27.3.1`) against MinerU 4.5.6 during `v0.1.0-alpha.6`/`v0.1.0-alpha.7` and are preserved unchanged as the hardware reference baseline.
+
 This document reports local MinerU 4.5.6 accuracy, latency, and process-tree memory measurements on Apple Silicon (Apple M5, 16 GB, macOS 27.3.1) using the self-authored `CC0-1.0` synthetic test suite in [`tests/ocr_cases/`](../tests/ocr_cases/).
 
 ## Scope

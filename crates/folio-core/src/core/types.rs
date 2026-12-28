@@ -495,6 +495,72 @@ pub enum ProviderProtocol {
     StructuredOcrApi,
     LocalMdx,
     Ollama,
+    GoogleTranslateFree,
+}
+
+/// Wire protocol for user-configured custom OpenAI-compatible gateways.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomGatewayProtocol {
+    #[default]
+    ChatCompletions,
+    Responses,
+}
+
+/// SecretVault key identifier storing the optional encrypted proxy password.
+pub const PROXY_PASSWORD_SECRET_ID: &str = "proxy_password";
+
+/// Global outbound network proxy mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyMode {
+    Direct,
+    #[default]
+    System,
+    Custom,
+}
+
+/// Protocol for user-configured custom proxy server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomProxyProtocol {
+    #[default]
+    Http,
+    Socks5,
+}
+
+pub const fn default_proxy_port() -> u16 {
+    7890
+}
+
+/// Global outbound proxy configuration persisted in `AppSettings`.
+///
+/// The optional proxy password is never stored here; it lives exclusively in
+/// `SecretVault` under [`PROXY_PASSWORD_SECRET_ID`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyConfig {
+    #[serde(default)]
+    pub mode: ProxyMode,
+    #[serde(default)]
+    pub protocol: CustomProxyProtocol,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_proxy_port")]
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            mode: ProxyMode::System,
+            protocol: CustomProxyProtocol::Http,
+            host: String::new(),
+            port: default_proxy_port(),
+            username: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -568,7 +634,7 @@ pub struct MemoryBudget {
 }
 
 /// User-persisted overrides for a provider profile (kept separate from static capability flags).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProviderOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
@@ -576,6 +642,22 @@ pub struct ProviderOverride {
     pub clear_thinking_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_pin: Option<String>,
+    /// Protocol for custom gateway (`chat_completions` | `responses`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_protocol: Option<CustomGatewayProtocol>,
+    /// Selected or manually entered default model ID for this provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// Custom HTTP request headers (`header-name -> header-value`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom_headers: BTreeMap<String, String>,
+    /// Extra JSON object merged into outbound chat/responses request body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+pub fn default_translation_target_lang() -> String {
+    "auto".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -586,6 +668,8 @@ pub struct ServiceHubConfig {
     pub model_source: ModelSource,
     #[serde(default)]
     pub pypi_mirror: PypiMirror,
+    #[serde(default = "default_translation_target_lang")]
+    pub translation_target_lang: String,
     pub default_parse_tier: ParseTier,
     pub default_parse_mode: ParseMode,
     pub image_analysis_enabled: bool,
@@ -688,6 +772,8 @@ pub struct AppSettings {
     pub service_hub: ServiceHubConfig,
     #[serde(default)]
     pub setup: SetupPreferences,
+    #[serde(default)]
+    pub proxy: ProxyConfig,
 }
 
 #[cfg(test)]
@@ -740,6 +826,63 @@ mod tests {
         assert_eq!(settings.setup.pack_choice, MinerUPackChoice::Recommended);
         assert_eq!(settings.service_hub.default_parse_tier, ParseTier::Standard);
         assert_eq!(settings.service_hub.pypi_mirror, PypiMirror::Aliyun);
+        assert_eq!(settings.service_hub.translation_target_lang, "auto");
+        assert_eq!(settings.proxy, ProxyConfig::default());
+        assert_eq!(settings.proxy.mode, ProxyMode::System);
+        assert_eq!(settings.proxy.protocol, CustomProxyProtocol::Http);
+        assert_eq!(settings.proxy.port, 7890);
+        assert_eq!(settings.proxy.username, None);
+    }
+
+    #[test]
+    fn provider_override_and_proxy_wire_contracts_preserve_defaults() {
+        let legacy_ov: ProviderOverride =
+            serde_json::from_str(r#"{"base_url":"http://127.0.0.1:1234/v1"}"#).unwrap();
+        assert_eq!(legacy_ov.api_protocol, None);
+        assert_eq!(legacy_ov.default_model, None);
+        assert!(legacy_ov.custom_headers.is_empty());
+        assert_eq!(legacy_ov.extra_body, None);
+
+        let full_ov: ProviderOverride = serde_json::from_str(
+            r#"{
+                "base_url":"http://127.0.0.1:1234/v1",
+                "api_protocol":"responses",
+                "default_model":"qwen3-8b",
+                "custom_headers":{"X-Custom":"val"},
+                "extra_body":{"top_p":0.9,"reasoning":{"effort":"medium"}}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(full_ov.api_protocol, Some(CustomGatewayProtocol::Responses));
+        assert_eq!(full_ov.default_model.as_deref(), Some("qwen3-8b"));
+        assert_eq!(
+            full_ov.custom_headers.get("X-Custom").map(String::as_str),
+            Some("val")
+        );
+        assert_eq!(
+            full_ov
+                .extra_body
+                .as_ref()
+                .and_then(|m| m.get("reasoning"))
+                .and_then(|v| v.get("effort"))
+                .and_then(|v| v.as_str()),
+            Some("medium")
+        );
+
+        let proxy_json = serde_json::to_value(ProxyConfig {
+            mode: ProxyMode::Custom,
+            protocol: CustomProxyProtocol::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: Some("alice".into()),
+        })
+        .unwrap();
+        assert_eq!(proxy_json["mode"], "custom");
+        assert_eq!(proxy_json["protocol"], "socks5");
+        assert_eq!(proxy_json["host"], "127.0.0.1");
+        assert_eq!(proxy_json["port"], 1080);
+        assert_eq!(proxy_json["username"], "alice");
+        assert!(proxy_json.get("password").is_none());
     }
 
     #[test]

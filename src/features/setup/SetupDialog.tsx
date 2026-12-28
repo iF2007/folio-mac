@@ -1,4 +1,4 @@
-import { Download, Loader2, X } from 'lucide-react'
+import { Check, Download, Loader2, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ModelSourceSelector, PypiMirrorSelector } from '@/components/NetworkSourceControls'
 import { Button } from '@/components/ui/button'
@@ -8,9 +8,11 @@ import {
   DialogDescription,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { DEFAULT_MODEL_DIR } from '@/features/settings/defaults'
 import { SETUP_COPY } from '@/lib/copy'
 import { mapPool, SETUP_DOWNLOAD_CONCURRENCY } from '@/lib/downloadPool'
 import { formatModelBytes } from '@/lib/format'
+import { cn } from '@/lib/utils'
 import {
   ipc,
   ipcErrorMessage,
@@ -66,7 +68,6 @@ interface SetupDialogProps {
 interface DownloadProgressState {
   doneFiles: number
   totalFiles: number
-  activeFile: string | null
   downloadedBytes: number
   totalBytes: number
 }
@@ -175,7 +176,6 @@ export function SetupDialog({
         setDownloadProgress({
           doneFiles: meta.doneFiles,
           totalFiles: meta.totalFiles,
-          activeFile: evt.filename,
           downloadedBytes: sums.downloaded,
           totalBytes: Math.max(meta.totalBytes, sums.total),
         })
@@ -383,7 +383,6 @@ export function SetupDialog({
         setDownloadProgress({
           doneFiles: 0,
           totalFiles: files.length,
-          activeFile: files[0]?.filename ?? null,
           downloadedBytes: 0,
           totalBytes: expectedTotalBytes,
         })
@@ -406,7 +405,6 @@ export function SetupDialog({
             setDownloadProgress({
               doneFiles: downloadMetaRef.current.doneFiles,
               totalFiles: files.length,
-              activeFile: item.filename,
               downloadedBytes: sums.downloaded,
               totalBytes: Math.max(expectedTotalBytes, sums.total),
             })
@@ -671,31 +669,60 @@ export function SetupDialog({
             label={SETUP_COPY.downloadSource}
             testIdPrefix="setup-model-source"
           />
+          <p className="text-[11px] text-ink-muted">
+            默认下载路径（只读）：
+            <code
+              data-testid="setup-readonly-model-dir"
+              className="font-mono text-ink-secondary"
+            >
+              {settings.service_hub.model_dir?.trim() || DEFAULT_MODEL_DIR}
+            </code>
+          </p>
           <fieldset className="space-y-2">
             {(
               [
                 ['recommended', SETUP_COPY.recommended, SETUP_COPY.recommendedNote],
                 ['small_only', SETUP_COPY.smallOnly, SETUP_COPY.smallOnlyNote],
               ] as const
-            ).map(([value, label, note]) => (
-              <label
-                key={value}
-                className="flex cursor-pointer items-start gap-2 rounded-md border border-hairline px-3 py-2"
-              >
-                <input
-                  type="radio"
-                  name="mineru-pack"
-                  className="mt-0.5"
-                  disabled={controlsLocked}
-                  checked={packChoice === value}
-                  onChange={() => void handlePackChange(value)}
-                />
-                <span>
-                  <span className="block text-xs font-medium text-ink">{label}</span>
-                  <span className="block text-[11px] text-ink-muted">{note}</span>
-                </span>
-              </label>
-            ))}
+            ).map(([value, label, note]) => {
+              const selected = packChoice === value
+              return (
+                <label
+                  key={value}
+                  className={cn(
+                    'flex cursor-pointer items-start justify-between gap-2 rounded-md border px-3 py-2 transition-colors',
+                    selected
+                      ? 'border-accent-blue bg-accent-blue-soft ring-1 ring-accent-blue/40'
+                      : 'border-hairline bg-surface hover:border-ink-muted',
+                  )}
+                >
+                  <span className="flex items-start gap-2">
+                    <input
+                      type="radio"
+                      name="mineru-pack"
+                      className="mt-0.5"
+                      disabled={controlsLocked}
+                      checked={selected}
+                      onChange={() => void handlePackChange(value)}
+                    />
+                    <span>
+                      <span
+                        className={cn(
+                          'block text-xs font-medium',
+                          selected ? 'font-semibold text-accent-blue' : 'text-ink',
+                        )}
+                      >
+                        {label}
+                      </span>
+                      <span className="block text-[11px] text-ink-muted">{note}</span>
+                    </span>
+                  </span>
+                  {selected && (
+                    <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent-blue" aria-hidden="true" />
+                  )}
+                </label>
+              )
+            })}
           </fieldset>
         </section>
 
@@ -743,11 +770,6 @@ export function SetupDialog({
                   style={{ width: `${downloadPct}%` }}
                 />
               </div>
-            )}
-            {downloadProgress.activeFile && (
-              <p className="truncate font-mono text-[10px] text-ink-secondary">
-                {downloadProgress.activeFile}
-              </p>
             )}
           </div>
         )}

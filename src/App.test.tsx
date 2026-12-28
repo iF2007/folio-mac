@@ -1,6 +1,6 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
-import { FALLBACK_PRESETS } from './features/settings/defaults'
+import { FALLBACK_PRESETS, FALLBACK_PROVIDERS } from './features/settings/defaults'
 import App from './App'
 import {
   BANNED_COPY_WORDS,
@@ -137,7 +137,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.0-alpha.7',
+      version: '0.1.0-alpha.8',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -313,7 +313,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.0-alpha.7',
+      version: '0.1.0-alpha.8',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -369,6 +369,696 @@ describe('Quiet Atelier Shell', () => {
       spyChatReadiness.mockRestore()
       spySetupStatus.mockRestore()
       spyListJobs.mockRestore()
+    }
+  })
+
+  it('opens QuickRoutingPopover outside Settings, lists all 8 capabilities, switches routes with persistence & refreshes setupNeeded, and navigates to Settings routing tab (R1.3)', async () => {
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      transformCallback: () => 0,
+      invoke: async () => 0,
+      unregisterCallback: () => {},
+    }
+    ;(window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: () => {},
+    }
+
+    let persisted = {
+      theme: 'dark' as const,
+      locale: 'zh-CN',
+      typography: {
+        font_family: 'sans' as const,
+        font_size_px: 16,
+        line_height: 1.75,
+        measure_ch: 68,
+        preload_pages: 2,
+        original_dark_invert: false,
+        view_mode: 'split' as const,
+      },
+      service_hub: structuredClone(FALLBACK_PRESETS.hybrid_fast),
+      setup: {
+        completed: true,
+        deferred: false,
+        auto_start_mineru: true,
+        mineru_choice: 'local' as const,
+        pack_choice: 'recommended' as const,
+      },
+    }
+
+    const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([])
+    const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
+    const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
+    const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
+      name: 'Folio',
+      version: '0.1.0-alpha.8',
+      platform: 'macos',
+      arch: 'aarch64',
+      target_baseline: 'M1 Pro 16GB',
+      active_cloud_count: 0,
+      offline_lock: false,
+    })
+    const spySettings = vi.spyOn(ipc, 'getSettings').mockImplementation(async () => structuredClone(persisted))
+    const spySaveSettings = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
+      persisted = structuredClone(next) as typeof persisted
+      return structuredClone(persisted)
+    })
+    const spyListProviders = vi
+      .spyOn(ipc, 'listProviders')
+      .mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
+    const spyChatReadiness = vi.spyOn(ipc, 'checkChatReadiness').mockResolvedValue({
+      configured: true,
+      provider_id: 'omlx',
+      model_id: null,
+      has_cloud_key: false,
+    })
+    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockImplementation(async () => {
+      const localOcr = persisted.service_hub.routes.some(
+        (r) =>
+          r.capability === 'ocr' &&
+          r.enabled &&
+          r.target === 'local' &&
+          r.provider_id === 'mineru_local',
+      )
+      return {
+        runtime: {
+          mineru_api_found: false,
+          mineru_version_ok: false,
+          python_found: true,
+          python_version: '3.12',
+          python_ok: true,
+          uv_found: true,
+          onnx_ready: false,
+          torch_ready: false,
+          gguf_ready: false,
+          mlx_ready: false,
+          small_backend: 'onnx',
+          vlm_engine: 'llama-cpp',
+          default_tier: 'standard',
+          required_models: ['MinerU-4.5_models_onnx'],
+          missing_models: ['MinerU-4.5_models_onnx'],
+          downloads: [],
+          runtime_ready: false,
+          install_hint: '',
+        },
+        setup: {
+          completed: true,
+          deferred: false,
+          auto_start_mineru: true,
+          mineru_choice: 'local',
+          pack_choice: 'recommended',
+        },
+        mineru_reachable: false,
+        local_ocr: localOcr,
+        show_setup: false,
+      }
+    })
+    const spyListJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+    const spyPresets = vi.spyOn(ipc, 'getPresets').mockResolvedValue(structuredClone(FALLBACK_PRESETS))
+    const spyCatalog = vi.spyOn(ipc, 'listModelCatalog').mockResolvedValue([])
+    const spyBudget = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
+      device_profile: 'M1 Pro 16GB',
+      total_unified_memory_mb: 16_384,
+      app_safe_limit_mb: 8_704,
+      naive_sum_mb: 256,
+      peak_active_mb: 256,
+      resident_mb: 0,
+      active_local_providers: ['omlx'],
+      mutual_exclusion_groups: [],
+      over_safe_limit: false,
+      pressure_level: 'normal',
+      vlm_idle_unload_secs: 90,
+      translator_idle_unload_secs: 180,
+      summary: 'ok',
+    })
+    const spySecrets = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: false,
+      status: 'stopped',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+
+    const selectOption = async (testId: string, label: string) => {
+      const trigger = await screen.findByTestId(testId)
+      fireEvent.click(trigger)
+      const opt = await screen.findByRole('option', { name: label })
+      fireEvent.pointerDown(opt)
+      fireEvent.mouseDown(opt)
+      fireEvent.pointerUp(opt)
+      fireEvent.mouseUp(opt)
+      fireEvent.click(opt)
+    }
+
+    let unmountApp: (() => void) | null = null
+    try {
+      const rendered = render(<App />)
+      unmountApp = rendered.unmount
+
+      // On Library view (outside Settings), local OCR requires setup initially
+      expect(await screen.findByRole('button', { name: '完成本地解析设置' })).toBeInTheDocument()
+
+      // Open Quick Routing Popover from global header
+      fireEvent.click(screen.getByTestId('quick-routing-trigger'))
+      expect(await screen.findByTestId('quick-routing-popover')).toBeInTheDocument()
+
+      // All 8 capability rows are rendered
+      for (const cap of [
+        'ocr',
+        'chat',
+        'vision_qa',
+        'translation',
+        'embedding',
+        'reranker',
+        'dictionary',
+        'postprocess',
+      ]) {
+        expect(screen.getByTestId(`quick-route-row-${cap}`)).toBeInTheDocument()
+      }
+
+      // Switch OCR target to cloud -> persists preset=custom, increments cloud count, clears setupNeeded
+      await selectOption('quick-route-target-ocr', '云端')
+      await waitFor(() => {
+        expect(spySaveSettings).toHaveBeenCalled()
+        expect(persisted.service_hub.preset).toBe('custom')
+        expect(
+          persisted.service_hub.routes.find((r) => r.capability === 'ocr')?.target,
+        ).toBe('cloud')
+      })
+      await waitFor(() => {
+        expect(screen.getByTestId('cloud-count-badge')).toHaveTextContent('云端 1 项')
+        expect(screen.queryByRole('button', { name: '完成本地解析设置' })).not.toBeInTheDocument()
+      })
+
+      // Switch translation to cloud -> pick Google 翻译（免 API Key）
+      await selectOption('quick-route-target-translation', '云端')
+      await waitFor(() => {
+        expect(
+          persisted.service_hub.routes.find((r) => r.capability === 'translation')?.target,
+        ).toBe('cloud')
+      })
+      await selectOption('quick-route-provider-translation', 'Google 翻译（免 API Key）')
+      await waitFor(() => {
+        const trRoute = persisted.service_hub.routes.find((r) => r.capability === 'translation')
+        expect(trRoute?.provider_id).toBe('google_translate')
+        expect(trRoute?.model_id).toBe('google-translate-free')
+      })
+
+      // Switch translation to local -> oMLX (whose default_models only contains embeddinggemma-2):
+      // model_id MUST be null, NOT 'embeddinggemma-2'!
+      await selectOption('quick-route-target-translation', '本地')
+      await waitFor(() => {
+        const trRoute = persisted.service_hub.routes.find((r) => r.capability === 'translation')
+        expect(trRoute?.target).toBe('local')
+        expect(trRoute?.provider_id).toBe('omlx')
+        expect(trRoute?.model_id).toBeNull()
+      })
+
+      // Switch chat to local -> oMLX also keeps model_id: null (never assigns embeddinggemma-2)
+      await selectOption('quick-route-provider-chat', 'oMLX（本地连续批处理）')
+      await waitFor(() => {
+        const chatRoute = persisted.service_hub.routes.find((r) => r.capability === 'chat')
+        expect(chatRoute?.provider_id).toBe('omlx')
+        expect(chatRoute?.model_id).toBeNull()
+      })
+
+      // Footer link jumps directly to Settings -> 能力路由 tab
+      fireEvent.click(screen.getByTestId('quick-routing-open-settings'))
+      expect(await screen.findByRole('heading', { name: '服务与模型' })).toBeInTheDocument()
+      expect(screen.getByTestId('settings-tab-routing')).toHaveAttribute('aria-selected', 'true')
+      await waitFor(() => {
+        expect(spyHealth).toHaveBeenCalled()
+      })
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+    } finally {
+      unmountApp?.()
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      delete (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__
+      spyListBooks.mockRestore()
+      spyListExcerpts.mockRestore()
+      spyNativePdf.mockRestore()
+      spyAppInfo.mockRestore()
+      spySettings.mockRestore()
+      spySaveSettings.mockRestore()
+      spyListProviders.mockRestore()
+      spyChatReadiness.mockRestore()
+      spySetupStatus.mockRestore()
+      spyListJobs.mockRestore()
+      spyPresets.mockRestore()
+      spyCatalog.mockRestore()
+      spyBudget.mockRestore()
+      spySecrets.mockRestore()
+      spyHealth.mockRestore()
+    }
+  })
+
+  it('recognizes provider_overrides.custom_local.default_model as a configured chat model in syncSettingsSummary (R1.1 + R2)', async () => {
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      transformCallback: () => 0,
+      invoke: async () => 0,
+      unregisterCallback: () => {},
+    }
+    ;(window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: () => {},
+    }
+
+    const customHub = structuredClone(FALLBACK_PRESETS.hybrid_fast)
+    customHub.routes = customHub.routes.map((r) =>
+      r.capability === 'chat'
+        ? { ...r, enabled: true, target: 'local', provider_id: 'custom_local', model_id: null }
+        : r,
+    )
+    customHub.provider_overrides = {
+      custom_local: {
+        base_url: 'http://127.0.0.1:1234/v1',
+        api_protocol: 'responses',
+        default_model: 'qwen3-8b',
+      },
+    }
+
+    const book = {
+      id: 'bk_gw',
+      title: 'Gateway Readiness Paper',
+      authors_json: '[]',
+      file_path: '/tmp/gw.pdf',
+      file_sha256: 'sha',
+      file_format: 'pdf',
+      page_count: 1,
+      last_page_idx: 0,
+      parse_tier: 'standard',
+      parse_mode: 'auto',
+      engine_id: 'mineru_local',
+      added_at: 1,
+      updated_at: 1,
+    }
+
+    const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([book])
+    const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
+    const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
+    const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
+      name: 'Folio',
+      version: '0.1.0-alpha.8',
+      platform: 'macos',
+      arch: 'aarch64',
+      target_baseline: 'M1 Pro 16GB',
+      active_cloud_count: 0,
+      offline_lock: false,
+    })
+    const spySettings = vi.spyOn(ipc, 'getSettings').mockResolvedValue({
+      theme: 'dark',
+      locale: 'zh-CN',
+      typography: {
+        font_family: 'sans',
+        font_size_px: 16,
+        line_height: 1.75,
+        measure_ch: 68,
+        preload_pages: 2,
+        original_dark_invert: false,
+        view_mode: 'reflow',
+      },
+      service_hub: customHub,
+      setup: {
+        completed: true,
+        deferred: false,
+        auto_start_mineru: true,
+        mineru_choice: 'local',
+        pack_choice: 'recommended',
+      },
+    })
+    // Keep checkChatReadiness pending so syncSettingsSummary's local readiness logic drives UI
+    const spyChatReadiness = vi.spyOn(ipc, 'checkChatReadiness').mockReturnValue(new Promise(() => {}))
+    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockReturnValue(new Promise(() => {}))
+    const spyListJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+    const spyGetBlocks = vi.spyOn(ipc, 'getBookBlocks').mockResolvedValue([])
+    const spyNativeBlocks = vi.spyOn(ipc, 'getBookNativeBlocks').mockResolvedValue([])
+    const spyToc = vi.spyOn(ipc, 'getBookToc').mockResolvedValue([])
+    const spySnaps = vi.spyOn(ipc, 'listPageSnapshots').mockResolvedValue([])
+    const spyConvs = vi.spyOn(ipc, 'listConversations').mockResolvedValue([])
+    const spyViewport = vi.spyOn(ipc, 'updateViewportPriority').mockResolvedValue()
+
+    let unmountApp: (() => void) | null = null
+    try {
+      const rendered = render(<App />)
+      unmountApp = rendered.unmount
+
+      fireEvent.click(await screen.findByRole('button', { name: '打开阅读' }))
+      fireEvent.click(await screen.findByRole('button', { name: '开关伴读面板' }))
+      expect(await screen.findByTestId('companion-panel')).toBeInTheDocument()
+      expect(screen.queryByTestId('companion-unconfigured-banner')).not.toBeInTheDocument()
+      expect(screen.getByText(/custom_local · qwen3-8b/)).toBeInTheDocument()
+    } finally {
+      unmountApp?.()
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      delete (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__
+      spyListBooks.mockRestore()
+      spyListExcerpts.mockRestore()
+      spyNativePdf.mockRestore()
+      spyAppInfo.mockRestore()
+      spySettings.mockRestore()
+      spyChatReadiness.mockRestore()
+      spySetupStatus.mockRestore()
+      spyListJobs.mockRestore()
+      spyGetBlocks.mockRestore()
+      spyNativeBlocks.mockRestore()
+      spyToc.mockRestore()
+      spySnaps.mockRestore()
+      spyConvs.mockRestore()
+      spyViewport.mockRestore()
+    }
+  })
+
+  it('fetches persisted settings via ipc.getSettings before writing quick route update when desktop startup hydration is still pending', async () => {
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      transformCallback: () => 0,
+      invoke: async () => 0,
+      unregisterCallback: () => {},
+    }
+    ;(window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: () => {},
+    }
+
+    const persistedOnDisk = {
+      theme: 'light' as const,
+      locale: 'zh-CN',
+      typography: {
+        font_family: 'serif' as const,
+        font_size_px: 19,
+        line_height: 1.9,
+        measure_ch: 74,
+        preload_pages: 3,
+        original_dark_invert: true,
+        view_mode: 'reflow' as const,
+      },
+      service_hub: {
+        ...structuredClone(FALLBACK_PRESETS.hybrid_fast),
+        provider_overrides: {
+          custom_local: {
+            base_url: 'http://127.0.0.1:9999/v1',
+            api_protocol: 'responses' as const,
+            default_model: 'preserved-model',
+          },
+        },
+      },
+      proxy: {
+        mode: 'custom' as const,
+        protocol: 'socks5' as const,
+        host: '127.0.0.1',
+        port: 1080,
+        username: null,
+      },
+    }
+
+    let getSettingsCallCount = 0
+    const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([])
+    const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
+    const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
+    const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
+      name: 'Folio',
+      version: '0.1.0-alpha.7',
+      platform: 'macos',
+      arch: 'aarch64',
+      target_baseline: 'M1 Pro 16GB',
+      active_cloud_count: 0,
+      offline_lock: false,
+    })
+    // First call (mount hydration) hangs; second call (write-path hydration) resolves with real disk settings.
+    const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockImplementation(() => {
+      getSettingsCallCount += 1
+      if (getSettingsCallCount === 1) return new Promise(() => {})
+      return Promise.resolve(structuredClone(persistedOnDisk))
+    })
+    const spySaveSettings = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => next)
+    const spyListProviders = vi
+      .spyOn(ipc, 'listProviders')
+      .mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
+    const spyChatReadiness = vi.spyOn(ipc, 'checkChatReadiness').mockResolvedValue({
+      configured: true,
+      provider_id: 'omlx',
+      model_id: null,
+      has_cloud_key: false,
+    })
+    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockReturnValue(new Promise(() => {}))
+    const spyListJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+
+    let unmountApp: (() => void) | null = null
+    try {
+      const rendered = render(<App />)
+      unmountApp = rendered.unmount
+
+      fireEvent.click(screen.getByTestId('quick-routing-trigger'))
+      const targetTrigger = await screen.findByTestId('quick-route-target-ocr')
+      fireEvent.click(targetTrigger)
+      const cloudOpt = await screen.findByRole('option', { name: '云端' })
+      fireEvent.pointerDown(cloudOpt)
+      fireEvent.mouseDown(cloudOpt)
+      fireEvent.pointerUp(cloudOpt)
+      fireEvent.mouseUp(cloudOpt)
+      fireEvent.click(cloudOpt)
+
+      await waitFor(() => {
+        expect(spySaveSettings).toHaveBeenCalledTimes(1)
+      })
+      const savedArg = spySaveSettings.mock.calls[0][0]
+      expect(savedArg.typography.font_size_px).toBe(19)
+      expect(savedArg.proxy?.mode).toBe('custom')
+      expect(savedArg.service_hub.provider_overrides?.custom_local?.default_model).toBe(
+        'preserved-model',
+      )
+      expect(
+        savedArg.service_hub.routes.find((r) => r.capability === 'ocr')?.target,
+      ).toBe('cloud')
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+    } finally {
+      unmountApp?.()
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      delete (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__
+      spyListBooks.mockRestore()
+      spyListExcerpts.mockRestore()
+      spyNativePdf.mockRestore()
+      spyAppInfo.mockRestore()
+      spyGetSettings.mockRestore()
+      spySaveSettings.mockRestore()
+      spyListProviders.mockRestore()
+      spyChatReadiness.mockRestore()
+      spySetupStatus.mockRestore()
+      spyListJobs.mockRestore()
+    }
+  })
+
+  it('invalidates cached translations when translation provider_overrides change (default_model / api_protocol / base_url)', async () => {
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      transformCallback: () => 0,
+      invoke: async () => 0,
+      unregisterCallback: () => {},
+    }
+    ;(window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: () => {},
+    }
+    const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { configurable: true, value: 800 })
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, value: 800 })
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      width: 1100,
+      height: 800,
+      top: 0,
+      left: 0,
+      bottom: 800,
+      right: 1100,
+      toJSON: () => {},
+    })
+
+    const customHub = structuredClone(FALLBACK_PRESETS.hybrid_fast)
+    customHub.routes = customHub.routes.map((r) =>
+      r.capability === 'translation'
+        ? { ...r, enabled: true, target: 'local', provider_id: 'custom_local', model_id: null }
+        : r,
+    )
+    customHub.provider_overrides = {
+      custom_local: {
+        base_url: 'http://127.0.0.1:1234/v1',
+        api_protocol: 'chat_completions',
+        default_model: 'model-v1',
+      },
+    }
+    let persisted = {
+      theme: 'dark' as const,
+      locale: 'zh-CN',
+      typography: {
+        font_family: 'sans' as const,
+        font_size_px: 16,
+        line_height: 1.75,
+        measure_ch: 68,
+        preload_pages: 2,
+        original_dark_invert: false,
+        view_mode: 'reflow' as const,
+      },
+      service_hub: customHub,
+      setup: {
+        completed: true,
+        deferred: false,
+        auto_start_mineru: true,
+        mineru_choice: 'local' as const,
+        pack_choice: 'recommended' as const,
+      },
+    }
+    const book = {
+      id: 'bk_ov',
+      title: 'Override Re-translate Paper',
+      authors_json: '[]',
+      file_path: '/tmp/ov.pdf',
+      file_sha256: 'sha',
+      file_format: 'pdf',
+      page_count: 1,
+      last_page_idx: 0,
+      parse_tier: 'standard',
+      parse_mode: 'auto',
+      engine_id: 'mineru_local',
+      added_at: 1,
+      updated_at: 1,
+    }
+    const block = {
+      id: 'blk_ov_1',
+      book_id: 'bk_ov',
+      page_idx: 0,
+      block_index: 0,
+      block_type: 'text',
+      bbox_json: '{"x0":0.1,"y0":0.1,"x1":0.9,"y1":0.2}',
+      text: 'Hello gateway translation',
+      tokenized_text: 'Hello gateway translation',
+    }
+
+    const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([book])
+    const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
+    const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
+    const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
+      name: 'Folio',
+      version: '0.1.0-alpha.7',
+      platform: 'macos',
+      arch: 'aarch64',
+      target_baseline: 'M1 Pro 16GB',
+      active_cloud_count: 0,
+      offline_lock: false,
+    })
+    const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockImplementation(async () => structuredClone(persisted))
+    const spySaveSettings = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
+      persisted = structuredClone(next) as typeof persisted
+      return structuredClone(persisted)
+    })
+    const spyPresets = vi.spyOn(ipc, 'getPresets').mockResolvedValue(structuredClone(FALLBACK_PRESETS))
+    const spyProviders = vi.spyOn(ipc, 'listProviders').mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
+    const spyCatalog = vi.spyOn(ipc, 'listModelCatalog').mockResolvedValue([])
+    const spyBudget = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
+      device_profile: 'M1 Pro 16GB',
+      total_unified_memory_mb: 16_384,
+      app_safe_limit_mb: 8_704,
+      naive_sum_mb: 256,
+      peak_active_mb: 256,
+      resident_mb: 0,
+      active_local_providers: ['omlx'],
+      mutual_exclusion_groups: [],
+      over_safe_limit: false,
+      pressure_level: 'normal',
+      vlm_idle_unload_secs: 90,
+      translator_idle_unload_secs: 180,
+      summary: 'ok',
+    })
+    const spySecrets = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: false,
+      status: 'stopped',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+    const spyChatReadiness = vi.spyOn(ipc, 'checkChatReadiness').mockResolvedValue({
+      configured: true,
+      provider_id: 'omlx',
+      model_id: null,
+      has_cloud_key: false,
+    })
+    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockReturnValue(new Promise(() => {}))
+    const spyListJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+    const spyGetBlocks = vi.spyOn(ipc, 'getBookBlocks').mockResolvedValue([block])
+    const spyToc = vi.spyOn(ipc, 'getBookToc').mockResolvedValue([])
+    const spySnaps = vi.spyOn(ipc, 'listPageSnapshots').mockResolvedValue([])
+    const spyConvs = vi.spyOn(ipc, 'listConversations').mockResolvedValue([])
+    const spyViewport = vi.spyOn(ipc, 'updateViewportPriority').mockResolvedValue()
+    let trCall = 0
+    const spyTranslate = vi.spyOn(ipc, 'translateBlocks').mockImplementation(async () => {
+      trCall += 1
+      return [
+        {
+          block_id: 'blk_ov_1',
+          source_text: 'Hello gateway translation',
+          translated_text: `译文版本 ${trCall}`,
+          from_cache: false,
+          shield_fallback: false,
+        },
+      ]
+    })
+
+    let unmountApp: (() => void) | null = null
+    try {
+      const rendered = render(<App />)
+      unmountApp = rendered.unmount
+
+      fireEvent.click(await screen.findByRole('button', { name: '打开阅读' }))
+      expect(await screen.findByText('Hello gateway translation')).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: '切换双语对照' }))
+      expect(await screen.findByText('译文版本 1')).toBeInTheDocument()
+
+      // Change custom_local override default_model in Settings -> Providers -> Save
+      fireEvent.click(screen.getByRole('button', { name: '设置' }))
+      fireEvent.click(await screen.findByTestId('settings-tab-providers'))
+      fireEvent.click(await screen.findByTestId('provider-tab-custom_local'))
+      const modelInput = await screen.findByTestId('custom-gateway-model-input')
+      fireEvent.change(modelInput, { target: { value: 'model-v2' } })
+      fireEvent.click(screen.getByRole('button', { name: '保存配置' }))
+
+      await waitFor(() => {
+        expect(persisted.service_hub.provider_overrides?.custom_local?.default_model).toBe(
+          'model-v2',
+        )
+      })
+
+      // Return to Reader -> stale translation was cleared and immediately re-translated
+      fireEvent.click(screen.getByRole('button', { name: '阅读' }))
+      expect(await screen.findByText('译文版本 2')).toBeInTheDocument()
+      expect(spyTranslate).toHaveBeenCalledTimes(2)
+    } finally {
+      unmountApp?.()
+      if (origOffsetHeight) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).offsetHeight
+      if (origClientHeight) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight
+      rectSpy.mockRestore()
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      delete (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__
+      spyListBooks.mockRestore()
+      spyListExcerpts.mockRestore()
+      spyNativePdf.mockRestore()
+      spyAppInfo.mockRestore()
+      spyGetSettings.mockRestore()
+      spySaveSettings.mockRestore()
+      spyPresets.mockRestore()
+      spyProviders.mockRestore()
+      spyCatalog.mockRestore()
+      spyBudget.mockRestore()
+      spySecrets.mockRestore()
+      spyHealth.mockRestore()
+      spyChatReadiness.mockRestore()
+      spySetupStatus.mockRestore()
+      spyListJobs.mockRestore()
+      spyGetBlocks.mockRestore()
+      spyToc.mockRestore()
+      spySnaps.mockRestore()
+      spyConvs.mockRestore()
+      spyViewport.mockRestore()
+      spyTranslate.mockRestore()
     }
   })
 })

@@ -91,7 +91,7 @@ export const SECTION_EMPTY_STATES: Record<
     details: [
       '本地解析引擎：MinerU 4.5.6（支持 flash / basic / standard / advanced）',
       '滑动窗口：16 页 · 并发窗口：1',
-      '默认下载源：ModelScope · 阿里云 PyPI 镜像（支持按需切换）',
+      '默认下载源：Hugging Face（支持切换 hf-mirror / ModelScope）· 阿里云 PyPI 镜像',
     ],
   },
   reader: {
@@ -135,19 +135,16 @@ export const SERVICE_HUB_COPY = {
   memoryTitle: '统一内存预算',
   modelSourceTitle: '本地模型下载源',
   pypiMirrorTitle: 'PyPI 安装镜像',
-  modelDirLabel: '模型目录',
+  modelDirLabel: '默认模型下载路径（只读）',
+  revealInFinder: '在访达中查看',
   saveConfig: '保存配置',
   saveKey: '保存密钥',
   deleteKey: '删除密钥',
   downloadModel: '下载模型',
-  downloadAll: '下载全部',
-  otherVersion: '其他版本',
-  otherVersionRepo: 'Hugging Face 仓库名',
-  otherVersionLookup: '查看文件',
-  otherVersionConfirm: '我确认这是同一系列，并且当前运行时能用',
-  otherVersionNeedHf: '其他版本请把下载源切换到 Hugging Face 或 HF-Mirror。',
+  noPresetPackHint: '由对应运行时按需拉取（无独立预置包）',
   cancelDownload: '取消下载',
   testConnection: '测试连接',
+  fetchModels: '拉取模型列表',
   enableOfflineLock: '开启离线锁',
   disableOfflineLock: '关闭离线锁',
   switchPreset: '切换预设',
@@ -156,6 +153,7 @@ export const SERVICE_HUB_COPY = {
   neverEscalate: '绝不静默上传云端',
   keyConfigured: '已存密钥',
   keyMissing: '未存密钥',
+  noApiKeyRequired: '免 API Key',
   localRuntime: '本地引擎',
   cloudProvider: '云端服务',
   installed: '已安装',
@@ -171,8 +169,10 @@ export const SERVICE_HUB_COPY = {
   memoryWarning: '当前峰值超过安全线，将触发互斥卸载。',
   localModeNoRemote: '当前为本地离线模式，拒绝发起网络下载。',
   hfMirrorEnvHint: '自动注入 HF_ENDPOINT=https://hf-mirror.com 与 HF_HUB_DISABLE_XET=1。',
-  modelscopeMissingRepo: 'ModelScope 暂无此模型镜像仓库，请切换至 HF-Mirror 或 Hugging Face。',
-  switchToHfMirror: '切换到 HF-Mirror',
+  modelscopeMissingRepo: 'ModelScope 暂无此模型镜像仓库，请切换至 hf-mirror 或 Hugging Face。',
+  switchToHfMirror: '切换到 hf-mirror',
+  translationTargetLangLabel: '默认翻译目标语言',
+  translationTargetLangHint: '自动模式会自动探测源语言并默认执行中英互译；也可显式指定固定目标语言。',
   previewModeHint: PREVIEW_MODE_NOTICE,
 } as const
 
@@ -196,10 +196,26 @@ export const MODEL_SOURCE_META: ReadonlyArray<{
   label: string
   endpoint: string
 }> = [
-  { id: 'modelscope', label: 'ModelScope', endpoint: 'modelscope.cn' },
-  { id: 'hf_mirror', label: 'HF-Mirror', endpoint: 'hf-mirror.com' },
   { id: 'huggingface', label: 'Hugging Face', endpoint: 'huggingface.co' },
+  { id: 'hf_mirror', label: 'hf-mirror', endpoint: 'hf-mirror.com' },
+  { id: 'modelscope', label: 'ModelScope', endpoint: 'modelscope.cn' },
   { id: 'local', label: '本地离线', endpoint: 'file://' },
+]
+
+export const TRANSLATION_TARGET_LANGS: ReadonlyArray<{
+  code: string
+  label: string
+}> = [
+  { code: 'auto', label: '自动（中↔英）' },
+  { code: 'zh-CN', label: '简体中文' },
+  { code: 'zh-TW', label: '繁體中文' },
+  { code: 'en', label: 'English' },
+  { code: 'ja', label: '日本語' },
+  { code: 'ko', label: '한국어' },
+  { code: 'fr', label: 'Français' },
+  { code: 'de', label: 'Deutsch' },
+  { code: 'es', label: 'Español' },
+  { code: 'ru', label: 'Русский' },
 ]
 
 export const PYPI_MIRROR_META: ReadonlyArray<{

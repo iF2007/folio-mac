@@ -9,7 +9,9 @@ use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
 use crate::core::engine_config::{MinerUSmallBackend, MinerUTierCeiling, MinerUVlmEngine};
-use crate::core::http::{check_outbound_allowed, is_loopback_or_unix_url, HttpClient, HttpError};
+use crate::core::http::{
+    check_outbound_allowed, is_loopback_or_unix_url, HttpClient, HttpError, SubprocessProxyEnv,
+};
 use crate::core::parse_leading_u32;
 use crate::core::types::{MinerUPackChoice, ModelSource, ParseTier};
 use crate::providers::model_hub::{
@@ -68,6 +70,9 @@ pub struct MinerULaunchConfig {
     /// so the local `mineru-api` subprocess cannot escape strict offline mode.
     #[serde(default)]
     pub offline_lock: bool,
+    /// Optional proxy environment variable mutations propagated from global [`HttpClient`].
+    #[serde(skip)]
+    pub proxy_env: SubprocessProxyEnv,
 }
 
 /// Inspect the installed `mineru` distribution version near a `mineru-api` binary.
@@ -321,7 +326,7 @@ impl MinerULaunchConfig {
             api_key,
             mineru_home,
             model_dir: default_folio_model_dir(),
-            model_source: ModelSource::Modelscope,
+            model_source: ModelSource::Huggingface,
             vlm_server_url: None,
             disable_image_analysis: false,
             p_cores: 6,
@@ -333,6 +338,7 @@ impl MinerULaunchConfig {
             small_backend: MinerUSmallBackend::Onnx,
             vlm_engine: MinerUVlmEngine::LlamaCpp,
             offline_lock: false,
+            proxy_env: SubprocessProxyEnv::default(),
         }
     }
 
@@ -448,6 +454,10 @@ pub fn build_mineru_env(cfg: &MinerULaunchConfig) -> BTreeMap<String, String> {
     if cfg.offline_lock {
         env.insert("MINERU_MODEL_SOURCE".into(), "local".into());
         env.insert("HF_HUB_OFFLINE".into(), "1".into());
+    } else {
+        for (k, v) in &cfg.proxy_env.set_vars {
+            env.insert(k.clone(), v.clone());
+        }
     }
 
     env
@@ -703,6 +713,14 @@ impl MinerUManager {
         // answer while the worker pipe is broken, so replace any unowned listener.
         reclaim_mineru_listener(self.config.port)?;
         let mut cmd = Command::new(&self.config.binary_path);
+        for var in &self.config.proxy_env.remove_vars {
+            cmd.env_remove(var);
+        }
+        if self.config.offline_lock {
+            for var in crate::core::http::PROXY_ENV_VARS {
+                cmd.env_remove(var);
+            }
+        }
         cmd.args(build_mineru_api_args(&self.config))
             .envs(build_mineru_env(&self.config))
             .stdout(Stdio::null())
@@ -719,12 +737,13 @@ impl MinerUManager {
                 use tokio::io::{AsyncBufReadExt, BufReader};
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    let truncated = if line.len() > MAX_STDERR_LINE_BYTES {
-                        let mut s: String = line.chars().take(MAX_STDERR_LINE_BYTES).collect();
+                    let sanitized = crate::core::http::redact_proxy_credentials(&line);
+                    let truncated = if sanitized.len() > MAX_STDERR_LINE_BYTES {
+                        let mut s: String = sanitized.chars().take(MAX_STDERR_LINE_BYTES).collect();
                         s.push('…');
                         s
                     } else {
-                        line
+                        sanitized
                     };
                     let mut guard = tail.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.len() >= MAX_STDERR_TAIL_LINES {
@@ -1090,7 +1109,7 @@ mod tests {
         let yaml = std::fs::read_to_string(mineru_home.join("config.yaml")).unwrap();
         assert!(yaml.contains("small_backend: onnx"));
         assert!(yaml.contains("engine: llama-cpp"));
-        assert!(yaml.contains("source: modelscope"));
+        assert!(yaml.contains("source: huggingface"));
         assert!(yaml.contains(&model_dir.display().to_string()));
         let _ = std::fs::remove_dir_all(&root);
     }

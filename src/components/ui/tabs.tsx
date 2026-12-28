@@ -26,7 +26,7 @@ export function TabsTab({
   return (
     <BaseTabs.Tab
       className={cn(
-        'folio-tab-underline shrink-0 whitespace-nowrap px-3 py-2 text-xs font-medium text-ink-secondary transition-colors hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue aria-selected:text-accent-blue cursor-pointer',
+        'folio-tab-underline shrink-0 whitespace-nowrap rounded-t-md px-3 py-2 text-xs font-medium text-ink-secondary transition-colors hover:bg-surface-elevated/60 hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue aria-selected:bg-accent-blue-soft/60 aria-selected:font-semibold aria-selected:text-accent-blue cursor-pointer',
         className,
       )}
       {...props}
