@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import ImageIO
 import PDFKit
 
 private final class FolioPdfDoc {
@@ -147,6 +148,77 @@ public func folio_pdf_render_tile(
         outW?.pointee = Int32(pxW)
         outH?.pointee = Int32(pxH)
         outLen?.pointee = Int32(byteCount)
+        return ptr
+    }
+}
+
+@_cdecl("folio_pdf_render_page_jpeg")
+public func folio_pdf_render_page_jpeg(
+    _ handle: UnsafeMutableRawPointer?, _ pageIdx: Int32,
+    _ dpi: Float, _ maxEdgePx: Int32, _ quality: Float,
+    _ outW: UnsafeMutablePointer<Int32>?, _ outH: UnsafeMutablePointer<Int32>?, _ outLen: UnsafeMutablePointer<Int32>?
+) -> UnsafeMutablePointer<UInt8>? {
+    autoreleasepool {
+        guard let handle = handle, pageIdx >= 0, dpi.isFinite, quality.isFinite else { return nil }
+        let doc = Unmanaged<FolioPdfDoc>.fromOpaque(handle).takeUnretainedValue().document
+        guard let page = doc.page(at: Int(pageIdx)) else { return nil }
+        let box = page.bounds(for: .mediaBox)
+        let rot = ((page.rotation % 360) + 360) % 360
+        let swapsAxes = (rot == 90 || rot == 270)
+        let effW = swapsAxes ? Double(box.height) : Double(box.width)
+        let effH = swapsAxes ? Double(box.width) : Double(box.height)
+        guard effW.isFinite, effH.isFinite, effW > 0, effH > 0,
+              effW <= 100_000.0, effH <= 100_000.0 else { return nil }
+
+        let clampedDpi = Double(max(72.0, min(300.0, dpi)))
+        let maxEdge = Double(max(64, min(2048, Int(maxEdgePx))))
+        var scale = clampedDpi / 72.0
+        let maxRaw = max(effW, effH) * scale
+        guard maxRaw.isFinite, maxRaw > 0 else { return nil }
+        if maxRaw > maxEdge {
+            scale = maxEdge / max(effW, effH)
+        }
+        let rawW = min(maxEdge, ceil(effW * scale))
+        let rawH = min(maxEdge, ceil(effH * scale))
+        guard rawW.isFinite, rawH.isFinite,
+              rawW >= 1, rawH >= 1, rawW <= maxEdge, rawH <= maxEdge else { return nil }
+        let pxW = Int(rawW)
+        let pxH = Int(rawH)
+        let byteCount = pxW * pxH * 4
+        guard byteCount <= 16 * 1024 * 1024 else { return nil }
+
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: byteCount)
+        defer { buffer.deallocate() }
+        buffer.initialize(repeating: 255, count: byteCount)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue
+        guard let ctx = CGContext(
+            data: buffer,
+            width: pxW,
+            height: pxH,
+            bitsPerComponent: 8,
+            bytesPerRow: pxW * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+        page.draw(with: .mediaBox, to: ctx)
+        guard let image = ctx.makeImage() else { return nil }
+
+        guard let jpegData = CFDataCreateMutable(nil, 0),
+              let dest = CGImageDestinationCreateWithData(jpegData, "public.jpeg" as CFString, 1, nil) else {
+            return nil
+        }
+        let clampedQuality = max(0.1, min(1.0, Double(quality)))
+        let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: clampedQuality]
+        CGImageDestinationAddImage(dest, image, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+
+        let data = jpegData as Data
+        guard let ptr = allocCopy(data, outLen: outLen) else { return nil }
+        outW?.pointee = Int32(pxW)
+        outH?.pointee = Int32(pxH)
         return ptr
     }
 }

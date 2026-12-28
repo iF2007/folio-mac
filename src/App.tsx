@@ -17,7 +17,7 @@ import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Tooltip, TooltipProvider } from '@/components/ui/tooltip'
 import type { CompanionMessage } from '@/features/companion/CompanionPanel'
-import { LibraryView } from '@/features/library/LibraryView'
+import { LibraryView, type ActiveOcrEngine } from '@/features/library/LibraryView'
 import type { DictLookupResult } from '@/features/reader/DictPopover'
 import { createDefaultAppSettings, FALLBACK_PRESETS, FALLBACK_PROVIDERS } from '@/features/settings/defaults'
 import { formatRegionLabel } from '@/lib/bbox'
@@ -37,12 +37,14 @@ import {
   computeActiveCloudCount,
   DEFAULT_TYPOGRAPHY,
   hasLocalMineruOcrRoute,
+  hasLocalOvisOcrRoute,
   ipc,
   ipcErrorMessage,
   isTauriRuntime,
   listenCompanionStream,
   listenParseJobUpdated,
   normalizeParseTier,
+  OVIS_OCR3_MODEL_HUB_ID,
   type AppSettings,
   type BookRecord,
   type CapabilityId,
@@ -147,6 +149,7 @@ function setupSyncKey(settings: AppSettings): string {
 export function App() {
   const [activeNav, setActiveNav] = useState<NavSection>('library')
   const [settingsTab, setSettingsTab] = useState<ServiceHubTab>('overview')
+  const [settingsProviderId, setSettingsProviderId] = useState<string>('mineru_local')
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [theme, setTheme] = useState<ThemeMode>(() => loadStoredTheme())
   const [effectiveTheme, setEffectiveTheme] = useState<'dark' | 'light'>(() =>
@@ -156,6 +159,7 @@ export function App() {
   const [activeCloudCount, setActiveCloudCount] = useState(0)
   const [activePreset, setActivePreset] = useState<PresetId>('hybrid_fast')
   const [mineruReachable, setMineruReachable] = useState<boolean | null>(null)
+  const [ovisOcr3Installed, setOvisOcr3Installed] = useState<boolean | null>(null)
   const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null)
   const [setupOpen, setSetupOpen] = useState(false)
   const [chatModelConfigured, setChatModelConfigured] = useState(true)
@@ -365,6 +369,17 @@ export function App() {
     [applyChatReadiness],
   )
 
+  const refreshOvisOcr3Installed = useCallback(async () => {
+    if (!desktopConnected) return
+    try {
+      const catalog = await ipc.listModelCatalog()
+      const entry = catalog.find((item) => item.entry.id === OVIS_OCR3_MODEL_HUB_ID)
+      setOvisOcr3Installed(Boolean(entry?.installed))
+    } catch {
+      // non-fatal catalog probe
+    }
+  }, [desktopConnected])
+
   const refreshSetupStatus = useCallback(async () => {
     if (!desktopConnected) return
     const seq = ++setupRefreshSeqRef.current
@@ -388,8 +403,11 @@ export function App() {
       if (changed) {
         void refreshSetupStatus()
       }
+      if (hasLocalOvisOcrRoute(settings.service_hub)) {
+        void refreshOvisOcr3Installed()
+      }
     },
-    [syncSettingsSummary, refreshChatModelConfigured, refreshSetupStatus],
+    [syncSettingsSummary, refreshChatModelConfigured, refreshSetupStatus, refreshOvisOcr3Installed],
   )
 
   // Hydrate AppSettings, workspace data, and readiness probes concurrently on mount (single IPC wave).
@@ -436,6 +454,9 @@ export function App() {
         setupSyncKeyRef.current = setupSyncKey(settings)
         syncSettingsSummary(settings)
         setTheme(settings.theme)
+        if (hasLocalOvisOcrRoute(settings.service_hub)) {
+          void refreshOvisOcr3Installed()
+        }
       } else {
         notice = ipcErrorMessage(settingsRes.reason, '读取设置失败。')
       }
@@ -461,9 +482,10 @@ export function App() {
         if (cancelled) return
         setSetupStatus(status)
         setMineruReachable(status.mineru_reachable)
-        if (status.show_setup) setSetupOpen(true)
         const settings = await settingsResolved
         if (cancelled) return
+        const ovisRouted = settings ? hasLocalOvisOcrRoute(settings.service_hub) : false
+        if (status.show_setup && !ovisRouted) setSetupOpen(true)
         if (status.runtime.runtime_ready && settings && !settings.setup?.completed) {
           try {
             const saved = await ipc.saveSettings({
@@ -491,7 +513,7 @@ export function App() {
     return () => {
       cancelled = true
     }
-  }, [desktopConnected, syncSettingsSummary, applyChatReadiness])
+  }, [desktopConnected, syncSettingsSummary, applyChatReadiness, refreshOvisOcr3Installed])
 
   useEffect(() => {
     if (!desktopConnected) return
@@ -499,6 +521,10 @@ export function App() {
     const refreshMineru = () => {
       const nav = activeNavRef.current
       if (nav !== 'library' && nav !== 'settings') return
+      const currentSettings = appSettingsRef.current
+      if (currentSettings?.service_hub && !hasLocalMineruOcrRoute(currentSettings.service_hub)) {
+        return
+      }
       void ipc
         .checkMineruHealth()
         .then((health) => {
@@ -1333,9 +1359,16 @@ export function App() {
 
   const section = SECTION_EMPTY_STATES[activeNav]
   const ThemeIcon = THEME_ICONS[theme]
-  const liveLocalOcr = appSettings
+  const activeOcrEngine: ActiveOcrEngine = appSettings?.service_hub
     ? hasLocalMineruOcrRoute(appSettings.service_hub)
-    : (setupStatus?.local_ocr ?? false)
+      ? 'mineru_local'
+      : hasLocalOvisOcrRoute(appSettings.service_hub)
+        ? 'ovis_ocr3'
+        : 'other'
+    : setupStatus?.local_ocr === false
+      ? 'other'
+      : 'mineru_local'
+  const liveLocalOcr = activeOcrEngine === 'mineru_local'
   const setupNeeded = Boolean(setupStatus && liveLocalOcr && !setupStatus.runtime.runtime_ready)
   const bookExcerpts = useMemo(
     () => (activeBook ? excerpts.filter((e) => e.book_id === activeBook.id) : []),
@@ -1503,7 +1536,9 @@ export function App() {
                 activeBookId={activeBook?.id ?? null}
                 desktopConnected={desktopConnected}
                 activePreset={activePreset}
+                activeOcrEngine={activeOcrEngine}
                 mineruReachable={mineruReachable}
+                ovisOcr3Installed={ovisOcr3Installed}
                 setupNeeded={setupNeeded}
                 hasConfiguredCloudKey={hasConfiguredCloudKey}
                 onImport={() => void handleImportBook()}
@@ -1513,8 +1548,9 @@ export function App() {
                   setActiveNav('reader')
                 }}
                 onDeleteBook={(id) => void handleDeleteBook(id)}
-                onOpenSettings={(tab) => {
+                onOpenSettings={(tab, providerId) => {
                   setSettingsTab(tab ?? 'overview')
+                  if (providerId) setSettingsProviderId(providerId)
                   setActiveNav('settings')
                 }}
                 onOpenSetup={() => setSetupOpen(true)}
@@ -1526,6 +1562,7 @@ export function App() {
                   <ServiceHub
                     offlineLock={offlineLock}
                     initialTab={settingsTab}
+                    initialProviderId={settingsProviderId}
                     typography={typography}
                     onOfflineLockChange={handleToggleOfflineLock}
                     onOfflineLockSync={setOfflineLock}
@@ -1537,7 +1574,15 @@ export function App() {
                     }}
                     onLibraryRestored={() => void refreshWorkspaceAfterRestore()}
                     onMineruHealthChange={(health) => setMineruReachable(health.reachable)}
-                    onModelsChanged={() => void refreshSetupStatus()}
+                    onModelsChanged={() => {
+                      void refreshSetupStatus()
+                      if (
+                        appSettingsRef.current &&
+                        hasLocalOvisOcrRoute(appSettingsRef.current.service_hub)
+                      ) {
+                        void refreshOvisOcr3Installed()
+                      }
+                    }}
                     setupNeeded={setupNeeded}
                     onOpenSetup={() => setSetupOpen(true)}
                   />
@@ -1554,9 +1599,11 @@ export function App() {
                     epubHtml={epubHtml}
                     effectiveTheme={effectiveTheme}
                     packChoice={
-                      appSettings?.setup?.pack_choice ??
-                      setupStatus?.setup.pack_choice ??
-                      'recommended'
+                      activeOcrEngine === 'mineru_local'
+                        ? (appSettings?.setup?.pack_choice ??
+                            setupStatus?.setup.pack_choice ??
+                            'recommended')
+                        : undefined
                     }
                     translations={translations}
                     bilingualEnabled={bilingualEnabled}

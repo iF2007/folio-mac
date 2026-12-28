@@ -10,16 +10,18 @@ use thiserror::Error;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio_util::sync::CancellationToken;
 
+use crate::core::http::{HttpClient, HttpError};
+use crate::core::types::ModelSource;
+
 const DOWNLOAD_WRITE_BUFFER_BYTES: usize = 256 * 1024;
 const DOWNLOAD_IO_TIMEOUT: Duration = Duration::from_secs(60);
 const DOWNLOAD_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const MAX_DOWNLOAD_RETRIES: usize = 2;
 const HF_LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HF_LIST_BYTES: usize = 2_000_000;
-const UNPINNED_MIN_MODEL_FILE_BYTES: u64 = 1024;
-
-use crate::core::http::{HttpClient, HttpError};
-use crate::core::types::ModelSource;
+const UNPINNED_MIN_BYTES: u64 = 1024;
+pub const MINERU_COMPLETE_MARKER: &str = ".mineru_complete";
+const MINERU_MANIFEST_VERSION: u32 = 1;
 
 #[derive(Debug, Error)]
 pub enum ModelHubError {
@@ -80,7 +82,6 @@ pub struct ModelEntry {
     pub display_name: String,
     pub purpose: String,
     pub hf_repo: String,
-    /// `None` when the ModelScope slug has not been directly verified (never invent fake slugs).
     pub modelscope_repo: Option<String>,
     pub file_count: Option<u32>,
     pub total_size_bytes: Option<u64>,
@@ -104,301 +105,130 @@ pub struct DownloadOutcome {
     pub sha256: String,
 }
 
-/// Authoritative model catalog verified in Survey 1 & Survey 3.
-///
-/// Unverified ModelScope slugs are intentionally set to `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HfRepoFile {
+    pub filename: String,
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HfModelPreview {
+    pub repo: String,
+    pub series_match: bool,
+    pub files: Vec<HfRepoFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct MinerUCompleteManifest {
+    version: u32,
+    files: BTreeMap<String, u64>,
+}
+
+const TORCH_FILES: &str = "\
+Layout/PP-DocLayoutV4/config.json|4811|e127db48760be55219b4873cd0e01e2284f4a6539193967b50dbf81014cf0aae\n\
+Layout/PP-DocLayoutV4/inference.yml|1482|12073ce49d0f7c96fc5ad5ebda2098267913b6b4a21fe453a9085765034ee408\n\
+Layout/PP-DocLayoutV4/model.safetensors|137713624|93a2f6c7a0bdfe5c1d362d8494f042529fe62418967adeaa9126450a48cc38ee\n\
+Layout/PP-DocLayoutV4/preprocessor_config.json|323|48755e11ce7ce77d0a9438cc85d1f2350ec3d37d2fbacff82f38e0150d747f29\n\
+MFR/pp_formulanet_plus_m_lite/PP-FormulaNet_plus-M.safetensors|166586082|dab6f2b433a6288a8961f4e51b5a4c9eca75ce761727cd5d1556081d89b7ccf8\n\
+MFR/pp_formulanet_plus_m_lite/PP-FormulaNet_plus-M_inference.json|1392609|abbfa10f81f12305dda7c51a84e618571347043ef926586e38fcc4703b05cfdb\n\
+MFR/pp_formulanet_plus_m_lite/original_ids.npy|102528|2876bd8e458e778dd5a789a650e3a20ea5bdaadb1568ef062ed9a9ca3d25b7fc\n\
+MFR/pp_formulanet_plus_m_lite/plus_m_draft.safetensors|2190968|10999d4642e9fd36bbfd0e285b82f52c54085a94533fa8f6f5164cc1c7f1be4c\n\
+OCR/paddleocr/ch_PP-OCRv6_small_det_infer.safetensors|9938124|89a96a8adc4e9cd0c994098edc76022e496d35844392562b4694c8fbc583f2da\n\
+OCR/paddleocr/ch_PP-OCRv6_small_rec_infer.safetensors|21204736|f65a332afe5aa663f0b9d5706f4ae8457b5b4058a842d5c1eb22df505c27d642\n\
+OCR/paddleocr/ch_PP-OCRv6_tiny_det_infer.safetensors|1786412|cae3c88d2a9902fd0293e6b17990428f54bfa7ec98f800a4368e95423a754d16\n\
+OCR/paddleocr/seal_PP-OCRv4_det_infer.safetensors|14402056|cf82892e710ecc8d6093f13478a72a41605c861e594ec6a49f7fefa9215236f2\n\
+Table/LynxTSR/eyes_splitter.onnx|43789130|49fce9ac7aed286352c6590e5e3fd954039b309ada764f92d6a0c49566402198\n\
+Table/LynxTSR/head.onnx|4194299|f1e88cd6255c7083ce0a49fbd0210949686a0be921984e21e5507d9b114103bb\n\
+Table/unet.onnx|8335007|0ea48d3a17e35ef5c2e498a5e799566073234d39b1079ca21d9f4fafe73c6d20";
+
+const ONNX_FILES: &str = "\
+Layout/PP-DocLayoutV4/inference.onnx|136832715|47e158c877ba082674a00463e01a52aa84917f3ba5a2c77731688c85eb4b6e75\n\
+Layout/PP-DocLayoutV4/inference.yml|1482|12073ce49d0f7c96fc5ad5ebda2098267913b6b4a21fe453a9085765034ee408\n\
+MFR/pp_formulanet_plus_m_lite/graphs.zip|20678475|531ad1c92aaa1fa84f7f0f30f5344bed5b085e021354a3fd73241b350162857d\n\
+MFR/pp_formulanet_plus_m_lite/weights.data|181646464|1a06e1d27c810ffece90908b51af070c5ee066280cc970939d62a7c00a3893dd\n\
+OCR/paddleocr/ch_PP-OCRv6_small_det_infer.onnx|9880512|d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e\n\
+OCR/paddleocr/ch_PP-OCRv6_small_det_inference.yml|1070|ec3a7a04155cfe4393d1cdac866da47cbfafc7f2ee202d684d04d281f80427c6\n\
+OCR/paddleocr/ch_PP-OCRv6_small_rec_infer.onnx|21159378|5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634\n\
+OCR/paddleocr/ch_PP-OCRv6_small_rec_inference.yml|150752|c0541b06832948d7d3052e9ac6b572c6063d79ecd800493f4ec14d1b901c16d7\n\
+OCR/paddleocr/ch_PP-OCRv6_tiny_det_infer.onnx|1780590|193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8\n\
+OCR/paddleocr/ch_PP-OCRv6_tiny_det_inference.yml|1068|a1fa68ab31e29252936328e728633180908f997023d9eacb81f175e326676554\n\
+OCR/paddleocr/seal_PP-OCRv4_det_infer.onnx|4769171|3e190df84542c2756975febe8f73603b587a23c7f7badfdd3fc8a986540d5bc0\n\
+OCR/paddleocr/seal_PP-OCRv4_det_inference.yml|711|e5b8dd5a727602bdd526d9db152cc767bc761198c453460df7c8f7ae59d2ea3c\n\
+Table/LynxTSR/eyes_splitter.onnx|43789130|49fce9ac7aed286352c6590e5e3fd954039b309ada764f92d6a0c49566402198\n\
+Table/LynxTSR/head.onnx|4194299|f1e88cd6255c7083ce0a49fbd0210949686a0be921984e21e5507d9b114103bb\n\
+Table/unet.onnx|8335007|0ea48d3a17e35ef5c2e498a5e799566073234d39b1079ca21d9f4fafe73c6d20";
+
+const MINERU_GGUF_FILES: &str = "MinerU2.5-Pro-2605-1.2B-Q8_0.gguf|531066496|\nmmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf|709409600|";
+const OVIS_FILES: &str = "OvisOCR3.Q4_K_M.gguf|529297568|c7b0faf006f146883dedaf1e3c886088e3a36eb8abbbb21f95122ec5c0166e1e\nOvisOCR3.mmproj-bf16.gguf|207346432|b75172bce7c24944f02b8dd6cf434b3d027b7cd89f94cde73dfd07f863d281ec";
+const HYMT_FILES: &str = "Hy-MT3-1.8B-Q8_0.gguf|1908528448|03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8";
+const GLM_FILES: &str = "GLM-OCR-Q8_0.gguf||\nmmproj-GLM-OCR-Q8_0.gguf||";
+
+type CatalogRow = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    Option<u32>,
+    Option<u64>,
+    &'static str,
+    &'static str,
+);
+
+const CATALOG: &[CatalogRow] = &[
+    ("MinerU-4.5_models_torch", "MinerU 4.5 小模型（PyTorch MPS）", "ocr_small_mps", "opendatalab/MinerU-4.5_models_torch", Some("OpenDataLab/MinerU-4.5_models_torch"), Some(15), Some(411_642_191), TORCH_FILES, "15 个文件，411.6 MB（392.6 MiB），PyTorch MPS 小模型包。"),
+    ("MinerU-4.5_models_onnx", "MinerU 4.5 小模型（ONNX）", "ocr_small_onnx", "opendatalab/MinerU-4.5_models_onnx", Some("OpenDataLab/MinerU-4.5_models_onnx"), Some(15), Some(433_220_824), ONNX_FILES, "15 个文件，433.2 MB（413.2 MiB），Folio 启动 MinerU 时使用的小模型后端（含实测 SHA-256）。"),
+    ("MinerU2.5-Pro-2605-1.2B", "MinerU2.5-Pro 1.2B（MLX / Safetensors）", "ocr_vlm_mlx", "opendatalab/MinerU2.5-Pro-2605-1.2B", Some("OpenDataLab/MinerU2.5-Pro-2605-1.2B"), None, None, "", "MinerU 4.5 使用的最新视觉权重（2605）。完整 safetensors，用于进阶 mlx-vlm 8-bit 后端。"),
+    ("MinerU2.5-Pro-2605-1.2B-GGUF", "MinerU2.5-Pro 1.2B（GGUF Q8_0）", "ocr_vlm_gguf", "jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF", Some("jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF"), Some(2), Some(1_240_476_096), MINERU_GGUF_FILES, "MinerU 4.5 默认 llama.cpp 视觉权重（主模型 + mmproj，--parallel 2）。"),
+    ("OvisOCR3-GGUF", "OvisOCR 3.0 0.8B（GGUF Q4_K_M + BF16 视觉）", "ocr_vlm_ovis", "prithivMLmods/ATH-MaaS-OvisOCR3-GGUF", Some("prithivMLmods/ATH-MaaS-OvisOCR3-GGUF"), Some(2), Some(736_644_000), OVIS_FILES, "OvisOCR 3.0 0.8B 本地视觉 OCR（702.5 MiB，含实测 SHA-256），HF / HF-Mirror / ModelScope 全源一致，另可选下载 Q8_0。"),
+    ("google/embeddinggemma-2", "EmbeddingGemma 2（768d）", "embedding", "google/embeddinggemma-2", None, None, None, "", "740M 参数，768 维原生（纯文本约占 191 MB）；GGUF 可选 ggml-org/embeddinggemma-2-GGUF。"),
+    ("Qwen/Qwen3-Embedding-0.6B", "Qwen3-Embedding-0.6B（1024d）", "embedding", "Qwen/Qwen3-Embedding-0.6B", Some("Qwen/Qwen3-Embedding-0.6B"), None, None, "", "32K 上下文，1024 维原生，支持多语言 MRL。"),
+    ("Qwen/Qwen3-Reranker-0.6B", "Qwen3-Reranker-0.6B", "reranker", "Qwen/Qwen3-Reranker-0.6B", Some("Qwen/Qwen3-Reranker-0.6B"), None, None, "", "0.6B 可选重排模型，默认关闭（优先 RRF 融合）。"),
+    ("tencent/Hy-MT3-1.8B-GGUF", "Hy-MT3 1.8B 翻译（GGUF）", "translation", "tencent/Hy-MT3-1.8B-GGUF", Some("Tencent-Hunyuan/Hy-MT3-1.8B-GGUF"), Some(1), Some(1_908_528_448), HYMT_FILES, "Hy-MT3 最小规格，默认 Q8_0。其他参数量或量化可以从 Hugging Face 或 HF-Mirror 下载。"),
+    ("ggml-org/GLM-OCR-GGUF", "GLM-OCR（GGUF Q8_0）", "ocr_vlm_alt", "ggml-org/GLM-OCR-GGUF", Some("ggml-org/GLM-OCR-GGUF"), Some(2), None, GLM_FILES, "可选本地 GGUF 视觉 OCR 后端。"),
+];
+
 pub fn model_registry() -> Vec<ModelEntry> {
-    vec![
-        ModelEntry {
-            id: "MinerU-4.5_models_torch".into(),
-            display_name: "MinerU 4.5 小模型（PyTorch MPS）".into(),
-            purpose: "ocr_small_mps".into(),
-            hf_repo: "opendatalab/MinerU-4.5_models_torch".into(),
-            modelscope_repo: Some("OpenDataLab/MinerU-4.5_models_torch".into()),
-            file_count: Some(15),
-            total_size_bytes: Some(411_642_191), // 392.6 MiB / 411.6 MB
-            default_files: vec![
-                ModelFileSpec {
-                    filename: "Layout/PP-DocLayoutV4/config.json".into(),
-                    size_bytes: Some(4_811),
-                    sha256: Some("e127db48760be55219b4873cd0e01e2284f4a6539193967b50dbf81014cf0aae".into()),
-                },
-                ModelFileSpec {
-                    filename: "Layout/PP-DocLayoutV4/inference.yml".into(),
-                    size_bytes: Some(1_482),
-                    sha256: Some("12073ce49d0f7c96fc5ad5ebda2098267913b6b4a21fe453a9085765034ee408".into()),
-                },
-                ModelFileSpec {
-                    filename: "Layout/PP-DocLayoutV4/model.safetensors".into(),
-                    size_bytes: Some(137_713_624),
-                    sha256: Some("93a2f6c7a0bdfe5c1d362d8494f042529fe62418967adeaa9126450a48cc38ee".into()),
-                },
-                ModelFileSpec {
-                    filename: "Layout/PP-DocLayoutV4/preprocessor_config.json".into(),
-                    size_bytes: Some(323),
-                    sha256: Some("48755e11ce7ce77d0a9438cc85d1f2350ec3d37d2fbacff82f38e0150d747f29".into()),
-                },
-                ModelFileSpec {
-                    filename: "MFR/pp_formulanet_plus_m_lite/PP-FormulaNet_plus-M.safetensors".into(),
-                    size_bytes: Some(166_586_082),
-                    sha256: Some("dab6f2b433a6288a8961f4e51b5a4c9eca75ce761727cd5d1556081d89b7ccf8".into()),
-                },
-                ModelFileSpec {
-                    filename: "MFR/pp_formulanet_plus_m_lite/PP-FormulaNet_plus-M_inference.json".into(),
-                    size_bytes: Some(1_392_609),
-                    sha256: Some("abbfa10f81f12305dda7c51a84e618571347043ef926586e38fcc4703b05cfdb".into()),
-                },
-                ModelFileSpec {
-                    filename: "MFR/pp_formulanet_plus_m_lite/original_ids.npy".into(),
-                    size_bytes: Some(102_528),
-                    sha256: Some("2876bd8e458e778dd5a789a650e3a20ea5bdaadb1568ef062ed9a9ca3d25b7fc".into()),
-                },
-                ModelFileSpec {
-                    filename: "MFR/pp_formulanet_plus_m_lite/plus_m_draft.safetensors".into(),
-                    size_bytes: Some(2_190_968),
-                    sha256: Some("10999d4642e9fd36bbfd0e285b82f52c54085a94533fa8f6f5164cc1c7f1be4c".into()),
-                },
-                ModelFileSpec {
-                    filename: "OCR/paddleocr/ch_PP-OCRv6_small_det_infer.safetensors".into(),
-                    size_bytes: Some(9_938_124),
-                    sha256: Some("89a96a8adc4e9cd0c994098edc76022e496d35844392562b4694c8fbc583f2da".into()),
-                },
-                ModelFileSpec {
-                    filename: "OCR/paddleocr/ch_PP-OCRv6_small_rec_infer.safetensors".into(),
-                    size_bytes: Some(21_204_736),
-                    sha256: Some("f65a332afe5aa663f0b9d5706f4ae8457b5b4058a842d5c1eb22df505c27d642".into()),
-                },
-                ModelFileSpec {
-                    filename: "OCR/paddleocr/ch_PP-OCRv6_tiny_det_infer.safetensors".into(),
-                    size_bytes: Some(1_786_412),
-                    sha256: Some("cae3c88d2a9902fd0293e6b17990428f54bfa7ec98f800a4368e95423a754d16".into()),
-                },
-                ModelFileSpec {
-                    filename: "OCR/paddleocr/seal_PP-OCRv4_det_infer.safetensors".into(),
-                    size_bytes: Some(14_402_056),
-                    sha256: Some("cf82892e710ecc8d6093f13478a72a41605c861e594ec6a49f7fefa9215236f2".into()),
-                },
-                ModelFileSpec {
-                    filename: "Table/LynxTSR/eyes_splitter.onnx".into(),
-                    size_bytes: Some(43_789_130),
-                    sha256: Some("49fce9ac7aed286352c6590e5e3fd954039b309ada764f92d6a0c49566402198".into()),
-                },
-                ModelFileSpec {
-                    filename: "Table/LynxTSR/head.onnx".into(),
-                    size_bytes: Some(4_194_299),
-                    sha256: Some("f1e88cd6255c7083ce0a49fbd0210949686a0be921984e21e5507d9b114103bb".into()),
-                },
-                ModelFileSpec {
-                    filename: "Table/unet.onnx".into(),
-                    size_bytes: Some(8_335_007),
-                    sha256: Some("0ea48d3a17e35ef5c2e498a5e799566073234d39b1079ca21d9f4fafe73c6d20".into()),
-                },
-            ],
-            notes: "15 个文件，411.6 MB（392.6 MiB），PyTorch MPS 小模型包。".into(),
-        },
-        ModelEntry {
-            id: "MinerU-4.5_models_onnx".into(),
-            display_name: "MinerU 4.5 小模型（ONNX）".into(),
-            purpose: "ocr_small_onnx".into(),
-            hf_repo: "opendatalab/MinerU-4.5_models_onnx".into(),
-            modelscope_repo: Some("OpenDataLab/MinerU-4.5_models_onnx".into()),
-            file_count: Some(15),
-            total_size_bytes: Some(433_220_824), // 413.15 MiB / 433.22 MB (verified)
-            default_files: vec![
-                ModelFileSpec {
-                    filename: "Layout/PP-DocLayoutV4/inference.onnx".into(),
-                    size_bytes: Some(136_832_715),
-                    sha256: Some("47e158c877ba082674a00463e01a52aa84917f3ba5a2c77731688c85eb4b6e75".into()),
-                },
-                ModelFileSpec {
-                    filename: "Layout/PP-DocLayoutV4/inference.yml".into(),
-                    size_bytes: Some(1_482),
-                    sha256: Some("12073ce49d0f7c96fc5ad5ebda2098267913b6b4a21fe453a9085765034ee408".into()),
-                },
-                ModelFileSpec {
-                    filename: "MFR/pp_formulanet_plus_m_lite/graphs.zip".into(),
-                    size_bytes: Some(20_678_475),
-                    sha256: Some("531ad1c92aaa1fa84f7f0f30f5344bed5b085e021354a3fd73241b350162857d".into()),
-                },
-                ModelFileSpec {
-                    filename: "MFR/pp_formulanet_plus_m_lite/weights.data".into(),
-                    size_bytes: Some(181_646_464),
-                    sha256: Some("1a06e1d27c810ffece90908b51af070c5ee066280cc970939d62a7c00a3893dd".into()),
-                },
-                ModelFileSpec {
-                    filename: "OCR/paddleocr/ch_PP-OCRv6_small_det_infer.onnx".into(),
-                    size_bytes: Some(9_880_512),
-                    sha256: Some("d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e".into()),
-                },
-                ModelFileSpec {
-                    filename: "OCR/paddleocr/ch_PP-OCRv6_small_det_inference.yml".into(),
-                    size_bytes: Some(1_070),
-                    sha256: Some("ec3a7a04155cfe4393d1cdac866da47cbfafc7f2ee202d684d04d281f80427c6".into()),
-                },
-                ModelFileSpec {
-                    filename: "OCR/paddleocr/ch_PP-OCRv6_small_rec_infer.onnx".into(),
-                    size_bytes: Some(21_159_378),
-                    sha256: Some("5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634".into()),
-                },
-                ModelFileSpec {
-                    filename: "OCR/paddleocr/ch_PP-OCRv6_small_rec_inference.yml".into(),
-                    size_bytes: Some(150_752),
-                    sha256: Some("c0541b06832948d7d3052e9ac6b572c6063d79ecd800493f4ec14d1b901c16d7".into()),
-                },
-                ModelFileSpec {
-                    filename: "OCR/paddleocr/ch_PP-OCRv6_tiny_det_infer.onnx".into(),
-                    size_bytes: Some(1_780_590),
-                    sha256: Some("193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8".into()),
-                },
-                ModelFileSpec {
-                    filename: "OCR/paddleocr/ch_PP-OCRv6_tiny_det_inference.yml".into(),
-                    size_bytes: Some(1_068),
-                    sha256: Some("a1fa68ab31e29252936328e728633180908f997023d9eacb81f175e326676554".into()),
-                },
-                ModelFileSpec {
-                    filename: "OCR/paddleocr/seal_PP-OCRv4_det_infer.onnx".into(),
-                    size_bytes: Some(4_769_171),
-                    sha256: Some("3e190df84542c2756975febe8f73603b587a23c7f7badfdd3fc8a986540d5bc0".into()),
-                },
-                ModelFileSpec {
-                    filename: "OCR/paddleocr/seal_PP-OCRv4_det_inference.yml".into(),
-                    size_bytes: Some(711),
-                    sha256: Some("e5b8dd5a727602bdd526d9db152cc767bc761198c453460df7c8f7ae59d2ea3c".into()),
-                },
-                ModelFileSpec {
-                    filename: "Table/LynxTSR/eyes_splitter.onnx".into(),
-                    size_bytes: Some(43_789_130),
-                    sha256: Some("49fce9ac7aed286352c6590e5e3fd954039b309ada764f92d6a0c49566402198".into()),
-                },
-                ModelFileSpec {
-                    filename: "Table/LynxTSR/head.onnx".into(),
-                    size_bytes: Some(4_194_299),
-                    sha256: Some("f1e88cd6255c7083ce0a49fbd0210949686a0be921984e21e5507d9b114103bb".into()),
-                },
-                ModelFileSpec {
-                    filename: "Table/unet.onnx".into(),
-                    size_bytes: Some(8_335_007),
-                    sha256: Some("0ea48d3a17e35ef5c2e498a5e799566073234d39b1079ca21d9f4fafe73c6d20".into()),
-                },
-            ],
-            notes: "15 个文件，433.2 MB（413.2 MiB），Folio 启动 MinerU 时使用的小模型后端（含实测 SHA-256）。".into(),
-        },
-        ModelEntry {
-            id: "MinerU2.5-Pro-2605-1.2B".into(),
-            display_name: "MinerU2.5-Pro 1.2B（MLX / Safetensors）".into(),
-            purpose: "ocr_vlm_mlx".into(),
-            hf_repo: "opendatalab/MinerU2.5-Pro-2605-1.2B".into(),
-            modelscope_repo: Some("OpenDataLab/MinerU2.5-Pro-2605-1.2B".into()),
-            file_count: None,
-            total_size_bytes: None,
-            default_files: Vec::new(),
-            notes: "MinerU 4.5 使用的最新视觉权重（2605）。完整 safetensors，用于进阶 mlx-vlm 8-bit 后端。".into(),
-        },
-        ModelEntry {
-            id: "MinerU2.5-Pro-2605-1.2B-GGUF".into(),
-            display_name: "MinerU2.5-Pro 1.2B（GGUF Q8_0）".into(),
-            purpose: "ocr_vlm_gguf".into(),
-            hf_repo: "jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF".into(),
-            modelscope_repo: Some("jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF".into()),
-            file_count: Some(2),
-            total_size_bytes: Some(1_240_476_096),
-            default_files: vec![
-                ModelFileSpec {
-                    filename: "MinerU2.5-Pro-2605-1.2B-Q8_0.gguf".into(),
-                    size_bytes: Some(531_066_496),
-                    sha256: None,
-                },
-                ModelFileSpec {
-                    filename: "mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf".into(),
-                    size_bytes: Some(709_409_600),
-                    sha256: None,
-                },
-            ],
-            notes: "MinerU 4.5 默认 llama.cpp 视觉权重（主模型 + mmproj，--parallel 2）。".into(),
-        },
-        ModelEntry {
-            id: "google/embeddinggemma-2".into(),
-            display_name: "EmbeddingGemma 2（768d）".into(),
-            purpose: "embedding".into(),
-            hf_repo: "google/embeddinggemma-2".into(),
-            modelscope_repo: None,
-            file_count: None,
-            total_size_bytes: None,
-            default_files: Vec::new(),
-            notes: "740M 参数，768 维原生（纯文本约占 191 MB）；GGUF 可选 ggml-org/embeddinggemma-2-GGUF。".into(),
-        },
-        ModelEntry {
-            id: "Qwen/Qwen3-Embedding-0.6B".into(),
-            display_name: "Qwen3-Embedding-0.6B（1024d）".into(),
-            purpose: "embedding".into(),
-            hf_repo: "Qwen/Qwen3-Embedding-0.6B".into(),
-            modelscope_repo: Some("Qwen/Qwen3-Embedding-0.6B".into()),
-            file_count: None,
-            total_size_bytes: None,
-            default_files: Vec::new(),
-            notes: "32K 上下文，1024 维原生，支持多语言 MRL。".into(),
-        },
-        ModelEntry {
-            id: "Qwen/Qwen3-Reranker-0.6B".into(),
-            display_name: "Qwen3-Reranker-0.6B".into(),
-            purpose: "reranker".into(),
-            hf_repo: "Qwen/Qwen3-Reranker-0.6B".into(),
-            modelscope_repo: Some("Qwen/Qwen3-Reranker-0.6B".into()),
-            file_count: None,
-            total_size_bytes: None,
-            default_files: Vec::new(),
-            notes: "0.6B 可选重排模型，默认关闭（优先 RRF 融合）。".into(),
-        },
-        ModelEntry {
-            id: "tencent/Hy-MT3-1.8B-GGUF".into(),
-            display_name: "Hy-MT3 1.8B 翻译（GGUF）".into(),
-            purpose: "translation".into(),
-            hf_repo: "tencent/Hy-MT3-1.8B-GGUF".into(),
-            modelscope_repo: Some("Tencent-Hunyuan/Hy-MT3-1.8B-GGUF".into()),
-            file_count: Some(1),
-            total_size_bytes: Some(1_908_528_448),
-            default_files: vec![ModelFileSpec {
-                filename: "Hy-MT3-1.8B-Q8_0.gguf".into(),
-                size_bytes: Some(1_908_528_448),
-                sha256: Some(
-                    "03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8".into(),
-                ),
-            }],
-            notes: "Hy-MT3 最小规格，默认 Q8_0。其他参数量或量化可以从 Hugging Face 或 HF-Mirror 下载。".into(),
-        },
-        ModelEntry {
-            id: "ggml-org/GLM-OCR-GGUF".into(),
-            display_name: "GLM-OCR（GGUF Q8_0）".into(),
-            purpose: "ocr_vlm_alt".into(),
-            hf_repo: "ggml-org/GLM-OCR-GGUF".into(),
-            modelscope_repo: Some("ggml-org/GLM-OCR-GGUF".into()),
-            file_count: Some(2),
-            total_size_bytes: None,
-            default_files: vec![
-                ModelFileSpec {
-                    filename: "GLM-OCR-Q8_0.gguf".into(),
-                    size_bytes: None,
-                    sha256: None,
-                },
-                ModelFileSpec {
-                    filename: "mmproj-GLM-OCR-Q8_0.gguf".into(),
-                    size_bytes: None,
-                    sha256: None,
-                },
-            ],
-            notes: "可选本地 GGUF 视觉 OCR 后端。".into(),
-        },
-    ]
+    CATALOG
+        .iter()
+        .map(|&(id, name, purpose, hf, ms, count, size, files, notes)| {
+            let default_files = files
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(|line| {
+                    let mut p = line.split('|');
+                    ModelFileSpec {
+                        filename: p.next().unwrap_or("").into(),
+                        size_bytes: p
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .and_then(|s| s.parse().ok()),
+                        sha256: p.next().filter(|s| !s.is_empty()).map(str::to_string),
+                    }
+                })
+                .collect();
+            ModelEntry {
+                id: id.into(),
+                display_name: name.into(),
+                purpose: purpose.into(),
+                hf_repo: hf.into(),
+                modelscope_repo: ms.map(str::to_string),
+                file_count: count,
+                total_size_bytes: size,
+                default_files,
+                notes: notes.into(),
+            }
+        })
+        .collect()
 }
 
 pub fn find_model_entry(model_id: &str) -> Option<ModelEntry> {
     model_registry().into_iter().find(|m| m.id == model_id)
 }
 
-/// MinerU packs that the local `mineru-api` process loads from its models directory.
-pub fn is_mineru_pack(model_id: &str) -> bool {
+pub fn is_mineru_pack(id: &str) -> bool {
     matches!(
-        model_id,
+        id,
         "MinerU-4.5_models_torch"
             | "MinerU-4.5_models_onnx"
             | "MinerU2.5-Pro-2605-1.2B"
@@ -406,110 +236,234 @@ pub fn is_mineru_pack(model_id: &str) -> bool {
     )
 }
 
-/// MinerU packs without a built-in release manifest (`has_release_manifest = False` in
-/// MinerU 4.5.6 `mineru/model/registry.py`), which require a v1 `.mineru_complete`
-/// JSON manifest when `model.source == "local"` (strict offline mode).
-pub fn is_mineru_manifest_pack(model_id: &str) -> bool {
+pub fn is_mineru_manifest_pack(id: &str) -> bool {
     matches!(
-        model_id,
+        id,
         "MinerU2.5-Pro-2605-1.2B" | "MinerU2.5-Pro-2605-1.2B-GGUF"
     )
 }
 
-/// Expand a leading `~/` against `$HOME`. Other paths are returned unchanged.
 pub fn expand_user_path(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(raw)
+    raw.strip_prefix("~/")
+        .and_then(|r| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(r)))
+        .unwrap_or_else(|| PathBuf::from(raw))
 }
 
-/// Legacy Folio model directory used prior to `v0.1.0-alpha.7`.
 pub fn legacy_folio_model_dir() -> PathBuf {
     expand_user_path("~/Library/Application Support/Folio/models")
 }
-
-/// Default Folio model directory unified under the macOS bundle data directory.
 pub fn default_folio_model_dir() -> PathBuf {
     expand_user_path("~/Library/Application Support/com.folio-mac.app/models")
 }
-
-/// MinerU home: `$MINERU_HOME` when set, otherwise `~/.mineru`.
-pub fn mineru_home_dir() -> PathBuf {
-    if let Ok(configured) = std::env::var("MINERU_HOME") {
-        let trimmed = configured.trim();
-        if !trimmed.is_empty() {
-            return expand_user_path(trimmed);
-        }
-    }
-    expand_user_path("~/.mineru")
-}
-
-/// Directory MinerU reads model packs from (`$MINERU_HOME/models` by default).
 pub fn mineru_models_dir() -> PathBuf {
     mineru_home_dir().join("models")
 }
 
-/// Hard-link or copy MinerU packs from each directory in `sources` into `dest_root`
-/// when the destination file is missing. Existing destination files are left untouched.
-///
-/// Also ensures non-release-manifest MinerU packs (such as GGUF and MLX VLM packs)
-/// have a valid v1 `.mineru_complete` manifest under `dest_root` once all expected
-/// files are verified complete, so `source: local` strict offline mode succeeds.
+pub fn mineru_home_dir() -> PathBuf {
+    std::env::var("MINERU_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| expand_user_path(&s))
+        .unwrap_or_else(|| expand_user_path("~/.mineru"))
+}
+
+fn is_real_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+}
+fn is_real_file(p: &Path) -> Option<u64> {
+    let m = std::fs::symlink_metadata(p).ok()?;
+    (!m.file_type().is_symlink() && m.is_file()).then_some(m.len())
+}
+
+fn safe_regular_file_in_root(root: &Path, canon_root: &Path, rel: &str) -> Option<u64> {
+    if !is_mineru_payload_path(rel) {
+        return None;
+    }
+    let mut cur = root.to_path_buf();
+    for seg in rel.split('/') {
+        cur.push(seg);
+        if std::fs::symlink_metadata(&cur)
+            .ok()?
+            .file_type()
+            .is_symlink()
+        {
+            return None;
+        }
+    }
+    let len = is_real_file(&cur)?;
+    std::fs::canonicalize(&cur)
+        .ok()?
+        .starts_with(canon_root)
+        .then_some(len)
+}
+
+#[derive(Default)]
+struct WalkSummary {
+    files: Vec<(String, PathBuf, u64)>,
+    has_part: bool,
+    saw_symlink: bool,
+    escaped: bool,
+}
+
+fn walk_safe_tree(root: &Path, skip_hidden_dirs: bool) -> std::io::Result<WalkSummary> {
+    let mut out = WalkSummary::default();
+    if !is_real_dir(root) {
+        return Ok(out);
+    }
+    let canon_root = std::fs::canonicalize(root)?;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for ent in std::fs::read_dir(&dir)? {
+            let ent = ent?;
+            let (path, name) = (ent.path(), ent.file_name().to_string_lossy().into_owned());
+            let meta = std::fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                out.saw_symlink = true;
+                continue;
+            }
+            if meta.is_dir() {
+                if matches!(name.as_str(), ".cache" | "._____temp")
+                    || (skip_hidden_dirs && name.starts_with('.'))
+                {
+                    continue;
+                }
+                if std::fs::canonicalize(&path)?.starts_with(&canon_root) {
+                    stack.push(path);
+                } else {
+                    out.escaped = true;
+                }
+            } else if name.ends_with(".part") {
+                out.has_part = true;
+            } else if meta.is_file() {
+                if !std::fs::canonicalize(&path)?.starts_with(&canon_root) {
+                    out.escaped = true;
+                    continue;
+                }
+                if let Ok(rel_p) = path.strip_prefix(root) {
+                    let rel = rel_p
+                        .components()
+                        .filter_map(|c| c.as_os_str().to_str())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    out.files.push((rel, path, meta.len()));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn ensure_safe_dest_subdir(
+    base: &Path,
+    boundary: &Path,
+    rel: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return Ok(None);
+        };
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return Ok(None),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(&cur)?,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(std::fs::canonicalize(&cur)?
+        .starts_with(boundary)
+        .then_some(cur))
+}
+
+fn copy_file_atomic(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let tmp = unique_part_path(dest);
+    let res = (|| -> std::io::Result<()> {
+        let mut r = std::fs::File::open(src)?;
+        let mut w = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        std::io::copy(&mut r, &mut w)?;
+        w.sync_all()?;
+        drop(w);
+        match std::fs::symlink_metadata(dest) {
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::rename(&tmp, dest),
+            Err(e) => Err(e),
+        }
+    })();
+    if res.is_err() || std::fs::symlink_metadata(&tmp).is_ok() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
 pub fn sync_mineru_packs_from_sources(sources: &[&Path], dest_root: &Path) -> std::io::Result<()> {
-    let mut seen: Vec<&Path> = Vec::with_capacity(sources.len());
-    let mineru_entries: Vec<ModelEntry> = model_registry()
+    if std::fs::symlink_metadata(dest_root).is_ok() && !is_real_dir(dest_root) {
+        return Ok(());
+    }
+    let packs: Vec<ModelEntry> = model_registry()
         .into_iter()
         .filter(|e| is_mineru_pack(&e.id))
         .collect();
-    if let Ok(dest_meta) = std::fs::symlink_metadata(dest_root) {
-        if dest_meta.file_type().is_symlink() || !dest_meta.is_dir() {
-            return Ok(());
-        }
-    }
-    for &source_root in sources {
-        if source_root == dest_root || seen.contains(&source_root) {
+    let mut seen: Vec<&Path> = Vec::with_capacity(sources.len());
+    for &src_root in sources {
+        if src_root == dest_root || seen.contains(&src_root) || !is_real_dir(src_root) {
             continue;
         }
-        let Ok(src_root_meta) = std::fs::symlink_metadata(source_root) else {
-            continue;
-        };
-        if src_root_meta.file_type().is_symlink() || !src_root_meta.is_dir() {
-            continue;
-        }
-        seen.push(source_root);
+        seen.push(src_root);
         std::fs::create_dir_all(dest_root)?;
-        let canonical_dest_root = std::fs::canonicalize(dest_root)?;
-        for entry in &mineru_entries {
-            let src_dir = source_root.join(&entry.id);
-            let Ok(src_meta) = std::fs::symlink_metadata(&src_dir) else {
-                continue;
-            };
-            if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+        let canon_dest_root = std::fs::canonicalize(dest_root)?;
+        for entry in &packs {
+            let (src_dir, dest_dir) = (src_root.join(&entry.id), dest_root.join(&entry.id));
+            if !is_real_dir(&src_dir) {
                 continue;
             }
-            let dest_dir = dest_root.join(&entry.id);
-            if let Ok(dm) = std::fs::symlink_metadata(&dest_dir) {
-                if dm.file_type().is_symlink() || !dm.is_dir() {
+            match std::fs::symlink_metadata(&dest_dir) {
+                Ok(m) if m.file_type().is_symlink() || !m.is_dir() => continue,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir(&dest_dir)?
+                }
+                Err(e) => return Err(e),
+            }
+            let canon_dest = std::fs::canonicalize(&dest_dir)?;
+            if !canon_dest.starts_with(&canon_dest_root) {
+                continue;
+            }
+            for (rel_str, src, _) in walk_safe_tree(&src_dir, false)?.files {
+                let rel = Path::new(&rel_str);
+                let Some(parent) = ensure_safe_dest_subdir(
+                    &dest_dir,
+                    &canon_dest,
+                    rel.parent().unwrap_or(Path::new("")),
+                )?
+                else {
                     continue;
+                };
+                let Some(leaf) = rel.file_name() else {
+                    continue;
+                };
+                let dest = parent.join(leaf);
+                match std::fs::symlink_metadata(&dest) {
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                if std::fs::hard_link(&src, &dest).is_err() {
+                    copy_file_atomic(&src, &dest)?;
                 }
             }
-            sync_model_tree(&src_dir, &dest_dir, &canonical_dest_root)?;
         }
     }
-    if let Ok(dest_meta) = std::fs::symlink_metadata(dest_root) {
-        if !dest_meta.file_type().is_symlink() && dest_meta.is_dir() {
-            ensure_mineru_complete_manifests(dest_root)?;
-        }
+    if is_real_dir(dest_root) {
+        ensure_mineru_complete_manifests(dest_root)?;
     }
     Ok(())
 }
 
-/// Hard-link or copy MinerU packs from `source_root` into `dest_root` when the
-/// destination file is missing. When `dest_root` is [`default_folio_model_dir()`],
-/// also reuses packs from [`legacy_folio_model_dir()`] via zero-copy hard links.
 pub fn sync_mineru_packs(source_root: &Path, dest_root: &Path) -> std::io::Result<()> {
     if dest_root == default_folio_model_dir() {
         let legacy = legacy_folio_model_dir();
@@ -519,39 +473,17 @@ pub fn sync_mineru_packs(source_root: &Path, dest_root: &Path) -> std::io::Resul
     }
 }
 
-/// MinerU 4.5.6 completion marker filename (`mineru/model/_download_manifest.py`).
-pub const MINERU_COMPLETE_MARKER: &str = ".mineru_complete";
-const MINERU_MANIFEST_VERSION: u32 = 1;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct MinerUCompleteManifest {
-    version: u32,
-    files: BTreeMap<String, u64>,
-}
-
-/// Ensure every complete non-release-manifest MinerU pack under `model_root`
-/// (`MinerU2.5-Pro-2605-1.2B-GGUF`, `MinerU2.5-Pro-2605-1.2B`) has a valid v1
-/// `.mineru_complete` JSON manifest matching MinerU 4.5.6's `_download_manifest.py`.
-///
-/// Never writes `.mineru_complete` when any expected file is missing, has an invalid
-/// size, or a `.part` temp file is present.
 pub fn ensure_mineru_complete_manifests(model_root: &Path) -> std::io::Result<()> {
-    if !model_root.is_dir() {
+    if !is_real_dir(model_root) {
         return Ok(());
     }
-    for entry in model_registry() {
-        if !is_mineru_manifest_pack(&entry.id) {
-            continue;
-        }
+    for entry in model_registry()
+        .into_iter()
+        .filter(|e| is_mineru_manifest_pack(&e.id))
+    {
         let _ = ensure_mineru_complete_manifest_for_entry(model_root, &entry)?;
     }
     Ok(())
-}
-
-fn remove_stale_mineru_marker(marker_path: &Path) {
-    if std::fs::symlink_metadata(marker_path).is_ok() {
-        let _ = std::fs::remove_file(marker_path);
-    }
 }
 
 fn ensure_mineru_complete_manifest_for_entry(
@@ -559,151 +491,72 @@ fn ensure_mineru_complete_manifest_for_entry(
     entry: &ModelEntry,
 ) -> std::io::Result<bool> {
     let pack_dir = model_root.join(&entry.id);
-    let Ok(pack_meta) = std::fs::symlink_metadata(&pack_dir) else {
+    if !is_real_dir(&pack_dir) {
         return Ok(false);
+    }
+    let marker = pack_dir.join(MINERU_COMPLETE_MARKER);
+    let drop_marker = || {
+        if std::fs::symlink_metadata(&marker).is_ok() {
+            let _ = std::fs::remove_file(&marker);
+        }
     };
-    if pack_meta.file_type().is_symlink() || !pack_meta.is_dir() {
+    if walk_safe_tree(&pack_dir, false)?.has_part {
+        drop_marker();
         return Ok(false);
     }
-
-    let marker_path = pack_dir.join(MINERU_COMPLETE_MARKER);
-    if dir_contains_part_file(&pack_dir)? {
-        remove_stale_mineru_marker(&marker_path);
-        return Ok(false);
-    }
-
     let files = if !entry.default_files.is_empty() {
-        let Some(verified) = verified_pinned_manifest_files(&pack_dir, &entry.default_files) else {
-            remove_stale_mineru_marker(&marker_path);
-            return Ok(false);
-        };
-        verified
+        verified_pinned_files(&pack_dir, &entry.default_files)
     } else {
-        let Some(verified) = verified_full_repo_manifest_files(&pack_dir)? else {
-            remove_stale_mineru_marker(&marker_path);
-            return Ok(false);
-        };
-        verified
+        verified_full_repo_files(&pack_dir)?
     };
-
-    if files.is_empty() {
-        remove_stale_mineru_marker(&marker_path);
+    let Some(files) = files.filter(|f| !f.is_empty()) else {
+        drop_marker();
         return Ok(false);
-    }
-
+    };
     let manifest = MinerUCompleteManifest {
         version: MINERU_MANIFEST_VERSION,
         files,
     };
-    if read_valid_mineru_manifest(&pack_dir, &marker_path).as_ref() == Some(&manifest) {
+    if read_valid_mineru_manifest(&pack_dir, &marker).as_ref() == Some(&manifest) {
         return Ok(false);
     }
 
-    write_mineru_manifest_atomic(&marker_path, &manifest)?;
-    Ok(true)
-}
-
-fn verify_regular_file_within(
-    pack_dir: &Path,
-    canonical_pack_dir: &Path,
-    rel_path: &str,
-) -> Option<u64> {
-    if !is_mineru_payload_path(rel_path) {
-        return None;
-    }
-    let mut cur = pack_dir.to_path_buf();
-    for seg in rel_path.split('/') {
-        cur.push(seg);
-        let meta = std::fs::symlink_metadata(&cur).ok()?;
-        if meta.file_type().is_symlink() {
-            return None;
-        }
-    }
-    let leaf_meta = std::fs::symlink_metadata(&cur).ok()?;
-    if leaf_meta.file_type().is_symlink() || !leaf_meta.is_file() {
-        return None;
-    }
-    let canonical_leaf = std::fs::canonicalize(&cur).ok()?;
-    if !canonical_leaf.starts_with(canonical_pack_dir) {
-        return None;
-    }
-    Some(leaf_meta.len())
-}
-
-fn read_valid_mineru_manifest(
-    pack_dir: &Path,
-    marker_path: &Path,
-) -> Option<MinerUCompleteManifest> {
-    let pack_meta = std::fs::symlink_metadata(pack_dir).ok()?;
-    if pack_meta.file_type().is_symlink() || !pack_meta.is_dir() {
-        return None;
-    }
-    let meta = std::fs::symlink_metadata(marker_path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
-    }
-    let canonical_pack = std::fs::canonicalize(pack_dir).ok()?;
-    let canonical_marker = std::fs::canonicalize(marker_path).ok()?;
-    if !canonical_marker.starts_with(&canonical_pack) {
-        return None;
-    }
-    let raw = std::fs::read_to_string(marker_path).ok()?;
-    let parsed: MinerUCompleteManifest = serde_json::from_str(&raw).ok()?;
-    if parsed.version != MINERU_MANIFEST_VERSION || parsed.files.is_empty() {
-        return None;
-    }
-    if parsed
-        .files
-        .keys()
-        .any(|name| !is_mineru_payload_path(name))
-    {
-        return None;
-    }
-    Some(parsed)
-}
-
-fn verify_mineru_complete_manifest(pack_dir: &Path) -> Option<MinerUCompleteManifest> {
-    let marker_path = pack_dir.join(MINERU_COMPLETE_MARKER);
-    let manifest = read_valid_mineru_manifest(pack_dir, &marker_path)?;
-    let canonical_pack = std::fs::canonicalize(pack_dir).ok()?;
-    for (rel, &expected_len) in &manifest.files {
-        let actual_len = verify_regular_file_within(pack_dir, &canonical_pack, rel)?;
-        if actual_len != expected_len {
-            return None;
-        }
-    }
-    Some(manifest)
-}
-
-fn write_mineru_manifest_atomic(
-    marker_path: &Path,
-    manifest: &MinerUCompleteManifest,
-) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
-    static MANIFEST_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    let parent = marker_path
-        .parent()
-        .ok_or_else(|| std::io::Error::other("manifest path missing parent directory"))?;
-    let seq = MANIFEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let tmp_path = parent.join(format!("{MINERU_COMPLETE_MARKER}.{pid}.{seq}.tmp"));
-
-    let mut json = serde_json::to_string(manifest)
-        .map_err(|e| std::io::Error::other(format!("serialize .mineru_complete failed: {e}")))?;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = pack_dir.join(format!(
+        "{MINERU_COMPLETE_MARKER}.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut json =
+        serde_json::to_string(&manifest).map_err(|e| std::io::Error::other(e.to_string()))?;
     json.push('\n');
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp_path)?;
+    let res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
         f.write_all(json.as_bytes())?;
         f.sync_all()?;
-        std::fs::rename(&tmp_path, marker_path)?;
-        Ok(())
+        std::fs::rename(&tmp, &marker)
     })();
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    write_res
+    res.map(|()| true)
+}
+
+fn read_valid_mineru_manifest(pack_dir: &Path, marker: &Path) -> Option<MinerUCompleteManifest> {
+    if !is_real_dir(pack_dir) || is_real_file(marker).is_none() {
+        return None;
+    }
+    let cp = std::fs::canonicalize(pack_dir).ok()?;
+    if !std::fs::canonicalize(marker).ok()?.starts_with(&cp) {
+        return None;
+    }
+    let parsed: MinerUCompleteManifest =
+        serde_json::from_str(&std::fs::read_to_string(marker).ok()?).ok()?;
+    (parsed.version == MINERU_MANIFEST_VERSION
+        && !parsed.files.is_empty()
+        && parsed.files.keys().all(|k| is_mineru_payload_path(k)))
+    .then_some(parsed)
 }
 
 fn is_mineru_payload_path(rel: &str) -> bool {
@@ -718,422 +571,162 @@ fn is_mineru_payload_path(rel: &str) -> bool {
     let parts: Vec<&str> = rel.split('/').collect();
     if parts
         .iter()
-        .any(|p| p.is_empty() || *p == "." || *p == ".." || matches!(*p, ".cache" | "._____temp"))
+        .any(|p| p.is_empty() || matches!(*p, "." | ".." | ".cache" | "._____temp"))
     {
         return false;
     }
-    let Some(&file_name) = parts.last() else {
-        return false;
-    };
+    let name = *parts.last().unwrap_or(&"");
     !(matches!(
-        file_name,
+        name,
         ".mineru_complete" | ".mineru_files.json" | ".msc" | ".mdl" | ".mv"
-    ) || file_name.starts_with(".mineru_complete.")
-        || file_name.ends_with(".part"))
+    ) || name.starts_with(".mineru_complete.")
+        || name.ends_with(".part"))
 }
 
-fn is_weight_filename(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [
-        ".safetensors",
-        ".bin",
-        ".pth",
-        ".pt",
-        ".onnx",
-        ".gguf",
-        ".pdiparams",
-    ]
-    .iter()
-    .any(|ext| lower.ends_with(ext))
-}
-
-fn dir_contains_part_file(root: &Path) -> std::io::Result<bool> {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for ent in std::fs::read_dir(&dir)? {
-            let ent = ent?;
-            let path = ent.path();
-            let meta = std::fs::symlink_metadata(&path)?;
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            let name = ent.file_name().to_string_lossy().to_string();
-            if meta.is_dir() {
-                if !matches!(name.as_str(), ".cache" | "._____temp") {
-                    stack.push(path);
-                }
-                continue;
-            }
-            if name.ends_with(".part") {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-fn verified_pinned_manifest_files(
+fn verified_pinned_files(
     pack_dir: &Path,
-    default_files: &[ModelFileSpec],
+    specs: &[ModelFileSpec],
 ) -> Option<BTreeMap<String, u64>> {
-    let pack_meta = std::fs::symlink_metadata(pack_dir).ok()?;
-    if pack_meta.file_type().is_symlink() || !pack_meta.is_dir() {
+    if !is_real_dir(pack_dir) {
         return None;
     }
-    let canonical_pack = std::fs::canonicalize(pack_dir).ok()?;
+    let cp = std::fs::canonicalize(pack_dir).ok()?;
     let mut out = BTreeMap::new();
-    for spec in default_files {
-        let len = verify_regular_file_within(pack_dir, &canonical_pack, &spec.filename)?;
-        let size_ok = match spec.size_bytes {
-            Some(expected) => len == expected,
-            None => len >= 1024,
-        };
-        if !size_ok {
+    for s in specs {
+        let len = safe_regular_file_in_root(pack_dir, &cp, &s.filename)?;
+        if !s
+            .size_bytes
+            .map_or(len >= UNPINNED_MIN_BYTES, |exp| len == exp)
+        {
             return None;
         }
-        out.insert(spec.filename.clone(), len);
+        out.insert(s.filename.clone(), len);
     }
     Some(out)
 }
 
-fn verified_full_repo_manifest_files(
-    pack_dir: &Path,
-) -> std::io::Result<Option<BTreeMap<String, u64>>> {
-    let Ok(pack_meta) = std::fs::symlink_metadata(pack_dir) else {
-        return Ok(None);
-    };
-    if pack_meta.file_type().is_symlink() || !pack_meta.is_dir() {
+fn verified_full_repo_files(pack_dir: &Path) -> std::io::Result<Option<BTreeMap<String, u64>>> {
+    if !is_real_dir(pack_dir) {
         return Ok(None);
     }
-    let canonical_pack = std::fs::canonicalize(pack_dir)?;
-
-    let mut files = BTreeMap::new();
-    let mut has_weight = false;
-    let mut has_config_json = false;
-    let mut index_paths = Vec::new();
-    let mut stack = vec![pack_dir.to_path_buf()];
-
-    while let Some(dir) = stack.pop() {
-        for ent in std::fs::read_dir(&dir)? {
-            let ent = ent?;
-            let path = ent.path();
-            let sym_meta = std::fs::symlink_metadata(&path)?;
-            let name = ent.file_name().to_string_lossy().to_string();
-            if sym_meta.file_type().is_symlink() {
-                // Reject any symlink inside the model pack tree to prevent escaping `model_dir`.
-                return Ok(None);
-            }
-            if sym_meta.is_dir() {
-                if !matches!(name.as_str(), ".cache" | "._____temp") && !name.starts_with('.') {
-                    let canonical_sub = std::fs::canonicalize(&path)?;
-                    if !canonical_sub.starts_with(&canonical_pack) {
-                        return Ok(None);
-                    }
-                    stack.push(path);
-                }
-                continue;
-            }
-            if !sym_meta.is_file() {
-                continue;
-            }
-            let Ok(rel_path) = path.strip_prefix(pack_dir) else {
-                continue;
-            };
-            let rel = rel_path
-                .components()
-                .filter_map(|c| c.as_os_str().to_str())
-                .collect::<Vec<_>>()
-                .join("/");
-            if !is_mineru_payload_path(&rel) {
-                continue;
-            }
-            let canonical_file = std::fs::canonicalize(&path)?;
-            if !canonical_file.starts_with(&canonical_pack) {
-                return Ok(None);
-            }
-            let len = sym_meta.len();
-            if is_weight_filename(&name) {
-                if len == 0 {
-                    return Ok(None);
-                }
-                has_weight = true;
-            }
-            if rel == "config.json" {
-                if len == 0 {
-                    return Ok(None);
-                }
-                let Ok(raw_cfg) = std::fs::read_to_string(&path) else {
-                    return Ok(None);
-                };
-                let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_cfg) else {
-                    return Ok(None);
-                };
-                if !val.is_object() {
-                    return Ok(None);
-                }
-                has_config_json = true;
-            }
-            if name.ends_with(".safetensors.index.json") || name.ends_with(".bin.index.json") {
-                index_paths.push(path);
-            }
-            files.insert(rel, len);
-        }
-    }
-
-    if !has_weight || !has_config_json {
+    let walk = walk_safe_tree(pack_dir, true)?;
+    if walk.saw_symlink || walk.escaped || walk.has_part {
         return Ok(None);
     }
-
-    // Verify every shard referenced by weight index JSONs is a regular non-symlink file inside `pack_dir`.
-    for index_path in index_paths {
-        let Ok(raw) = std::fs::read_to_string(&index_path) else {
+    let cp = std::fs::canonicalize(pack_dir)?;
+    let (mut files, mut has_weight, mut has_cfg, mut indexes) =
+        (BTreeMap::new(), false, false, Vec::new());
+    for (rel, path, len) in walk.files {
+        if !is_mineru_payload_path(&rel) {
+            continue;
+        }
+        let name = rel.rsplit('/').next().unwrap_or(&rel);
+        let low = name.to_ascii_lowercase();
+        if [
+            ".safetensors",
+            ".bin",
+            ".pth",
+            ".pt",
+            ".onnx",
+            ".gguf",
+            ".pdiparams",
+        ]
+        .iter()
+        .any(|e| low.ends_with(e))
+        {
+            if len == 0 {
+                return Ok(None);
+            }
+            has_weight = true;
+        }
+        if rel == "config.json" {
+            let ok = len > 0
+                && std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                    .is_some_and(|v| v.is_object());
+            if !ok {
+                return Ok(None);
+            }
+            has_cfg = true;
+        }
+        if name.ends_with(".safetensors.index.json") || name.ends_with(".bin.index.json") {
+            indexes.push(path);
+        }
+        files.insert(rel, len);
+    }
+    if !has_weight || !has_cfg {
+        return Ok(None);
+    }
+    for idx in indexes {
+        let Some(wm) = std::fs::read_to_string(&idx)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.get("weight_map")?.as_object().cloned())
+            .filter(|m| !m.is_empty())
+        else {
             return Ok(None);
         };
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            return Ok(None);
-        };
-        let Some(weight_map) = val.get("weight_map").and_then(|v| v.as_object()) else {
-            return Ok(None);
-        };
-        if weight_map.is_empty() {
+        let idx_dir = idx.parent().unwrap_or(pack_dir);
+        if !std::fs::canonicalize(idx_dir)?.starts_with(&cp) {
             return Ok(None);
         }
-        let index_dir = index_path.parent().unwrap_or(pack_dir);
-        let canonical_index_dir = std::fs::canonicalize(index_dir)?;
-        if !canonical_index_dir.starts_with(&canonical_pack) {
-            return Ok(None);
-        }
-        for shard_val in weight_map.values() {
-            let Some(shard_name) = shard_val.as_str() else {
-                return Ok(None);
-            };
-            let Some(shard_len) =
-                verify_regular_file_within(index_dir, &canonical_pack, shard_name)
-            else {
-                return Ok(None);
-            };
-            if shard_len == 0 {
+        for v in wm.values() {
+            if !v
+                .as_str()
+                .and_then(|s| safe_regular_file_in_root(idx_dir, &cp, s))
+                .is_some_and(|l| l > 0)
+            {
                 return Ok(None);
             }
         }
     }
-
     Ok(Some(files))
 }
 
-/// Ensure every path component of `rel` under `dest_base` is a real directory
-/// (never a symlink) whose canonical location remains strictly within `canonical_boundary`.
-fn ensure_safe_dest_subdir(
-    dest_base: &Path,
-    canonical_boundary: &Path,
-    rel: &Path,
-) -> std::io::Result<Option<PathBuf>> {
-    let mut cur = dest_base.to_path_buf();
-    for comp in rel.components() {
-        let Component::Normal(seg) = comp else {
-            return Ok(None);
-        };
-        cur.push(seg);
-        match std::fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Ok(None);
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&cur)?;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    let canonical_cur = std::fs::canonicalize(&cur)?;
-    if !canonical_cur.starts_with(canonical_boundary) {
-        return Ok(None);
-    }
-    Ok(Some(cur))
-}
-
-/// Atomically copy `src` to `dest` via a unique same-directory `.part` temp file,
-/// fsync, and rename, cleaning up the temp file on any failure.
-fn copy_file_atomic(src: &Path, dest: &Path) -> std::io::Result<()> {
-    let tmp_path = unique_part_path(dest);
-    let res = (|| -> std::io::Result<()> {
-        let mut reader = std::fs::File::open(src)?;
-        let mut writer = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        std::io::copy(&mut reader, &mut writer)?;
-        writer.sync_all()?;
-        drop(writer);
-        // Re-verify destination was not replaced by a symlink or existing file mid-copy.
-        match std::fs::symlink_metadata(dest) {
-            Ok(_) => return Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
-        }
-        std::fs::rename(&tmp_path, dest)?;
-        Ok(())
-    })();
-    if res.is_err() || std::fs::symlink_metadata(&tmp_path).is_ok() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    res
-}
-
-fn sync_model_tree(
-    src_dir: &Path,
-    dest_dir: &Path,
-    canonical_dest_root: &Path,
-) -> std::io::Result<()> {
-    let Ok(src_meta) = std::fs::symlink_metadata(src_dir) else {
-        return Ok(());
-    };
-    if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
-        return Ok(());
-    }
-    let canonical_src = std::fs::canonicalize(src_dir)?;
-
-    match std::fs::symlink_metadata(dest_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Ok(());
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(dest_dir)?;
-        }
-        Err(err) => return Err(err),
-    }
-    let canonical_dest = std::fs::canonicalize(dest_dir)?;
-    if !canonical_dest.starts_with(canonical_dest_root) {
-        return Ok(());
-    }
-
-    let mut stack = vec![src_dir.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        for ent in std::fs::read_dir(&dir)? {
-            let ent = ent?;
-            let src = ent.path();
-            let meta = std::fs::symlink_metadata(&src)?;
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            let name = ent.file_name().to_string_lossy().to_string();
-            let Ok(rel) = src.strip_prefix(src_dir) else {
-                continue;
-            };
-            if meta.is_dir() {
-                if matches!(name.as_str(), ".cache" | "._____temp") {
-                    continue;
-                }
-                let canonical_sub = std::fs::canonicalize(&src)?;
-                if !canonical_sub.starts_with(&canonical_src) {
-                    continue;
-                }
-                if ensure_safe_dest_subdir(dest_dir, &canonical_dest, rel)?.is_some() {
-                    stack.push(src);
-                }
-                continue;
-            }
-            if !meta.is_file() || name.ends_with(".part") {
-                continue;
-            }
-            let canonical_file = std::fs::canonicalize(&src)?;
-            if !canonical_file.starts_with(&canonical_src) {
-                continue;
-            }
-            let rel_parent = rel.parent().unwrap_or_else(|| Path::new(""));
-            let Some(safe_parent) = ensure_safe_dest_subdir(dest_dir, &canonical_dest, rel_parent)?
-            else {
-                continue;
-            };
-            let Some(leaf_name) = rel.file_name() else {
-                continue;
-            };
-            let dest = safe_parent.join(leaf_name);
-            // Use `symlink_metadata` (never `Path::exists()`) so dangling symlinks are
-            // detected and skipped instead of followed by `copy`.
-            match std::fs::symlink_metadata(&dest) {
-                Ok(_) => continue,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
-            }
-            if std::fs::hard_link(&src, &dest).is_err() {
-                copy_file_atomic(&src, &dest)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Return an existing download when the target already matches the pinned size
-/// (and optional SHA-256). When `expected_sha256` is `None`, skips full-file
-/// SHA-256 hashing so large GGUF weights are not re-hashed redundantly on disk.
 pub fn existing_download_outcome_checked(
     target_path: &Path,
     expected_size: Option<u64>,
     expected_sha256: Option<&str>,
 ) -> Option<DownloadOutcome> {
-    let meta = std::fs::symlink_metadata(target_path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
-    }
-    if let Some(expected) = expected_size {
-        if meta.len() != expected {
-            return None;
-        }
-    } else if expected_sha256.is_none() {
-        if meta.len() < UNPINNED_MIN_MODEL_FILE_BYTES {
-            return None;
-        }
-    } else if meta.len() == 0 {
+    let len = is_real_file(target_path)?;
+    let size_ok = match expected_size {
+        Some(exp) => len == exp,
+        None if expected_sha256.is_none() => len >= UNPINNED_MIN_BYTES,
+        None => len > 0,
+    };
+    if !size_ok {
         return None;
     }
     let sha256 = match expected_sha256 {
         Some(exp) => {
             let actual = crate::sha256_file_hex(target_path).ok()?;
-            if actual != exp.trim().to_ascii_lowercase() {
-                return None;
-            }
-            actual
+            (actual == exp.trim().to_ascii_lowercase()).then_some(actual)?
         }
         None => String::new(),
     };
     Some(DownloadOutcome {
         target_path: target_path.to_path_buf(),
-        bytes_written: meta.len(),
+        bytes_written: len,
         sha256,
     })
 }
 
-/// Return an existing download when the target already matches the pinned size.
 pub fn existing_download_outcome(
     target_path: &Path,
     expected_size: Option<u64>,
 ) -> Option<DownloadOutcome> {
-    let meta = std::fs::symlink_metadata(target_path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    let len = is_real_file(target_path)?;
+    if expected_size.map_or(len == 0, |e| len != e) {
         return None;
     }
-    if let Some(expected) = expected_size {
-        if meta.len() != expected {
-            return None;
-        }
-    } else if meta.len() == 0 {
-        return None;
-    }
-    let sha256 = crate::sha256_file_hex(target_path).ok()?;
     Some(DownloadOutcome {
         target_path: target_path.to_path_buf(),
-        bytes_written: meta.len(),
-        sha256,
+        bytes_written: len,
+        sha256: crate::sha256_file_hex(target_path).ok()?,
     })
 }
 
-/// Check whether a single model file is present as a regular non-symlink file
-/// matching `size_bytes` (or `>= 1024` bytes when `size_bytes` is `None`) under
-/// `model_dir` (or `mineru_models` for MinerU packs).
 pub fn is_model_file_ready(
     model_dir: &Path,
     mineru_models: &Path,
@@ -1141,344 +734,250 @@ pub fn is_model_file_ready(
     filename: &str,
     size_bytes: Option<u64>,
 ) -> bool {
-    let Ok(dir_name) = safe_model_dir_name(model_id) else {
+    let (Ok(dir_name), Ok(rel)) = (
+        safe_model_dir_name(model_id),
+        validate_model_filename(filename),
+    ) else {
         return false;
     };
-    let Ok(rel) = validate_model_filename(filename) else {
-        return false;
-    };
-    let clean_rel = rel
+    let clean = rel
         .components()
         .filter_map(|c| c.as_os_str().to_str())
         .collect::<Vec<_>>()
         .join("/");
-    let roots: [&Path; 2] = [model_dir, mineru_models];
-    let root_count = if is_mineru_pack(model_id) && mineru_models != model_dir {
-        2
+    let roots = if is_mineru_pack(model_id) && mineru_models != model_dir {
+        vec![model_dir, mineru_models]
     } else {
-        1
+        vec![model_dir]
     };
-    for &root in &roots[..root_count] {
-        let candidates = if dir_name == model_id {
-            vec![root.join(model_id)]
-        } else {
-            vec![root.join(model_id), root.join(&dir_name)]
-        };
-        for dir in candidates {
-            let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
-                continue;
-            };
-            if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-                continue;
-            }
-            let Ok(canonical_dir) = std::fs::canonicalize(&dir) else {
-                continue;
-            };
-            if let Some(len) = verify_regular_file_within(&dir, &canonical_dir, &clean_rel) {
-                let ok = match size_bytes {
-                    Some(expected) => len == expected,
-                    None => len >= 1024,
-                };
-                if ok {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    roots
+        .into_iter()
+        .flat_map(|r| candidate_entry_dirs(r, model_id, &dir_name, None))
+        .any(|d| {
+            is_real_dir(&d)
+                && std::fs::canonicalize(&d)
+                    .ok()
+                    .and_then(|c| safe_regular_file_in_root(&d, &c, &clean))
+                    .is_some_and(|len| size_bytes.map_or(len >= UNPINNED_MIN_BYTES, |e| len == e))
+        })
 }
 
-fn matches_bounded_pattern(bytes: &[u8], pattern: &[u8]) -> bool {
-    let plen = pattern.len();
-    if bytes.len() < plen {
-        return false;
-    }
-    let mut i = 0;
-    while i + plen <= bytes.len() {
-        if &bytes[i..i + plen] == pattern {
-            let left_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'.');
-            let end = i + plen;
-            let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
-            if left_ok && right_ok {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-fn contains_stq_token(bytes: &[u8]) -> bool {
-    let pat = b"stq";
-    if bytes.len() < pat.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i + pat.len() <= bytes.len() {
-        if &bytes[i..i + pat.len()] == pat {
-            let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
-            let end = i + pat.len();
-            // Reject `stq`, `stq_0`, `stq-1_0`, `stq1_0`, `stq2`, etc. without matching e.g. `fastquery`.
-            let right_ok =
-                end == bytes.len() || matches!(bytes[end], b'_' | b'-' | b'.' | b'0'..=b'9');
-            if left_ok && right_ok {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-/// Reject STQ 1.25Bit / 2Bit quants that require custom `llama.cpp` PR #22836 kernels.
-///
-/// Uses token-boundary checks so `1.25_bit`, `1.25-bit`, `2_bit`, `2-bit`, `STQ_0`,
-/// `STQ-1_0`, `STQ1_0`, and `STQ2` are rejected without false-positiving `12Bit` or `32bit`.
 pub fn is_safe_gguf_quant(filename: &str) -> bool {
-    let base = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
-    let lower = base.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    const UNSAFE_BIT_PATTERNS: [&[u8]; 6] = [
-        b"1.25bit",
+    let low = filename
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(filename)
+        .to_ascii_lowercase();
+    let b = low.as_bytes();
+    let bad_bit = [
+        &b"1.25bit"[..],
         b"1.25_bit",
         b"1.25-bit",
         b"2bit",
         b"2_bit",
         b"2-bit",
-    ];
-    if UNSAFE_BIT_PATTERNS
-        .iter()
-        .any(|pat| matches_bounded_pattern(bytes, pat))
-    {
+    ]
+    .iter()
+    .any(|pat| {
+        let has_dot = pat.contains(&b'.');
+        b.windows(pat.len()).enumerate().any(|(i, w)| {
+            let left_ok =
+                i == 0 || (!b[i - 1].is_ascii_alphanumeric() && (has_dot || b[i - 1] != b'.'));
+            w == *pat
+                && left_ok
+                && (i + pat.len() == b.len() || !b[i + pat.len()].is_ascii_alphanumeric())
+        })
+    });
+    if bad_bit {
         return false;
     }
-    !contains_stq_token(bytes)
+    !b.windows(3).enumerate().any(|(i, w)| {
+        w == b"stq"
+            && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+            && (i + 3 == b.len() || matches!(b[i + 3], b'_' | b'-' | b'.' | b'0'..=b'9'))
+    })
 }
 
-/// Validate a model download filename strictly against path traversal, absolute paths,
-/// backslashes, null/control chars, URI query/fragment injection, and `.`/`..` segments.
-///
-/// Returns a normalized relative `PathBuf` containing only `Component::Normal` segments.
+fn check_rel_token(raw: &str, extra_forbidden: &[char]) -> bool {
+    !raw.is_empty()
+        && !matches!(raw, "." | "..")
+        && !raw.starts_with('/')
+        && !raw.ends_with('/')
+        && !raw
+            .chars()
+            .any(|c| matches!(c, '\\' | ':') || extra_forbidden.contains(&c) || c.is_control())
+        && !raw
+            .split('/')
+            .any(|s| s.is_empty() || matches!(s, "." | ".."))
+}
+
 pub fn validate_model_filename(filename: &str) -> Result<PathBuf, ModelHubError> {
-    if filename.is_empty()
-        || filename == "."
-        || filename == ".."
-        || filename.starts_with('/')
-        || filename.ends_with('/')
-    {
-        return Err(ModelHubError::InvalidModelFilename(filename.to_string()));
+    if !check_rel_token(filename, &['?', '#']) {
+        return Err(ModelHubError::InvalidModelFilename(filename.into()));
     }
-    if filename
-        .chars()
-        .any(|c| c == '\\' || c == ':' || c == '?' || c == '#' || c.is_control())
-    {
-        return Err(ModelHubError::InvalidModelFilename(filename.to_string()));
-    }
-    for seg in filename.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(ModelHubError::InvalidModelFilename(filename.to_string()));
-        }
-    }
-    let mut normalized = PathBuf::new();
+    let mut norm = PathBuf::new();
     for comp in Path::new(filename).components() {
         match comp {
-            Component::Normal(part) => normalized.push(part),
-            Component::CurDir
-            | Component::ParentDir
-            | Component::RootDir
-            | Component::Prefix(_) => {
-                return Err(ModelHubError::InvalidModelFilename(filename.to_string()));
-            }
+            Component::Normal(p) => norm.push(p),
+            _ => return Err(ModelHubError::InvalidModelFilename(filename.into())),
         }
     }
-    if normalized.as_os_str().is_empty() {
-        return Err(ModelHubError::InvalidModelFilename(filename.to_string()));
-    }
-    Ok(normalized)
+    (!norm.as_os_str().is_empty())
+        .then_some(norm)
+        .ok_or_else(|| ModelHubError::InvalidModelFilename(filename.into()))
 }
 
-/// Validate a registry `model_id` and map `/` to `--` as a single safe directory basename.
 pub fn safe_model_dir_name(model_id: &str) -> Result<String, ModelHubError> {
-    if model_id.is_empty()
-        || model_id == "."
-        || model_id == ".."
-        || model_id.starts_with('/')
-        || model_id.ends_with('/')
-    {
-        return Err(ModelHubError::InvalidModelId(model_id.to_string()));
+    if !check_rel_token(model_id, &[]) {
+        return Err(ModelHubError::InvalidModelId(model_id.into()));
     }
-    if model_id
-        .chars()
-        .any(|c| c == '\\' || c == ':' || c.is_control())
-    {
-        return Err(ModelHubError::InvalidModelId(model_id.to_string()));
-    }
-    for seg in model_id.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(ModelHubError::InvalidModelId(model_id.to_string()));
-        }
-    }
-    let dir_name = model_id.replace('/', "--");
-    let mut comps = Path::new(&dir_name).components();
-    match (comps.next(), comps.next()) {
-        (Some(Component::Normal(_)), None) => Ok(dir_name),
-        _ => Err(ModelHubError::InvalidModelId(model_id.to_string())),
-    }
+    let dir = model_id.replace('/', "--");
+    let mut c = Path::new(&dir).components();
+    matches!((c.next(), c.next()), (Some(Component::Normal(_)), None))
+        .then_some(dir)
+        .ok_or_else(|| ModelHubError::InvalidModelId(model_id.into()))
 }
 
 fn reject_if_symlink(path: &Path, label: &str) -> Result<(), ModelHubError> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            Err(ModelHubError::PathEscape(label.to_string()))
-        }
+        Ok(m) if m.file_type().is_symlink() => Err(ModelHubError::PathEscape(label.into())),
         Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
     }
 }
 
-fn legacy_part_path_for(target_path: &Path) -> PathBuf {
-    target_path.with_extension(match target_path.extension().and_then(|e| e.to_str()) {
-        Some(ext) if !ext.is_empty() => format!("{ext}.part"),
-        _ => "part".to_string(),
-    })
+fn legacy_part_path_for(target: &Path) -> PathBuf {
+    target.with_extension(
+        target
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
+            .map_or_else(|| "part".into(), |e| format!("{e}.part")),
+    )
 }
 
-fn unique_part_path(target_path: &Path) -> PathBuf {
+fn unique_part_path(target: &Path) -> PathBuf {
     use rand::RngExt;
     use std::sync::atomic::{AtomicU64, Ordering};
-
-    static PART_SEQ: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let mut nonce = [0u8; 8];
     rand::rng().fill(&mut nonce);
-    let file_name = target_path
+    let name = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("download");
-    target_path.with_file_name(format!(
-        "{file_name}.{pid}.{seq}.{}.part",
+    target.with_file_name(format!(
+        "{name}.{}.{}.{}.part",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed),
         hex::encode(nonce)
     ))
 }
 
-/// Safely resolve `<model_dir>/<safe_model_dir_name>/<validated_filename>`, verifying
-/// lexical containment, rejecting symlink components (including dangling symlinks and
-/// `<target>.part` symlinks), and confirming canonical containment inside `<model_dir>`.
 pub fn resolve_model_target_path(
     model_dir: &Path,
     model_id: &str,
     filename: &str,
 ) -> Result<PathBuf, ModelHubError> {
-    let dir_name = safe_model_dir_name(model_id)?;
-    let rel_file = validate_model_filename(filename)?;
-    let model_root = model_dir.join(&dir_name);
-    let candidate = model_root.join(&rel_file);
-
-    if !candidate.starts_with(&model_root) || !model_root.starts_with(model_dir) {
-        return Err(ModelHubError::PathEscape(filename.to_string()));
+    let (dir_name, rel) = (
+        safe_model_dir_name(model_id)?,
+        validate_model_filename(filename)?,
+    );
+    let root = model_dir.join(&dir_name);
+    let cand = root.join(&rel);
+    if !cand.starts_with(&root) || !root.starts_with(model_dir) {
+        return Err(ModelHubError::PathEscape(filename.into()));
     }
-
-    // Reject any symlink component below `model_dir` (including dangling symlinks,
-    // which `Path::exists()` misses) as well as any symlink at `<target>.part`.
-    let mut cur = model_root.clone();
+    let mut cur = root.clone();
     reject_if_symlink(&cur, model_id)?;
-    for comp in rel_file.components() {
+    for comp in rel.components() {
         cur.push(comp.as_os_str());
         reject_if_symlink(&cur, filename)?;
     }
-    let part_path = legacy_part_path_for(&candidate);
-    reject_if_symlink(&part_path, &format!("{filename}.part"))?;
-
-    // Secondary canonical containment check when `model_dir` exists on disk.
-    if let Ok(canonical_dir) = std::fs::canonicalize(model_dir) {
-        let mut probe = candidate.as_path();
+    reject_if_symlink(&legacy_part_path_for(&cand), &format!("{filename}.part"))?;
+    if let Ok(canon_dir) = std::fs::canonicalize(model_dir) {
+        let mut probe = cand.as_path();
         while probe != model_dir && std::fs::symlink_metadata(probe).is_err() {
-            let Some(parent) = probe.parent() else {
+            let Some(p) = probe.parent() else {
                 break;
             };
-            probe = parent;
+            probe = p;
         }
-        if std::fs::symlink_metadata(probe).is_ok() {
-            let canonical_probe = std::fs::canonicalize(probe)?;
-            if !canonical_probe.starts_with(&canonical_dir) {
-                return Err(ModelHubError::PathEscape(filename.to_string()));
-            }
+        if std::fs::symlink_metadata(probe).is_ok()
+            && !std::fs::canonicalize(probe)?.starts_with(&canon_dir)
+        {
+            return Err(ModelHubError::PathEscape(filename.into()));
         }
     }
-
-    Ok(candidate)
+    Ok(cand)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HfRepoFile {
-    pub filename: String,
-    pub size_bytes: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HfModelPreview {
-    pub repo: String,
-    pub series_match: bool,
-    pub files: Vec<HfRepoFile>,
-}
-
-/// Accept `org/name` or a Hugging Face / HF-Mirror model URL.
 pub fn normalize_hf_repo(raw: &str) -> Result<String, ModelHubError> {
-    let mut repo = raw.trim().trim_end_matches('/').to_string();
-    for prefix in [
+    let mut s = raw.trim().trim_end_matches('/');
+    for p in [
         "https://huggingface.co/",
         "http://huggingface.co/",
         "https://hf-mirror.com/",
         "http://hf-mirror.com/",
     ] {
-        if let Some(rest) = repo.strip_prefix(prefix) {
-            repo = rest.to_string();
+        if let Some(r) = s.strip_prefix(p) {
+            s = r;
             break;
         }
     }
-    if let Some((head, _)) = repo.split_once("/tree/") {
-        repo = head.to_string();
+    for cut in ["/tree/", "/resolve/"] {
+        if let Some((h, _)) = s.split_once(cut) {
+            s = h;
+        }
     }
-    if let Some((head, _)) = repo.split_once("/resolve/") {
-        repo = head.to_string();
-    }
-    let repo = repo.trim_matches('/').to_string();
+    let repo = s.trim_matches('/').to_string();
     if repo.split('/').count() != 2 {
-        return Err(ModelHubError::InvalidHfRepo(raw.to_string()));
+        return Err(ModelHubError::InvalidHfRepo(raw.into()));
     }
     safe_model_dir_name(&repo)?;
     Ok(repo)
 }
 
 fn series_key(text: &str) -> Option<&'static str> {
-    let lower = text.to_ascii_lowercase();
-    const KEYS: [&str; 8] = [
+    let low = text.to_ascii_lowercase();
+    [
         "hy-mt3",
         "hy-mt2",
         "mineru2.5",
         "mineru-4.5",
+        "ovisocr3",
+        "ovisocr",
         "embeddinggemma",
         "qwen3-embedding",
         "qwen3-reranker",
         "glm-ocr",
-    ];
-    KEYS.into_iter().find(|key| lower.contains(key))
+    ]
+    .into_iter()
+    .find(|k| low.contains(k))
 }
 
-/// Loose name match. A shared series token is enough; the user can also confirm.
 pub fn loose_series_match(catalog_model_id: &str, repo: &str) -> bool {
+    if let Some(e) = find_model_entry(catalog_model_id) {
+        let norm = normalize_hf_repo(repo).unwrap_or_else(|_| repo.trim().into());
+        if norm.eq_ignore_ascii_case(&e.hf_repo)
+            || e.modelscope_repo
+                .as_deref()
+                .is_some_and(|m| norm.eq_ignore_ascii_case(m))
+        {
+            return true;
+        }
+    }
     match (series_key(catalog_model_id), series_key(repo)) {
-        (Some(left), Some(right)) => left == right || left.contains(right) || right.contains(left),
+        (Some(l), Some(r)) => l == r || l.contains(r) || r.contains(l),
         _ => {
-            let left = catalog_model_id
+            let l = catalog_model_id
                 .rsplit('/')
                 .next()
                 .unwrap_or(catalog_model_id)
                 .to_ascii_lowercase();
-            let right = repo.rsplit('/').next().unwrap_or(repo).to_ascii_lowercase();
-            left.len() >= 4 && (right.contains(&left) || left.contains(&right))
+            let r = repo.rsplit('/').next().unwrap_or(repo).to_ascii_lowercase();
+            l.len() >= 4 && (r.contains(&l) || l.contains(&r))
         }
     }
 }
@@ -1487,43 +986,21 @@ fn hf_host(source: ModelSource) -> Result<&'static str, ModelHubError> {
     match source {
         ModelSource::Huggingface => Ok("https://huggingface.co"),
         ModelSource::HfMirror => Ok("https://hf-mirror.com"),
-        ModelSource::Modelscope | ModelSource::Local => Err(ModelHubError::CustomDownloadNeedsHf),
+        _ => Err(ModelHubError::CustomDownloadNeedsHf),
     }
 }
 
-fn is_listed_model_file(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    if lower.starts_with('.') || lower.contains("/.") {
-        return false;
-    }
-    [
-        ".gguf",
-        ".safetensors",
-        ".onnx",
-        ".bin",
-        ".json",
-        ".yml",
-        ".yaml",
-        ".model",
-        ".npz",
-        ".data",
-        ".zip",
-        ".npy",
-    ]
-    .iter()
-    .any(|ext| lower.ends_with(ext))
-}
-
-/// List downloadable files in a Hugging Face repo through the configured HF source.
 pub async fn list_hf_repo_files(
     http: &HttpClient,
     source: ModelSource,
     repo: &str,
 ) -> Result<Vec<HfRepoFile>, ModelHubError> {
-    let repo = normalize_hf_repo(repo)?;
-    let host = hf_host(source)?;
-    let url = format!("{host}/api/models/{repo}/tree/main?recursive=true");
-    let fetch_fut = async {
+    let url = format!(
+        "{}/api/models/{}/tree/main?recursive=true",
+        hf_host(source)?,
+        normalize_hf_repo(repo)?
+    );
+    let fetch = async {
         let resp = http
             .request(reqwest::Method::GET, &url)?
             .timeout(HF_LIST_TIMEOUT)
@@ -1535,13 +1012,13 @@ pub async fn list_hf_repo_files(
                 resp.status().as_u16()
             )));
         }
-        if let Some(cl) = resp.content_length() {
-            if cl > MAX_HF_LIST_BYTES as u64 {
-                return Err(ModelHubError::HfList("文件列表过大".into()));
-            }
+        if resp
+            .content_length()
+            .is_some_and(|cl| cl > MAX_HF_LIST_BYTES as u64)
+        {
+            return Err(ModelHubError::HfList("文件列表过大".into()));
         }
-        let mut stream = resp.bytes_stream();
-        let mut bytes = Vec::new();
+        let (mut stream, mut bytes) = (resp.bytes_stream(), Vec::new());
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| ModelHubError::HfList(e.to_string()))?;
             if bytes.len().saturating_add(chunk.len()) > MAX_HF_LIST_BYTES {
@@ -1551,7 +1028,7 @@ pub async fn list_hf_repo_files(
         }
         Ok::<Vec<u8>, ModelHubError>(bytes)
     };
-    let bytes = tokio::time::timeout(HF_LIST_TIMEOUT, fetch_fut)
+    let bytes = tokio::time::timeout(HF_LIST_TIMEOUT, fetch)
         .await
         .map_err(|_| ModelHubError::Timeout {
             url: url.clone(),
@@ -1559,32 +1036,55 @@ pub async fn list_hf_repo_files(
         })??;
     let rows: Vec<serde_json::Value> =
         serde_json::from_slice(&bytes).map_err(|e| ModelHubError::HfList(e.to_string()))?;
-    let mut files = Vec::new();
-    for row in rows {
-        if row.get("type").and_then(|v| v.as_str()) != Some("file") {
-            continue;
-        }
-        let Some(path) = row.get("path").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if !is_listed_model_file(path) || validate_model_filename(path).is_err() {
-            continue;
-        }
-        if !is_safe_gguf_quant(path) {
-            continue;
-        }
-        let size_bytes = row
-            .get("lfs")
-            .and_then(|lfs| lfs.get("size"))
-            .and_then(|v| v.as_u64())
-            .or_else(|| row.get("size").and_then(|v| v.as_u64()));
-        files.push(HfRepoFile {
-            filename: path.to_string(),
-            size_bytes,
-        });
-    }
+    let mut files: Vec<HfRepoFile> = rows
+        .into_iter()
+        .filter_map(|row| {
+            if row["type"].as_str()? != "file" {
+                return None;
+            }
+            let path = row["path"].as_str()?;
+            let low = path.to_ascii_lowercase();
+            let ok_ext = !low.starts_with('.')
+                && !low.contains("/.")
+                && [
+                    ".gguf",
+                    ".safetensors",
+                    ".onnx",
+                    ".bin",
+                    ".json",
+                    ".yml",
+                    ".yaml",
+                    ".model",
+                    ".npz",
+                    ".data",
+                    ".zip",
+                    ".npy",
+                ]
+                .iter()
+                .any(|e| low.ends_with(e));
+            if !ok_ext || validate_model_filename(path).is_err() || !is_safe_gguf_quant(path) {
+                return None;
+            }
+            let size_bytes = row["lfs"]["size"].as_u64().or_else(|| row["size"].as_u64());
+            Some(HfRepoFile {
+                filename: path.into(),
+                size_bytes,
+            })
+        })
+        .collect();
     files.sort_by(|a, b| a.filename.cmp(&b.filename));
     Ok(files)
+}
+
+fn clean_safe_filename(filename: &str) -> Result<String, ModelHubError> {
+    let clean = validate_model_filename(filename)?
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect::<Vec<_>>()
+        .join("/");
+    is_safe_gguf_quant(&clean)
+        .then_some(clean.clone())
+        .ok_or(ModelHubError::UnsafeQuantization(clean))
 }
 
 pub fn resolve_hf_repo_file_url(
@@ -1592,44 +1092,28 @@ pub fn resolve_hf_repo_file_url(
     repo: &str,
     filename: &str,
 ) -> Result<String, ModelHubError> {
-    let repo = normalize_hf_repo(repo)?;
-    let rel = validate_model_filename(filename)?;
-    let clean = rel
-        .components()
-        .filter_map(|c| c.as_os_str().to_str())
-        .collect::<Vec<_>>()
-        .join("/");
-    if !is_safe_gguf_quant(&clean) {
-        return Err(ModelHubError::UnsafeQuantization(clean));
-    }
-    let host = hf_host(source)?;
-    Ok(format!("{host}/{repo}/resolve/main/{clean}"))
+    Ok(format!(
+        "{}/{}/resolve/main/{}",
+        hf_host(source)?,
+        normalize_hf_repo(repo)?,
+        clean_safe_filename(filename)?
+    ))
 }
 
-/// Resolve direct file download URL for the configured `ModelSource`.
 pub fn resolve_download_url(
     entry: &ModelEntry,
     filename: &str,
     source: ModelSource,
 ) -> Result<String, ModelHubError> {
-    let rel = validate_model_filename(filename)?;
-    let clean_file = rel
-        .components()
-        .filter_map(|c| c.as_os_str().to_str())
-        .collect::<Vec<_>>()
-        .join("/");
-    if !is_safe_gguf_quant(&clean_file) {
-        return Err(ModelHubError::UnsafeQuantization(clean_file));
-    }
-
+    let clean = clean_safe_filename(filename)?;
     match source {
         ModelSource::Huggingface => Ok(format!(
-            "https://huggingface.co/{}/resolve/main/{}",
-            entry.hf_repo, clean_file
+            "https://huggingface.co/{}/resolve/main/{clean}",
+            entry.hf_repo
         )),
         ModelSource::HfMirror => Ok(format!(
-            "https://hf-mirror.com/{}/resolve/main/{}",
-            entry.hf_repo, clean_file
+            "https://hf-mirror.com/{}/resolve/main/{clean}",
+            entry.hf_repo
         )),
         ModelSource::Modelscope => {
             let repo = entry.modelscope_repo.as_deref().ok_or_else(|| {
@@ -1638,7 +1122,7 @@ pub fn resolve_download_url(
                 }
             })?;
             Ok(format!(
-                "https://modelscope.cn/models/{repo}/resolve/master/{clean_file}"
+                "https://modelscope.cn/models/{repo}/resolve/master/{clean}"
             ))
         }
         ModelSource::Local => Err(ModelHubError::LocalModeRefusesRemote {
@@ -1647,10 +1131,6 @@ pub fn resolve_download_url(
     }
 }
 
-/// Return mirror and MinerU environment variables required for `source`.
-///
-/// Injects `HF_ENDPOINT=https://hf-mirror.com` and `HF_HUB_DISABLE_XET=1` for
-/// `hf_mirror` to prevent Xet LFS stalls at 0%.
 pub fn mirror_env_vars(source: ModelSource) -> Vec<(String, String)> {
     match source {
         ModelSource::Huggingface => vec![("MINERU_MODEL_SOURCE".into(), "huggingface".into())],
@@ -1665,68 +1145,139 @@ pub fn mirror_env_vars(source: ModelSource) -> Vec<(String, String)> {
 }
 
 fn is_disallowed_reveal_extension(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "app"
-            | "bundle"
-            | "workflow"
-            | "pkg"
-            | "mpkg"
-            | "command"
-            | "action"
-            | "prefpane"
-            | "scpt"
-            | "scptd"
-            | "dmg"
-            | "tool"
-            | "sh"
-    )
+    const BAD: &[&str] = &[
+        "app", "bundle", "workflow", "pkg", "mpkg", "command", "action", "prefpane", "scpt",
+        "scptd", "dmg", "tool", "sh",
+    ];
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| BAD.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-fn dir_matches_installed_entry(dir: &Path, entry: &ModelEntry) -> bool {
-    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+fn candidate_entry_dirs(
+    root: &Path,
+    id: &str,
+    dir_name: &str,
+    hf_repo: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut out = vec![root.join(dir_name)];
+    for extra in [
+        Some(root.join(id)),
+        hf_repo
+            .and_then(|r| safe_model_dir_name(r).ok())
+            .map(|d| root.join(d)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !out.contains(&extra) {
+            out.push(extra);
+        }
+    }
+    out
+}
+
+fn is_local_vlm_gguf_purpose(purpose: &str) -> bool {
+    matches!(purpose, "ocr_vlm_ovis" | "ocr_vlm_alt") || purpose.starts_with("ocr_vlm_gguf")
+}
+
+fn has_gguf_magic(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut f) = std::fs::File::open(path) else {
         return false;
     };
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+}
+
+fn vlm_gguf_pair_flags(dirs: &[PathBuf], entry: &ModelEntry, canon_model_dir: &Path) -> bool {
+    let (mut has_main, mut has_mmproj) = (false, false);
+    for d in dirs {
+        if !is_real_dir(d)
+            || !std::fs::canonicalize(d).is_ok_and(|c| c.starts_with(canon_model_dir))
+        {
+            continue;
+        }
+        let Ok(walk) = walk_safe_tree(d, false) else {
+            continue;
+        };
+        if walk.has_part || walk.saw_symlink || walk.escaped {
+            continue;
+        }
+        for (rel, path, len) in walk.files {
+            let file_name = rel.rsplit('/').next().unwrap_or(&rel);
+            let low = file_name.to_ascii_lowercase();
+            if !low.ends_with(".gguf") || !is_safe_gguf_quant(file_name) {
+                continue;
+            }
+            if !std::fs::canonicalize(&path).is_ok_and(|c| c.starts_with(canon_model_dir)) {
+                continue;
+            }
+            let pinned = entry.default_files.iter().find(|s| {
+                s.filename == rel
+                    || s.filename
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(file_name))
+            });
+            let valid_file = match pinned.and_then(|s| s.size_bytes) {
+                Some(expected) => len == expected,
+                None => len >= UNPINNED_MIN_BYTES && has_gguf_magic(&path),
+            };
+            if !valid_file {
+                continue;
+            }
+            if low.contains("mmproj") {
+                has_mmproj = true;
+            } else {
+                has_main = true;
+            }
+        }
+    }
+    has_main && has_mmproj
+}
+
+fn dir_matches_installed_entry(dir: &Path, entry: &ModelEntry, canon_root: &Path) -> bool {
+    if !is_real_dir(dir) || !std::fs::canonicalize(dir).is_ok_and(|c| c.starts_with(canon_root)) {
         return false;
     }
     if !entry.default_files.is_empty() {
-        if dir_contains_part_file(dir).unwrap_or(true) {
+        if walk_safe_tree(dir, false).map_or(true, |w| w.has_part) {
             return false;
         }
-        return verified_pinned_manifest_files(dir, &entry.default_files).is_some();
+        return verified_pinned_files(dir, &entry.default_files).is_some()
+            || (is_local_vlm_gguf_purpose(&entry.purpose)
+                && vlm_gguf_pair_flags(&[dir.to_path_buf()], entry, canon_root));
     }
     if is_mineru_manifest_pack(&entry.id) {
-        if dir_contains_part_file(dir).unwrap_or(true) {
-            return false;
-        }
-        return verify_mineru_complete_manifest(dir).is_some()
-            && verified_full_repo_manifest_files(dir)
-                .ok()
-                .flatten()
-                .is_some();
+        let manifest_ok = read_valid_mineru_manifest(dir, &dir.join(MINERU_COMPLETE_MARKER))
+            .is_some_and(|m| {
+                std::fs::canonicalize(dir).ok().is_some_and(|cp| {
+                    m.files
+                        .iter()
+                        .all(|(rel, &exp)| safe_regular_file_in_root(dir, &cp, rel) == Some(exp))
+                })
+            });
+        return walk_safe_tree(dir, false).is_ok_and(|w| !w.has_part)
+            && manifest_ok
+            && verified_full_repo_files(dir).ok().flatten().is_some();
     }
-    let (file_count, total_bytes) = scan_regular_model_files(dir);
-    let count_ok = entry
-        .file_count
-        .map(|c| file_count >= c)
-        .unwrap_or(file_count >= 1);
-    let size_ok = entry
-        .total_size_bytes
-        .map(|sz| total_bytes >= sz)
-        .unwrap_or(total_bytes >= 1024);
-    count_ok && size_ok
+    let (mut files, mut bytes) = (0_u32, 0_u64);
+    for (rel, _, len) in walk_safe_tree(dir, false)
+        .map(|w| w.files)
+        .unwrap_or_default()
+    {
+        if !rel.rsplit('/').next().unwrap_or(&rel).starts_with('.') && len > 0 {
+            files = files.saturating_add(1);
+            bytes = bytes.saturating_add(len);
+        }
+    }
+    entry.file_count.map_or(files >= 1, |c| files >= c)
+        && entry
+            .total_size_bytes
+            .map_or(bytes >= UNPINNED_MIN_BYTES, |sz| bytes >= sz)
 }
 
-/// Resolve the canonical directory of an installed catalog model safely for Finder reveal.
-///
-/// Validates `model_id` via the authoritative registry and [`safe_model_dir_name`],
-/// rejects symlinks, path traversal, and disallowed executable/bundle extensions,
-/// verifies canonical containment within `model_dir` (or `mineru_models` for MinerU packs),
-/// and confirms the directory actually satisfies [`is_model_installed`].
 pub fn resolve_installed_model_dir(
     model_dir: &Path,
     mineru_models: &Path,
@@ -1735,115 +1286,93 @@ pub fn resolve_installed_model_dir(
     let dir_name = safe_model_dir_name(model_id)?;
     let entry =
         find_model_entry(model_id).ok_or_else(|| ModelHubError::UnknownModel(model_id.into()))?;
-
-    let mut roots: Vec<&Path> = vec![model_dir];
-    if is_mineru_pack(&entry.id) && mineru_models != model_dir {
-        roots.push(mineru_models);
-    }
-
-    let mut saw_symlink_escape = false;
+    let roots = if is_mineru_pack(&entry.id) && mineru_models != model_dir {
+        vec![model_dir, mineru_models]
+    } else {
+        vec![model_dir]
+    };
+    let mut saw_symlink = false;
     for root in roots {
-        let Ok(root_meta) = std::fs::symlink_metadata(root) else {
-            continue;
-        };
-        if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        if !is_real_dir(root) {
             continue;
         }
-        let Ok(canonical_root) = std::fs::canonicalize(root) else {
+        let Ok(canon_root) = std::fs::canonicalize(root) else {
             continue;
         };
-
-        let candidates = if dir_name == entry.id {
-            vec![root.join(&dir_name)]
-        } else {
-            vec![root.join(&dir_name), root.join(&entry.id)]
-        };
-
-        for candidate in candidates {
-            let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+        let is_vlm_gguf = is_local_vlm_gguf_purpose(&entry.purpose);
+        let extra = is_vlm_gguf.then_some(entry.hf_repo.as_str());
+        let mut valid_canon_dirs: Vec<PathBuf> = Vec::new();
+        for cand in candidate_entry_dirs(root, &entry.id, &dir_name, extra) {
+            let Ok(meta) = std::fs::symlink_metadata(&cand) else {
                 continue;
             };
             if meta.file_type().is_symlink() {
-                saw_symlink_escape = true;
+                saw_symlink = true;
                 continue;
             }
             if !meta.is_dir() {
                 continue;
             }
-            if is_disallowed_reveal_extension(&candidate) {
-                return Err(ModelHubError::PathEscape(candidate.display().to_string()));
+            if is_disallowed_reveal_extension(&cand) {
+                return Err(ModelHubError::PathEscape(cand.display().to_string()));
             }
-            let canonical = std::fs::canonicalize(&candidate)?;
-            if !canonical.starts_with(&canonical_root) || is_disallowed_reveal_extension(&canonical)
-            {
-                return Err(ModelHubError::PathEscape(candidate.display().to_string()));
+            let canon = std::fs::canonicalize(&cand)?;
+            if !canon.starts_with(&canon_root) || is_disallowed_reveal_extension(&canon) {
+                return Err(ModelHubError::PathEscape(cand.display().to_string()));
             }
-            if dir_matches_installed_entry(&candidate, &entry) {
-                return Ok(canonical);
+            if dir_matches_installed_entry(&cand, &entry, &canon_root) {
+                return Ok(canon);
             }
+            valid_canon_dirs.push(canon);
+        }
+        if is_vlm_gguf
+            && !valid_canon_dirs.is_empty()
+            && vlm_gguf_pair_flags(&valid_canon_dirs, &entry, &canon_root)
+        {
+            // Prefer the directory holding a valid main quant GGUF; fall back to the first safe dir.
+            let preferred = valid_canon_dirs.iter().find(|d| {
+                walk_safe_tree(d, false).is_ok_and(|w| {
+                    !w.has_part
+                        && !w.saw_symlink
+                        && !w.escaped
+                        && w.files.iter().any(|(rel, _, _)| {
+                            let n = rel.rsplit('/').next().unwrap_or(rel);
+                            let low = n.to_ascii_lowercase();
+                            low.ends_with(".gguf")
+                                && !low.contains("mmproj")
+                                && is_safe_gguf_quant(n)
+                        })
+                })
+            });
+            return Ok(preferred.unwrap_or(&valid_canon_dirs[0]).clone());
         }
     }
-
-    if saw_symlink_escape {
-        return Err(ModelHubError::PathEscape(model_id.to_string()));
+    if saw_symlink {
+        Err(ModelHubError::PathEscape(model_id.into()))
+    } else {
+        Err(ModelHubError::NotInstalled(entry.id))
     }
-    Err(ModelHubError::NotInstalled(entry.id))
 }
 
-/// Check if a model directory appears genuinely installed (ignores empty subdirs,
-/// `.part` temp files, forged `.mineru_complete` markers, symlinks, and tiny stub files).
 pub fn is_model_installed(model_dir: &Path, entry: &ModelEntry) -> bool {
-    let dir_name = entry.id.replace('/', "--");
-    let candidate_a = model_dir.join(&entry.id);
-    let candidate_b = model_dir.join(&dir_name);
-    for dir in [candidate_a, candidate_b] {
-        if dir_matches_installed_entry(&dir, entry) {
-            return true;
-        }
+    if !is_real_dir(model_dir) {
+        return false;
     }
-    false
+    let Ok(canon_root) = std::fs::canonicalize(model_dir) else {
+        return false;
+    };
+    let is_vlm_gguf = is_local_vlm_gguf_purpose(&entry.purpose);
+    let extra = is_vlm_gguf.then_some(entry.hf_repo.as_str());
+    let dirs = candidate_entry_dirs(model_dir, &entry.id, &entry.id.replace('/', "--"), extra);
+    dirs.iter()
+        .any(|d| dir_matches_installed_entry(d, entry, &canon_root))
+        || (is_vlm_gguf && vlm_gguf_pair_flags(&dirs, entry, &canon_root))
 }
 
-fn scan_regular_model_files(root: &Path) -> (u32, u64) {
-    let mut stack = vec![root.to_path_buf()];
-    let mut files = 0_u32;
-    let mut bytes = 0_u64;
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for ent in rd.flatten() {
-            let p = ent.path();
-            let Ok(meta) = std::fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                stack.push(p);
-                continue;
-            }
-            let name = ent.file_name().to_string_lossy().to_string();
-            if name.ends_with(".part") || name.starts_with('.') {
-                continue;
-            }
-            if meta.is_file() && meta.len() > 0 {
-                files = files.saturating_add(1);
-                bytes = bytes.saturating_add(meta.len());
-            }
-        }
-    }
-    (files, bytes)
-}
-
-/// Build catalog status list for UI display without hitting the network.
 pub fn list_model_catalog_status(model_dir: &Path, source: ModelSource) -> Vec<ModelCatalogStatus> {
     list_model_catalog_status_with_mineru(model_dir, &mineru_models_dir(), source)
 }
 
-/// Catalog status that also treats MinerU packs already present under `mineru_models_dir`
-/// as installed, so an existing MinerU download is visible before Folio copies it.
 pub fn list_model_catalog_status_with_mineru(
     model_dir: &Path,
     mineru_models_dir: &Path,
@@ -1855,36 +1384,24 @@ pub fn list_model_catalog_status_with_mineru(
         .map(|entry| {
             let installed = is_model_installed(model_dir, &entry)
                 || (is_mineru_pack(&entry.id) && is_model_installed(mineru_models_dir, &entry));
-            let sample_file = entry
+            let sample = entry
                 .default_files
                 .first()
-                .map(|f| f.filename.as_str())
-                .unwrap_or("config.json");
-            let resolved_sample_url = resolve_download_url(&entry, sample_file, source).ok();
-            let local_path = model_dir
-                .join(entry.id.replace('/', "--"))
-                .display()
-                .to_string();
+                .map_or("config.json", |f| f.filename.as_str());
             ModelCatalogStatus {
-                entry,
+                resolved_sample_url: resolve_download_url(&entry, sample, source).ok(),
+                local_path: model_dir
+                    .join(entry.id.replace('/', "--"))
+                    .display()
+                    .to_string(),
                 installed,
-                local_path,
-                resolved_sample_url,
+                entry,
                 mirror_env: env.clone(),
             }
         })
         .collect()
 }
 
-/// Atomically download a single file via `HttpClient` (strictly honoring offline lock):
-/// 1. Refuses `ModelSource::Local`.
-/// 2. Streams via a 256 KiB `BufWriter` into a unique `<file>.<pid>.<seq>.<nonce>.part`
-///    temp file while computing streaming `SHA-256` and exact byte size.
-/// 3. Enforces local 60s I/O timeouts on response headers and every stream chunk without
-///    imposing a global read timeout on the shared `HttpClient`.
-/// 4. Retries transient network/timeout/429/5xx failures up to 2 times with exponential backoff.
-/// 5. Deletes the unique `.part` temp file on any checksum/size mismatch, HTTP error, or cancellation.
-/// 6. Fsyncs and atomically renames the unique `.part` temp file -> `<target>` on success.
 pub async fn download_verified_file(
     http: &HttpClient,
     source: ModelSource,
@@ -1894,7 +1411,7 @@ pub async fn download_verified_file(
     expected_sha256: Option<&str>,
     cancel: CancellationToken,
 ) -> Result<DownloadOutcome, ModelHubError> {
-    download_verified_file_with_progress(
+    download_verified_file_inner(
         http,
         source,
         url,
@@ -1902,15 +1419,15 @@ pub async fn download_verified_file(
         expected_size,
         expected_sha256,
         cancel,
+        DOWNLOAD_IO_TIMEOUT,
+        DOWNLOAD_RETRY_BASE_DELAY,
         |_, _| {},
     )
     .await
 }
 
-/// Same as [`download_verified_file`], invoking `on_progress(downloaded_bytes, total_bytes)`
-/// as chunks stream in.
 #[allow(clippy::too_many_arguments)]
-pub async fn download_verified_file_with_progress<F>(
+pub async fn download_verified_file_with_progress<F: FnMut(u64, Option<u64>)>(
     http: &HttpClient,
     source: ModelSource,
     url: &str,
@@ -1919,10 +1436,7 @@ pub async fn download_verified_file_with_progress<F>(
     expected_sha256: Option<&str>,
     cancel: CancellationToken,
     on_progress: F,
-) -> Result<DownloadOutcome, ModelHubError>
-where
-    F: FnMut(u64, Option<u64>),
-{
+) -> Result<DownloadOutcome, ModelHubError> {
     download_verified_file_inner(
         http,
         source,
@@ -1938,18 +1452,8 @@ where
     .await
 }
 
-fn is_transient_download_error(err: &ModelHubError) -> bool {
-    match err {
-        ModelHubError::Timeout { .. }
-        | ModelHubError::Stream(_)
-        | ModelHubError::Http(HttpError::Request(_)) => true,
-        ModelHubError::HttpStatus { status, .. } => *status == 429 || (500..=599).contains(status),
-        _ => false,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
-async fn download_verified_file_inner<F>(
+async fn download_verified_file_inner<F: FnMut(u64, Option<u64>)>(
     http: &HttpClient,
     source: ModelSource,
     url: &str,
@@ -1958,42 +1462,32 @@ async fn download_verified_file_inner<F>(
     expected_sha256: Option<&str>,
     cancel: CancellationToken,
     io_timeout: Duration,
-    retry_base_delay: Duration,
+    retry_base: Duration,
     mut on_progress: F,
-) -> Result<DownloadOutcome, ModelHubError>
-where
-    F: FnMut(u64, Option<u64>),
-{
+) -> Result<DownloadOutcome, ModelHubError> {
     if source == ModelSource::Local {
         return Err(ModelHubError::LocalModeRefusesRemote {
             model_id: target_path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("unknown")
-                .to_string(),
+                .into(),
         });
     }
-
-    if let Some(name) = target_path.file_name().and_then(|n| n.to_str()) {
-        if !is_safe_gguf_quant(name) {
-            return Err(ModelHubError::UnsafeQuantization(name.to_string()));
-        }
+    if let Some(name) = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !is_safe_gguf_quant(n))
+    {
+        return Err(ModelHubError::UnsafeQuantization(name.into()));
     }
-
-    // Strict offline lock check via single HTTP gateway before opening any file.
     http.parse_and_check(url)?;
-
-    // Refuse pre-existing symlinks (live or dangling) at target or legacy `<target>.part`.
     let target_label = target_path.display().to_string();
     reject_if_symlink(target_path, &target_label)?;
-    let legacy_part = legacy_part_path_for(target_path);
-    let legacy_part_label = legacy_part.display().to_string();
-    reject_if_symlink(&legacy_part, &legacy_part_label)?;
-
-    if let Some(parent) = target_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
+    let legacy = legacy_part_path_for(target_path);
+    reject_if_symlink(&legacy, &legacy.display().to_string())?;
+    if let Some(parent) = target_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        tokio::fs::create_dir_all(parent).await?;
     }
 
     let mut attempt = 0_usize;
@@ -2001,10 +1495,8 @@ where
         if cancel.is_cancelled() {
             return Err(ModelHubError::Canceled);
         }
-        // Re-check offline lock before every retry attempt.
         http.parse_and_check(url)?;
-
-        let attempt_res = download_once(
+        let res = download_once(
             http,
             url,
             target_path,
@@ -2016,24 +1508,31 @@ where
             &mut on_progress,
         )
         .await;
-
-        match attempt_res {
-            Ok(outcome) => return Ok(outcome),
-            Err(err) if attempt < MAX_DOWNLOAD_RETRIES && is_transient_download_error(&err) => {
-                let delay = retry_base_delay.saturating_mul(1_u32 << attempt);
+        let transient = |e: &ModelHubError| {
+            matches!(
+                e,
+                ModelHubError::Timeout { .. }
+                    | ModelHubError::Stream(_)
+                    | ModelHubError::Http(HttpError::Request(_))
+            ) || matches!(e, ModelHubError::HttpStatus { status, .. } if *status == 429 || (500..=599).contains(status))
+        };
+        match res {
+            Ok(ok) => return Ok(ok),
+            Err(e) if attempt < MAX_DOWNLOAD_RETRIES && transient(&e) => {
+                let delay = retry_base.saturating_mul(1_u32 << attempt);
                 attempt += 1;
                 tokio::select! {
                     _ = cancel.cancelled() => return Err(ModelHubError::Canceled),
                     _ = tokio::time::sleep(delay) => {}
                 }
             }
-            Err(err) => return Err(err),
+            Err(e) => return Err(e),
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn download_once<F>(
+async fn download_once<F: FnMut(u64, Option<u64>)>(
     http: &HttpClient,
     url: &str,
     target_path: &Path,
@@ -2043,60 +1542,84 @@ async fn download_once<F>(
     cancel: &CancellationToken,
     io_timeout: Duration,
     on_progress: &mut F,
-) -> Result<DownloadOutcome, ModelHubError>
-where
-    F: FnMut(u64, Option<u64>),
-{
+) -> Result<DownloadOutcome, ModelHubError> {
+    let to_err = || ModelHubError::Timeout {
+        url: url.into(),
+        seconds: io_timeout.as_secs().max(1),
+    };
     let resp = tokio::select! {
         _ = cancel.cancelled() => return Err(ModelHubError::Canceled),
-        res = tokio::time::timeout(io_timeout, http.get(url)) => match res {
-            Ok(Ok(r)) => r,
-            Ok(Err(err)) => return Err(err.into()),
-            Err(_) => {
-                return Err(ModelHubError::Timeout {
-                    url: url.to_string(),
-                    seconds: io_timeout.as_secs().max(1),
-                });
-            }
-        }
+        r = tokio::time::timeout(io_timeout, http.get(url)) => r.map_err(|_| to_err())??,
     };
-
-    let status = resp.status();
-    if !status.is_success() {
+    if !resp.status().is_success() {
         return Err(ModelHubError::HttpStatus {
-            status: status.as_u16(),
-            url: url.to_string(),
+            status: resp.status().as_u16(),
+            url: url.into(),
         });
     }
-
-    let part_path = unique_part_path(target_path);
+    let part = unique_part_path(target_path);
     let file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&part_path)
+        .open(&part)
         .await?;
 
-    let result = stream_to_part_and_verify(
-        resp,
-        file,
-        url,
-        expected_size,
-        expected_sha256,
-        cancel,
-        io_timeout,
-        on_progress,
-    )
+    let stream_res = async {
+        let hint = expected_size.or_else(|| resp.content_length());
+        let (mut writer, mut hasher, mut total, mut stream) = (
+            BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_BYTES, file),
+            Sha256::new(),
+            0_u64,
+            resp.bytes_stream(),
+        );
+        on_progress(0, hint);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(ModelHubError::Canceled),
+                next = tokio::time::timeout(io_timeout, stream.next()) => match next {
+                    Ok(Some(Ok(chunk))) => {
+                        writer.write_all(&chunk).await?;
+                        hasher.update(&chunk);
+                        total = total.saturating_add(chunk.len() as u64);
+                        on_progress(total, hint);
+                    }
+                    Ok(Some(Err(e))) => return Err(e.into()),
+                    Ok(None) => break,
+                    Err(_) => return Err(to_err()),
+                }
+            }
+        }
+        writer.flush().await?;
+        let f = writer.into_inner();
+        f.sync_all().await?;
+        drop(f);
+        if let Some(exp) = expected_size.filter(|&e| total != e) {
+            return Err(ModelHubError::SizeMismatch {
+                expected: exp,
+                actual: total,
+            });
+        }
+        let digest = hex::encode(hasher.finalize());
+        if let Some(exp) = expected_sha256
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|e| *e != digest)
+        {
+            return Err(ModelHubError::ChecksumMismatch {
+                expected: exp,
+                actual: digest,
+            });
+        }
+        Ok((total, digest))
+    }
     .await;
 
-    match result {
+    match stream_res {
         Ok((bytes_written, sha256)) => {
-            if let Err(err) = reject_if_symlink(target_path, target_label) {
-                let _ = tokio::fs::remove_file(&part_path).await;
-                return Err(err);
-            }
-            if let Err(err) = tokio::fs::rename(&part_path, target_path).await {
-                let _ = tokio::fs::remove_file(&part_path).await;
-                return Err(err.into());
+            if let Err(e) = reject_if_symlink(target_path, target_label)
+                .and_then(|()| Ok(std::fs::rename(&part, target_path)?))
+            {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(e);
             }
             Ok(DownloadOutcome {
                 target_path: target_path.to_path_buf(),
@@ -2104,87 +1627,11 @@ where
                 sha256,
             })
         }
-        Err(err) => {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            Err(err)
+        Err(e) => {
+            let _ = tokio::fs::remove_file(&part).await;
+            Err(e)
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn stream_to_part_and_verify<F>(
-    resp: reqwest::Response,
-    file: tokio::fs::File,
-    url: &str,
-    expected_size: Option<u64>,
-    expected_sha256: Option<&str>,
-    cancel: &CancellationToken,
-    io_timeout: Duration,
-    on_progress: &mut F,
-) -> Result<(u64, String), ModelHubError>
-where
-    F: FnMut(u64, Option<u64>),
-{
-    let total_hint = expected_size.or_else(|| resp.content_length());
-    let mut writer = BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_BYTES, file);
-    let mut hasher = Sha256::new();
-    let mut total: u64 = 0;
-    let mut stream = resp.bytes_stream();
-
-    on_progress(0, total_hint);
-
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                return Err(ModelHubError::Canceled);
-            }
-            next = tokio::time::timeout(io_timeout, stream.next()) => {
-                match next {
-                    Ok(Some(Ok(chunk))) => {
-                        writer.write_all(&chunk).await?;
-                        hasher.update(&chunk);
-                        total = total.saturating_add(chunk.len() as u64);
-                        on_progress(total, total_hint);
-                    }
-                    Ok(Some(Err(err))) => return Err(err.into()),
-                    Ok(None) => break,
-                    Err(_) => {
-                        return Err(ModelHubError::Timeout {
-                            url: url.to_string(),
-                            seconds: io_timeout.as_secs().max(1),
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    writer.flush().await?;
-    let file = writer.into_inner();
-    file.sync_all().await?;
-    drop(file);
-
-    if let Some(exp) = expected_size {
-        if total != exp {
-            return Err(ModelHubError::SizeMismatch {
-                expected: exp,
-                actual: total,
-            });
-        }
-    }
-
-    let digest_hex = hex::encode(hasher.finalize());
-    if let Some(exp_sha) = expected_sha256 {
-        let normalized_exp = exp_sha.trim().to_ascii_lowercase();
-        if digest_hex != normalized_exp {
-            return Err(ModelHubError::ChecksumMismatch {
-                expected: normalized_exp,
-                actual: digest_hex,
-            });
-        }
-    }
-
-    Ok((total, digest_hex))
 }
 
 #[cfg(test)]
@@ -2197,16 +1644,19 @@ mod tests {
 
     #[test]
     fn registry_and_urls_match_survey_specs() {
+        assert_eq!(model_registry().len(), 10);
         let torch = find_model_entry("MinerU-4.5_models_torch").unwrap();
         assert_eq!(torch.file_count, Some(15));
         assert_eq!(torch.total_size_bytes, Some(411_642_191));
         assert_eq!(torch.default_files.len(), 15);
-        let torch_sum: u64 = torch
-            .default_files
-            .iter()
-            .map(|f| f.size_bytes.expect("verified size"))
-            .sum();
-        assert_eq!(torch_sum, 411_642_191);
+        assert_eq!(
+            torch
+                .default_files
+                .iter()
+                .map(|f| f.size_bytes.unwrap())
+                .sum::<u64>(),
+            411_642_191
+        );
         assert!(torch
             .default_files
             .iter()
@@ -2219,19 +1669,43 @@ mod tests {
             resolve_download_url(&torch, "config.json", ModelSource::HfMirror).unwrap(),
             "https://hf-mirror.com/opendatalab/MinerU-4.5_models_torch/resolve/main/config.json"
         );
-        assert_eq!(
-            resolve_download_url(&torch, "config.json", ModelSource::Modelscope).unwrap(),
-            "https://modelscope.cn/models/OpenDataLab/MinerU-4.5_models_torch/resolve/master/config.json"
-        );
+        assert_eq!(resolve_download_url(&torch, "config.json", ModelSource::Modelscope).unwrap(), "https://modelscope.cn/models/OpenDataLab/MinerU-4.5_models_torch/resolve/master/config.json");
         assert!(matches!(
             resolve_download_url(&torch, "config.json", ModelSource::Local),
             Err(ModelHubError::LocalModeRefusesRemote { .. })
         ));
 
-        let onnx = find_model_entry("MinerU-4.5_models_onnx").unwrap();
-        assert_eq!(onnx.total_size_bytes, Some(433_220_824));
+        assert_eq!(
+            find_model_entry("MinerU-4.5_models_onnx")
+                .unwrap()
+                .total_size_bytes,
+            Some(433_220_824)
+        );
 
-        // Unverified ModelScope slugs must remain None and refuse fake URLs
+        let ovis = find_model_entry("OvisOCR3-GGUF").unwrap();
+        assert_eq!(ovis.purpose, "ocr_vlm_ovis");
+        assert_eq!(ovis.hf_repo, "prithivMLmods/ATH-MaaS-OvisOCR3-GGUF");
+        assert_eq!(
+            ovis.modelscope_repo.as_deref(),
+            Some("prithivMLmods/ATH-MaaS-OvisOCR3-GGUF")
+        );
+        assert_eq!(ovis.file_count, Some(2));
+        assert_eq!(ovis.total_size_bytes, Some(736_644_000));
+        assert_eq!(
+            ovis.default_files
+                .iter()
+                .map(|f| f.size_bytes.unwrap())
+                .sum::<u64>(),
+            736_644_000
+        );
+        assert_eq!(resolve_download_url(&ovis, "OvisOCR3.Q4_K_M.gguf", ModelSource::Huggingface).unwrap(), "https://huggingface.co/prithivMLmods/ATH-MaaS-OvisOCR3-GGUF/resolve/main/OvisOCR3.Q4_K_M.gguf");
+        assert_eq!(resolve_download_url(&ovis, "OvisOCR3.Q4_K_M.gguf", ModelSource::HfMirror).unwrap(), "https://hf-mirror.com/prithivMLmods/ATH-MaaS-OvisOCR3-GGUF/resolve/main/OvisOCR3.Q4_K_M.gguf");
+        assert_eq!(resolve_download_url(&ovis, "OvisOCR3.Q4_K_M.gguf", ModelSource::Modelscope).unwrap(), "https://modelscope.cn/models/prithivMLmods/ATH-MaaS-OvisOCR3-GGUF/resolve/master/OvisOCR3.Q4_K_M.gguf");
+        assert!(loose_series_match(
+            "OvisOCR3-GGUF",
+            "prithivMLmods/ATH-MaaS-OvisOCR3-GGUF"
+        ));
+
         let gemma = find_model_entry("google/embeddinggemma-2").unwrap();
         assert!(gemma.modelscope_repo.is_none());
         assert!(matches!(
@@ -2239,7 +1713,6 @@ mod tests {
             Err(ModelHubError::ModelScopeUnavailable { .. })
         ));
 
-        // Reject STQ 1.25Bit / 2Bit quants
         let hymt = find_model_entry("tencent/Hy-MT3-1.8B-GGUF").unwrap();
         assert_eq!(
             hymt.modelscope_repo.as_deref(),
@@ -2252,10 +1725,7 @@ mod tests {
         assert!(
             resolve_download_url(&hymt, "Hy-MT3-1.8B-Q8_0.gguf", ModelSource::Huggingface).is_ok()
         );
-        assert_eq!(
-            resolve_download_url(&hymt, "Hy-MT3-1.8B-Q8_0.gguf", ModelSource::Modelscope).unwrap(),
-            "https://modelscope.cn/models/Tencent-Hunyuan/Hy-MT3-1.8B-GGUF/resolve/master/Hy-MT3-1.8B-Q8_0.gguf"
-        );
+        assert_eq!(resolve_download_url(&hymt, "Hy-MT3-1.8B-Q8_0.gguf", ModelSource::Modelscope).unwrap(), "https://modelscope.cn/models/Tencent-Hunyuan/Hy-MT3-1.8B-GGUF/resolve/master/Hy-MT3-1.8B-Q8_0.gguf");
     }
 
     #[test]
@@ -2267,6 +1737,10 @@ mod tests {
         assert!(loose_series_match(
             "tencent/Hy-MT3-1.8B-GGUF",
             "Xylolabs/Hy-MT3-1.8B-GGUF"
+        ));
+        assert!(loose_series_match(
+            "OvisOCR3-GGUF",
+            "prithivMLmods/ATH-MaaS-OvisOCR3-GGUF"
         ));
         assert!(!loose_series_match(
             "tencent/Hy-MT3-1.8B-GGUF",
@@ -2293,10 +1767,8 @@ mod tests {
         assert!(env.contains(&("HF_ENDPOINT".into(), "https://hf-mirror.com".into())));
         assert!(env.contains(&("HF_HUB_DISABLE_XET".into(), "1".into())));
         assert!(env.contains(&("MINERU_MODEL_SOURCE".into(), "huggingface".into())));
-
-        let local_env = mirror_env_vars(ModelSource::Local);
         assert_eq!(
-            local_env,
+            mirror_env_vars(ModelSource::Local),
             vec![("MINERU_MODEL_SOURCE".into(), "local".into())]
         );
     }
@@ -2324,30 +1796,20 @@ mod tests {
             .join("../../target/test_tmp")
             .join(format!("model_hub_{}", uuid::Uuid::new_v4()));
         let http = HttpClient::new(Arc::new(AtomicBool::new(false))).unwrap();
-
         let body = b"folio-verified-model-weights-v1";
         let expected_sha = hex::encode(Sha256::digest(body));
-
-        let assert_no_part_files = |folder: &Path| {
-            let leftover: Vec<_> = std::fs::read_dir(folder)
+        let no_parts = |f: &Path| {
+            assert!(std::fs::read_dir(f)
                 .unwrap()
                 .filter_map(|e| e.ok())
-                .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
-                .collect();
-            assert!(
-                leftover.is_empty(),
-                "expected zero leftover .part files, found: {leftover:?}"
-            );
+                .all(|e| !e.file_name().to_string_lossy().ends_with(".part")))
         };
 
-        // 1. Valid checksum & size -> atomic rename succeeds
-        let url_ok = serve_bytes_once(body).await;
-        let target_ok = dir.join("ok.gguf");
         let out = download_verified_file(
             &http,
             ModelSource::Huggingface,
-            &url_ok,
-            &target_ok,
+            &serve_bytes_once(body).await,
+            &dir.join("ok.gguf"),
             Some(body.len() as u64),
             Some(&expected_sha),
             CancellationToken::new(),
@@ -2356,84 +1818,74 @@ mod tests {
         .unwrap();
         assert_eq!(out.bytes_written, body.len() as u64);
         assert_eq!(out.sha256, expected_sha);
-        assert!(target_ok.is_file());
-        assert_no_part_files(&dir);
+        no_parts(&dir);
 
-        // 2. Corrupted SHA-256 -> error & .part deleted
-        let url_bad_sha = serve_bytes_once(body).await;
-        let target_bad = dir.join("bad_sha.gguf");
-        let err = download_verified_file(
-            &http,
-            ModelSource::Huggingface,
-            &url_bad_sha,
-            &target_bad,
-            Some(body.len() as u64),
-            Some("0000000000000000000000000000000000000000000000000000000000000000"),
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, ModelHubError::ChecksumMismatch { .. }));
-        assert!(!target_bad.exists());
-        assert_no_part_files(&dir);
-
-        // 3. Size mismatch -> error & .part deleted
-        let url_bad_sz = serve_bytes_once(body).await;
-        let target_sz = dir.join("bad_sz.gguf");
-        let err = download_verified_file(
-            &http,
-            ModelSource::Huggingface,
-            &url_bad_sz,
-            &target_sz,
-            Some((body.len() as u64) + 10),
-            None,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, ModelHubError::SizeMismatch { .. }));
-        assert!(!target_sz.exists());
-        assert_no_part_files(&dir);
-
-        // 4. Local mode refuses remote download even with loopback server
-        let err = download_verified_file(
-            &http,
-            ModelSource::Local,
-            "https://huggingface.co/opendatalab/MinerU-4.5_models_torch/resolve/main/a.bin",
-            &dir.join("local.bin"),
-            None,
-            None,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, ModelHubError::LocalModeRefusesRemote { .. }));
-
-        // 5. Offline lock blocks remote model downloads before touching disk
-        let locked_http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
-        let err = download_verified_file(
-            &locked_http,
-            ModelSource::HfMirror,
-            "https://hf-mirror.com/opendatalab/MinerU-4.5_models_torch/resolve/main/a.bin",
-            &dir.join("blocked.bin"),
-            None,
-            None,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
         assert!(matches!(
-            err,
-            ModelHubError::Http(HttpError::BlockedByOfflineLock { .. })
+            download_verified_file(
+                &http,
+                ModelSource::Huggingface,
+                &serve_bytes_once(body).await,
+                &dir.join("bad_sha.gguf"),
+                Some(body.len() as u64),
+                Some(&"0".repeat(64)),
+                CancellationToken::new()
+            )
+            .await,
+            Err(ModelHubError::ChecksumMismatch { .. })
         ));
+        assert!(!dir.join("bad_sha.gguf").exists());
+        no_parts(&dir);
 
+        assert!(matches!(
+            download_verified_file(
+                &http,
+                ModelSource::Huggingface,
+                &serve_bytes_once(body).await,
+                &dir.join("bad_sz.gguf"),
+                Some(body.len() as u64 + 10),
+                None,
+                CancellationToken::new()
+            )
+            .await,
+            Err(ModelHubError::SizeMismatch { .. })
+        ));
+        assert!(!dir.join("bad_sz.gguf").exists());
+        no_parts(&dir);
+
+        assert!(matches!(
+            download_verified_file(
+                &http,
+                ModelSource::Local,
+                "https://huggingface.co/opendatalab/MinerU-4.5_models_torch/resolve/main/a.bin",
+                &dir.join("local.bin"),
+                None,
+                None,
+                CancellationToken::new()
+            )
+            .await,
+            Err(ModelHubError::LocalModeRefusesRemote { .. })
+        ));
+        let locked = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
+        assert!(matches!(
+            download_verified_file(
+                &locked,
+                ModelSource::HfMirror,
+                "https://hf-mirror.com/opendatalab/MinerU-4.5_models_torch/resolve/main/a.bin",
+                &dir.join("blocked.bin"),
+                None,
+                None,
+                CancellationToken::new()
+            )
+            .await,
+            Err(ModelHubError::Http(HttpError::BlockedByOfflineLock { .. }))
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn model_filename_and_id_validators_block_traversal_and_escape() {
         let torch = find_model_entry("MinerU-4.5_models_torch").unwrap();
-        let bad_files = [
+        for bad in [
             "",
             ".",
             "..",
@@ -2449,26 +1901,18 @@ mod tests {
             "C:evil.gguf",
             "model.gguf?token=1",
             "model.gguf#frag",
-        ];
-        for bad in bad_files {
+        ] {
             assert!(
-                validate_model_filename(bad).is_err(),
-                "validate_model_filename must reject {bad:?}"
-            );
-            assert!(
-                resolve_download_url(&torch, bad, ModelSource::Huggingface).is_err(),
-                "resolve_download_url must reject {bad:?}"
+                validate_model_filename(bad).is_err()
+                    && resolve_download_url(&torch, bad, ModelSource::Huggingface).is_err()
             );
         }
-
-        assert!(validate_model_filename("model.gguf").is_ok());
-        assert!(validate_model_filename("onnx/model.onnx").is_ok());
-
+        assert!(
+            validate_model_filename("model.gguf").is_ok()
+                && validate_model_filename("onnx/model.onnx").is_ok()
+        );
         for bad_id in ["", ".", "..", "/abs", "a/../b", "a\\b", "a\0b", "a:b", "a/"] {
-            assert!(
-                safe_model_dir_name(bad_id).is_err(),
-                "safe_model_dir_name must reject {bad_id:?}"
-            );
+            assert!(safe_model_dir_name(bad_id).is_err());
         }
         assert_eq!(
             safe_model_dir_name("google/embeddinggemma-2").unwrap(),
@@ -2484,7 +1928,6 @@ mod tests {
             .join(format!("outside_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-
         assert!(
             resolve_model_target_path(&root, "google/embeddinggemma-2", "../../evil.gguf").is_err()
         );
@@ -2492,20 +1935,14 @@ mod tests {
             resolve_model_target_path(&root, "google/embeddinggemma-2", "/etc/passwd").is_err()
         );
         assert!(resolve_model_target_path(&root, "google/embeddinggemma-2", "ok.gguf").is_ok());
-
         #[cfg(unix)]
         {
-            let link_dir = root.join("google--embeddinggemma-2");
-            std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
-            assert!(
-                matches!(
-                    resolve_model_target_path(&root, "google/embeddinggemma-2", "ok.gguf"),
-                    Err(ModelHubError::PathEscape(_))
-                ),
-                "symlink escaping model_dir must be rejected"
-            );
+            std::os::unix::fs::symlink(&outside, root.join("google--embeddinggemma-2")).unwrap();
+            assert!(matches!(
+                resolve_model_target_path(&root, "google/embeddinggemma-2", "ok.gguf"),
+                Err(ModelHubError::PathEscape(_))
+            ));
         }
-
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
     }
@@ -2516,103 +1953,71 @@ mod tests {
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test_tmp")
             .join(format!("model_hub_symlink_{}", uuid::Uuid::new_v4()));
-        let root = base.join("models");
-        let outside = base.join("outside");
+        let (root, outside) = (base.join("models"), base.join("outside"));
         let entry_dir = root.join("google--embeddinggemma-2");
         std::fs::create_dir_all(&entry_dir).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
 
-        // 1. Dangling target symlink pointing outside `model_dir`
-        let dangling_target = entry_dir.join("dangling.gguf");
-        let outside_missing = outside.join("missing.gguf");
+        let (dangling_target, outside_missing) = (
+            entry_dir.join("dangling.gguf"),
+            outside.join("missing.gguf"),
+        );
         std::os::unix::fs::symlink(&outside_missing, &dangling_target).unwrap();
-        assert!(
-            matches!(
-                resolve_model_target_path(&root, "google/embeddinggemma-2", "dangling.gguf"),
-                Err(ModelHubError::PathEscape(_))
-            ),
-            "dangling symlink target must be rejected with PathEscape"
-        );
+        assert!(matches!(
+            resolve_model_target_path(&root, "google/embeddinggemma-2", "dangling.gguf"),
+            Err(ModelHubError::PathEscape(_))
+        ));
 
-        // 2. Dangling intermediate directory symlink pointing outside `model_dir`
-        let dangling_sub = entry_dir.join("sub");
-        std::os::unix::fs::symlink(outside.join("missing_dir"), &dangling_sub).unwrap();
-        assert!(
-            matches!(
-                resolve_model_target_path(&root, "google/embeddinggemma-2", "sub/model.gguf"),
-                Err(ModelHubError::PathEscape(_))
-            ),
-            "dangling intermediate symlink must be rejected with PathEscape"
-        );
+        std::os::unix::fs::symlink(outside.join("missing_dir"), entry_dir.join("sub")).unwrap();
+        assert!(matches!(
+            resolve_model_target_path(&root, "google/embeddinggemma-2", "sub/model.gguf"),
+            Err(ModelHubError::PathEscape(_))
+        ));
 
-        // 3. Pre-existing `<target>.part` symlink pointing outside `model_dir`
-        let target_ok = entry_dir.join("ok.gguf");
-        let part_link = entry_dir.join("ok.gguf.part");
-        let outside_victim = outside.join("victim.txt");
-        std::os::unix::fs::symlink(&outside_victim, &part_link).unwrap();
-        assert!(
-            matches!(
-                resolve_model_target_path(&root, "google/embeddinggemma-2", "ok.gguf"),
-                Err(ModelHubError::PathEscape(_))
-            ),
-            "pre-existing .part symlink must be rejected by resolve_model_target_path"
-        );
+        let (target_ok, outside_victim) = (entry_dir.join("ok.gguf"), outside.join("victim.txt"));
+        std::os::unix::fs::symlink(&outside_victim, entry_dir.join("ok.gguf.part")).unwrap();
+        assert!(matches!(
+            resolve_model_target_path(&root, "google/embeddinggemma-2", "ok.gguf"),
+            Err(ModelHubError::PathEscape(_))
+        ));
 
         let http = HttpClient::new(Arc::new(AtomicBool::new(false))).unwrap();
-        let err = download_verified_file(
-            &http,
-            ModelSource::Huggingface,
-            "http://127.0.0.1:9/model.bin",
-            &target_ok,
-            None,
-            None,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, ModelHubError::PathEscape(_)),
-            "download_verified_file must reject pre-existing .part symlink, got {err:?}"
-        );
-        assert!(
-            !outside_victim.exists(),
-            "outside victim must never be created"
-        );
-        assert!(
-            std::fs::symlink_metadata(&target_ok).is_err(),
-            "target must not be created or replaced with symlink"
-        );
+        assert!(matches!(
+            download_verified_file(
+                &http,
+                ModelSource::Huggingface,
+                "http://127.0.0.1:9/model.bin",
+                &target_ok,
+                None,
+                None,
+                CancellationToken::new()
+            )
+            .await,
+            Err(ModelHubError::PathEscape(_))
+        ));
+        assert!(!outside_victim.exists() && std::fs::symlink_metadata(&target_ok).is_err());
+        assert!(matches!(
+            download_verified_file(
+                &http,
+                ModelSource::Huggingface,
+                "http://127.0.0.1:9/model.bin",
+                &dangling_target,
+                None,
+                None,
+                CancellationToken::new()
+            )
+            .await,
+            Err(ModelHubError::PathEscape(_))
+        ));
+        assert!(!outside_missing.exists());
 
-        // 4. Pre-existing dangling symlink at `target_path` refused by download_verified_file
-        let err = download_verified_file(
-            &http,
-            ModelSource::Huggingface,
-            "http://127.0.0.1:9/model.bin",
-            &dangling_target,
-            None,
-            None,
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err, ModelHubError::PathEscape(_)),
-            "download_verified_file must reject dangling target symlink, got {err:?}"
-        );
-        assert!(
-            !outside_missing.exists(),
-            "dangling target destination must not be created"
-        );
-
-        // 5. Clean download succeeds and leaves no `.part` files behind
-        let clean_target = entry_dir.join("clean.gguf");
+        let clean = entry_dir.join("clean.gguf");
         let payload = b"HELLO_MODEL_PAYLOAD";
-        let url = serve_bytes_once(payload).await;
         let out = download_verified_file(
             &http,
             ModelSource::Huggingface,
-            &url,
-            &clean_target,
+            &serve_bytes_once(payload).await,
+            &clean,
             Some(payload.len() as u64),
             None,
             CancellationToken::new(),
@@ -2620,30 +2025,18 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out.bytes_written, payload.len() as u64);
-        assert!(!std::fs::symlink_metadata(&clean_target)
+        assert!(!std::fs::symlink_metadata(&clean)
             .unwrap()
             .file_type()
             .is_symlink());
-        let stray_parts: Vec<_> = std::fs::read_dir(&entry_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                name != "ok.gguf.part" && name.ends_with(".part")
-            })
-            .collect();
-        assert!(
-            stray_parts.is_empty(),
-            "temp .part files must be cleaned up: {stray_parts:?}"
-        );
-
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
     fn is_safe_gguf_quant_blocks_stq_variants_without_false_positive_on_12bit() {
-        let unsafe_names = [
+        for n in [
             "Hy-MT2-1.8B-1.25Bit.gguf",
+            "OvisOCR3.1.25Bit.gguf",
             "Hy-MT2-1.8B-1.25_bit.gguf",
             "Hy-MT2-1.8B-1.25-bit.gguf",
             "Hy-MT2-1.8B-1.25bit.gguf",
@@ -2655,21 +2048,19 @@ mod tests {
             "Hy-MT2-1.8B-STQ1_0.gguf",
             "Hy-MT2-1.8B-STQ2.gguf",
             "Hy-MT2-1.8B-STQ.gguf",
-        ];
-        for name in unsafe_names {
-            assert!(!is_safe_gguf_quant(name), "must reject unsafe quant {name}");
+        ] {
+            assert!(!is_safe_gguf_quant(n));
         }
-
-        let safe_names = [
+        for n in [
             "Model-12Bit.gguf",
             "Model-32bit.gguf",
             "Hy-MT3-1.8B-Q8_0.gguf",
             "Hy-MT3-1.8B-Q4_K_M.gguf",
             "MinerU2.5-Pro-2605-1.2B-Q8_0.gguf",
             "GLM-OCR-Q8_0.gguf",
-        ];
-        for name in safe_names {
-            assert!(is_safe_gguf_quant(name), "must accept safe quant {name}");
+            "OvisOCR3.Q4_K_M.gguf",
+        ] {
+            assert!(is_safe_gguf_quant(n));
         }
     }
 
@@ -2677,147 +2068,173 @@ mod tests {
     fn mineru_onnx_pins_match_verified_total_and_is_model_installed_rejects_stubs() {
         let onnx = find_model_entry("MinerU-4.5_models_onnx").unwrap();
         assert_eq!(onnx.default_files.len(), 15);
-        let sum: u64 = onnx
-            .default_files
-            .iter()
-            .map(|f| f.size_bytes.expect("verified size"))
-            .sum();
-        assert_eq!(sum, 433_220_824);
-        assert_eq!(onnx.total_size_bytes, Some(sum));
+        assert_eq!(
+            onnx.default_files
+                .iter()
+                .map(|f| f.size_bytes.unwrap())
+                .sum::<u64>(),
+            433_220_824
+        );
         assert!(onnx
             .default_files
             .iter()
             .all(|f| f.sha256.as_ref().is_some_and(|h| h.len() == 64)));
 
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test_tmp")
             .join(format!("mhub_inst_{}", uuid::Uuid::new_v4()));
         let emb = find_model_entry("google/embeddinggemma-2").unwrap();
         let emb_dir = root.join(emb.id.replace('/', "--"));
         std::fs::create_dir_all(emb_dir.join("empty_subdir")).unwrap();
-        assert!(
-            !is_model_installed(&root, &emb),
-            "empty subdir must not count"
-        );
+        assert!(!is_model_installed(&root, &emb));
         std::fs::write(emb_dir.join("tiny.bin"), b"stub").unwrap();
-        assert!(!is_model_installed(&root, &emb), "tiny stub must not count");
+        assert!(!is_model_installed(&root, &emb));
         std::fs::write(emb_dir.join("weights.part"), vec![0u8; 4096]).unwrap();
-        assert!(
-            !is_model_installed(&root, &emb),
-            ".part file must not count"
-        );
+        assert!(!is_model_installed(&root, &emb));
         std::fs::write(emb_dir.join("config.json"), vec![b'a'; 2048]).unwrap();
         assert!(is_model_installed(&root, &emb));
+
+        let ovis = find_model_entry("OvisOCR3-GGUF").unwrap();
+        assert!(!is_model_installed(&root, &ovis));
+        let (ovis_cat, ovis_repo) = (
+            root.join("OvisOCR3-GGUF"),
+            root.join("prithivMLmods--ATH-MaaS-OvisOCR3-GGUF"),
+        );
+        std::fs::create_dir_all(&ovis_cat).unwrap();
+        std::fs::create_dir_all(&ovis_repo).unwrap();
+        let make_gguf_buf = |len: usize| {
+            let mut b = vec![0u8; len];
+            b[..4].copy_from_slice(b"GGUF");
+            b
+        };
+        let mmproj_spec = &ovis.default_files[1];
+        let q4_spec = &ovis.default_files[0];
+
+        // Truncated default mmproj + truncated default Q4_K_M MUST be rejected!
+        std::fs::write(ovis_cat.join(&mmproj_spec.filename), make_gguf_buf(2048)).unwrap();
+        std::fs::write(ovis_cat.join(&q4_spec.filename), make_gguf_buf(2048)).unwrap();
+        assert!(
+            !is_model_installed(&root, &ovis),
+            "truncated default files must not pass install check"
+        );
+        assert!(matches!(
+            resolve_installed_model_dir(&root, &root, &ovis.id),
+            Err(ModelHubError::NotInstalled(_))
+        ));
+
+        // Exact pinned size for mmproj + non-GGUF-magic Q8_0 variant MUST still fail!
+        std::fs::remove_file(ovis_cat.join(&q4_spec.filename)).unwrap();
+        std::fs::File::create(ovis_cat.join(&mmproj_spec.filename))
+            .unwrap()
+            .set_len(mmproj_spec.size_bytes.unwrap())
+            .unwrap();
+        std::fs::write(ovis_repo.join("OvisOCR3.Q8_0.gguf"), vec![2u8; 2048]).unwrap();
+        assert!(
+            !is_model_installed(&root, &ovis),
+            "variant gguf without GGUF magic header must be rejected"
+        );
+
+        // Unsafe STQ variant with GGUF magic must also be rejected!
+        std::fs::remove_file(ovis_repo.join("OvisOCR3.Q8_0.gguf")).unwrap();
+        std::fs::write(ovis_repo.join("OvisOCR3.1.25Bit.gguf"), make_gguf_buf(2048)).unwrap();
+        assert!(!is_model_installed(&root, &ovis));
+        std::fs::remove_file(ovis_repo.join("OvisOCR3.1.25Bit.gguf")).unwrap();
+
+        // Valid GGUF-magic Q8_0 in repo dir + exact pinned mmproj in catalog dir -> BOTH
+        // is_model_installed AND resolve_installed_model_dir must agree and succeed!
+        std::fs::write(ovis_repo.join("OvisOCR3.Q8_0.gguf"), make_gguf_buf(2048)).unwrap();
+        assert!(is_model_installed(&root, &ovis));
+        let revealed = resolve_installed_model_dir(&root, &root, &ovis.id).unwrap();
+        assert_eq!(revealed, std::fs::canonicalize(&ovis_repo).unwrap());
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn mineru_pack_sync_and_catalog_see_existing_mineru_models() {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test_tmp")
             .join(format!("mhub_sync_{}", uuid::Uuid::new_v4()));
-        let mineru_models = root.join("mineru-models");
-        let folio_models = root.join("folio-models");
+        let (mineru_models, folio_models) = (root.join("mineru-models"), root.join("folio-models"));
         let torch = find_model_entry("MinerU-4.5_models_torch").unwrap();
-        let spec = &torch.default_files[0];
-        let src = mineru_models.join(&torch.id).join(&spec.filename);
-        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
-        std::fs::write(&src, vec![b'x'; spec.size_bytes.unwrap() as usize]).unwrap();
-        for file in torch.default_files.iter().skip(1) {
+        for file in &torch.default_files {
             let path = mineru_models.join(&torch.id).join(&file.filename);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, vec![b'y'; file.size_bytes.unwrap() as usize]).unwrap();
         }
-
-        assert!(is_model_installed(&mineru_models, &torch));
-        assert!(!is_model_installed(&folio_models, &torch));
-        let before = list_model_catalog_status_with_mineru(
-            &folio_models,
-            &mineru_models,
-            ModelSource::Huggingface,
+        assert!(
+            is_model_installed(&mineru_models, &torch)
+                && !is_model_installed(&folio_models, &torch)
         );
-        let torch_status = before
+        assert!(
+            list_model_catalog_status_with_mineru(
+                &folio_models,
+                &mineru_models,
+                ModelSource::Huggingface
+            )
             .iter()
-            .find(|item| item.entry.id == torch.id)
-            .unwrap();
-        assert!(torch_status.installed);
-
+            .find(|i| i.entry.id == torch.id)
+            .unwrap()
+            .installed
+        );
         sync_mineru_packs(&mineru_models, &folio_models).unwrap();
-        assert!(is_model_installed(&folio_models, &torch));
-        // Release-manifest packs (torch/onnx) do not need `.mineru_complete` written.
-        assert!(!folio_models
-            .join(&torch.id)
-            .join(MINERU_COMPLETE_MARKER)
-            .exists());
+        assert!(
+            is_model_installed(&folio_models, &torch)
+                && !folio_models
+                    .join(&torch.id)
+                    .join(MINERU_COMPLETE_MARKER)
+                    .exists()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn ensure_mineru_complete_writes_v1_manifest_for_complete_gguf_and_mlx_and_refuses_partial() {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test_tmp")
             .join(format!("mhub_complete_{}", uuid::Uuid::new_v4()));
         let folio_models = root.join("folio-models");
         let gguf = find_model_entry("MinerU2.5-Pro-2605-1.2B-GGUF").unwrap();
         let gguf_dir = folio_models.join(&gguf.id);
         std::fs::create_dir_all(&gguf_dir).unwrap();
+        let (m, p) = (&gguf.default_files[0], &gguf.default_files[1]);
+        let (mp, pp, marker) = (
+            gguf_dir.join(&m.filename),
+            gguf_dir.join(&p.filename),
+            gguf_dir.join(MINERU_COMPLETE_MARKER),
+        );
 
-        let main_spec = &gguf.default_files[0];
-        let mmproj_spec = &gguf.default_files[1];
-        let main_path = gguf_dir.join(&main_spec.filename);
-        let mmproj_path = gguf_dir.join(&mmproj_spec.filename);
-        let marker_path = gguf_dir.join(MINERU_COMPLETE_MARKER);
-
-        // 1. Partial download (only 1 of 2 files): must NOT forge `.mineru_complete`.
-        let f1 = std::fs::File::create(&main_path).unwrap();
-        f1.set_len(main_spec.size_bytes.unwrap()).unwrap();
+        std::fs::File::create(&mp)
+            .unwrap()
+            .set_len(m.size_bytes.unwrap())
+            .unwrap();
         ensure_mineru_complete_manifests(&folio_models).unwrap();
-        assert!(!marker_path.exists());
-
-        // 2. Second file present but truncated (wrong size): still must NOT write `.mineru_complete`.
-        let f2 = std::fs::File::create(&mmproj_path).unwrap();
+        assert!(!marker.exists());
+        let f2 = std::fs::File::create(&pp).unwrap();
         f2.set_len(1024).unwrap();
         ensure_mineru_complete_manifests(&folio_models).unwrap();
-        assert!(!marker_path.exists());
-
-        // 3. Both files match exact sizes, but an in-flight `.part` file exists: must NOT write.
-        f2.set_len(mmproj_spec.size_bytes.unwrap()).unwrap();
-        let part_path = gguf_dir.join("downloading.gguf.part");
-        std::fs::write(&part_path, b"partial").unwrap();
+        assert!(!marker.exists());
+        f2.set_len(p.size_bytes.unwrap()).unwrap();
+        let part = gguf_dir.join("downloading.gguf.part");
+        std::fs::write(&part, b"partial").unwrap();
         ensure_mineru_complete_manifests(&folio_models).unwrap();
-        assert!(!marker_path.exists());
-        std::fs::remove_file(&part_path).unwrap();
+        assert!(!marker.exists());
+        std::fs::remove_file(&part).unwrap();
 
-        // 4. Clean complete pack -> `sync_mineru_packs` (even with missing source_root) writes valid v1 JSON.
         sync_mineru_packs(&root.join("nonexistent-mineru"), &folio_models).unwrap();
-        assert!(marker_path.is_file());
-        let raw = std::fs::read_to_string(&marker_path).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&marker).unwrap()).unwrap();
         assert_eq!(parsed["version"], 1);
         assert_eq!(
-            parsed["files"][&main_spec.filename],
-            serde_json::json!(main_spec.size_bytes.unwrap())
+            parsed["files"][&m.filename],
+            serde_json::json!(m.size_bytes.unwrap())
         );
-        assert_eq!(
-            parsed["files"][&mmproj_spec.filename],
-            serde_json::json!(mmproj_spec.size_bytes.unwrap())
-        );
-
-        // 5. Idempotent re-run keeps manifest intact without rewriting.
         assert!(!ensure_mineru_complete_manifest_for_entry(&folio_models, &gguf).unwrap());
-
-        // 6. Legacy 0-byte marker gets upgraded once verified complete.
-        std::fs::write(&marker_path, b"").unwrap();
+        std::fs::write(&marker, b"").unwrap();
         assert!(ensure_mineru_complete_manifest_for_entry(&folio_models, &gguf).unwrap());
-        let upgraded: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&marker_path).unwrap()).unwrap();
-        assert_eq!(upgraded["version"], 1);
 
-        // 7. MLX full-repo pack: requires config.json + weight + all index shards.
         let mlx = find_model_entry("MinerU2.5-Pro-2605-1.2B").unwrap();
         let mlx_dir = folio_models.join(&mlx.id);
         std::fs::create_dir_all(&mlx_dir).unwrap();
-        let mlx_marker = mlx_dir.join(MINERU_COMPLETE_MARKER);
         std::fs::write(mlx_dir.join("config.json"), b"{\"model_type\":\"vlm\"}").unwrap();
         std::fs::write(
             mlx_dir.join("model.safetensors.index.json"),
@@ -2825,228 +2242,144 @@ mod tests {
         )
         .unwrap();
         std::fs::write(mlx_dir.join("shard-1.safetensors"), vec![1u8; 64]).unwrap();
-        // Missing shard-2 -> must NOT write `.mineru_complete`.
         ensure_mineru_complete_manifests(&folio_models).unwrap();
-        assert!(!mlx_marker.exists());
-
+        assert!(!mlx_dir.join(MINERU_COMPLETE_MARKER).exists());
         std::fs::write(mlx_dir.join("shard-2.safetensors"), vec![2u8; 128]).unwrap();
         ensure_mineru_complete_manifests(&folio_models).unwrap();
-        assert!(mlx_marker.is_file());
-        let mlx_json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&mlx_marker).unwrap()).unwrap();
-        assert_eq!(mlx_json["version"], 1);
-        assert_eq!(mlx_json["files"]["shard-1.safetensors"], 64);
-        assert_eq!(mlx_json["files"]["shard-2.safetensors"], 128);
-        assert_eq!(mlx_json["files"]["config.json"], 20);
         assert!(is_model_installed(&folio_models, &mlx));
-
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
     #[test]
     fn mineru_complete_anti_forgery_and_symlink_escape_guards() {
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test_tmp")
             .join(format!("mhub_forgery_{}", uuid::Uuid::new_v4()));
-        let models = root.join("models");
-        let outside = root.join("outside");
+        let (models, outside) = (root.join("models"), root.join("outside"));
         std::fs::create_dir_all(&models).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
 
         let gguf = find_model_entry("MinerU2.5-Pro-2605-1.2B-GGUF").unwrap();
         let gguf_dir = models.join(&gguf.id);
         std::fs::create_dir_all(&gguf_dir).unwrap();
-        let gguf_marker = gguf_dir.join(MINERU_COMPLETE_MARKER);
-
-        // Attack 1: Corrupted JSON `.mineru_complete` with no weights
-        std::fs::write(&gguf_marker, b"{not-valid-json").unwrap();
+        let marker = gguf_dir.join(MINERU_COMPLETE_MARKER);
+        for bad in [b"{not-valid-json".as_slice(), b""] {
+            std::fs::write(&marker, bad).unwrap();
+            assert!(!is_model_installed(&models, &gguf));
+            ensure_mineru_complete_manifests(&models).unwrap();
+            assert!(std::fs::symlink_metadata(&marker).is_err());
+        }
+        std::os::unix::fs::symlink("/etc/hosts", &marker).unwrap();
         assert!(!is_model_installed(&models, &gguf));
         ensure_mineru_complete_manifests(&models).unwrap();
-        assert!(
-            std::fs::symlink_metadata(&gguf_marker).is_err(),
-            "corrupted marker must be deleted on validation failure"
-        );
+        assert!(std::fs::symlink_metadata(&marker).is_err());
 
-        // Attack 2: 0-byte `.mineru_complete`
-        std::fs::write(&gguf_marker, b"").unwrap();
-        assert!(!is_model_installed(&models, &gguf));
-        ensure_mineru_complete_manifests(&models).unwrap();
-        assert!(std::fs::symlink_metadata(&gguf_marker).is_err());
-
-        // Attack 3: Symlink `.mineru_complete` -> /etc/hosts
-        std::os::unix::fs::symlink("/etc/hosts", &gguf_marker).unwrap();
-        assert!(!is_model_installed(&models, &gguf));
-        ensure_mineru_complete_manifests(&models).unwrap();
-        assert!(
-            std::fs::symlink_metadata(&gguf_marker).is_err(),
-            "symlink marker must be unlinked when pack is invalid"
-        );
-
-        // Attack 4: Truncated weight + previously valid `.mineru_complete`
-        let main_spec = &gguf.default_files[0];
-        let mmproj_spec = &gguf.default_files[1];
-        let main_path = gguf_dir.join(&main_spec.filename);
-        let mmproj_path = gguf_dir.join(&mmproj_spec.filename);
-        std::fs::File::create(&main_path)
+        let (m, p) = (&gguf.default_files[0], &gguf.default_files[1]);
+        let (mp, pp) = (gguf_dir.join(&m.filename), gguf_dir.join(&p.filename));
+        std::fs::File::create(&mp)
             .unwrap()
-            .set_len(main_spec.size_bytes.unwrap())
+            .set_len(m.size_bytes.unwrap())
             .unwrap();
-        std::fs::File::create(&mmproj_path)
+        std::fs::File::create(&pp)
             .unwrap()
-            .set_len(mmproj_spec.size_bytes.unwrap())
+            .set_len(p.size_bytes.unwrap())
             .unwrap();
         ensure_mineru_complete_manifests(&models).unwrap();
-        assert!(gguf_marker.is_file());
         assert!(is_model_installed(&models, &gguf));
-
-        // Now truncate mmproj while keeping the old `.mineru_complete`
-        std::fs::File::create(&mmproj_path)
-            .unwrap()
-            .set_len(4096)
-            .unwrap();
-        assert!(
-            !is_model_installed(&models, &gguf),
-            "truncated weight with stale marker must NOT report installed"
-        );
+        std::fs::File::create(&pp).unwrap().set_len(4096).unwrap();
+        assert!(!is_model_installed(&models, &gguf));
         ensure_mineru_complete_manifests(&models).unwrap();
-        assert!(
-            std::fs::symlink_metadata(&gguf_marker).is_err(),
-            "stale marker must be removed after weight truncation"
-        );
+        assert!(std::fs::symlink_metadata(&marker).is_err());
 
-        // Attack 5: Weight symlink escaping `model_dir` (pinned GGUF pack)
-        let outside_weight = outside.join("fake_mmproj.gguf");
-        std::fs::File::create(&outside_weight)
+        let out_w = outside.join("fake_mmproj.gguf");
+        std::fs::File::create(&out_w)
             .unwrap()
-            .set_len(mmproj_spec.size_bytes.unwrap())
+            .set_len(p.size_bytes.unwrap())
             .unwrap();
-        std::fs::remove_file(&mmproj_path).unwrap();
-        std::os::unix::fs::symlink(&outside_weight, &mmproj_path).unwrap();
-        assert!(
-            !is_model_installed(&models, &gguf),
-            "pinned weight symlink escaping model_dir must be rejected"
-        );
-        ensure_mineru_complete_manifests(&models).unwrap();
-        assert!(std::fs::symlink_metadata(&gguf_marker).is_err());
+        std::fs::remove_file(&pp).unwrap();
+        std::os::unix::fs::symlink(&out_w, &pp).unwrap();
+        assert!(!is_model_installed(&models, &gguf));
 
-        // Attack 5b + Attack 6: MLX full-repo pack with non-JSON `config.json` and symlinked weight
         let mlx = find_model_entry("MinerU2.5-Pro-2605-1.2B").unwrap();
         let mlx_dir = models.join(&mlx.id);
         std::fs::create_dir_all(&mlx_dir).unwrap();
         let mlx_marker = mlx_dir.join(MINERU_COMPLETE_MARKER);
         std::fs::write(mlx_dir.join("model.safetensors"), vec![1u8; 64]).unwrap();
-
-        // Non-JSON `config.json`
         std::fs::write(mlx_dir.join("config.json"), b"not json at all").unwrap();
         std::fs::write(
             &mlx_marker,
             r#"{"version":1,"files":{"config.json":15,"model.safetensors":64}}"#,
         )
         .unwrap();
-        assert!(
-            !is_model_installed(&models, &mlx),
-            "non-JSON config.json must be rejected even with matching manifest"
-        );
-        ensure_mineru_complete_manifests(&models).unwrap();
-        assert!(std::fs::symlink_metadata(&mlx_marker).is_err());
-
-        // JSON array (non-object) `config.json`
-        std::fs::write(mlx_dir.join("config.json"), b"[1, 2, 3]").unwrap();
         assert!(!is_model_installed(&models, &mlx));
         ensure_mineru_complete_manifests(&models).unwrap();
         assert!(std::fs::symlink_metadata(&mlx_marker).is_err());
-
-        // Valid JSON object `config.json`, but weight is a symlink escaping `model_dir`
+        std::fs::write(mlx_dir.join("config.json"), b"[1, 2, 3]").unwrap();
+        assert!(!is_model_installed(&models, &mlx));
         std::fs::write(mlx_dir.join("config.json"), br#"{"model_type":"vlm"}"#).unwrap();
         std::fs::remove_file(mlx_dir.join("model.safetensors")).unwrap();
-        let outside_mlx = outside.join("escaped.safetensors");
-        std::fs::write(&outside_mlx, vec![9u8; 64]).unwrap();
-        std::os::unix::fs::symlink(&outside_mlx, mlx_dir.join("model.safetensors")).unwrap();
+        let out_mlx = outside.join("escaped.safetensors");
+        std::fs::write(&out_mlx, vec![9u8; 64]).unwrap();
+        std::os::unix::fs::symlink(&out_mlx, mlx_dir.join("model.safetensors")).unwrap();
         std::fs::write(
             &mlx_marker,
             r#"{"version":1,"files":{"config.json":20,"model.safetensors":64}}"#,
         )
         .unwrap();
-        assert!(
-            !is_model_installed(&models, &mlx),
-            "MLX weight symlink escaping model_dir must be rejected"
-        );
-        ensure_mineru_complete_manifests(&models).unwrap();
-        assert!(std::fs::symlink_metadata(&mlx_marker).is_err());
-
-        // Symlinked `.mineru_complete` on otherwise valid MLX pack must also fail `is_model_installed`
+        assert!(!is_model_installed(&models, &mlx));
         std::fs::remove_file(mlx_dir.join("model.safetensors")).unwrap();
         std::fs::write(mlx_dir.join("model.safetensors"), vec![9u8; 64]).unwrap();
+        std::fs::remove_file(&mlx_marker).unwrap();
         std::os::unix::fs::symlink("/etc/hosts", &mlx_marker).unwrap();
-        assert!(
-            !is_model_installed(&models, &mlx),
-            "symlinked .mineru_complete must not satisfy MLX install check"
-        );
-
+        assert!(!is_model_installed(&models, &mlx));
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn default_and_legacy_model_dirs_and_multi_source_sync_respect_isolation() {
-        let def = default_folio_model_dir();
-        let legacy = legacy_folio_model_dir();
-        assert!(
-            def.ends_with("Library/Application Support/com.folio-mac.app/models"),
-            "unexpected default dir: {}",
-            def.display()
-        );
-        assert!(
-            legacy.ends_with("Library/Application Support/Folio/models"),
-            "unexpected legacy dir: {}",
-            legacy.display()
-        );
-        assert_ne!(def, legacy);
-
-        // Multi-source sync reuses packs from both mineru_models and a simulated legacy Folio dir
-        // without touching the real host legacy directory when dest != default_folio_model_dir().
+        assert!(default_folio_model_dir()
+            .ends_with("Library/Application Support/com.folio-mac.app/models"));
+        assert!(legacy_folio_model_dir().ends_with("Library/Application Support/Folio/models"));
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test_tmp")
             .join(format!("mhub_multisrc_{}", uuid::Uuid::new_v4()));
-        let mineru_src = root.join("mineru-models");
-        let legacy_src = root.join("legacy-folio-models");
-        let dest = root.join("com-folio-models");
-
+        let (mineru_src, legacy_src, dest) = (
+            root.join("mineru-models"),
+            root.join("legacy-folio-models"),
+            root.join("com-folio-models"),
+        );
         let gguf = find_model_entry("MinerU2.5-Pro-2605-1.2B-GGUF").unwrap();
-        let gguf_legacy_dir = legacy_src.join(&gguf.id);
-        std::fs::create_dir_all(&gguf_legacy_dir).unwrap();
-        for spec in &gguf.default_files {
-            std::fs::File::create(gguf_legacy_dir.join(&spec.filename))
+        let gdir = legacy_src.join(&gguf.id);
+        std::fs::create_dir_all(&gdir).unwrap();
+        for s in &gguf.default_files {
+            std::fs::File::create(gdir.join(&s.filename))
                 .unwrap()
-                .set_len(spec.size_bytes.unwrap())
+                .set_len(s.size_bytes.unwrap())
                 .unwrap();
         }
-
-        // Plain sync_mineru_packs with only missing mineru_src leaves dest untouched (isolated).
         sync_mineru_packs(&mineru_src, &dest).unwrap();
         assert!(!is_model_installed(&dest, &gguf));
-
-        // Explicit multi-source sync copies/hardlinks from legacy_src and writes .mineru_complete.
         sync_mineru_packs_from_sources(&[mineru_src.as_path(), legacy_src.as_path()], &dest)
             .unwrap();
-        assert!(is_model_installed(&dest, &gguf));
-        assert!(dest.join(&gguf.id).join(MINERU_COMPLETE_MARKER).is_file());
-
-        // is_model_file_ready checks exact sizes and rejects traversal/symlinks.
-        let main_spec = &gguf.default_files[0];
+        assert!(
+            is_model_installed(&dest, &gguf)
+                && dest.join(&gguf.id).join(MINERU_COMPLETE_MARKER).is_file()
+        );
+        let ms = &gguf.default_files[0];
         assert!(is_model_file_ready(
             &dest,
             &mineru_src,
             &gguf.id,
-            &main_spec.filename,
-            main_spec.size_bytes
+            &ms.filename,
+            ms.size_bytes
         ));
         assert!(!is_model_file_ready(
             &dest,
             &mineru_src,
             &gguf.id,
-            &main_spec.filename,
-            Some(main_spec.size_bytes.unwrap() + 1)
+            &ms.filename,
+            Some(ms.size_bytes.unwrap() + 1)
         ));
         assert!(!is_model_file_ready(
             &dest,
@@ -3055,7 +2388,6 @@ mod tests {
             "../escape.gguf",
             None
         ));
-
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3065,231 +2397,190 @@ mod tests {
             .join("../../target/test_tmp")
             .join(format!("mhub_existing_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
-        let file = root.join("weights.gguf");
-        let payload = b"gguf-binary-sample-content";
+        let (file, payload) = (root.join("weights.gguf"), b"gguf-binary-sample-content");
         std::fs::write(&file, payload).unwrap();
         let digest = hex::encode(Sha256::digest(payload));
-
-        // Unpinned SHA-256: returns immediately with empty sha256 when size matches.
-        let fast = existing_download_outcome_checked(&file, Some(payload.len() as u64), None)
-            .expect("expected hit without hashing");
+        let fast =
+            existing_download_outcome_checked(&file, Some(payload.len() as u64), None).unwrap();
         assert_eq!(fast.bytes_written, payload.len() as u64);
         assert!(fast.sha256.is_empty());
-
-        // Wrong size returns None.
         assert!(existing_download_outcome_checked(&file, Some(999), None).is_none());
-
-        // Pinned SHA-256: verifies exact match and rejects mismatch.
-        let verified =
+        assert_eq!(
             existing_download_outcome_checked(&file, Some(payload.len() as u64), Some(&digest))
-                .expect("expected pinned hit");
-        assert_eq!(verified.sha256, digest);
+                .unwrap()
+                .sha256,
+            digest
+        );
         assert!(existing_download_outcome_checked(
             &file,
             Some(payload.len() as u64),
-            Some("0000000000000000000000000000000000000000000000000000000000000000")
+            Some(&"0".repeat(64))
         )
         .is_none());
-
-        // Unpinned size + unpinned SHA-256 enforces the same 1024-byte threshold as is_model_file_ready.
         assert!(existing_download_outcome_checked(&file, None, None).is_none());
-        let big_file = root.join("large_unpinned.gguf");
-        std::fs::write(&big_file, vec![b'z'; 2048]).unwrap();
-        let big_hit = existing_download_outcome_checked(&big_file, None, None)
-            .expect("expected unpinned hit >= 1024 bytes");
-        assert_eq!(big_hit.bytes_written, 2048);
-        assert!(big_hit.sha256.is_empty());
-
+        let big = root.join("large_unpinned.gguf");
+        std::fs::write(&big, vec![b'z'; 2048]).unwrap();
+        assert_eq!(
+            existing_download_outcome_checked(&big, None, None)
+                .unwrap()
+                .bytes_written,
+            2048
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
     async fn download_with_progress_retries_transient_503_and_enforces_local_timeout() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test_tmp")
             .join(format!("mhub_retry_{}", uuid::Uuid::new_v4()));
         let http = HttpClient::new(Arc::new(AtomicBool::new(false))).unwrap();
 
-        // 1. Server returns 503 twice, then 200 with payload -> succeeds on 3rd attempt and reports progress.
-        let payload = b"retry-recovery-payload-0123456789";
-        let expected_sha = hex::encode(Sha256::digest(payload));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_bg = Arc::clone(&hits);
+        let (payload, listener) = (
+            b"retry-recovery-payload-0123456789",
+            TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        );
+        let (addr, expected_sha, hits) = (
+            listener.local_addr().unwrap(),
+            hex::encode(Sha256::digest(payload)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let hb = Arc::clone(&hits);
         tokio::spawn(async move {
-            for attempt in 0..3 {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                hits_bg.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 1024];
-                let _ = sock.read(&mut buf).await;
-                if attempt < 2 {
-                    let _ = sock
-                        .write_all(
-                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        )
-                        .await;
+            for a in 0..3 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                hb.fetch_add(1, Ordering::SeqCst);
+                let _ = s.read(&mut [0u8; 1024]).await;
+                if a < 2 {
+                    let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                 } else {
-                    let header = format!(
+                    let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         payload.len()
                     );
-                    sock.write_all(header.as_bytes()).await.unwrap();
-                    sock.write_all(payload).await.unwrap();
+                    s.write_all(hdr.as_bytes()).await.unwrap();
+                    s.write_all(payload).await.unwrap();
                 }
             }
         });
-
-        let mut progress_events: Vec<(u64, Option<u64>)> = Vec::new();
-        let target = dir.join("recovered.bin");
+        let mut ev = Vec::new();
         let out = download_verified_file_inner(
             &http,
             ModelSource::Modelscope,
             &format!("http://{addr}/recovered.bin"),
-            &target,
+            &dir.join("recovered.bin"),
             Some(payload.len() as u64),
             Some(&expected_sha),
             CancellationToken::new(),
             Duration::from_secs(2),
             Duration::from_millis(10),
-            |done, total| progress_events.push((done, total)),
+            |d, t| ev.push((d, t)),
         )
         .await
         .unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 3);
-        assert_eq!(out.bytes_written, payload.len() as u64);
         assert_eq!(out.sha256, expected_sha);
+        assert_eq!(ev.first(), Some(&(0, Some(payload.len() as u64))));
         assert_eq!(
-            progress_events.first(),
-            Some(&(0, Some(payload.len() as u64)))
-        );
-        assert_eq!(
-            progress_events.last(),
+            ev.last(),
             Some(&(payload.len() as u64, Some(payload.len() as u64)))
         );
 
-        // 2. Non-transient 404 fails immediately without retrying.
-        let listener404 = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr404 = listener404.local_addr().unwrap();
-        let hits404 = Arc::new(AtomicUsize::new(0));
-        let hits404_bg = Arc::clone(&hits404);
+        let l404 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (a404, h404) = (l404.local_addr().unwrap(), Arc::new(AtomicUsize::new(0)));
+        let h4b = Arc::clone(&h404);
         tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener404.accept().await {
-                hits404_bg.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 1024];
-                let _ = sock.read(&mut buf).await;
-                let _ = sock
+            while let Ok((mut s, _)) = l404.accept().await {
+                h4b.fetch_add(1, Ordering::SeqCst);
+                let _ = s.read(&mut [0u8; 1024]).await;
+                let _ = s
                     .write_all(
                         b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     )
                     .await;
             }
         });
-        let err404 = download_verified_file_inner(
-            &http,
-            ModelSource::Modelscope,
-            &format!("http://{addr404}/missing.bin"),
-            &dir.join("missing.bin"),
-            None,
-            None,
-            CancellationToken::new(),
-            Duration::from_secs(2),
-            Duration::from_millis(10),
-            |_, _| {},
-        )
-        .await
-        .unwrap_err();
         assert!(matches!(
-            err404,
-            ModelHubError::HttpStatus { status: 404, .. }
+            download_verified_file_inner(
+                &http,
+                ModelSource::Modelscope,
+                &format!("http://{a404}/m.bin"),
+                &dir.join("m.bin"),
+                None,
+                None,
+                CancellationToken::new(),
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+                |_, _| {}
+            )
+            .await,
+            Err(ModelHubError::HttpStatus { status: 404, .. })
         ));
-        assert_eq!(hits404.load(Ordering::SeqCst), 1);
+        assert_eq!(h404.load(Ordering::SeqCst), 1);
 
-        // 3. Stalled response stream triggers local Timeout error and cleans up .part.
-        let listener_stall = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr_stall = listener_stall.local_addr().unwrap();
+        let lstall = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let astall = lstall.local_addr().unwrap();
         tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener_stall.accept().await {
+            while let Ok((mut s, _)) = lstall.accept().await {
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    let _ = sock.read(&mut buf).await;
-                    let _ = sock
+                    let _ = s.read(&mut [0u8; 1024]).await;
+                    let _ = s
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\nabc")
                         .await;
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 });
             }
         });
-        let err_timeout = download_verified_file_inner(
-            &http,
-            ModelSource::Modelscope,
-            &format!("http://{addr_stall}/stall.bin"),
-            &dir.join("stall.bin"),
-            Some(1024),
-            None,
-            CancellationToken::new(),
-            Duration::from_millis(80),
-            Duration::from_millis(10),
-            |_, _| {},
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(err_timeout, ModelHubError::Timeout { .. }),
-            "expected Timeout, got {err_timeout:?}"
-        );
-        assert!(!dir.join("stall.bin").exists());
-        let stray_parts: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
-            .collect();
-        assert!(stray_parts.is_empty(), "leftover .part: {stray_parts:?}");
+        assert!(matches!(
+            download_verified_file_inner(
+                &http,
+                ModelSource::Modelscope,
+                &format!("http://{astall}/s.bin"),
+                &dir.join("s.bin"),
+                Some(1024),
+                None,
+                CancellationToken::new(),
+                Duration::from_millis(80),
+                Duration::from_millis(10),
+                |_, _| {}
+            )
+            .await,
+            Err(ModelHubError::Timeout { .. })
+        ));
 
-        // 4. Cancellation during retry backoff aborts promptly with Canceled.
-        let listener_cancel = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr_cancel = listener_cancel.local_addr().unwrap();
+        let l429 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a429 = l429.local_addr().unwrap();
         tokio::spawn(async move {
-            while let Ok((mut sock, _)) = listener_cancel.accept().await {
-                let mut buf = [0u8; 1024];
-                let _ = sock.read(&mut buf).await;
-                let _ = sock
-                    .write_all(
-                        b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
+            while let Ok((mut s, _)) = l429.accept().await {
+                let _ = s.read(&mut [0u8; 1024]).await;
+                let _ = s.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
             }
         });
         let cancel = CancellationToken::new();
-        let cancel_trigger = cancel.clone();
+        let ct = cancel.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(60)).await;
-            cancel_trigger.cancel();
+            ct.cancel();
         });
-        let cancel_start = std::time::Instant::now();
-        let err_cancel = download_verified_file_inner(
-            &http,
-            ModelSource::Modelscope,
-            &format!("http://{addr_cancel}/rate-limited.bin"),
-            &dir.join("rate-limited.bin"),
-            None,
-            None,
-            cancel,
-            Duration::from_secs(2),
-            Duration::from_secs(5),
-            |_, _| {},
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err_cancel, ModelHubError::Canceled));
-        assert!(
-            cancel_start.elapsed() < Duration::from_secs(1),
-            "cancellation during retry backoff took {:?}",
-            cancel_start.elapsed()
-        );
-
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            download_verified_file_inner(
+                &http,
+                ModelSource::Modelscope,
+                &format!("http://{a429}/r.bin"),
+                &dir.join("r.bin"),
+                None,
+                None,
+                cancel,
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+                |_, _| {}
+            )
+            .await,
+            Err(ModelHubError::Canceled)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

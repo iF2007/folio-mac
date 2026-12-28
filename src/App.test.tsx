@@ -1,6 +1,10 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
-import { FALLBACK_PRESETS, FALLBACK_PROVIDERS } from './features/settings/defaults'
+import {
+  FALLBACK_MODELS,
+  FALLBACK_PRESETS,
+  FALLBACK_PROVIDERS,
+} from './features/settings/defaults'
 import App from './App'
 import {
   BANNED_COPY_WORDS,
@@ -137,7 +141,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.0-alpha.8',
+      version: '0.1.1-alpha.1',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -313,7 +317,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.0-alpha.8',
+      version: '0.1.1-alpha.1',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -409,7 +413,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.0-alpha.8',
+      version: '0.1.1-alpha.1',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -657,7 +661,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.0-alpha.8',
+      version: '0.1.1-alpha.1',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -774,7 +778,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.0-alpha.7',
+      version: '0.1.1-alpha.1',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -938,7 +942,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.0-alpha.7',
+      version: '0.1.1-alpha.1',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1059,6 +1063,444 @@ describe('Quiet Atelier Shell', () => {
       spyConvs.mockRestore()
       spyViewport.mockRestore()
       spyTranslate.mockRestore()
+    }
+  })
+
+  it('auto-selects OvisOCR3-Q4_K_M in QuickRoutingPopover, shows OvisOCR 3.0 readiness in LibraryView without MinerU setup dialog, and opens ovis_ocr3 settings on pill click', async () => {
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      transformCallback: () => 0,
+      invoke: async () => 0,
+      unregisterCallback: () => {},
+    }
+    ;(window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: () => {},
+    }
+
+    const ovisHub = structuredClone(FALLBACK_PRESETS.hybrid_fast)
+    ovisHub.routes = ovisHub.routes.map((r) =>
+      r.capability === 'ocr'
+        ? {
+            ...r,
+            enabled: true,
+            target: 'local',
+            provider_id: 'ovis_ocr3',
+            model_id: 'OvisOCR3-Q4_K_M',
+          }
+        : r,
+    )
+    let persisted = {
+      theme: 'dark' as const,
+      locale: 'zh-CN',
+      typography: {
+        font_family: 'sans' as const,
+        font_size_px: 16,
+        line_height: 1.75,
+        measure_ch: 68,
+        preload_pages: 2,
+        original_dark_invert: false,
+        view_mode: 'split' as const,
+      },
+      service_hub: ovisHub,
+      setup: {
+        completed: false,
+        deferred: false,
+        auto_start_mineru: true,
+        mineru_choice: 'local' as const,
+        pack_choice: 'recommended' as const,
+      },
+    }
+    let ovisInstalled = false
+
+    const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([])
+    const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
+    const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
+    const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
+      name: 'Folio',
+      version: '0.1.1-alpha.1',
+      platform: 'macos',
+      arch: 'aarch64',
+      target_baseline: 'M1 Pro 16GB',
+      active_cloud_count: 0,
+      offline_lock: false,
+    })
+    const spyGetSettings = vi
+      .spyOn(ipc, 'getSettings')
+      .mockImplementation(async () => structuredClone(persisted))
+    const spySaveSettings = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
+      persisted = structuredClone(next) as typeof persisted
+      return structuredClone(persisted)
+    })
+    const spyPresets = vi
+      .spyOn(ipc, 'getPresets')
+      .mockResolvedValue(structuredClone(FALLBACK_PRESETS))
+    const spyProviders = vi
+      .spyOn(ipc, 'listProviders')
+      .mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
+    const spyCatalog = vi.spyOn(ipc, 'listModelCatalog').mockImplementation(async () =>
+      FALLBACK_MODELS.map((m) =>
+        m.entry.id === 'OvisOCR3-GGUF' ? { ...m, installed: ovisInstalled } : m,
+      ),
+    )
+    const spyBudget = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
+      device_profile: 'M1 Pro 16GB',
+      total_unified_memory_mb: 16_384,
+      app_safe_limit_mb: 8_704,
+      naive_sum_mb: 1_670,
+      peak_active_mb: 1_670,
+      resident_mb: 0,
+      active_local_providers: ['ovis_ocr3', 'omlx', 'mdx_local'],
+      mutual_exclusion_groups: [],
+      over_safe_limit: false,
+      pressure_level: 'normal',
+      vlm_idle_unload_secs: 90,
+      translator_idle_unload_secs: 180,
+      summary: 'ok',
+    })
+    const spySecrets = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: false,
+      status: 'stopped',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+    const spyChatReadiness = vi.spyOn(ipc, 'checkChatReadiness').mockResolvedValue({
+      configured: true,
+      provider_id: 'omlx',
+      model_id: null,
+      has_cloud_key: false,
+    })
+    // Even if backend reports show_setup=true & MinerU missing, App must NOT pop MinerU SetupDialog when ovis_ocr3 is routed
+    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockResolvedValue({
+      runtime: {
+        mineru_api_found: false,
+        mineru_version_ok: false,
+        python_found: true,
+        python_version: '3.12',
+        python_ok: true,
+        uv_found: true,
+        onnx_ready: false,
+        torch_ready: false,
+        gguf_ready: false,
+        mlx_ready: false,
+        small_backend: 'onnx',
+        vlm_engine: 'llama-cpp',
+        default_tier: 'standard',
+        required_models: ['MinerU-4.5_models_onnx'],
+        missing_models: ['MinerU-4.5_models_onnx'],
+        downloads: [],
+        runtime_ready: false,
+        install_hint: '',
+      },
+      setup: {
+        completed: false,
+        deferred: false,
+        auto_start_mineru: true,
+        mineru_choice: 'local',
+        pack_choice: 'recommended',
+      },
+      mineru_reachable: false,
+      local_ocr: true,
+      show_setup: true,
+    })
+    const spyListJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+
+    const selectOption = async (testId: string, label: string) => {
+      const trigger = await screen.findByTestId(testId)
+      fireEvent.click(trigger)
+      const opt = await screen.findByRole('option', { name: label })
+      fireEvent.pointerDown(opt)
+      fireEvent.mouseDown(opt)
+      fireEvent.pointerUp(opt)
+      fireEvent.mouseUp(opt)
+      fireEvent.click(opt)
+    }
+
+    let unmountApp: (() => void) | null = null
+    try {
+      const rendered = render(<App />)
+      unmountApp = rendered.unmount
+
+      // Readiness strip shows OvisOCR 3.0 status (NOT "MinerU：未启动") and never opens MinerU SetupDialog
+      const pill = await screen.findByTestId('ocr-readiness-pill')
+      await waitFor(() => {
+        expect(pill).toHaveTextContent(SERVICE_HUB_COPY.ovisOcr3NeedDownload)
+      })
+      expect(screen.queryByText(/MinerU：未启动/)).not.toBeInTheDocument()
+      expect(screen.queryByTestId('setup-dialog')).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: '完成本地解析设置' })).not.toBeInTheDocument()
+
+      // Clicking the OvisOCR 3.0 readiness pill navigates directly to Settings -> Providers -> ovis_ocr3
+      fireEvent.click(pill)
+      expect(await screen.findByTestId('provider-editor-ovis_ocr3')).toBeInTheDocument()
+
+      // Switch back to Library, then test QuickRoutingPopover switching MinerU -> OvisOCR 3.0 auto-selects OvisOCR3-Q4_K_M
+      fireEvent.click(screen.getByRole('button', { name: '书库' }))
+      fireEvent.click(screen.getByTestId('quick-routing-trigger'))
+      await selectOption('quick-route-provider-ocr', 'MinerU 4.5.6（本地 ONNX）')
+      await waitFor(() => {
+        const ocrRoute = persisted.service_hub.routes.find((r) => r.capability === 'ocr')
+        expect(ocrRoute?.provider_id).toBe('mineru_local')
+        expect(ocrRoute?.model_id).toBe('MinerU-4.5-standard')
+      })
+      expect(screen.getByTestId('ocr-readiness-pill')).toHaveTextContent(/MinerU：未启动/)
+
+      // Mark OvisOCR3-GGUF as installed and switch back to OvisOCR 3.0 via QuickRoutingPopover
+      ovisInstalled = true
+      await selectOption('quick-route-provider-ocr', 'OvisOCR 3.0（本地 Metal）')
+      await waitFor(() => {
+        const ocrRoute = persisted.service_hub.routes.find((r) => r.capability === 'ocr')
+        expect(ocrRoute?.provider_id).toBe('ovis_ocr3')
+        expect(ocrRoute?.model_id).toBe('OvisOCR3-Q4_K_M')
+      })
+      await waitFor(() => {
+        expect(screen.getByTestId('ocr-readiness-pill')).toHaveTextContent(
+          SERVICE_HUB_COPY.ovisOcr3Ready,
+        )
+      })
+
+      // Switch OCR to cloud -> LibraryView must NOT show misleading "MinerU：未启动" pill
+      await selectOption('quick-route-target-ocr', '云端')
+      await waitFor(() => {
+        const ocrRoute = persisted.service_hub.routes.find((r) => r.capability === 'ocr')
+        expect(ocrRoute?.target).toBe('cloud')
+      })
+      await waitFor(() => {
+        expect(screen.queryByTestId('ocr-readiness-pill')).not.toBeInTheDocument()
+      })
+      expect(screen.queryByText(/MinerU：未启动/)).not.toBeInTheDocument()
+    } finally {
+      unmountApp?.()
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      delete (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__
+      spyListBooks.mockRestore()
+      spyListExcerpts.mockRestore()
+      spyNativePdf.mockRestore()
+      spyAppInfo.mockRestore()
+      spyGetSettings.mockRestore()
+      spySaveSettings.mockRestore()
+      spyPresets.mockRestore()
+      spyProviders.mockRestore()
+      spyCatalog.mockRestore()
+      spyBudget.mockRestore()
+      spySecrets.mockRestore()
+      spyHealth.mockRestore()
+      spyChatReadiness.mockRestore()
+      spySetupStatus.mockRestore()
+      spyListJobs.mockRestore()
+    }
+  })
+
+  it('skips 15s checkMineruHealth polling and avoids MinerU small_only formula-upgrade clamping when ovis_ocr3 is routed', async () => {
+    vi.useFakeTimers()
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      transformCallback: () => 0,
+      invoke: async () => 0,
+      unregisterCallback: () => {},
+    }
+    ;(window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: () => {},
+    }
+    const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { configurable: true, value: 800 })
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, value: 800 })
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      width: 1100,
+      height: 800,
+      top: 0,
+      left: 0,
+      bottom: 800,
+      right: 1100,
+      toJSON: () => {},
+    })
+
+    const ovisHub = structuredClone(FALLBACK_PRESETS.hybrid_fast)
+    ovisHub.routes = ovisHub.routes.map((r) =>
+      r.capability === 'ocr'
+        ? {
+            ...r,
+            enabled: true,
+            target: 'local',
+            provider_id: 'ovis_ocr3',
+            model_id: 'OvisOCR3-Q4_K_M',
+          }
+        : r,
+    )
+    const book = {
+      id: 'bk_ovis_eq',
+      title: 'Ovis Formula Paper',
+      authors_json: '[]',
+      file_path: '/tmp/ovis_eq.pdf',
+      file_sha256: 'sha',
+      file_format: 'pdf',
+      page_count: 1,
+      last_page_idx: 0,
+      parse_tier: 'flash',
+      parse_mode: 'auto',
+      engine_id: 'ovis_ocr3',
+      added_at: 1,
+      updated_at: 1,
+    }
+    const eqBlock = {
+      id: 'eq_ovis_0',
+      book_id: 'bk_ovis_eq',
+      page_idx: 0,
+      block_index: 0,
+      block_type: 'equation',
+      bbox_json: '{"x0":0.1,"y0":0.1,"x1":0.9,"y1":0.25}',
+      text: '',
+      tokenized_text: '',
+      latex: null,
+      image_path: 'images/eq_0.webp',
+    }
+    const ovisSettings = {
+      theme: 'dark' as const,
+      locale: 'zh-CN',
+      typography: {
+        font_family: 'sans' as const,
+        font_size_px: 16,
+        line_height: 1.75,
+        measure_ch: 68,
+        preload_pages: 2,
+        original_dark_invert: false,
+        view_mode: 'reflow' as const,
+      },
+      service_hub: ovisHub,
+      setup: {
+        completed: true,
+        deferred: false,
+        auto_start_mineru: true,
+        mineru_choice: 'local' as const,
+        pack_choice: 'small_only' as const,
+      },
+    }
+
+    const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([book])
+    const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
+    const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
+    const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
+      name: 'Folio',
+      version: '0.1.1-alpha.1',
+      platform: 'macos',
+      arch: 'aarch64',
+      target_baseline: 'M1 Pro 16GB',
+      active_cloud_count: 0,
+      offline_lock: false,
+    })
+    const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockResolvedValue(ovisSettings)
+    const spyCatalog = vi.spyOn(ipc, 'listModelCatalog').mockResolvedValue(
+      FALLBACK_MODELS.map((m) =>
+        m.entry.id === 'OvisOCR3-GGUF' ? { ...m, installed: true } : m,
+      ),
+    )
+    const spyChatReadiness = vi.spyOn(ipc, 'checkChatReadiness').mockResolvedValue({
+      configured: true,
+      provider_id: 'omlx',
+      model_id: null,
+      has_cloud_key: false,
+    })
+    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockResolvedValue({
+      runtime: {
+        mineru_api_found: false,
+        mineru_version_ok: false,
+        python_found: true,
+        python_version: '3.12',
+        python_ok: true,
+        uv_found: true,
+        onnx_ready: false,
+        torch_ready: false,
+        gguf_ready: false,
+        mlx_ready: false,
+        small_backend: 'onnx',
+        vlm_engine: 'llama-cpp',
+        default_tier: 'basic',
+        required_models: [],
+        missing_models: [],
+        downloads: [],
+        runtime_ready: false,
+        install_hint: '',
+      },
+      setup: ovisSettings.setup,
+      mineru_reachable: false,
+      local_ocr: false,
+      show_setup: false,
+    })
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: false,
+      status: 'stopped',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+    const spyListJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+    const spyGetBlocks = vi.spyOn(ipc, 'getBookBlocks').mockResolvedValue([eqBlock])
+    const spyToc = vi.spyOn(ipc, 'getBookToc').mockResolvedValue([])
+    const spySnaps = vi.spyOn(ipc, 'listPageSnapshots').mockResolvedValue([])
+    const spyConvs = vi.spyOn(ipc, 'listConversations').mockResolvedValue([])
+    const spyViewport = vi.spyOn(ipc, 'updateViewportPriority').mockResolvedValue()
+    const spyReparse = vi.spyOn(ipc, 'reparsePage').mockResolvedValue({
+      blocks: [eqBlock],
+      snapshots: [],
+      engine_id: 'ovis_ocr3',
+      tier: 'standard',
+    })
+
+    let unmountApp: (() => void) | null = null
+    try {
+      const rendered = render(<App />)
+      unmountApp = rendered.unmount
+
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      expect(screen.getByTestId('ocr-readiness-pill')).toHaveTextContent(
+        SERVICE_HUB_COPY.ovisOcr3Ready,
+      )
+
+      // Advance past multiple 15s polling windows on Library -> checkMineruHealth must NEVER fire
+      await act(async () => {
+        vi.advanceTimersByTime(45_000)
+      })
+      expect(spyHealth).toHaveBeenCalledTimes(0)
+
+      // Open book in Reader -> even though legacy MinerU setup.pack_choice is 'small_only',
+      // formula upgrade under ovis_ocr3 must request 'standard' (not clamped to 'basic').
+      vi.useRealTimers()
+      fireEvent.click(await screen.findByRole('button', { name: '打开阅读' }))
+      const upgradeBtn = await screen.findByRole('button', { name: '升档重排' })
+      fireEvent.click(upgradeBtn)
+      await waitFor(() => {
+        expect(spyReparse).toHaveBeenCalledWith('bk_ovis_eq', 0, 'standard', 'auto')
+      })
+    } finally {
+      unmountApp?.()
+      vi.useRealTimers()
+      if (origOffsetHeight) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).offsetHeight
+      if (origClientHeight) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight
+      rectSpy.mockRestore()
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      delete (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__
+      spyListBooks.mockRestore()
+      spyListExcerpts.mockRestore()
+      spyNativePdf.mockRestore()
+      spyAppInfo.mockRestore()
+      spyGetSettings.mockRestore()
+      spyCatalog.mockRestore()
+      spyChatReadiness.mockRestore()
+      spySetupStatus.mockRestore()
+      spyHealth.mockRestore()
+      spyListJobs.mockRestore()
+      spyGetBlocks.mockRestore()
+      spyToc.mockRestore()
+      spySnaps.mockRestore()
+      spyConvs.mockRestore()
+      spyViewport.mockRestore()
+      spyReparse.mockRestore()
     }
   })
 })

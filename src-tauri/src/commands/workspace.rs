@@ -4,23 +4,26 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use folio_core::{
-    build_llm_gateway_with_override, compare_backends, enqueue_flash_then_refine,
-    export_library_backup, extract_epub_chapter_at, extract_epub_chapters, handle_mcp_jsonrpc,
-    hybrid_retrieve, list_mineru_tiers_endpoint, parse_mineru_profile_stages,
+    build_llm_gateway_with_override, check_llama_server_health, compare_backends,
+    enqueue_flash_then_refine, ensure_local_vlm_ready, expand_user_path, export_library_backup,
+    extract_epub_chapter_at, extract_epub_chapters, handle_mcp_jsonrpc, hybrid_retrieve,
+    interpolate_unaligned_bboxes, list_mineru_tiers_endpoint, parse_mineru_profile_stages,
     persist_parsed_document, provider_presets, repair_parsed_document_from_native,
-    repair_parsed_document_ocr_text, restore_library_backup_staged, start_mcp_http_server,
-    tokenize_for_fts, translate_blocks_cached, translate_blocks_google_free_cached,
-    translate_via_google_free, unix_now_ms, validate_citations, validate_custom_headers,
-    validate_doc_id, AppSettings, BackendBenchmarkReport, BackupManifest, BenchmarkComparison,
-    BookRecord, CapabilityId, CapabilityRoute, ChatMessage, ChatRequest, ChatRole,
+    repair_parsed_document_ocr_text, resolve_llama_server_binary, resolve_local_vlm_weights,
+    restore_library_backup_staged, start_mcp_http_server, tokenize_for_fts,
+    translate_blocks_cached, translate_blocks_google_free_cached, translate_via_google_free,
+    unix_now_ms, validate_citations, validate_custom_headers, validate_doc_id, vlm_ocr_profile,
+    AppSettings, BackendBenchmarkReport, BackupManifest, BboxAligner, BenchmarkComparison,
+    BlockType, BookRecord, CapabilityId, CapabilityRoute, ChatMessage, ChatRequest, ChatRole,
     CitationCandidate, ConversationRecord, CustomGatewayProtocol, DbHandle, DictionaryRecord,
-    DocumentParser, EmbeddingSpace, ExcerptRecord, McpServerConfig, MdxDictionary, MessageRecord,
-    MinerUV1Driver, OcrRequest, OverrideLlmGateway, ParseMode, ParseSnapshotRecord, ParseTier,
-    ParsedBlockRow, PdfPageInfo, PdfTocEntry, ProviderKind, ProviderOverride, ProviderProfile,
-    ProviderProtocol, RerankItem, RouteTargetKind, SnapshotMeta, StageTiming, StreamEvent,
-    StructuredDocApiDriver, StructuredOcrKind, ThinkingMode, TileRequest, TranslateBlockInput,
-    TranslateBlockResult, VisionLlmOcrDriver, GOOGLE_TRANSLATE_FREE_BASE_URL,
-    GOOGLE_TRANSLATE_FREE_MODEL_ID,
+    DocumentBlock, DocumentParser, EmbeddingSpace, ExcerptRecord, LocalVlmRuntimeManager,
+    McpServerConfig, MdxDictionary, MessageRecord, MinerUV1Driver, NativeLineRect, NormalizedRect,
+    OcrRequest, OverrideLlmGateway, ParseMode, ParseSnapshotRecord, ParseTier, ParsedBlockRow,
+    ParsedDocument, ParsedPage, PdfPageInfo, PdfTocEntry, ProviderKind, ProviderOverride,
+    ProviderProfile, ProviderProtocol, RerankItem, RouteTargetKind, SnapshotMeta, StageTiming,
+    StreamEvent, StructuredDocApiDriver, StructuredOcrKind, ThinkingMode, TileRequest,
+    TranslateBlockInput, TranslateBlockResult, VisionLlmOcrDriver, VlmOcrDriver,
+    GOOGLE_TRANSLATE_FREE_BASE_URL, GOOGLE_TRANSLATE_FREE_MODEL_ID,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
@@ -29,8 +32,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     apply_runtime_settings, compute_effective_mineru_ceiling, load_app_settings,
-    reload_http_proxy_from_settings, restart_mineru_and_wait, start_mineru_and_wait, AppState,
-    MCP_CONFIG_DB_KEY, SETTINGS_DB_KEY,
+    reload_http_proxy_from_settings, restart_mineru_and_wait, start_mineru_and_wait,
+    stop_idle_mineru_for_16gb, AppState, MCP_CONFIG_DB_KEY, SETTINGS_DB_KEY,
 };
 
 const MAX_REPARSE_FILE_BYTES: u64 = 200 * 1024 * 1024; // 200 MiB cap for HTTP upload
@@ -47,6 +50,8 @@ fn is_auto_generation_candidate(model_id: &str) -> bool {
         && !lower.contains("rerank")
         && !lower.contains("-ocr")
         && !lower.contains("ocr-")
+        && !lower.contains("ovisocr")
+        && !lower.contains("moomkzm9")
 }
 
 fn resolve_generation_model_id(
@@ -526,24 +531,22 @@ pub fn is_image_format(fmt: &str) -> bool {
     matches!(fmt, "png" | "jpg" | "jpeg" | "webp")
 }
 
-fn parsed_has_searchable_text(doc: &folio_core::ParsedDocument) -> bool {
-    doc.pages.iter().any(|page| {
-        page.blocks.iter().any(|block| {
-            block
-                .text
-                .chars()
-                .filter(|ch| ch.is_alphanumeric())
-                .take(8)
-                .count()
-                >= 8
-        })
+fn parsed_has_searchable_text(doc: &ParsedDocument) -> bool {
+    doc.pages.iter().flat_map(|p| &p.blocks).any(|b| {
+        b.text
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .take(8)
+            .count()
+            >= 8
     })
 }
 
 fn canonical_ocr_provider_id(provider_id: &str) -> &str {
-    match provider_id {
-        "mistral_ocr" => "mistral",
-        other => other,
+    if provider_id == "mistral_ocr" {
+        "mistral"
+    } else {
+        provider_id
     }
 }
 
@@ -560,51 +563,43 @@ fn structured_ocr_kind_for_provider(provider_id: &str) -> Option<StructuredOcrKi
 }
 
 fn is_ocr_capable_default_model(model_id: &str) -> bool {
-    let lower = model_id.to_ascii_lowercase();
-    !lower.trim().is_empty() && !lower.contains("embed") && !lower.contains("rerank")
+    let l = model_id.to_ascii_lowercase();
+    !l.trim().is_empty() && !l.contains("embed") && !l.contains("rerank")
 }
 
 fn resolve_ocr_model_override(
-    chosen_provider: &str,
-    ocr_route: Option<&CapabilityRoute>,
+    chosen: &str,
+    route: Option<&CapabilityRoute>,
     profile: &ProviderProfile,
 ) -> Option<String> {
-    let chosen_canon = canonical_ocr_provider_id(chosen_provider);
-    let same_provider = ocr_route
-        .and_then(|r| r.provider_id.as_deref())
-        .is_some_and(|route_pid| canonical_ocr_provider_id(route_pid) == chosen_canon);
-    if same_provider {
-        if let Some(model_id) = ocr_route
-            .and_then(|r| r.model_id.as_deref())
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-        {
-            return Some(model_id.to_string());
-        }
-    }
-    profile
-        .default_models
-        .iter()
-        .find(|id| {
-            let lower = id.to_ascii_lowercase();
-            lower.contains("ocr") && is_ocr_capable_default_model(id)
+    let canon = canonical_ocr_provider_id(chosen);
+    let from_route = route
+        .filter(|r| {
+            r.provider_id
+                .as_deref()
+                .is_some_and(|p| canonical_ocr_provider_id(p) == canon)
         })
-        .or_else(|| {
-            profile
-                .default_models
-                .iter()
-                .find(|id| is_ocr_capable_default_model(id))
-        })
-        .cloned()
+        .and_then(|r| r.model_id.as_deref())
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    from_route.or_else(|| {
+        profile
+            .default_models
+            .iter()
+            .find(|id| id.to_ascii_lowercase().contains("ocr") && is_ocr_capable_default_model(id))
+            .or_else(|| {
+                profile
+                    .default_models
+                    .iter()
+                    .find(|id| is_ocr_capable_default_model(id))
+            })
+            .cloned()
+    })
 }
 
-fn normalize_single_page_blocks(
-    parsed: &mut folio_core::ParsedDocument,
-    book_id: &str,
-    page_idx: u32,
-) {
-    if parsed.pages.len() == 1 {
-        let p = &mut parsed.pages[0];
+fn normalize_single_page_blocks(parsed: &mut ParsedDocument, book_id: &str, page_idx: u32) {
+    if let [p] = parsed.pages.as_mut_slice() {
         p.page_idx = page_idx;
         for blk in &mut p.blocks {
             blk.page_idx = page_idx;
@@ -613,150 +608,99 @@ fn normalize_single_page_blocks(
     }
 }
 
-fn next_book_parse_tier(
-    existing_tier: &str,
-    page_tier: ParseTier,
-    explicit_manual: bool,
-) -> ParseTier {
-    if explicit_manual {
+fn next_book_parse_tier(existing: &str, page_tier: ParseTier, manual: bool) -> ParseTier {
+    if manual {
         return page_tier;
     }
-    match ParseTier::from_mineru_wire(existing_tier) {
-        Some(current) if page_tier < current => current,
-        _ => page_tier,
-    }
+    ParseTier::from_mineru_wire(existing).map_or(page_tier, |cur| cur.max(page_tier))
 }
 
 fn tier_fallback_chain(requested: ParseTier) -> Vec<ParseTier> {
-    match requested {
-        ParseTier::Advanced => vec![
-            ParseTier::Advanced,
-            ParseTier::Standard,
-            ParseTier::Basic,
-            ParseTier::Flash,
-        ],
-        ParseTier::Standard => vec![ParseTier::Standard, ParseTier::Basic, ParseTier::Flash],
-        ParseTier::Basic => vec![ParseTier::Basic, ParseTier::Flash],
-        ParseTier::Flash => vec![ParseTier::Flash],
-    }
+    [
+        ParseTier::Advanced,
+        ParseTier::Standard,
+        ParseTier::Basic,
+        ParseTier::Flash,
+    ]
+    .into_iter()
+    .filter(|&t| t <= requested)
+    .collect()
 }
 
-fn tier_is_advertised(tier: ParseTier, advertised: &[String]) -> bool {
-    advertised.is_empty()
-        || advertised
+fn tier_is_advertised(tier: ParseTier, adv: &[String]) -> bool {
+    adv.is_empty()
+        || adv
             .iter()
-            .any(|item| item == tier.mineru_tier() || item == tier.as_str())
-}
-
-fn mineru_error_unavailable(err: &str) -> bool {
-    err.to_ascii_lowercase().contains("not available")
-}
-
-fn mineru_error_broken_pipe(err: &str) -> bool {
-    err.to_ascii_lowercase().contains("broken pipe")
-}
-
-async fn restart_local_mineru(state: &AppState) -> Result<(), String> {
-    restart_mineru_and_wait(
-        state,
-        None,
-        Duration::from_secs(90),
-        "MinerU 健康检查未通过",
-    )
-    .await
-    .map(|_| ())
+            .any(|x| x == tier.mineru_tier() || x == tier.as_str())
 }
 
 async fn ensure_local_mineru_for_tier(
     state: &AppState,
     settings: &AppSettings,
-    requested_tier: ParseTier,
-    explicit_manual: bool,
+    tier: ParseTier,
+    manual: bool,
 ) -> Result<Vec<String>, String> {
-    let (max_ceiling, small_installed, vlm_installed, _has_external_vlm) =
-        compute_effective_mineru_ceiling(state, settings, requested_tier).await;
-    if explicit_manual && requested_tier > max_ceiling {
-        let offline_lock = settings.service_hub.offline_lock || state.http.is_offline_locked();
-        if !small_installed {
-            return Err(format!(
-                "本地尚未安装 MinerU 模型包，当前仅支持 flash 档。请先在「设置 → 服务与模型」下载所需模型包后再使用 {} 档。",
-                requested_tier.as_str()
-            ));
-        }
-        if offline_lock && !vlm_installed {
-            return Err(format!(
-                "严格离线锁已开启且本地尚未安装视觉模型（VLM）包，无法在离线状态下启动 {} 档。请先关闭离线锁并在「设置 → 服务与模型」下载视觉模型，或改选 flash / basic 档。",
-                requested_tier.as_str()
-            ));
-        }
-        return Err(format!(
-            "当前仅安装了小模型包（未包含视觉模型），不支持 {} 档。请前往「设置 → 服务与模型」切换为推荐模型包并下载视觉模型，或改选 flash / basic 档。",
-            requested_tier.as_str()
-        ));
+    let (max_ceil, small_ok, vlm_ok, _) =
+        compute_effective_mineru_ceiling(state, settings, tier).await;
+    if manual && tier > max_ceil {
+        let offline = settings.service_hub.offline_lock || state.http.is_offline_locked();
+        let t = tier.as_str();
+        return Err(if !small_ok {
+            format!("本地尚未安装 MinerU 模型包，当前仅支持 flash 档。请先在「设置 → 服务与模型」下载所需模型包后再使用 {t} 档。")
+        } else if offline && !vlm_ok {
+            format!("严格离线锁已开启且本地尚未安装视觉模型（VLM）包，无法在离线状态下启动 {t} 档。请先关闭离线锁并在「设置 → 服务与模型」下载视觉模型，或改选 flash / basic 档。")
+        } else {
+            format!("当前仅安装了小模型包（未包含视觉模型），不支持 {t} 档。请前往「设置 → 服务与模型」切换为推荐模型包并下载视觉模型，或改选 flash / basic 档。")
+        });
     }
-
-    let (is_running, current_ceiling, current_cfg) = {
+    let (running, mut cfg) = {
         let mut mgr = state.mineru.lock().await;
-        let running = mgr.is_running();
-        let cfg = mgr.config().clone();
-        (running, cfg.tier_ceiling, cfg)
+        (mgr.is_running(), mgr.config().clone())
     };
     let mut restarted = false;
-
-    if explicit_manual && requested_tier > current_ceiling {
-        let mut next_cfg = current_cfg;
-        next_cfg.tier_ceiling = requested_tier.min(max_ceiling);
-        next_cfg.tier = requested_tier.min(max_ceiling);
+    if manual && tier > cfg.tier_ceiling {
+        cfg.tier_ceiling = tier.min(max_ceil);
+        cfg.tier = cfg.tier_ceiling;
         restart_mineru_and_wait(
             state,
-            Some(next_cfg),
+            Some(cfg),
             Duration::from_secs(90),
             "MinerU 升档重启健康检查未通过",
         )
         .await?;
         restarted = true;
-    } else if !is_running {
+    } else if !running {
         apply_runtime_settings(state, settings).await;
         start_mineru_and_wait(state, Duration::from_secs(90), "MinerU 健康检查未通过").await?;
         restarted = true;
     }
-
-    let base_url = state.mineru_base_url();
-    let mut advertised = list_mineru_tiers_endpoint(&state.http, &base_url).await;
-    if explicit_manual && !advertised.is_empty() && !tier_is_advertised(requested_tier, &advertised)
-    {
-        if !restarted {
-            let mut next_cfg = { state.mineru.lock().await.config().clone() };
-            let target_ceiling = next_cfg.tier_ceiling.max(requested_tier).min(max_ceiling);
-            next_cfg.tier_ceiling = target_ceiling;
-            next_cfg.tier = requested_tier.min(target_ceiling);
-            restart_mineru_and_wait(
-                state,
-                Some(next_cfg),
-                Duration::from_secs(90),
-                "MinerU 升档重启健康检查未通过",
-            )
-            .await?;
-            let next_base = state.mineru_base_url();
-            advertised = list_mineru_tiers_endpoint(&state.http, &next_base).await;
-        }
-        if !advertised.is_empty() && !tier_is_advertised(requested_tier, &advertised) {
-            return Err(format!(
-                "本地 MinerU 当前未开放 {} 档（已开放：{}）。请先在「设置 → 服务与模型」确认对应模型包已下载完整，或改选可用档位。",
-                requested_tier.as_str(),
-                advertised.join(", ")
-            ));
-        }
+    let mut adv = list_mineru_tiers_endpoint(&state.http, &state.mineru_base_url()).await;
+    if manual && !adv.is_empty() && !tier_is_advertised(tier, &adv) && !restarted {
+        let mut next = state.mineru.lock().await.config().clone();
+        next.tier_ceiling = next.tier_ceiling.max(tier).min(max_ceil);
+        next.tier = tier.min(next.tier_ceiling);
+        restart_mineru_and_wait(
+            state,
+            Some(next),
+            Duration::from_secs(90),
+            "MinerU 升档重启健康检查未通过",
+        )
+        .await?;
+        adv = list_mineru_tiers_endpoint(&state.http, &state.mineru_base_url()).await;
     }
-
-    Ok(advertised)
+    if manual && !adv.is_empty() && !tier_is_advertised(tier, &adv) {
+        return Err(format!("本地 MinerU 当前未开放 {} 档（已开放：{}）。请先在「设置 → 服务与模型」确认对应模型包已下载完整，或改选可用档位。", tier.as_str(), adv.join(", ")));
+    }
+    Ok(adv)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_file_ocr_request(
+fn build_ocr_request(
     book_id: &str,
-    book_format: &str,
+    file_name: String,
     file_bytes: Arc<Vec<u8>>,
+    mime_type: String,
+    is_pdf: bool,
     tier: ParseTier,
     parse_mode: ParseMode,
     page_idx: u32,
@@ -764,17 +708,13 @@ fn build_file_ocr_request(
     model_override: Option<String>,
 ) -> OcrRequest {
     OcrRequest {
-        doc_id: book_id.to_string(),
-        file_name: format!("source.{book_format}"),
+        doc_id: book_id.into(),
+        file_name,
         file_bytes,
-        mime_type: mime_for_book_format(book_format),
+        mime_type,
         tier,
         parse_mode,
-        page_range: if book_format == "pdf" {
-            Some(format!("{}", page_idx + 1))
-        } else {
-            None
-        },
+        page_range: is_pdf.then(|| (page_idx + 1).to_string()),
         dpi: Some(dpi),
         model_override,
         version_override: None,
@@ -787,87 +727,360 @@ async fn parse_mineru_best_available(
     drv: &MinerUV1Driver,
     req: OcrRequest,
     local: bool,
-    explicit_manual: bool,
-    advertised: Vec<String>,
+    manual: bool,
+    adv: Vec<String>,
     cancel: CancellationToken,
-) -> Result<
-    (
-        folio_core::ParsedDocument,
-        folio_core::ExtractedMinerUZip,
-        ParseTier,
-    ),
-    String,
-> {
+) -> Result<(ParsedDocument, folio_core::ExtractedMinerUZip, ParseTier), String> {
     if cancel.is_cancelled() {
         return Err(folio_core::OcrError::Canceled.to_string());
     }
-    let mut chain: Vec<ParseTier> = if local && explicit_manual {
-        if !advertised.is_empty() && !tier_is_advertised(req.tier, &advertised) {
-            return Err(format!(
-                "本地 MinerU 当前未开放 {} 档（已开放：{}）。请先安装对应模型包并重启 MinerU，或改选可用档位。",
-                req.tier.as_str(),
-                advertised.join(", ")
-            ));
+    let mut chain: Vec<ParseTier> = if local && manual {
+        if !adv.is_empty() && !tier_is_advertised(req.tier, &adv) {
+            return Err(format!("本地 MinerU 当前未开放 {} 档（已开放：{}）。请先安装对应模型包并重启 MinerU，或改选可用档位。", req.tier.as_str(), adv.join(", ")));
         }
         vec![req.tier]
     } else {
         tier_fallback_chain(req.tier)
             .into_iter()
-            .filter(|tier| tier_is_advertised(*tier, &advertised))
+            .filter(|t| tier_is_advertised(*t, &adv))
             .collect()
     };
     if chain.is_empty() {
         chain.push(ParseTier::Flash);
     }
-
-    let mut last_error = None;
+    let mut last_err = None;
     for tier in chain {
         if cancel.is_cancelled() {
             return Err(folio_core::OcrError::Canceled.to_string());
         }
-        let mut attempt = req.clone();
-        attempt.tier = tier;
-        let mut result = drv
+        let attempt = OcrRequest {
+            tier,
+            ..req.clone()
+        };
+        let mut res = drv
             .parse_with_assets(attempt.clone(), &state.http, cancel.clone())
             .await;
         if local
             && !cancel.is_cancelled()
-            && result
+            && res
                 .as_ref()
                 .err()
-                .is_some_and(|err| mineru_error_broken_pipe(&err.to_string()))
+                .is_some_and(|e| e.to_string().to_ascii_lowercase().contains("broken pipe"))
         {
-            restart_local_mineru(state).await?;
-            result = drv
+            restart_mineru_and_wait(
+                state,
+                None,
+                Duration::from_secs(90),
+                "MinerU 健康检查未通过",
+            )
+            .await?;
+            res = drv
                 .parse_with_assets(attempt, &state.http, cancel.clone())
                 .await;
         }
-        match result {
-            Ok((doc, extracted))
-                if tier == ParseTier::Flash || parsed_has_searchable_text(&doc) =>
+        match res {
+            Ok((doc, ext))
+                if tier == ParseTier::Flash
+                    || parsed_has_searchable_text(&doc)
+                    || (local && manual) =>
             {
-                return Ok((doc, extracted, tier));
+                return Ok((doc, ext, tier))
             }
-            Ok((doc, extracted)) if local && explicit_manual => {
-                // Keep explicitly requested tier output even on sparse/image-only pages rather than failing silently.
-                return Ok((doc, extracted, tier));
-            }
-            Ok(_) => {
-                last_error = Some(format!("MinerU {} 档没有返回可检索文本。", tier.as_str()));
-            }
-            Err(err) if mineru_error_unavailable(&err.to_string()) => {
-                if local && explicit_manual {
-                    return Err(format!(
-                        "本地 MinerU 无法执行 {} 档重排：{err}。请确认对应模型包已安装并检查引擎配置。",
-                        tier.as_str()
-                    ));
+            Ok(_) => last_err = Some(format!("MinerU {} 档没有返回可检索文本。", tier.as_str())),
+            Err(e) if e.to_string().to_ascii_lowercase().contains("not available") => {
+                if local && manual {
+                    return Err(format!("本地 MinerU 无法执行 {} 档重排：{e}。请确认对应模型包已安装并检查引擎配置。", tier.as_str()));
                 }
-                last_error = Some(err.to_string());
+                last_err = Some(e.to_string());
             }
-            Err(err) => return Err(err.to_string()),
+            Err(e) => return Err(e.to_string()),
         }
     }
-    Err(last_error.unwrap_or_else(|| "MinerU 解析失败。".to_string()))
+    Err(last_err.unwrap_or_else(|| "MinerU 解析失败。".into()))
+}
+
+fn is_placeholder_bbox(b: NormalizedRect) -> bool {
+    (b.x0 - 0.05).abs() < 1e-4
+        && (b.y0 - 0.05).abs() < 1e-4
+        && (b.x1 - 0.95).abs() < 1e-4
+        && (b.y1 - 0.95).abs() < 1e-4
+}
+
+fn should_use_native_flash_fast_path(
+    explicit_manual: bool,
+    tier: ParseTier,
+    mode: ParseMode,
+    file_format: &str,
+    has_native_lines: bool,
+) -> bool {
+    !explicit_manual
+        && tier == ParseTier::Flash
+        && mode != ParseMode::Ocr
+        && file_format == "pdf"
+        && has_native_lines
+}
+
+fn is_two_column_prose_band(band: &[&NativeLineRect]) -> bool {
+    let mut left_y = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut right_y = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut left_widths = Vec::new();
+    let mut right_widths = Vec::new();
+    for line in band {
+        let w = line.bbox.width();
+        if w < 0.48 && line.bbox.x1 <= 0.52 {
+            left_y.0 = left_y.0.min(line.bbox.y0);
+            left_y.1 = left_y.1.max(line.bbox.y1);
+            left_widths.push(w);
+        } else if w < 0.48 && line.bbox.x0 >= 0.48 {
+            right_y.0 = right_y.0.min(line.bbox.y0);
+            right_y.1 = right_y.1.max(line.bbox.y1);
+            right_widths.push(w);
+        }
+    }
+    if left_widths.len() < 3 || right_widths.len() < 3 {
+        return false;
+    }
+    let overlap = (left_y.1.min(right_y.1) - left_y.0.max(right_y.0)).max(0.0);
+    let total_span = (left_y.1.max(right_y.1) - left_y.0.min(right_y.0)).max(1e-4);
+    let avg = |ws: &[f32]| ws.iter().sum::<f32>() / ws.len() as f32;
+    (overlap >= 0.20 || overlap / total_span >= 0.55)
+        && avg(&left_widths).max(avg(&right_widths)) >= 0.22
+}
+
+/// Column-aware native PDFKit paragraph clustering for background `FlashPreIndex` (`>= 40` alnum).
+/// Segments lines into vertical bands separated by full-width lines (`width >= 0.55`) so
+/// full-width content below a table or two-column band never reorders ahead of narrow lines.
+fn build_native_flash_document(
+    book_id: &str,
+    page_idx: u32,
+    engine_id: &str,
+    lines: &[NativeLineRect],
+) -> Option<ParsedDocument> {
+    if lines
+        .iter()
+        .flat_map(|l| l.text.chars())
+        .filter(|c| c.is_alphanumeric())
+        .take(40)
+        .count()
+        < 40
+    {
+        return None;
+    }
+    let mut by_y: Vec<&NativeLineRect> =
+        lines.iter().filter(|l| !l.text.trim().is_empty()).collect();
+    by_y.sort_by(|a, b| {
+        a.bbox
+            .y0
+            .total_cmp(&b.bbox.y0)
+            .then_with(|| a.bbox.x0.total_cmp(&b.bbox.x0))
+    });
+
+    fn flush_narrow_band<'a>(
+        band: &mut Vec<&'a NativeLineRect>,
+        out: &mut Vec<&'a NativeLineRect>,
+    ) {
+        if band.is_empty() {
+            return;
+        }
+        if is_two_column_prose_band(band) {
+            band.sort_by(|a, b| {
+                let col = |l: &NativeLineRect| u8::from(l.bbox.center().0 >= 0.5);
+                col(a)
+                    .cmp(&col(b))
+                    .then_with(|| a.bbox.y0.total_cmp(&b.bbox.y0))
+                    .then_with(|| a.bbox.x0.total_cmp(&b.bbox.x0))
+            });
+            out.append(band);
+        } else {
+            // Natural row-by-row order (group lines sharing a visual row within Y tolerance, then X).
+            band.sort_by(|a, b| {
+                a.bbox
+                    .y0
+                    .total_cmp(&b.bbox.y0)
+                    .then_with(|| a.bbox.x0.total_cmp(&b.bbox.x0))
+            });
+            let mut row: Vec<&'a NativeLineRect> = Vec::new();
+            let mut row_y = 0.0_f32;
+            let mut row_h = 0.0_f32;
+            for line in band.drain(..) {
+                let tol = row_h.max(line.bbox.height()).max(0.01) * 0.6;
+                if row.is_empty() || (line.bbox.y0 - row_y).abs() <= tol {
+                    if row.is_empty() {
+                        row_y = line.bbox.y0;
+                        row_h = line.bbox.height();
+                    }
+                    row.push(line);
+                } else {
+                    row.sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0));
+                    out.append(&mut row);
+                    row_y = line.bbox.y0;
+                    row_h = line.bbox.height();
+                    row.push(line);
+                }
+            }
+            if !row.is_empty() {
+                row.sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0));
+                out.append(&mut row);
+            }
+        }
+    }
+
+    let mut ordered: Vec<&NativeLineRect> = Vec::with_capacity(by_y.len());
+    let mut narrow_band: Vec<&NativeLineRect> = Vec::new();
+    for line in by_y {
+        if line.bbox.width() >= 0.55 {
+            flush_narrow_band(&mut narrow_band, &mut ordered);
+            ordered.push(line);
+        } else {
+            narrow_band.push(line);
+        }
+    }
+    flush_narrow_band(&mut narrow_band, &mut ordered);
+
+    let mut blocks: Vec<DocumentBlock> = Vec::new();
+    for line in ordered {
+        let text = line.text.trim();
+        let merge = blocks.last().is_some_and(|p| {
+            let lh = p.bbox.height().min(line.bbox.height()).max(0.01);
+            let gap = line.bbox.y0 - p.bbox.y1;
+            (p.bbox.x0 - line.bbox.x0).abs() < 0.14
+                && (p.bbox.x1.min(line.bbox.x1) - p.bbox.x0.max(line.bbox.x0)) > 0.05
+                && (-lh * 0.4..=lh * 1.45).contains(&gap)
+        });
+        if merge {
+            let p = blocks.last_mut().unwrap();
+            if p.text.ends_with('-') {
+                p.text.pop();
+            } else {
+                p.text.push(' ');
+            }
+            p.text.push_str(text);
+            if let Ok(r) = NormalizedRect::clamped(
+                p.bbox.x0.min(line.bbox.x0),
+                p.bbox.y0.min(line.bbox.y0),
+                p.bbox.x1.max(line.bbox.x1),
+                p.bbox.y1.max(line.bbox.y1),
+            ) {
+                p.bbox = r;
+            }
+        } else {
+            let idx = blocks.len() as u32;
+            blocks.push(DocumentBlock {
+                id: format!("{book_id}-p{page_idx}-b{idx}"),
+                page_idx,
+                index: idx,
+                block_type: BlockType::Text,
+                bbox: line.bbox,
+                content_html: None,
+                text: text.into(),
+                latex: None,
+                image_path: None,
+                level: None,
+                rotation_deg: 0.0,
+                spans: Vec::new(),
+            });
+        }
+    }
+    (!blocks.is_empty()).then(|| ParsedDocument {
+        schema_version: "pdfkit-native-1.0".into(),
+        doc_id: book_id.into(),
+        tier: ParseTier::Flash,
+        parse_mode: ParseMode::Auto,
+        engine_id: engine_id.into(),
+        pages: vec![ParsedPage {
+            page_idx,
+            width_pt: None,
+            height_pt: None,
+            blocks,
+        }],
+    })
+}
+
+async fn render_page_for_vlm(
+    state: &AppState,
+    book: &BookRecord,
+    page_idx: u32,
+    dpi: u32,
+    max_edge_px: u32,
+) -> Result<(Arc<Vec<u8>>, String, String), String> {
+    if book.file_format != "pdf" {
+        let meta = tokio::fs::metadata(&book.file_path)
+            .await
+            .map_err(|e| format!("读取原文元数据失败：{e}"))?;
+        if meta.len() > MAX_REPARSE_FILE_BYTES {
+            return Err("图像体积超过 200 MiB 处理上限，请先压缩后再试。".to_string());
+        }
+        let bytes = read_source_bytes(state, &book.file_path).await?;
+        return Ok((
+            bytes,
+            format!("source.{}", book.file_format),
+            mime_for_book_format(&book.file_format),
+        ));
+    }
+    if !state.pdf_backend.is_available() {
+        return Err("使用视觉 OCR 进行页级 PDF 解析需要原生 PDF 渲染桥接（macOS）。".into());
+    }
+    ensure_pdf_open(state, &book.id).await?;
+    let (pdf, id) = (Arc::clone(&state.pdf_backend), book.id.clone());
+    let img =
+        tokio::task::spawn_blocking(move || pdf.render_page_jpeg(&id, page_idx, dpi, max_edge_px))
+            .await
+            .map_err(|e| format!("渲染 PDF 页面任务失败：{e}"))?
+            .map_err(|e| format!("渲染 PDF 页面失败：{e}"))?;
+    let ext = if img.mime_type == "image/jpeg" {
+        "jpg"
+    } else {
+        "png"
+    };
+    Ok((
+        Arc::new(img.bytes),
+        format!("page_{page_idx}.{ext}"),
+        img.mime_type,
+    ))
+}
+
+async fn crop_vlm_image_blocks(
+    state: &AppState,
+    book_id: &str,
+    page_idx: u32,
+    doc: &mut ParsedDocument,
+) {
+    let Some(page) = doc.pages.first_mut() else {
+        return;
+    };
+    for blk in &mut page.blocks {
+        if !matches!(blk.block_type, BlockType::Image | BlockType::Chart) {
+            continue;
+        }
+        blk.image_path = None;
+        let b = blk.bbox;
+        if b.width() < 0.02 || b.height() < 0.02 || (b.width() > 0.96 && b.height() > 0.96) {
+            continue;
+        }
+        let req = TileRequest {
+            doc_id: book_id.into(),
+            page_idx,
+            x: b.x0,
+            y: b.y0,
+            width: b.width(),
+            height: b.height(),
+            scale: 1.5,
+            dark_mode_preserve_images: false,
+        };
+        let pdf = Arc::clone(&state.pdf_backend);
+        let Ok(Ok(tile)) = tokio::task::spawn_blocking(move || pdf.render_tile(&req)).await else {
+            continue;
+        };
+        let rel = format!("images/ovis_p{page_idx}_b{}.png", blk.index);
+        let target = state.asset_root.join(book_id).join(&rel);
+        let dir_ok = match target.parent() {
+            Some(p) => tokio::fs::create_dir_all(p).await.is_ok(),
+            None => false,
+        };
+        if dir_ok && tokio::fs::write(&target, &tile.png_bytes).await.is_ok() {
+            blk.image_path = Some(rel);
+        }
+    }
 }
 
 pub fn mime_for_book_format(fmt: &str) -> String {
@@ -1289,205 +1502,88 @@ pub async fn reparse_page_inner(
         .routes
         .iter()
         .find(|r| r.capability == CapabilityId::Ocr);
-    let raw_provider = provider_id
-        .or_else(|| ocr_route.and_then(|r| r.provider_id.clone()))
-        .unwrap_or_else(|| "mineru_local".to_string());
-    let chosen_provider = canonical_ocr_provider_id(&raw_provider).to_string();
-    let (profile, api_key, provider_override) =
-        resolve_provider_and_key(state, &settings, &chosen_provider).await?;
-    let base_override = provider_override.as_ref().and_then(|o| o.base_url.clone());
-
-    let meta = tokio::fs::metadata(&book.file_path)
-        .await
-        .map_err(|e| format!("读取原文元数据失败：{e}"))?;
-    if meta.len() > MAX_REPARSE_FILE_BYTES {
-        return Err("文档体积超过 200 MiB 上传上限，请先拆分或使用本地页级渲染。".to_string());
-    }
-
+    let chosen_provider = canonical_ocr_provider_id(
+        &provider_id
+            .or_else(|| ocr_route.and_then(|r| r.provider_id.clone()))
+            .unwrap_or_else(|| "mineru_local".to_string()),
+    )
+    .to_string();
     let mode = parse_mode.unwrap_or(settings.service_hub.default_parse_mode);
-    let model_override = resolve_ocr_model_override(&chosen_provider, ocr_route, &profile);
-    let base_url = base_override
-        .clone()
-        .unwrap_or_else(|| profile.base_url.clone());
 
-    let advertised_tiers = if chosen_provider == "mineru_local" {
-        ensure_local_mineru_for_tier(state, &settings, tier, explicit_manual).await?
+    // Pre-fetch native PDFKit lines once when available: used by FlashPreIndex fast-path,
+    // Basic/Flash VLM BboxAligner, and post-OCR native inline-math repair.
+    let native_lines = if book.file_format == "pdf"
+        && state.pdf_backend.is_available()
+        && ensure_pdf_open(state, &book_id).await.is_ok()
+    {
+        let (pdf, id) = (Arc::clone(&state.pdf_backend), book_id.clone());
+        tokio::task::spawn_blocking(move || {
+            pdf.extract_line_rects(&id, page_idx).unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
     } else {
         Vec::new()
     };
 
-    let (mut parsed, raw_snapshot_bytes) =
-        if matches!(chosen_provider.as_str(), "mineru_local" | "mineru_cloud") {
-            let file_bytes = read_source_bytes(state, &book.file_path).await?;
-            let req = build_file_ocr_request(
-                &book_id,
-                &book.file_format,
-                file_bytes,
-                tier,
-                mode,
-                page_idx,
-                settings.service_hub.memory_budget.pdf_render_dpi,
-                model_override,
-            );
-            let drv = if chosen_provider == "mineru_cloud" {
-                let key = api_key.ok_or_else(|| "未配置 MinerU 云端 API Key。".to_string())?;
-                let mut d = MinerUV1Driver::cloud(key);
-                if let Some(ov) = base_override.filter(|s| !s.trim().is_empty()) {
-                    d.base_url = ov.trim_end_matches('/').to_string();
-                }
-                d
-            } else {
-                MinerUV1Driver::local(base_url, api_key)
-            };
-            let (doc, extracted, used_tier) = parse_mineru_best_available(
-                state,
-                &drv,
-                req,
-                chosen_provider == "mineru_local",
-                explicit_manual,
-                advertised_tiers,
-                cancel.clone(),
-            )
-            .await?;
-            persist_extracted_images(&state.asset_root, &book_id, &extracted.images).await?;
-            let mut doc = doc;
-            doc.tier = used_tier;
-            (doc, extracted.middle_json)
-        } else if let Some(kind) = structured_ocr_kind_for_provider(&chosen_provider) {
-            let file_bytes = read_source_bytes(state, &book.file_path).await?;
-            let req = build_file_ocr_request(
-                &book_id,
-                &book.file_format,
-                file_bytes,
-                tier,
-                mode,
-                page_idx,
-                settings.service_hub.memory_budget.pdf_render_dpi,
-                model_override,
-            );
-            let app_id = if kind == StructuredOcrKind::TextInXParse {
-                state.secrets.get_key("textin_app_id").await.ok().flatten()
-            } else {
-                None
-            };
-            let drv = StructuredDocApiDriver::new(kind, base_url, api_key, app_id);
-            let doc = drv
-                .parse(req, &state.http, cancel.clone())
-                .await
-                .map_err(|e| e.to_string())?;
-            let raw = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
-            (doc, raw)
-        } else if profile.capabilities.contains(&CapabilityId::VisionQa)
-            || profile.capabilities.contains(&CapabilityId::Ocr)
-        {
-            let model = model_override
-                .ok_or_else(|| format!("供应商 {chosen_provider} 未配置视觉 OCR 模型 ID。"))?;
-            let (img_bytes, file_name, mime) = if book.file_format == "pdf" {
-                if !state.pdf_backend.is_available() {
-                    return Err(
-                        "使用视觉 LLM 进行页级 PDF 解析需要原生 PDF 渲染桥接（macOS）。"
-                            .to_string(),
-                    );
-                }
-                ensure_pdf_open(state, &book_id).await?;
-                let pdf_backend = Arc::clone(&state.pdf_backend);
-                let tile_req = TileRequest::full_page(book_id.clone(), page_idx, 2.0, false);
-                let tile = tokio::task::spawn_blocking(move || pdf_backend.render_tile(&tile_req))
-                    .await
-                    .map_err(|e| format!("渲染 PDF 页面任务失败：{e}"))?
-                    .map_err(|e| format!("渲染 PDF 页面失败：{e}"))?;
-                (
-                    Arc::new(tile.png_bytes),
-                    format!("page_{page_idx}.png"),
-                    "image/png".to_string(),
-                )
-            } else {
-                let bytes = read_source_bytes(state, &book.file_path).await?;
-                (
-                    bytes,
-                    format!("source.{}", book.file_format),
-                    mime_for_book_format(&book.file_format),
-                )
-            };
-            let gw = build_llm_gateway_with_override(profile, api_key, provider_override.as_ref());
-            let drv = VisionLlmOcrDriver::new(gw, model, chosen_provider.clone());
-            let req = OcrRequest {
-                doc_id: book_id.clone(),
-                file_name,
-                file_bytes: img_bytes,
-                mime_type: mime,
-                tier,
-                parse_mode: ParseMode::Ocr,
-                page_range: if book.file_format == "pdf" {
-                    Some(format!("{}", page_idx + 1))
-                } else {
-                    None
-                },
-                dpi: Some(settings.service_hub.memory_budget.pdf_render_dpi),
-                model_override: None,
-                version_override: None,
-            };
-            let doc = drv
-                .parse(req, &state.http, cancel.clone())
-                .await
-                .map_err(|e| e.to_string())?;
-            let raw = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
-            (doc, raw)
-        } else {
-            return Err(format!(
-                "暂不支持直接使用 {chosen_provider} 作为页级 PDF 解析引擎。"
-            ));
-        };
+    let fast_doc = should_use_native_flash_fast_path(
+        explicit_manual,
+        tier,
+        mode,
+        &book.file_format,
+        !native_lines.is_empty(),
+    )
+    .then(|| build_native_flash_document(&book_id, page_idx, &chosen_provider, &native_lines))
+    .flatten();
+
+    let (mut parsed, raw_snapshot_bytes) = if let Some(doc) = fast_doc {
+        let raw = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
+        (doc, raw)
+    } else {
+        parse_via_provider(
+            state,
+            &settings,
+            &book,
+            ocr_route,
+            &chosen_provider,
+            page_idx,
+            tier,
+            mode,
+            explicit_manual,
+            &native_lines,
+            cancel.clone(),
+        )
+        .await?
+    };
 
     if cancel.is_cancelled() {
         return Err(folio_core::OcrError::Canceled.to_string());
     }
-
-    // Align single-page extraction results to the requested `page_idx` and normalize
-    // block IDs so multi-page VisionLlmOcrDriver outputs never collide on `blocks.id`.
     normalize_single_page_blocks(&mut parsed, &book_id, page_idx);
-    // Keep the tier that actually produced this page. A background standard/advanced
-    // run may have fallen back to basic or flash on this host.
-    if book.file_format == "pdf"
-        && state.pdf_backend.is_available()
-        && ensure_pdf_open(state, &book_id).await.is_ok()
-    {
-        let page_indices: Vec<u32> = parsed.pages.iter().map(|p| p.page_idx).collect();
-        let pdf_backend = Arc::clone(&state.pdf_backend);
-        let id_for_native = book_id.clone();
-        let native_by_page = tokio::task::spawn_blocking(move || {
-            let mut map = HashMap::new();
-            for p_idx in page_indices {
-                if let Ok(lines) = pdf_backend.extract_line_rects(&id_for_native, p_idx) {
-                    let native = lines
-                        .into_iter()
-                        .map(|line| line.text)
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    if !native.trim().is_empty() {
-                        map.insert(p_idx, native);
-                    }
-                }
+    if parsed.schema_version != "pdfkit-native-1.0" {
+        if !native_lines.is_empty() {
+            let native_text = native_lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !native_text.trim().is_empty() {
+                repair_parsed_document_from_native(
+                    &mut parsed,
+                    &HashMap::from([(page_idx, native_text)]),
+                );
             }
-            map
-        })
-        .await
-        .unwrap_or_default();
-        if !native_by_page.is_empty() {
-            repair_parsed_document_from_native(&mut parsed, &native_by_page);
         }
+        repair_parsed_document_ocr_text(&mut parsed);
     }
-    repair_parsed_document_ocr_text(&mut parsed);
 
     persist_parsed_document(&db, &parsed, &raw_snapshot_bytes)
         .await
         .map_err(|e| e.to_string())?;
-
     let rows = db
         .list_book_blocks(book_id.clone(), Some(page_idx))
         .await
         .map_err(|e| e.to_string())?;
-
     let latest_tier = db
         .get_book(book_id.clone())
         .await
@@ -1495,30 +1591,258 @@ pub async fn reparse_page_inner(
         .flatten()
         .map(|b| b.parse_tier)
         .unwrap_or(book.parse_tier);
-    let effective_book_tier = next_book_parse_tier(&latest_tier, parsed.tier, explicit_manual);
-    let tier_str = effective_book_tier.as_str().to_string();
-    let mode_str = format!("{mode:?}").to_lowercase();
+    let effective_tier = next_book_parse_tier(&latest_tier, parsed.tier, explicit_manual);
     let _ = db
         .update_book_parse_meta(
             book_id.clone(),
-            tier_str,
-            mode_str,
+            effective_tier.as_str().to_string(),
+            format!("{mode:?}").to_lowercase(),
             Some(chosen_provider.clone()),
             None,
         )
         .await;
-
     let snapshots = db
         .list_page_snapshots_for_page(book_id, page_idx)
         .await
         .map_err(|e| e.to_string())?;
-
     Ok(ReparsePageResult {
         blocks: rows,
         snapshots,
         engine_id: chosen_provider,
         tier: parsed.tier,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn parse_via_provider(
+    state: &AppState,
+    settings: &AppSettings,
+    book: &BookRecord,
+    ocr_route: Option<&CapabilityRoute>,
+    chosen_provider: &str,
+    page_idx: u32,
+    tier: ParseTier,
+    mode: ParseMode,
+    explicit_manual: bool,
+    native_lines: &[NativeLineRect],
+    cancel: CancellationToken,
+) -> Result<(ParsedDocument, Vec<u8>), String> {
+    let (profile, api_key, provider_override) =
+        resolve_provider_and_key(state, settings, chosen_provider).await?;
+    let base_override = provider_override.as_ref().and_then(|o| o.base_url.clone());
+    let model_override = resolve_ocr_model_override(chosen_provider, ocr_route, &profile);
+    let base_url = base_override
+        .clone()
+        .unwrap_or_else(|| profile.base_url.clone());
+    let is_pdf = book.file_format == "pdf";
+
+    if profile.protocol == ProviderProtocol::LocalVlmOcr {
+        let vp = vlm_ocr_profile(&profile.id)
+            .ok_or_else(|| format!("未注册本地视觉 OCR 引擎配置：{}", profile.id))?;
+        let managed =
+            LocalVlmRuntimeManager::external_endpoint_override(vp, base_override.as_deref())
+                .is_none();
+        let _permit = explicit_manual.then(|| state.local_vlm_sem.acquire());
+        let _permit_guard = match _permit {
+            Some(f) => f.await.ok(),
+            None => None,
+        };
+        if managed {
+            let already_running = {
+                let mut mgr = state.local_vlm.lock().await;
+                mgr.set_network_policy(
+                    settings.service_hub.offline_lock,
+                    state.http.subprocess_proxy_env(),
+                );
+                mgr.is_running()
+            };
+            if !already_running {
+                stop_idle_mineru_for_16gb(state).await;
+            }
+        }
+        let model_dir = expand_user_path(&settings.service_hub.model_dir);
+        let (endpoint, weights, _in_flight) = ensure_local_vlm_ready(
+            &state.local_vlm,
+            vp,
+            model_override.as_deref(),
+            base_override.as_deref(),
+            &model_dir,
+            &state.http,
+            Duration::from_secs(90),
+            cancel.clone(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let (img_bytes, file_name, mime) = render_page_for_vlm(
+            state,
+            book,
+            page_idx,
+            vp.default_dpi,
+            vp.max_edge_px.min(folio_core::MAX_TILE_EDGE_PX),
+        )
+        .await?;
+        let has_native = is_pdf && !native_lines.is_empty();
+        let mut drv = VlmOcrDriver::local_endpoint(*vp, endpoint, weights.active_model_id, api_key);
+        if matches!(tier, ParseTier::Flash | ParseTier::Basic) && !has_native {
+            drv.force_markdown_mode = Some(false);
+        }
+        let req = build_ocr_request(
+            &book.id,
+            file_name,
+            img_bytes,
+            mime,
+            is_pdf,
+            tier,
+            ParseMode::Ocr,
+            page_idx,
+            vp.default_dpi,
+            None,
+        );
+        let mut doc = drv
+            .parse(req, &state.http, cancel)
+            .await
+            .map_err(|e| e.to_string())?;
+        if matches!(tier, ParseTier::Flash | ParseTier::Basic) && has_native {
+            if let Some(page) = doc.pages.first_mut() {
+                if BboxAligner::align_blocks(&mut page.blocks, native_lines) == 0
+                    && !page.blocks.is_empty()
+                {
+                    let flags: Vec<bool> = page
+                        .blocks
+                        .iter()
+                        .map(|blk| {
+                            matches!(blk.block_type, BlockType::Image | BlockType::Chart)
+                                && !is_placeholder_bbox(blk.bbox)
+                        })
+                        .collect();
+                    interpolate_unaligned_bboxes(&mut page.blocks, &flags);
+                }
+            }
+        }
+        if is_pdf && state.pdf_backend.is_available() {
+            crop_vlm_image_blocks(state, &book.id, page_idx, &mut doc).await;
+        }
+        let raw = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
+        return Ok((doc, raw));
+    }
+
+    let meta = tokio::fs::metadata(&book.file_path)
+        .await
+        .map_err(|e| format!("读取原文元数据失败：{e}"))?;
+    if meta.len() > MAX_REPARSE_FILE_BYTES {
+        return Err("文档体积超过 200 MiB 上传上限，请先拆分或使用本地页级渲染。".to_string());
+    }
+    let dpi = settings.service_hub.memory_budget.pdf_render_dpi;
+
+    if matches!(chosen_provider, "mineru_local" | "mineru_cloud") {
+        let local = chosen_provider == "mineru_local";
+        let _permit = if local && explicit_manual {
+            state.mineru_sem.acquire().await.ok()
+        } else {
+            None
+        };
+        let advertised = if local {
+            ensure_local_mineru_for_tier(state, settings, tier, explicit_manual).await?
+        } else {
+            Vec::new()
+        };
+        let file_bytes = read_source_bytes(state, &book.file_path).await?;
+        let req = build_ocr_request(
+            &book.id,
+            format!("source.{}", book.file_format),
+            file_bytes,
+            mime_for_book_format(&book.file_format),
+            is_pdf,
+            tier,
+            mode,
+            page_idx,
+            dpi,
+            model_override,
+        );
+        let drv = if local {
+            MinerUV1Driver::local(base_url, api_key)
+        } else {
+            let mut d = MinerUV1Driver::cloud(
+                api_key.ok_or_else(|| "未配置 MinerU 云端 API Key。".to_string())?,
+            );
+            if let Some(ov) = base_override.filter(|s| !s.trim().is_empty()) {
+                d.base_url = ov.trim_end_matches('/').to_string();
+            }
+            d
+        };
+        let (mut doc, extracted, used_tier) = parse_mineru_best_available(
+            state,
+            &drv,
+            req,
+            local,
+            explicit_manual,
+            advertised,
+            cancel,
+        )
+        .await?;
+        persist_extracted_images(&state.asset_root, &book.id, &extracted.images).await?;
+        doc.tier = used_tier;
+        return Ok((doc, extracted.middle_json));
+    }
+
+    if let Some(kind) = structured_ocr_kind_for_provider(chosen_provider) {
+        let file_bytes = read_source_bytes(state, &book.file_path).await?;
+        let req = build_ocr_request(
+            &book.id,
+            format!("source.{}", book.file_format),
+            file_bytes,
+            mime_for_book_format(&book.file_format),
+            is_pdf,
+            tier,
+            mode,
+            page_idx,
+            dpi,
+            model_override,
+        );
+        let app_id = if kind == StructuredOcrKind::TextInXParse {
+            state.secrets.get_key("textin_app_id").await.ok().flatten()
+        } else {
+            None
+        };
+        let doc = StructuredDocApiDriver::new(kind, base_url, api_key, app_id)
+            .parse(req, &state.http, cancel)
+            .await
+            .map_err(|e| e.to_string())?;
+        let raw = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
+        return Ok((doc, raw));
+    }
+
+    if profile.capabilities.contains(&CapabilityId::VisionQa)
+        || profile.capabilities.contains(&CapabilityId::Ocr)
+    {
+        let model = model_override
+            .ok_or_else(|| format!("供应商 {chosen_provider} 未配置视觉 OCR 模型 ID。"))?;
+        let (img_bytes, file_name, mime) =
+            render_page_for_vlm(state, book, page_idx, dpi, folio_core::MAX_TILE_EDGE_PX).await?;
+        let gw = build_llm_gateway_with_override(profile, api_key, provider_override.as_ref());
+        let req = build_ocr_request(
+            &book.id,
+            file_name,
+            img_bytes,
+            mime,
+            is_pdf,
+            tier,
+            ParseMode::Ocr,
+            page_idx,
+            dpi,
+            None,
+        );
+        let doc = VisionLlmOcrDriver::new(gw, model, chosen_provider.to_string())
+            .parse(req, &state.http, cancel)
+            .await
+            .map_err(|e| e.to_string())?;
+        let raw = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
+        return Ok((doc, raw));
+    }
+
+    Err(format!(
+        "暂不支持直接使用 {chosen_provider} 作为页级 PDF 解析引擎。"
+    ))
 }
 
 #[tauri::command]
@@ -1894,6 +2218,75 @@ pub(crate) async fn test_provider_connection_inner(
         .await
         .map_err(|e| e.to_string())?;
         return Ok(vec![GOOGLE_TRANSLATE_FREE_MODEL_ID.to_string()]);
+    }
+
+    if profile.protocol == ProviderProtocol::LocalVlmOcr {
+        let vlm_profile = vlm_ocr_profile(&profile.id)
+            .ok_or_else(|| format!("未注册本地视觉 OCR 引擎配置：{}", profile.id))?;
+        let external = LocalVlmRuntimeManager::external_endpoint_override(
+            vlm_profile,
+            effective_override.base_url.as_deref(),
+        );
+        if external.is_some() {
+            let gw = build_llm_gateway_with_override(profile, api_key, Some(&effective_override));
+            return gw.list_models(&state.http).await.map_err(|e| e.to_string());
+        }
+        // If Folio's managed local VLM server is already warm, confirm liveness via `/health`
+        // and still return clean catalog model IDs (never raw filesystem paths from `/v1/models`).
+        let running_url = {
+            let mut mgr = state.local_vlm.lock().await;
+            mgr.is_running().then(|| mgr.active_base_url()).flatten()
+        };
+        if let Some(url) = running_url {
+            let (healthy, status) = check_llama_server_health(&state.http, &url).await;
+            if !healthy {
+                return Err(format!(
+                    "本地视觉 OCR 进程正在运行但健康检查未通过：{status}"
+                ));
+            }
+        }
+        // Verify local binary + GGUF weights and return clean catalog model IDs consistently
+        // for both warm and cold managed states.
+        let model_dir = expand_user_path(&settings.service_hub.model_dir);
+        let default_models = profile.default_models.clone();
+        return tokio::task::spawn_blocking(move || {
+            if resolve_llama_server_binary().is_none() {
+                return Err(
+                    "未检测到本机 llama-server 运行时。请先安装 MinerU 运行环境或执行 brew install llama.cpp。"
+                        .to_string(),
+                );
+            }
+            let primary = resolve_local_vlm_weights(vlm_profile, None, &model_dir).map_err(|_| {
+                format!(
+                    "本地尚未下载 {} 权重（需要主模型与 mmproj-bf16 文件）。请点击「一键下载」或在模型目录放入权重后重试。",
+                    vlm_profile.model_hub_id
+                )
+            })?;
+            let mut detected = Vec::new();
+            for cand in &default_models {
+                if let Ok(w) = resolve_local_vlm_weights(vlm_profile, Some(cand), &model_dir) {
+                    let stem = w
+                        .model_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_ascii_uppercase();
+                    let matches_cand = cand
+                        .split('-')
+                        .next_back()
+                        .is_some_and(|q| stem.contains(&q.to_ascii_uppercase()));
+                    if matches_cand && !detected.contains(cand) {
+                        detected.push(cand.clone());
+                    }
+                }
+            }
+            if detected.is_empty() {
+                detected.push(primary.active_model_id);
+            }
+            Ok(detected)
+        })
+        .await
+        .map_err(|e| format!("检查本地视觉 OCR 就绪状态任务失败：{e}"))?;
     }
 
     let gw = build_llm_gateway_with_override(profile, api_key, Some(&effective_override));
@@ -3434,6 +3827,19 @@ mod tests {
             pick_first_generation_model(&live_models).as_deref(),
             Some("qwen3-chat")
         );
+        // OvisOCR / OvisOCR3 models must never be selected for chat generation.
+        assert!(!is_auto_generation_candidate("OvisOCR3-Q4_K_M"));
+        assert!(!is_auto_generation_candidate("OvisOCR3-Q8_0"));
+        assert!(!is_auto_generation_candidate("OvisOCR3-0.8B"));
+        assert_eq!(
+            pick_first_generation_model(&[
+                "OvisOCR3-Q4_K_M".into(),
+                "OvisOCR3-Q8_0".into(),
+                "qwen3-chat".into()
+            ])
+            .as_deref(),
+            Some("qwen3-chat")
+        );
     }
 
     #[test]
@@ -4744,5 +5150,392 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_flash_fast_path_clusters_two_columns_and_rejects_sparse_scans() {
+        // Sparse scan (< 40 alnum chars) returns None so OCR engine always runs.
+        let sparse = vec![NativeLineRect {
+            text: "Page 1".into(),
+            bbox: NormalizedRect::new(0.4, 0.9, 0.6, 0.95).unwrap(),
+        }];
+        assert!(build_native_flash_document("bk_scan", 0, "ovis_ocr3", &sparse).is_none());
+
+        // Two-column born-digital PDF produces column-ordered merged paragraphs.
+        let lines = vec![
+            NativeLineRect {
+                text: "Title Banner Across Both Columns".into(),
+                bbox: NormalizedRect::new(0.1, 0.05, 0.9, 0.09).unwrap(),
+            },
+            NativeLineRect {
+                text: "Right column first sentence here.".into(),
+                bbox: NormalizedRect::new(0.55, 0.18, 0.92, 0.21).unwrap(),
+            },
+            NativeLineRect {
+                text: "Left column first sentence here.".into(),
+                bbox: NormalizedRect::new(0.08, 0.18, 0.45, 0.21).unwrap(),
+            },
+            NativeLineRect {
+                text: "Left column second line continues.".into(),
+                bbox: NormalizedRect::new(0.08, 0.22, 0.45, 0.25).unwrap(),
+            },
+            NativeLineRect {
+                text: "Left column third line finishes.".into(),
+                bbox: NormalizedRect::new(0.08, 0.26, 0.45, 0.29).unwrap(),
+            },
+            NativeLineRect {
+                text: "Right column second line continues.".into(),
+                bbox: NormalizedRect::new(0.55, 0.22, 0.92, 0.25).unwrap(),
+            },
+            NativeLineRect {
+                text: "Right column third line finishes.".into(),
+                bbox: NormalizedRect::new(0.55, 0.26, 0.92, 0.29).unwrap(),
+            },
+        ];
+        let doc = build_native_flash_document("bk_2col", 0, "ovis_ocr3", &lines)
+            .expect("native flash doc");
+        assert_eq!(doc.schema_version, "pdfkit-native-1.0");
+        assert_eq!(doc.tier, ParseTier::Flash);
+        let blocks = &doc.pages[0].blocks;
+        assert!(blocks.len() >= 3);
+        assert!(blocks[0].text.contains("Title Banner"));
+        let left_pos = blocks
+            .iter()
+            .position(|b| b.text.contains("Left column"))
+            .unwrap();
+        let right_pos = blocks
+            .iter()
+            .position(|b| b.text.contains("Right column"))
+            .unwrap();
+        assert!(
+            left_pos < right_pos,
+            "left column must precede right column"
+        );
+    }
+
+    #[test]
+    fn native_flash_fast_path_preserves_order_for_table_and_concluding_paragraph() {
+        // Challenger 2 regression: single-column intro + 4-row 2-column table (`Metric | Score`)
+        // + full-width concluding paragraph below must NEVER place the conclusion before table cells,
+        // and table rows must remain coherent row-by-row.
+        let lines = vec![
+            NativeLineRect {
+                text: "Introduction paragraph spanning full width of the page.".into(),
+                bbox: NormalizedRect::new(0.08, 0.08, 0.90, 0.12).unwrap(),
+            },
+            NativeLineRect {
+                text: "Metric".into(),
+                bbox: NormalizedRect::new(0.12, 0.28, 0.28, 0.31).unwrap(),
+            },
+            NativeLineRect {
+                text: "Score".into(),
+                bbox: NormalizedRect::new(0.56, 0.28, 0.70, 0.31).unwrap(),
+            },
+            NativeLineRect {
+                text: "Accuracy".into(),
+                bbox: NormalizedRect::new(0.12, 0.33, 0.29, 0.36).unwrap(),
+            },
+            NativeLineRect {
+                text: "99.3%".into(),
+                bbox: NormalizedRect::new(0.56, 0.33, 0.68, 0.36).unwrap(),
+            },
+            NativeLineRect {
+                text: "Table F1".into(),
+                bbox: NormalizedRect::new(0.12, 0.38, 0.29, 0.41).unwrap(),
+            },
+            NativeLineRect {
+                text: "1.000".into(),
+                bbox: NormalizedRect::new(0.56, 0.38, 0.68, 0.41).unwrap(),
+            },
+            NativeLineRect {
+                text: "Formula".into(),
+                bbox: NormalizedRect::new(0.12, 0.43, 0.28, 0.46).unwrap(),
+            },
+            NativeLineRect {
+                text: "0.975".into(),
+                bbox: NormalizedRect::new(0.56, 0.43, 0.68, 0.46).unwrap(),
+            },
+            NativeLineRect {
+                text: "Concluding paragraph below the table spanning the full page width.".into(),
+                bbox: NormalizedRect::new(0.08, 0.55, 0.90, 0.59).unwrap(),
+            },
+        ];
+        let doc = build_native_flash_document("bk_table_conc", 0, "ovis_ocr3", &lines)
+            .expect("native flash doc");
+        let blocks = &doc.pages[0].blocks;
+        assert!(blocks.first().unwrap().text.contains("Introduction"));
+        assert!(
+            blocks.last().unwrap().text.contains("Concluding paragraph"),
+            "concluding paragraph must remain last, got blocks: {:?}",
+            blocks.iter().map(|b| &b.text).collect::<Vec<_>>()
+        );
+        // Row-by-row coherence: Metric precedes Score, which precedes Accuracy and 99.3%,
+        // and all table cells precede the concluding paragraph.
+        let pos = |needle: &str| {
+            blocks
+                .iter()
+                .position(|b| b.text.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle} in blocks"))
+        };
+        assert!(pos("Metric") <= pos("Score"));
+        assert!(pos("Score") < pos("Accuracy"));
+        assert!(pos("Accuracy") <= pos("99.3%"));
+        assert!(pos("99.3%") < pos("Table F1"));
+        assert!(pos("Formula") <= pos("0.975"));
+        assert!(pos("0.975") < pos("Concluding paragraph"));
+    }
+
+    #[test]
+    fn native_flash_fast_path_guard_enforces_scope() {
+        // Allowed only for background auto Flash on PDFs with native lines.
+        assert!(should_use_native_flash_fast_path(
+            false,
+            ParseTier::Flash,
+            ParseMode::Auto,
+            "pdf",
+            true
+        ));
+        // Blocked for explicit manual reparse, ParseMode::Ocr, non-Flash tiers, non-PDFs, or no lines.
+        assert!(!should_use_native_flash_fast_path(
+            true,
+            ParseTier::Flash,
+            ParseMode::Auto,
+            "pdf",
+            true
+        ));
+        assert!(!should_use_native_flash_fast_path(
+            false,
+            ParseTier::Flash,
+            ParseMode::Ocr,
+            "pdf",
+            true
+        ));
+        assert!(!should_use_native_flash_fast_path(
+            false,
+            ParseTier::Standard,
+            ParseMode::Auto,
+            "pdf",
+            true
+        ));
+        assert!(!should_use_native_flash_fast_path(
+            false,
+            ParseTier::Basic,
+            ParseMode::Auto,
+            "pdf",
+            true
+        ));
+        assert!(!should_use_native_flash_fast_path(
+            false,
+            ParseTier::Flash,
+            ParseMode::Auto,
+            "png",
+            true
+        ));
+        assert!(!should_use_native_flash_fast_path(
+            false,
+            ParseTier::Flash,
+            ParseMode::Auto,
+            "pdf",
+            false
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_provider_connection_for_ovis_ocr3_checks_cold_readiness_without_connection_refused(
+    ) {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("ovis_conn_test_{}", folio_core::new_uuid()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let spy = Arc::new(SpyPdfBackend {
+            close_all_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let state = build_test_app_state(&root, spy);
+        let model_dir = root.join("models");
+        std::fs::create_dir_all(&model_dir).unwrap();
+
+        let mut settings = folio_core::default_app_settings();
+        settings.service_hub.model_dir = model_dir.to_string_lossy().into_owned();
+        super::super::save_settings_inner(&state, settings)
+            .await
+            .unwrap();
+
+        // Missing weights gives a clear Chinese actionable message (never Connection refused).
+        let err = test_provider_connection_inner(&state, "ovis_ocr3", None, None, None, None)
+            .await
+            .unwrap_err();
+        assert!(
+            !err.contains("Connection refused"),
+            "cold probe must not fail with Connection refused: {err}"
+        );
+
+        // Once GGUF + mmproj exist (and host has llama-server), cold probe returns Ok(models).
+        let pack_dir = model_dir.join("OvisOCR3-GGUF");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(pack_dir.join("OvisOCR3.Q4_K_M.gguf"), vec![1u8; 2048]).unwrap();
+        std::fs::write(pack_dir.join("OvisOCR3.mmproj-bf16.gguf"), vec![2u8; 2048]).unwrap();
+
+        let res = test_provider_connection_inner(&state, "ovis_ocr3", None, None, None, None).await;
+        if resolve_llama_server_binary().is_some() {
+            let models =
+                res.expect("cold ovis_ocr3 probe should succeed when binary+weights exist");
+            assert!(
+                models.iter().any(|m| m == "OvisOCR3-Q4_K_M"),
+                "models: {models:?}"
+            );
+        } else {
+            let msg = res.unwrap_err();
+            assert!(msg.contains("llama-server"), "unexpected msg: {msg}");
+        }
+
+        // Custom base_url override probes `/v1/models` directly.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"data":[{"id":"OvisOCR3-Q8_0"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let custom_models = test_provider_connection_inner(
+            &state,
+            "ovis_ocr3",
+            Some(format!("http://{addr}/v1")),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(custom_models, vec!["OvisOCR3-Q8_0"]);
+        srv.await.unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore]
+    async fn live_ovisocr3_desktop_pdf_jpeg_e2e() {
+        use std::time::Instant;
+
+        let model_dir = std::env::var("FOLIO_MODEL_DIR")
+            .ok()
+            .map(|s| expand_user_path(s.trim()))
+            .unwrap_or_else(folio_core::default_folio_model_dir);
+
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("live_ovis_desktop_{}", folio_core::new_uuid()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let bridge = Arc::new(crate::pdf_bridge::MacOsPdfBridge::default());
+        let state = super::super::tests::build_isolated_test_state(&root, bridge);
+        let mut settings = folio_core::default_app_settings();
+        settings.service_hub.model_dir = model_dir.to_string_lossy().into_owned();
+        settings.service_hub.offline_lock = true;
+        for r in &mut settings.service_hub.routes {
+            if r.capability == CapabilityId::Ocr {
+                r.enabled = true;
+                r.target = RouteTargetKind::Local;
+                r.provider_id = Some("ovis_ocr3".into());
+                r.model_id = Some("OvisOCR3-Q4_K_M".into());
+            }
+        }
+        super::super::save_settings_inner(&state, settings)
+            .await
+            .unwrap();
+
+        let ocr_cases = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/ocr_cases");
+        let pdf_cases = [
+            (
+                "01_en_two_col_academic",
+                "inputs/01_en_two_col_academic.pdf",
+                1u32,
+            ),
+            ("02_zh_en_bilingual", "inputs/02_zh_en_bilingual.pdf", 1u32),
+            (
+                "03_scanned_en_zh_raster",
+                "inputs/03_scanned_en_zh_raster.pdf",
+                1u32,
+            ),
+            (
+                "04_multipage_reading_order",
+                "inputs/04_multipage_reading_order.pdf",
+                3u32,
+            ),
+        ];
+
+        let run_result: Result<(), String> = async {
+            let db = state.db_handle().await?;
+            for (case_id, rel_pdf, expected_pages) in pdf_cases {
+                let pdf_path = ocr_cases.join(rel_pdf);
+                let book = import_book_inner(&state, &pdf_path.to_string_lossy()).await?;
+                assert_eq!(book.page_count, expected_pages, "page_count mismatch for {case_id}");
+                let gt: serde_json::Value = serde_json::from_str(
+                    &std::fs::read_to_string(ocr_cases.join("gt").join(format!("{case_id}.json")))
+                        .map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+
+                for page_idx in 0..book.page_count {
+                    let t0 = Instant::now();
+                    let res = reparse_page_inner(
+                        &state,
+                        book.id.clone(),
+                        page_idx,
+                        ParseTier::Standard,
+                        Some(ParseMode::Ocr),
+                        Some("ovis_ocr3".into()),
+                        CancellationToken::new(),
+                        true,
+                    )
+                    .await?;
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+                    assert!(!res.blocks.is_empty(), "empty blocks for {case_id} p{page_idx}");
+                    for row in &res.blocks {
+                        let rect: NormalizedRect = serde_json::from_str(&row.bbox_json)
+                            .map_err(|e| format!("invalid bbox in {case_id} p{page_idx}: {e}"))?;
+                        assert!(rect.x1 > rect.x0 && rect.y1 > rect.y0);
+                        if let Some(ref rel_img) = row.image_path {
+                            assert!(
+                                state.asset_root.join(&book.id).join(rel_img).is_file(),
+                                "dangling image_path {rel_img} in {case_id}"
+                            );
+                        }
+                    }
+                    println!(
+                        "[LIVE-DESKTOP-OVIS] case={case_id} page={page_idx} blocks={} elapsed_ms={elapsed_ms:.1}",
+                        res.blocks.len()
+                    );
+                }
+
+                if let Some(term) = gt["expected_key_terms"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find_map(|v| v.as_str()))
+                {
+                    let hits = hybrid_retrieve(&db, Some(book.id.clone()), term, None, 5)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    assert!(
+                        !hits.is_empty(),
+                        "FTS5 hybrid_retrieve missed key term {term:?} in {case_id}"
+                    );
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        super::super::shutdown_app_state(&state).await;
+        let _ = std::fs::remove_dir_all(&root);
+        run_result.unwrap();
     }
 }

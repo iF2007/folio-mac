@@ -1,0 +1,1473 @@
+//! Shared managed local subprocess primitive (`ManagedLocalServer`) and
+//! `LocalVlmRuntimeManager` for `llama-server` Metal VLM OCR engines.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use thiserror::Error;
+use tokio::process::{Child, Command};
+use tokio_util::sync::CancellationToken;
+
+use crate::core::db::unix_now_ms;
+use crate::core::http::{
+    is_loopback_or_unix_url, redact_proxy_credentials, HttpClient, SubprocessProxyEnv,
+    PROXY_ENV_VARS, SUBPROCESS_NO_PROXY,
+};
+use crate::providers::mineru::resolve_mineru_api_binary;
+use crate::providers::model_hub::{
+    expand_user_path, find_model_entry, is_safe_gguf_quant, safe_model_dir_name,
+};
+use crate::providers::ocr::vlm::VlmOcrProfile;
+
+const MAX_STDERR_TAIL_LINES: usize = 64;
+const MAX_STDERR_LINE_BYTES: usize = 512;
+pub(crate) const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(800);
+
+#[derive(Debug, Error)]
+pub enum LocalServerError {
+    #[error("本地服务启动失败: {0}")]
+    Spawn(String),
+    #[error("本地服务健康检查超时: {0}")]
+    HealthTimeout(String),
+    #[error("本地服务启动已取消")]
+    Canceled,
+    #[error("缺少本地推理运行时: {0}")]
+    MissingBinary(String),
+    #[error("缺少本地模型权重: {0}")]
+    MissingWeights(String),
+    #[error("IO 错误: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Default)]
+pub struct ManagedLocalServer {
+    child: Option<Child>,
+    stderr_tail: Arc<StdMutex<VecDeque<String>>>,
+}
+
+impl ManagedLocalServer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn last_stderr_tail(&self) -> Vec<String> {
+        let g = self.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter().cloned().collect()
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        self.child
+            .as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+    }
+
+    pub fn check_exited(&mut self) -> Option<String> {
+        match self.child.as_mut()?.try_wait() {
+            Ok(Some(status)) => {
+                self.child = None;
+                let mut reason = format!("进程已提前退出（{status}）");
+                append_stderr_tail_if_missing(&mut reason, &self.last_stderr_tail());
+                Some(reason)
+            }
+            Ok(None) => None,
+            Err(err) => {
+                self.child = None;
+                Some(format!("检查子进程状态失败: {err}"))
+            }
+        }
+    }
+
+    pub fn spawn(
+        &mut self,
+        binary: &Path,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+        proxy_env: &SubprocessProxyEnv,
+        offline_lock: bool,
+        reclaim_port: Option<(u16, &str)>,
+    ) -> Result<(), LocalServerError> {
+        if self.is_running() {
+            return Ok(());
+        }
+        self.stderr_tail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        if let Some((port, substr)) = reclaim_port {
+            reclaim_listener(port, substr)?;
+        }
+        let mut cmd = Command::new(binary);
+        for var in &proxy_env.remove_vars {
+            cmd.env_remove(var);
+        }
+        if offline_lock {
+            for var in PROXY_ENV_VARS {
+                cmd.env_remove(var);
+            }
+        }
+        cmd.args(args)
+            .env("NO_PROXY", SUBPROCESS_NO_PROXY)
+            .env("no_proxy", SUBPROCESS_NO_PROXY)
+            .envs(env)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| LocalServerError::Spawn(format!("{}: {e}", binary.display())))?;
+        if let Some(stderr) = child.stderr.take() {
+            let tail = Arc::clone(&self.stderr_tail);
+            tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, BufReader};
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let s = redact_proxy_credentials(&line);
+                    let entry = if s.len() > MAX_STDERR_LINE_BYTES {
+                        format!(
+                            "{}…",
+                            s.chars().take(MAX_STDERR_LINE_BYTES).collect::<String>()
+                        )
+                    } else {
+                        s
+                    };
+                    let mut g = tail.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.len() >= MAX_STDERR_TAIL_LINES {
+                        g.pop_front();
+                    }
+                    g.push_back(entry);
+                }
+            });
+        }
+        self.child = Some(child);
+        Ok(())
+    }
+
+    pub async fn stop(&mut self, reclaim_port: Option<(u16, String)>) {
+        if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
+            {
+                let pid = child.id();
+                if let Some(pgid) = pid {
+                    signal_process_group(pgid, "-TERM");
+                }
+                if tokio::time::timeout(GRACEFUL_STOP_TIMEOUT, child.wait())
+                    .await
+                    .is_err()
+                {
+                    if let Some(pgid) = pid {
+                        signal_process_group(pgid, "-KILL");
+                    }
+                    let _ = child.kill().await;
+                    let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+                } else if let Some(pgid) = pid {
+                    signal_process_group(pgid, "-KILL");
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        }
+        if let Some((port, substr)) = reclaim_port {
+            let _ = tokio::task::spawn_blocking(move || reclaim_listener(port, &substr)).await;
+        }
+    }
+}
+
+impl Drop for ManagedLocalServer {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
+            if let Some(pgid) = child.id() {
+                signal_process_group(pgid, "-KILL");
+            }
+            let _ = child.start_kill();
+        }
+    }
+}
+
+pub(crate) fn append_stderr_tail_if_missing(reason: &mut String, tail: &[String]) {
+    if !reason.contains("stderr 尾部") && !tail.is_empty() {
+        reason.push_str(&format!("；stderr 尾部：{}", tail.join(" | ")));
+    }
+}
+
+pub async fn wait_ready_unlocked<'a, T, F, Fut, C, L>(
+    mut probe: F,
+    mut check_exited: C,
+    mut last_stderr_tail: L,
+    timeout: Duration,
+    cancel: CancellationToken,
+    format_timeout: impl Fn(&T, &[String]) -> String,
+) -> Result<T, LocalServerError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = (bool, T)>,
+    C: FnMut() -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>>,
+    L: FnMut() -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<String>> + Send + 'a>>,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(LocalServerError::Canceled);
+        }
+        let (ok, val) = tokio::select! {
+            _ = cancel.cancelled() => return Err(LocalServerError::Canceled),
+            r = probe() => r,
+        };
+        if ok {
+            return Ok(val);
+        }
+        if let Some(mut reason) = check_exited().await {
+            if !reason.contains("stderr 尾部") {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                append_stderr_tail_if_missing(&mut reason, &last_stderr_tail().await);
+            }
+            return Err(LocalServerError::Spawn(reason));
+        }
+        if Instant::now() >= deadline {
+            let tail = last_stderr_tail().await;
+            return Err(LocalServerError::HealthTimeout(format_timeout(&val, &tail)));
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(LocalServerError::Canceled),
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn signal_process_group(pgid: u32, signal: &str) {
+    if pgid != 0 {
+        let _ = std::process::Command::new("/bin/kill")
+            .args([signal, "--", &format!("-{pgid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn ps_field(pid: u32, field: &str) -> String {
+    let bin = if Path::new("/bin/ps").is_file() {
+        "/bin/ps"
+    } else {
+        "ps"
+    };
+    std::process::Command::new(bin)
+        .args(["-p", &pid.to_string(), "-o", field])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+pub(crate) fn process_command_line(pid: u32) -> String {
+    ps_field(pid, "command=")
+}
+
+fn listener_pids(port: u16, substr: &str) -> Vec<u32> {
+    let lsof = if Path::new("/usr/sbin/lsof").is_file() {
+        "/usr/sbin/lsof"
+    } else {
+        "lsof"
+    };
+    let Ok(out) = std::process::Command::new(lsof)
+        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.trim().parse::<u32>().ok())
+        .filter(|&pid| process_command_line(pid).contains(substr))
+        .collect()
+}
+
+fn signal_listener(pid: u32, signal: &str) {
+    #[cfg(unix)]
+    if ps_field(pid, "pgid=").parse::<u32>().ok() == Some(pid) && pid != std::process::id() {
+        signal_process_group(pid, signal);
+        return;
+    }
+    let kill = if Path::new("/bin/kill").is_file() {
+        "/bin/kill"
+    } else {
+        "kill"
+    };
+    let _ = std::process::Command::new(kill)
+        .args([signal, "--", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+pub fn reclaim_listener(
+    port: u16,
+    expected_binary_substring: &str,
+) -> Result<(), LocalServerError> {
+    let pids = listener_pids(port, expected_binary_substring);
+    if pids.is_empty() {
+        return Ok(());
+    }
+    for pid in pids {
+        signal_listener(pid, "-TERM");
+    }
+    let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
+    while Instant::now() < deadline {
+        if listener_pids(port, expected_binary_substring).is_empty() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for pid in listener_pids(port, expected_binary_substring) {
+        signal_listener(pid, "-KILL");
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    if listener_pids(port, expected_binary_substring).is_empty() {
+        Ok(())
+    } else {
+        Err(LocalServerError::Spawn(format!(
+            "端口 {port} 上仍有未退出的 {expected_binary_substring}"
+        )))
+    }
+}
+
+pub(crate) fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| {
+        if !m.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            m.permissions().mode() & 0o111 != 0
+        }
+        #[cfg(not(unix))]
+        true
+    })
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LlamaServerCapabilities {
+    pub kv_unified: bool,
+    pub reasoning_budget: bool,
+    pub image_min_tokens: bool,
+    pub image_max_tokens: bool,
+}
+
+impl LlamaServerCapabilities {
+    pub fn from_help_text(help: &str) -> Self {
+        Self {
+            kv_unified: help.contains("--kv-unified"),
+            reasoning_budget: help.contains("--reasoning-budget"),
+            image_min_tokens: help.contains("--image-min-tokens"),
+            image_max_tokens: help.contains("--image-max-tokens"),
+        }
+    }
+}
+
+pub fn probe_llama_server_capabilities(binary: &Path) -> LlamaServerCapabilities {
+    static CACHE: OnceLock<StdMutex<HashMap<PathBuf, LlamaServerCapabilities>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
+    let key = std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+    if let Some(c) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return c;
+    }
+    let caps = std::process::Command::new(binary)
+        .arg("--help")
+        .output()
+        .ok()
+        .map(|o| {
+            let help = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            LlamaServerCapabilities::from_help_text(&help)
+        })
+        .unwrap_or_default();
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, caps.clone());
+    caps
+}
+
+pub fn resolve_llama_server_binary() -> Option<PathBuf> {
+    let explicit = std::env::var("FOLIO_LLAMA_SERVER_BIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mineru_bin = resolve_mineru_api_binary();
+    let mut venvs = Vec::new();
+    for cand in [
+        Some(mineru_bin.clone()),
+        std::fs::canonicalize(&mineru_bin).ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(v) = cand.parent().and_then(Path::parent).map(Path::to_path_buf) {
+            if !venvs.contains(&v) {
+                venvs.push(v);
+            }
+        }
+    }
+    let def_venv = expand_user_path("~/mineru-venv");
+    if !venvs.contains(&def_venv) {
+        venvs.push(def_venv);
+    }
+    let mut bins = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        expand_user_path("~/.local/bin"),
+    ];
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for d in std::env::split_paths(&path_os) {
+            if !bins.contains(&d) {
+                bins.push(d);
+            }
+        }
+    }
+    resolve_llama_server_binary_in(explicit.as_deref(), &venvs, &bins)
+}
+
+pub(crate) fn resolve_llama_server_binary_in(
+    explicit: Option<&Path>,
+    venv_roots: &[PathBuf],
+    bin_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(p) = explicit.filter(|p| is_executable_file(p)) {
+        return Some(p.to_path_buf());
+    }
+    for venv in venv_roots {
+        let Ok(rd) = std::fs::read_dir(venv.join("lib")) else {
+            continue;
+        };
+        let mut py_dirs: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("python3."))
+            })
+            .collect();
+        py_dirs.sort();
+        for d in py_dirs {
+            let cand = d.join("site-packages/mineru_llama_cpp/bin/llama-server");
+            if is_executable_file(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    bin_dirs
+        .iter()
+        .map(|d| d.join("llama-server"))
+        .find(|p| is_executable_file(p))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedVlmWeights {
+    pub model_path: PathBuf,
+    pub mmproj_path: PathBuf,
+    pub active_model_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedVlmSignature {
+    pub profile_id: String,
+    pub model_path: PathBuf,
+    pub mmproj_path: PathBuf,
+    pub port: u16,
+}
+
+pub fn resolve_local_vlm_weights(
+    profile: &VlmOcrProfile,
+    requested_model_id: Option<&str>,
+    model_dir: &Path,
+) -> Result<ResolvedVlmWeights, LocalServerError> {
+    let is_real_dir = |p: &Path| {
+        std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    };
+    if !is_real_dir(model_dir) {
+        return Err(LocalServerError::MissingWeights(format!(
+            "模型目录无效：{}",
+            model_dir.display()
+        )));
+    }
+    let canonical_root = std::fs::canonicalize(model_dir)?;
+    let mut dirs = Vec::new();
+    let mut add_dir = |name: &str| {
+        if let Ok(d) = safe_model_dir_name(name) {
+            let p = model_dir.join(d);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    };
+    add_dir(profile.model_hub_id);
+    if let Some(entry) = find_model_entry(profile.model_hub_id) {
+        add_dir(&entry.hf_repo);
+        if let Some(ms) = entry.modelscope_repo.as_deref() {
+            add_dir(ms);
+        }
+    }
+
+    let (mut models, mut mmprojs) = (Vec::new(), Vec::new());
+    for dir in dirs {
+        if !is_real_dir(&dir)
+            || !std::fs::canonicalize(&dir).is_ok_and(|c| c.starts_with(&canonical_root))
+        {
+            continue;
+        }
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|ent| {
+                let p = ent.path();
+                let m = std::fs::symlink_metadata(&p).ok()?;
+                let raw_name = ent.file_name().to_string_lossy().into_owned();
+                let low = raw_name.to_ascii_lowercase();
+                if m.file_type().is_symlink()
+                    || !m.is_file()
+                    || m.len() < 1024
+                    || !low.ends_with(".gguf")
+                    || !is_safe_gguf_quant(&raw_name)
+                {
+                    return None;
+                }
+                let c = std::fs::canonicalize(&p).ok()?;
+                c.starts_with(&canonical_root).then_some(c)
+            })
+            .collect();
+        files.sort();
+        for f in files {
+            let is_mm = f
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().contains("mmproj"));
+            if is_mm {
+                mmprojs.push(f);
+            } else {
+                models.push(f);
+            }
+        }
+    }
+    if models.is_empty() || mmprojs.is_empty() {
+        return Err(LocalServerError::MissingWeights(format!(
+            "未在 {} 找到 {} 所需的主模型与 mmproj 视觉权重，请先下载 {}",
+            model_dir.display(),
+            profile.id,
+            profile.model_hub_id
+        )));
+    }
+
+    let pick = |list: &[PathBuf], needle: &str| -> Option<PathBuf> {
+        let low = needle.to_ascii_lowercase();
+        list.iter()
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().contains(&low))
+            })
+            .cloned()
+    };
+    let req_quant = requested_model_id
+        .map(|s| s.trim().to_ascii_uppercase())
+        .and_then(|u| {
+            [
+                "Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q4_K_M", "Q4_K_S", "Q4_0", "BF16", "F16",
+            ]
+            .into_iter()
+            .find(|q| u.contains(q))
+        });
+    let model_path = req_quant
+        .and_then(|q| pick(&models, q))
+        .or_else(|| pick(&models, "Q4_K_M"))
+        .or_else(|| pick(&models, "Q8_0"))
+        .unwrap_or_else(|| models[0].clone());
+    let mmproj_path = pick(&mmprojs, "bf16").unwrap_or_else(|| mmprojs[0].clone());
+    let active_model_id = model_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|s| s.replace('.', "-"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| profile.default_model_id.to_string());
+    Ok(ResolvedVlmWeights {
+        model_path,
+        mmproj_path,
+        active_model_id,
+    })
+}
+
+pub fn build_llama_server_args(
+    profile: &VlmOcrProfile,
+    model_path: &Path,
+    mmproj_path: &Path,
+    port: u16,
+    caps: &LlamaServerCapabilities,
+) -> Vec<String> {
+    let mut args = vec![
+        "--model".into(),
+        model_path.display().to_string(),
+        "--mmproj".into(),
+        mmproj_path.display().to_string(),
+        "--host".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        port.to_string(),
+        "--ctx-size".into(),
+        profile.ctx_size.to_string(),
+        "--parallel".into(),
+        profile.default_parallel.max(1).to_string(),
+        "-ngl".into(),
+        "99".into(),
+        "--flash-attn".into(),
+        "on".into(),
+    ];
+    if caps.kv_unified {
+        args.push("--kv-unified".into());
+    }
+    if profile.disable_thinking && caps.reasoning_budget {
+        args.extend(["--reasoning-budget".into(), "0".into()]);
+    }
+    if caps.image_min_tokens && profile.min_image_tokens > 0 {
+        args.extend([
+            "--image-min-tokens".into(),
+            profile.min_image_tokens.to_string(),
+        ]);
+    }
+    if caps.image_max_tokens && profile.max_image_tokens > 0 {
+        args.extend([
+            "--image-max-tokens".into(),
+            profile.max_image_tokens.to_string(),
+        ]);
+    }
+    args
+}
+
+#[derive(Debug)]
+pub struct VlmInFlightGuard {
+    in_flight: Arc<AtomicUsize>,
+    last_used_ms: Arc<AtomicU64>,
+}
+
+impl Drop for VlmInFlightGuard {
+    fn drop(&mut self) {
+        self.last_used_ms
+            .store(unix_now_ms().max(0) as u64, Ordering::Relaxed);
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Default)]
+pub struct LocalVlmRuntimeManager {
+    server: ManagedLocalServer,
+    active_signature: Option<LoadedVlmSignature>,
+    active_port: Arc<AtomicU16>,
+    lifecycle: Arc<tokio::sync::Mutex<()>>,
+    in_flight: Arc<AtomicUsize>,
+    last_used_ms: Arc<AtomicU64>,
+    offline_lock: bool,
+    proxy_env: SubprocessProxyEnv,
+}
+
+impl LocalVlmRuntimeManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn set_network_policy(&mut self, offline_lock: bool, proxy_env: SubprocessProxyEnv) {
+        self.offline_lock = offline_lock;
+        self.proxy_env = proxy_env;
+    }
+    pub fn active_signature(&self) -> Option<&LoadedVlmSignature> {
+        self.active_signature.as_ref()
+    }
+    pub fn active_port(&self) -> u16 {
+        self.active_port.load(Ordering::Acquire)
+    }
+    pub fn active_port_handle(&self) -> Arc<AtomicU16> {
+        Arc::clone(&self.active_port)
+    }
+    pub fn active_base_url(&self) -> Option<String> {
+        self.active_signature
+            .as_ref()
+            .map(|s| format!("http://127.0.0.1:{}/v1", s.port))
+    }
+    pub fn in_flight_count(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
+    pub fn last_used_ms(&self) -> u64 {
+        self.last_used_ms.load(Ordering::Relaxed)
+    }
+    pub fn last_stderr_tail(&self) -> Vec<String> {
+        self.server.last_stderr_tail()
+    }
+    pub fn is_running(&mut self) -> bool {
+        let ok = self.server.is_running();
+        if !ok {
+            self.active_signature = None;
+            self.active_port.store(0, Ordering::Release);
+        }
+        ok
+    }
+    pub fn check_exited(&mut self) -> Option<String> {
+        let res = self.server.check_exited();
+        if res.is_some() {
+            self.active_signature = None;
+            self.active_port.store(0, Ordering::Release);
+        }
+        res
+    }
+    pub fn acquire_in_flight(&self) -> VlmInFlightGuard {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        self.last_used_ms
+            .store(unix_now_ms().max(0) as u64, Ordering::Relaxed);
+        VlmInFlightGuard {
+            in_flight: Arc::clone(&self.in_flight),
+            last_used_ms: Arc::clone(&self.last_used_ms),
+        }
+    }
+    pub fn external_endpoint_override(
+        profile: &VlmOcrProfile,
+        base_url_override: Option<&str>,
+    ) -> Option<String> {
+        let raw = base_url_override?.trim().trim_end_matches('/');
+        let default_url = format!("http://127.0.0.1:{}/v1", profile.default_port);
+        (!raw.is_empty() && !raw.eq_ignore_ascii_case(&default_url)).then(|| raw.to_string())
+    }
+
+    fn spawn_prepared(
+        &mut self,
+        profile: &VlmOcrProfile,
+        weights: &ResolvedVlmWeights,
+        binary: &Path,
+        caps: &LlamaServerCapabilities,
+        port: u16,
+    ) -> Result<String, LocalServerError> {
+        let args = build_llama_server_args(
+            profile,
+            &weights.model_path,
+            &weights.mmproj_path,
+            port,
+            caps,
+        );
+        self.server.spawn(
+            binary,
+            &args,
+            &BTreeMap::new(),
+            &self.proxy_env,
+            self.offline_lock,
+            None,
+        )?;
+        self.active_signature = Some(LoadedVlmSignature {
+            profile_id: profile.id.into(),
+            model_path: weights.model_path.clone(),
+            mmproj_path: weights.mmproj_path.clone(),
+            port,
+        });
+        self.active_port.store(port, Ordering::Release);
+        self.last_used_ms
+            .store(unix_now_ms().max(0) as u64, Ordering::Relaxed);
+        Ok(format!("http://127.0.0.1:{port}/v1"))
+    }
+
+    pub async fn start_for_profile(
+        &mut self,
+        profile: &VlmOcrProfile,
+        requested_model_id: Option<&str>,
+        model_dir: &Path,
+    ) -> Result<(String, ResolvedVlmWeights, bool), LocalServerError> {
+        let weights = resolve_local_vlm_weights(profile, requested_model_id, model_dir)?;
+        if self.is_running() {
+            if let Some(sig) = self.active_signature.as_ref().filter(|s| {
+                s.profile_id == profile.id
+                    && s.model_path == weights.model_path
+                    && s.mmproj_path == weights.mmproj_path
+            }) {
+                self.last_used_ms
+                    .store(unix_now_ms().max(0) as u64, Ordering::Relaxed);
+                return Ok((format!("http://127.0.0.1:{}/v1", sig.port), weights, false));
+            }
+            self.stop().await;
+        }
+        let binary = resolve_llama_server_binary().ok_or_else(|| {
+            LocalServerError::MissingBinary(
+                "未找到 llama-server（请安装 MinerU 环境或 Homebrew llama.cpp）".into(),
+            )
+        })?;
+        let caps = probe_llama_server_capabilities(&binary);
+        if let Err(err) = reclaim_listener(profile.default_port, "llama-server") {
+            eprintln!(
+                "[local_vlm] reclaim port {} warning: {err}",
+                profile.default_port
+            );
+        }
+        let port = if TcpListener::bind(("127.0.0.1", profile.default_port)).is_ok() {
+            profile.default_port
+        } else {
+            TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port()
+        };
+        let url = self.spawn_prepared(profile, &weights, &binary, &caps, port)?;
+        Ok((url, weights, true))
+    }
+
+    pub async fn stop(&mut self) {
+        let port = self.active_signature.take().map(|s| s.port);
+        self.active_port.store(0, Ordering::Release);
+        self.server
+            .stop(port.map(|p| (p, "llama-server".into())))
+            .await;
+    }
+
+    pub async fn stop_if_idle(&mut self, idle_secs: u64) -> bool {
+        if idle_secs == 0 || !self.is_running() || self.in_flight_count() > 0 {
+            return false;
+        }
+        let now = unix_now_ms().max(0) as u64;
+        let last = self.last_used_ms();
+        if last > 0 && now.saturating_sub(last) >= idle_secs.saturating_mul(1_000) {
+            self.stop().await;
+            return true;
+        }
+        false
+    }
+}
+
+pub async fn check_llama_server_health(http: &HttpClient, base_url: &str) -> (bool, String) {
+    let trimmed = base_url.trim_end_matches('/');
+    let origin = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    let url = format!("{origin}/health");
+    let Ok(req) = http.request(reqwest::Method::GET, &url) else {
+        return (false, format!("invalid health url: {url}"));
+    };
+    match req.timeout(Duration::from_secs(2)).send().await {
+        Ok(r) if r.status().is_success() => (true, "ok".into()),
+        Ok(r) => (false, format!("HTTP {}", r.status().as_u16())),
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+pub async fn wait_vlm_ready_unlocked(
+    manager: &Arc<tokio::sync::Mutex<LocalVlmRuntimeManager>>,
+    http: &HttpClient,
+    base_url: &str,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<(), LocalServerError> {
+    let (base, http_probe, m_exit, m_tail) = (
+        base_url.to_string(),
+        http.clone(),
+        Arc::clone(manager),
+        Arc::clone(manager),
+    );
+    wait_ready_unlocked(
+        move || {
+            let (h, b) = (http_probe.clone(), base.clone());
+            async move { check_llama_server_health(&h, &b).await }
+        },
+        move || {
+            let m = Arc::clone(&m_exit);
+            Box::pin(async move { m.lock().await.check_exited() })
+        },
+        move || {
+            let m = Arc::clone(&m_tail);
+            Box::pin(async move { m.lock().await.last_stderr_tail() })
+        },
+        timeout,
+        cancel,
+        |status, tail| {
+            let mut msg = format!("{base_url}（最后状态：{status}）");
+            append_stderr_tail_if_missing(&mut msg, tail);
+            msg
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn ensure_local_vlm_ready(
+    manager: &Arc<tokio::sync::Mutex<LocalVlmRuntimeManager>>,
+    profile: &VlmOcrProfile,
+    requested_model_id: Option<&str>,
+    base_url_override: Option<&str>,
+    model_dir: &Path,
+    http: &HttpClient,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<(String, ResolvedVlmWeights, VlmInFlightGuard), LocalServerError> {
+    if cancel.is_cancelled() {
+        return Err(LocalServerError::Canceled);
+    }
+    if let Some(ext) =
+        LocalVlmRuntimeManager::external_endpoint_override(profile, base_url_override)
+    {
+        if http.is_offline_locked() {
+            let parsed = url::Url::parse(&ext)
+                .map_err(|e| LocalServerError::Spawn(format!("端点 URL 无效: {e}")))?;
+            if !is_loopback_or_unix_url(&parsed) {
+                return Err(LocalServerError::Spawn(format!(
+                    "严格离线锁已开启，已阻止连接非本机端点 {ext}"
+                )));
+            }
+        }
+        let active_model_id = requested_model_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(profile.default_model_id)
+            .to_string();
+        let weights = ResolvedVlmWeights {
+            model_path: PathBuf::new(),
+            mmproj_path: PathBuf::new(),
+            active_model_id,
+        };
+        let guard = manager.lock().await.acquire_in_flight();
+        return Ok((ext, weights, guard));
+    }
+
+    // Resolve weights, binary, and capability probe off the Tokio worker & outside manager.lock().
+    let prof_copy = *profile;
+    let req_owned = requested_model_id.map(str::to_string);
+    let model_dir_owned = model_dir.to_path_buf();
+    let (weights, binary, caps) = tokio::task::spawn_blocking(move || {
+        let weights =
+            resolve_local_vlm_weights(&prof_copy, req_owned.as_deref(), &model_dir_owned)?;
+        let binary = resolve_llama_server_binary().ok_or_else(|| {
+            LocalServerError::MissingBinary(
+                "未找到 llama-server（请安装 MinerU 环境或 Homebrew llama.cpp）".into(),
+            )
+        })?;
+        let caps = probe_llama_server_capabilities(&binary);
+        Ok::<_, LocalServerError>((weights, binary, caps))
+    })
+    .await
+    .map_err(|e| LocalServerError::Spawn(format!("准备本地视觉引擎失败: {e}")))??;
+
+    // Serialize start/restart/quant-switch lifecycle transitions without holding manager.lock() across I/O.
+    let (lifecycle, in_flight_counter) = {
+        let g = manager.lock().await;
+        (Arc::clone(&g.lifecycle), Arc::clone(&g.in_flight))
+    };
+    let _life = tokio::select! {
+        _ = cancel.cancelled() => return Err(LocalServerError::Canceled),
+        guard = lifecycle.lock() => guard,
+    };
+
+    // Fast path: already running with matching signature -> wait for readiness before ever restarting.
+    let running_match_url = {
+        let mut g = manager.lock().await;
+        if g.is_running() {
+            g.active_signature
+                .as_ref()
+                .filter(|s| {
+                    s.profile_id == profile.id
+                        && s.model_path == weights.model_path
+                        && s.mmproj_path == weights.mmproj_path
+                })
+                .map(|s| format!("http://127.0.0.1:{}/v1", s.port))
+        } else {
+            None
+        }
+    };
+
+    if let Some(url) = running_match_url {
+        let healthy = check_llama_server_health(http, &url).await.0
+            || wait_vlm_ready_unlocked(manager, http, &url, timeout, cancel.clone())
+                .await
+                .is_ok();
+        if healthy {
+            let g = manager.lock().await;
+            let guard = g.acquire_in_flight();
+            return Ok((url, weights, guard));
+        }
+        if cancel.is_cancelled() {
+            return Err(LocalServerError::Canceled);
+        }
+    }
+
+    // Switching quants/profiles or recovering a dead/unhealthy child: wait for active requests to drain first.
+    let drain_deadline = Instant::now() + Duration::from_secs(30);
+    while in_flight_counter.load(Ordering::Acquire) > 0 {
+        if cancel.is_cancelled() {
+            return Err(LocalServerError::Canceled);
+        }
+        if Instant::now() >= drain_deadline {
+            return Err(LocalServerError::HealthTimeout(
+                "等待当前本地视觉 OCR 请求完成超时，无法切换模型".into(),
+            ));
+        }
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(LocalServerError::Canceled),
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+    }
+
+    // Stop any previous child before reclaiming/binding port.
+    {
+        let mut g = manager.lock().await;
+        if g.is_running() || g.active_signature.is_some() {
+            g.stop().await;
+        }
+    }
+
+    let default_port = profile.default_port;
+    let port = tokio::task::spawn_blocking(move || -> Result<u16, LocalServerError> {
+        if let Err(err) = reclaim_listener(default_port, "llama-server") {
+            eprintln!("[local_vlm] reclaim port {default_port} warning: {err}");
+        }
+        if TcpListener::bind(("127.0.0.1", default_port)).is_ok() {
+            Ok(default_port)
+        } else {
+            Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
+        }
+    })
+    .await
+    .map_err(|e| LocalServerError::Spawn(format!("分配本地端口失败: {e}")))??;
+
+    let base_url = {
+        let mut g = manager.lock().await;
+        g.spawn_prepared(profile, &weights, &binary, &caps, port)?
+    };
+    wait_vlm_ready_unlocked(manager, http, &base_url, timeout, cancel).await?;
+    let guard = manager.lock().await.acquire_in_flight();
+    Ok((base_url, weights, guard))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::ocr::vlm::OVIS_OCR3_PROFILE;
+
+    #[test]
+    fn capability_probe_parses_optional_flags_and_gates_cli_args() {
+        let full = LlamaServerCapabilities::from_help_text(
+            "--kv-unified\n--reasoning-budget N\n--image-min-tokens N\n--image-max-tokens N\n",
+        );
+        assert!(
+            full.kv_unified
+                && full.reasoning_budget
+                && full.image_min_tokens
+                && full.image_max_tokens
+        );
+        let args_full = build_llama_server_args(
+            &OVIS_OCR3_PROFILE,
+            Path::new("/m/OvisOCR3.Q4_K_M.gguf"),
+            Path::new("/m/OvisOCR3.mmproj-bf16.gguf"),
+            18090,
+            &full,
+        );
+        for flag in [
+            "--kv-unified",
+            "--reasoning-budget",
+            "--image-min-tokens",
+            "--image-max-tokens",
+            "--flash-attn",
+            "--parallel",
+            "--ctx-size",
+            "-ngl",
+        ] {
+            assert!(args_full.contains(&flag.to_string()), "missing {flag}");
+        }
+        let old = LlamaServerCapabilities::from_help_text("--model FILE\n--port N\n");
+        let args_old = build_llama_server_args(
+            &OVIS_OCR3_PROFILE,
+            Path::new("/m/OvisOCR3.Q4_K_M.gguf"),
+            Path::new("/m/OvisOCR3.mmproj-bf16.gguf"),
+            18090,
+            &old,
+        );
+        for opt in [
+            "--kv-unified",
+            "--reasoning-budget",
+            "--image-min-tokens",
+            "--image-max-tokens",
+        ] {
+            assert!(!args_old.contains(&opt.to_string()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn weight_discovery_supports_both_catalog_and_hf_variant_dirs_and_rejects_symlinks() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("vlm_weights_{}", uuid::Uuid::new_v4()));
+        let (catalog_dir, variant_dir, outside) = (
+            root.join("OvisOCR3-GGUF"),
+            root.join("prithivMLmods--ATH-MaaS-OvisOCR3-GGUF"),
+            root.join("outside"),
+        );
+        for d in [&catalog_dir, &variant_dir, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(catalog_dir.join("OvisOCR3.Q4_K_M.gguf"), vec![1u8; 2048]).unwrap();
+        std::fs::write(
+            catalog_dir.join("OvisOCR3.mmproj-bf16.gguf"),
+            vec![2u8; 2048],
+        )
+        .unwrap();
+        std::fs::write(variant_dir.join("OvisOCR3.Q8_0.gguf"), vec![3u8; 2048]).unwrap();
+
+        let q4 =
+            resolve_local_vlm_weights(&OVIS_OCR3_PROFILE, Some("OvisOCR3-Q4_K_M"), &root).unwrap();
+        assert!(
+            q4.model_path.ends_with("OvisOCR3.Q4_K_M.gguf")
+                && q4.mmproj_path.ends_with("OvisOCR3.mmproj-bf16.gguf")
+        );
+        let q8 =
+            resolve_local_vlm_weights(&OVIS_OCR3_PROFILE, Some("OvisOCR3-Q8_0"), &root).unwrap();
+        assert!(q8.model_path.ends_with("OvisOCR3.Q8_0.gguf"));
+
+        let outside_q6 = outside.join("OvisOCR3.Q6_K.gguf");
+        std::fs::write(&outside_q6, vec![4u8; 2048]).unwrap();
+        std::os::unix::fs::symlink(&outside_q6, variant_dir.join("OvisOCR3.Q6_K.gguf")).unwrap();
+        assert!(
+            resolve_local_vlm_weights(&OVIS_OCR3_PROFILE, Some("OvisOCR3-Q6_K"), &root)
+                .unwrap()
+                .model_path
+                .ends_with("OvisOCR3.Q4_K_M.gguf")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn binary_discovery_scans_any_python3_minor_and_env_override() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("vlm_bin_{}", uuid::Uuid::new_v4()));
+        let venv = root.join("venv");
+        let bin = venv.join("lib/python3.13/site-packages/mineru_llama_cpp/bin/llama-server");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            resolve_llama_server_binary_in(None, &[venv], &[]).as_deref(),
+            Some(bin.as_path())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn external_override_and_idle_guard_behave_correctly() {
+        assert!(LocalVlmRuntimeManager::external_endpoint_override(
+            &OVIS_OCR3_PROFILE,
+            Some("http://127.0.0.1:18090/v1")
+        )
+        .is_none());
+        assert_eq!(
+            LocalVlmRuntimeManager::external_endpoint_override(
+                &OVIS_OCR3_PROFILE,
+                Some("http://127.0.0.1:19999/v1/")
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:19999/v1")
+        );
+        let mgr = LocalVlmRuntimeManager::new();
+        {
+            let _g = mgr.acquire_in_flight();
+            assert_eq!(mgr.in_flight_count(), 1);
+        }
+        assert_eq!(mgr.in_flight_count(), 0);
+        assert!(mgr.last_used_ms() > 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_vlm_manager_quant_switch_restarts_and_idle_unload_respects_in_flight() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("vlm_mgr_lifecycle_{}", uuid::Uuid::new_v4()));
+        let cat = root.join("OvisOCR3-GGUF");
+        std::fs::create_dir_all(&cat).unwrap();
+        std::fs::write(cat.join("OvisOCR3.Q4_K_M.gguf"), vec![1u8; 2048]).unwrap();
+        std::fs::write(cat.join("OvisOCR3.Q8_0.gguf"), vec![2u8; 2048]).unwrap();
+        std::fs::write(cat.join("OvisOCR3.mmproj-bf16.gguf"), vec![3u8; 2048]).unwrap();
+        let sleeper = root.join("fake_llama.sh");
+        std::fs::write(&sleeper, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&sleeper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let q4 =
+            resolve_local_vlm_weights(&OVIS_OCR3_PROFILE, Some("OvisOCR3-Q4_K_M"), &root).unwrap();
+        let q8 =
+            resolve_local_vlm_weights(&OVIS_OCR3_PROFILE, Some("OvisOCR3-Q8_0"), &root).unwrap();
+        assert_ne!(q4.model_path, q8.model_path);
+
+        let mut mgr = LocalVlmRuntimeManager::new();
+        mgr.server
+            .spawn(
+                &sleeper,
+                &[],
+                &BTreeMap::new(),
+                &SubprocessProxyEnv::default(),
+                true,
+                None,
+            )
+            .unwrap();
+        mgr.active_signature = Some(LoadedVlmSignature {
+            profile_id: OVIS_OCR3_PROFILE.id.into(),
+            model_path: q4.model_path,
+            mmproj_path: q4.mmproj_path,
+            port: 18090,
+        });
+        assert!(mgr.is_running());
+
+        {
+            let _guard = mgr.acquire_in_flight();
+            mgr.last_used_ms.store(1, Ordering::Relaxed);
+            assert!(!mgr.stop_if_idle(1).await && mgr.is_running());
+        }
+        mgr.last_used_ms.store(1, Ordering::Relaxed);
+        assert!(mgr.stop_if_idle(1).await && !mgr.is_running() && mgr.active_signature().is_none());
+
+        let locked = HttpClient::new(Arc::new(std::sync::atomic::AtomicBool::new(true))).unwrap();
+        let shared = Arc::new(tokio::sync::Mutex::new(LocalVlmRuntimeManager::new()));
+        let err = ensure_local_vlm_ready(
+            &shared,
+            &OVIS_OCR3_PROFILE,
+            Some("OvisOCR3-Q4_K_M"),
+            Some("https://remote.example.com/v1"),
+            &root,
+            &locked,
+            Duration::from_secs(2),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, LocalServerError::Spawn(ref m) if m.contains("严格离线锁")));
+
+        let (ext_url, ext_weights, ext_guard) = ensure_local_vlm_ready(
+            &shared,
+            &OVIS_OCR3_PROFILE,
+            Some("OvisOCR3-Q8_0"),
+            Some("http://127.0.0.1:19090/v1"),
+            &root,
+            &locked,
+            Duration::from_secs(2),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ext_url, "http://127.0.0.1:19090/v1");
+        assert_eq!(ext_weights.active_model_id, "OvisOCR3-Q8_0");
+        assert_eq!(shared.lock().await.in_flight_count(), 1);
+        drop(ext_guard);
+        assert_eq!(shared.lock().await.in_flight_count(), 0);
+        assert!(!shared.lock().await.is_running());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_local_vlm_weights_rejects_stq_and_reports_honest_active_model_id() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("vlm_stq_honest_{}", uuid::Uuid::new_v4()));
+        let cat = root.join("OvisOCR3-GGUF");
+        std::fs::create_dir_all(&cat).unwrap();
+        std::fs::write(cat.join("OvisOCR3.Q4_K_M.gguf"), vec![1u8; 2048]).unwrap();
+        std::fs::write(cat.join("OvisOCR3.mmproj-bf16.gguf"), vec![2u8; 2048]).unwrap();
+        std::fs::write(cat.join("OvisOCR3.1.25Bit-STQ.gguf"), vec![3u8; 2048]).unwrap();
+
+        // Requesting Q8_0 when only Q4_K_M is installed must fall back AND report actual Q4_K_M!
+        let resolved =
+            resolve_local_vlm_weights(&OVIS_OCR3_PROFILE, Some("OvisOCR3-Q8_0"), &root).unwrap();
+        assert!(resolved.model_path.ends_with("OvisOCR3.Q4_K_M.gguf"));
+        assert_eq!(resolved.active_model_id, "OvisOCR3-Q4_K_M");
+
+        // Unsafe STQ quant must never be selected even if requested.
+        let stq =
+            resolve_local_vlm_weights(&OVIS_OCR3_PROFILE, Some("OvisOCR3-1.25Bit"), &root).unwrap();
+        assert!(stq.model_path.ends_with("OvisOCR3.Q4_K_M.gguf"));
+        assert_eq!(stq.active_model_id, "OvisOCR3-Q4_K_M");
+
+        // If ONLY an unsafe STQ file + mmproj exist, resolution must fail with MissingWeights.
+        std::fs::remove_file(cat.join("OvisOCR3.Q4_K_M.gguf")).unwrap();
+        assert!(matches!(
+            resolve_local_vlm_weights(&OVIS_OCR3_PROFILE, None, &root),
+            Err(LocalServerError::MissingWeights(_))
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_cold_start_and_in_flight_quant_switch_are_race_free() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::net::TcpListener as TokioListener;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("vlm_conc_race_{}", uuid::Uuid::new_v4()));
+        let cat = root.join("OvisOCR3-GGUF");
+        std::fs::create_dir_all(&cat).unwrap();
+        std::fs::write(cat.join("OvisOCR3.Q4_K_M.gguf"), vec![1u8; 2048]).unwrap();
+        std::fs::write(cat.join("OvisOCR3.Q8_0.gguf"), vec![2u8; 2048]).unwrap();
+        std::fs::write(cat.join("OvisOCR3.mmproj-bf16.gguf"), vec![3u8; 2048]).unwrap();
+
+        // Bind a fake `/health` HTTP server on an ephemeral port and occupy it directly,
+        // while pointing a tiny mock `llama-server` script that serves `/health` on `--port`
+        // after a 250ms boot delay AND increments a spawn counter file!
+        let spawn_log = root.join("spawns.log");
+        let mock_bin = root.join("mock_llama_server.py");
+        std::fs::write(
+            &mock_bin,
+            format!(
+                r#"#!/usr/bin/env python3
+import http.server, socketserver, sys, time
+if "--help" in sys.argv:
+    print("--kv-unified --reasoning-budget --image-min-tokens --image-max-tokens")
+    sys.exit(0)
+port = int(sys.argv[sys.argv.index("--port") + 1])
+with open({log:?}, "a") as f:
+    f.write(f"spawn port={{port}}\n")
+time.sleep(0.25)
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, *args):
+        pass
+class S(socketserver.TCPServer):
+    allow_reuse_address = True
+with S(("127.0.0.1", port), H) as httpd:
+    httpd.serve_forever()
+"#,
+                log = spawn_log.display().to_string()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Occupy a dedicated test profile port so ephemeral fallback is also exercised!
+        let blocker = TokioListener::bind("127.0.0.1:0").await.unwrap();
+        let blocked_port = blocker.local_addr().unwrap().port();
+        let mut test_profile = OVIS_OCR3_PROFILE;
+        test_profile.default_port = blocked_port;
+
+        let prev_env = std::env::var_os("FOLIO_LLAMA_SERVER_BIN");
+        std::env::set_var("FOLIO_LLAMA_SERVER_BIN", &mock_bin);
+
+        let http = HttpClient::new(Arc::new(std::sync::atomic::AtomicBool::new(true))).unwrap();
+        let mgr = Arc::new(tokio::sync::Mutex::new(LocalVlmRuntimeManager::new()));
+
+        // 1) Two concurrent cold starts with identical quant must spawn ONLY ONCE and both succeed.
+        let (r1, r2) = tokio::join!(
+            ensure_local_vlm_ready(
+                &mgr,
+                &test_profile,
+                Some("OvisOCR3-Q4_K_M"),
+                None,
+                &root,
+                &http,
+                Duration::from_secs(10),
+                CancellationToken::new(),
+            ),
+            ensure_local_vlm_ready(
+                &mgr,
+                &test_profile,
+                Some("OvisOCR3-Q4_K_M"),
+                None,
+                &root,
+                &http,
+                Duration::from_secs(10),
+                CancellationToken::new(),
+            ),
+        );
+        let (url1, w1, g1) = r1.unwrap();
+        let (url2, w2, g2) = r2.unwrap();
+        assert_eq!(url1, url2);
+        assert_eq!(w1.active_model_id, "OvisOCR3-Q4_K_M");
+        assert_eq!(w2.active_model_id, "OvisOCR3-Q4_K_M");
+        assert_ne!(mgr.lock().await.active_port(), 0);
+        assert_ne!(mgr.lock().await.active_port(), blocked_port);
+        assert_eq!(mgr.lock().await.in_flight_count(), 2);
+        let spawns_after_cold = std::fs::read_to_string(&spawn_log).unwrap().lines().count();
+        assert_eq!(
+            spawns_after_cold, 1,
+            "concurrent cold start must spawn exactly 1 server"
+        );
+
+        // 2) Start a quant switch to Q8_0 while g1 is still held: it MUST wait until g1 drops!
+        drop(g2);
+        let mgr_sw = Arc::clone(&mgr);
+        let http_sw = http.clone();
+        let root_sw = root.clone();
+        let sw_task = tokio::spawn(async move {
+            ensure_local_vlm_ready(
+                &mgr_sw,
+                &test_profile,
+                Some("OvisOCR3-Q8_0"),
+                None,
+                &root_sw,
+                &http_sw,
+                Duration::from_secs(10),
+                CancellationToken::new(),
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // While g1 is still held, the Q4_K_M server must still be alive (spawns still == 1).
+        assert_eq!(
+            std::fs::read_to_string(&spawn_log).unwrap().lines().count(),
+            1,
+            "quant switch must wait for in-flight request to finish before stopping server"
+        );
+        drop(g1);
+
+        let (_url_q8, w_q8, g_q8) = sw_task.await.unwrap().unwrap();
+        assert_eq!(w_q8.active_model_id, "OvisOCR3-Q8_0");
+        assert_eq!(
+            std::fs::read_to_string(&spawn_log).unwrap().lines().count(),
+            2
+        );
+        drop(g_q8);
+
+        // Ensure active_port_handle reflects live port and resets to 0 on stop().
+        let port_handle = mgr.lock().await.active_port_handle();
+        assert_ne!(port_handle.load(Ordering::Acquire), 0);
+        mgr.lock().await.stop().await;
+        assert_eq!(port_handle.load(Ordering::Acquire), 0);
+
+        match prev_env {
+            Some(v) => std::env::set_var("FOLIO_LLAMA_SERVER_BIN", v),
+            None => std::env::remove_var("FOLIO_LLAMA_SERVER_BIN"),
+        }
+        drop(blocker);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn port_scoped_reclaim_listener_ignores_unrelated_process() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        reclaim_listener(port, "llama-server-nonexistent-xyz").unwrap();
+        drop(listener);
+    }
+}

@@ -22,6 +22,7 @@ import { mapPool, SETUP_DOWNLOAD_CONCURRENCY } from '@/lib/downloadPool'
 import { formatModelBytes } from '@/lib/format'
 import {
   isMineruModelId,
+  OVIS_OCR3_MODEL_HUB_ID,
   restartMineruIfRunning,
   type CustomGatewayProtocol,
   type ModelCatalogStatus,
@@ -305,6 +306,7 @@ export function ProviderEditor({
   ])
 
   const isLocal = provider.kind === 'local'
+  const isLocalVlmOcr = provider.protocol === 'local_vlm_ocr'
   const isCustomGateway = provider.id === 'custom_local'
   const isGoogleTranslate = provider.protocol === 'google_translate_free'
   const showModelStorage =
@@ -312,6 +314,7 @@ export function ProviderEditor({
   const showApiKey =
     (provider.requires_api_key || Boolean(provider.secret_key_id)) &&
     provider.protocol !== 'local_mdx' &&
+    !isLocalVlmOcr &&
     !isGoogleTranslate
   const keyId = provider.secret_key_id ?? provider.id
   const effectiveReadOnlyModelDir = modelDir.trim() || DEFAULT_MODEL_DIR
@@ -553,7 +556,7 @@ export function ProviderEditor({
                 {isLocal ? SERVICE_HUB_COPY.localRuntime : SERVICE_HUB_COPY.cloudProvider}
               </Badge>
               <Badge tone="neutral">{provider.protocol}</Badge>
-              {isGoogleTranslate && (
+              {(isGoogleTranslate || isLocalVlmOcr) && (
                 <Badge tone="ok" data-testid="no-api-key-badge">
                   {SERVICE_HUB_COPY.noApiKeyRequired}
                 </Badge>
@@ -585,7 +588,11 @@ export function ProviderEditor({
               ) : (
                 <PlugZap className="h-3.5 w-3.5" aria-hidden="true" />
               )}
-              <span>{SERVICE_HUB_COPY.testConnection}</span>
+              <span>
+                {isLocalVlmOcr
+                  ? SERVICE_HUB_COPY.checkLocalVlmReady
+                  : SERVICE_HUB_COPY.testConnection}
+              </span>
             </Button>
           </div>
         </div>
@@ -608,72 +615,101 @@ export function ProviderEditor({
         )}
       </section>
 
-      {/* Section 2: Connection & Protocol Configuration */}
-      <section className="rounded-md border border-hairline bg-surface p-3.5 space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <h4 className="text-xs font-semibold text-ink">连接与协议配置</h4>
-          {isGoogleTranslate && (
-            <span className="text-[11px] text-ink-muted">
-              无需配置密钥；默认自动探测源语言并执行中英互译
-            </span>
-          )}
-        </div>
+      {/* Section 2: Connection & Protocol Configuration (or streamlined local_vlm_ocr runtime summary) */}
+      {isLocalVlmOcr ? (
+        <section
+          className="rounded-md border border-hairline bg-surface p-3.5 space-y-2.5"
+          data-testid="local-vlm-ocr-summary"
+        >
+          <div className="space-y-1">
+            <h4 className="text-xs font-semibold text-ink">
+              {SERVICE_HUB_COPY.localVlmOcrSummaryTitle}
+            </h4>
+            <p className="text-[11px] leading-relaxed text-ink-secondary">
+              {SERVICE_HUB_COPY.localVlmOcrSummaryBody}
+            </p>
+          </div>
+          <details className="rounded-md border border-hairline/70 bg-surface-elevated px-3 py-2 text-xs">
+            <summary className="cursor-pointer select-none text-[11px] font-medium text-ink-secondary hover:text-ink">
+              {SERVICE_HUB_COPY.localVlmOcrAdvancedEndpoint}
+            </summary>
+            <label className="mt-2.5 block space-y-1 text-xs">
+              <span className="text-ink-secondary">{SERVICE_HUB_COPY.baseUrlLabel}</span>
+              <input
+                type="text"
+                value={baseUrl}
+                onChange={(e) => setBaseUrl(e.target.value)}
+                className="w-full rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent-blue focus:outline-none"
+              />
+            </label>
+          </details>
+        </section>
+      ) : (
+        <section className="rounded-md border border-hairline bg-surface p-3.5 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h4 className="text-xs font-semibold text-ink">连接与协议配置</h4>
+            {isGoogleTranslate && (
+              <span className="text-[11px] text-ink-muted">
+                无需配置密钥；默认自动探测源语言并执行中英互译
+              </span>
+            )}
+          </div>
 
-        <div className="grid gap-3 xl:grid-cols-2">
-          <label className="space-y-1 text-xs">
-            <span className="text-ink-secondary">{SERVICE_HUB_COPY.baseUrlLabel}</span>
-            <input
-              type="text"
-              value={baseUrl}
-              onChange={(e) => setBaseUrl(e.target.value)}
-              className="w-full rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent-blue focus:outline-none"
-            />
-          </label>
+          <div className="grid gap-3 xl:grid-cols-2">
+            <label className="space-y-1 text-xs">
+              <span className="text-ink-secondary">{SERVICE_HUB_COPY.baseUrlLabel}</span>
+              <input
+                type="text"
+                value={baseUrl}
+                onChange={(e) => setBaseUrl(e.target.value)}
+                className="w-full rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent-blue focus:outline-none"
+              />
+            </label>
 
-          {showApiKey && (
-            <div className="space-y-1 text-xs">
-              <label htmlFor={`api-key-${provider.id}`} className="text-ink-secondary block">
-                API Key
-              </label>
-              <div className="flex items-center gap-2">
-                <input
-                  id={`api-key-${provider.id}`}
-                  type="password"
-                  value={apiKeyDraft}
-                  onChange={(e) => setApiKeyDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault()
-                      if (e.nativeEvent.isComposing || e.keyCode === 229) return
-                      void submitApiKey()
-                    }
-                  }}
-                  placeholder={SERVICE_HUB_COPY.apiKeyPlaceholder}
-                  className="min-w-0 flex-1 rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
-                />
-                <Button
-                  size="sm"
-                  variant="default"
-                  disabled={!apiKeyDraft.trim() || savingApiKey}
-                  onClick={() => void submitApiKey()}
-                >
-                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{SERVICE_HUB_COPY.saveKey}</span>
-                </Button>
-                {keyConfigured && (
+            {showApiKey && (
+              <div className="space-y-1 text-xs">
+                <label htmlFor={`api-key-${provider.id}`} className="text-ink-secondary block">
+                  API Key
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    id={`api-key-${provider.id}`}
+                    type="password"
+                    value={apiKeyDraft}
+                    onChange={(e) => setApiKeyDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                        void submitApiKey()
+                      }
+                    }}
+                    placeholder={SERVICE_HUB_COPY.apiKeyPlaceholder}
+                    className="min-w-0 flex-1 rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                  />
                   <Button
                     size="sm"
-                    variant="ghost"
-                    onClick={() => void onDeleteKey(keyId)}
+                    variant="default"
+                    disabled={!apiKeyDraft.trim() || savingApiKey}
+                    onClick={() => void submitApiKey()}
                   >
-                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>{SERVICE_HUB_COPY.deleteKey}</span>
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{SERVICE_HUB_COPY.saveKey}</span>
                   </Button>
-                )}
+                  {keyConfigured && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => void onDeleteKey(keyId)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{SERVICE_HUB_COPY.deleteKey}</span>
+                    </Button>
+                  )}
+                </div>
               </div>
-            </div>
-          )}
-        </div>
+            )}
+          </div>
 
         {/* Custom Local Gateway Controls */}
         {isCustomGateway && (
@@ -896,7 +932,8 @@ export function ProviderEditor({
             </div>
           </div>
         )}
-      </section>
+        </section>
+      )}
 
       {/* Section 3: Model Download & Read-Only Storage (Local runtimes with model packs) */}
       {showModelStorage && (
@@ -1057,7 +1094,11 @@ export function ProviderEditor({
                               }}
                             >
                               <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>{SERVICE_HUB_COPY.downloadModel}</span>
+                              <span>
+                                {!item.installed && item.entry.id === OVIS_OCR3_MODEL_HUB_ID
+                                  ? SERVICE_HUB_COPY.downloadOvisOcr3
+                                  : SERVICE_HUB_COPY.downloadModel}
+                              </span>
                             </Button>
                           ))}
                       </div>

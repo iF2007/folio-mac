@@ -8,8 +8,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use folio_core::{
-    NativeLineRect, NativePdfBackend, PdfNativeError, PdfPageInfo, PdfTocEntry, TileRequest,
-    TileResult,
+    NativeLineRect, NativePdfBackend, PdfNativeError, PdfPageInfo, PdfTocEntry, RenderedImage,
+    TileRequest, TileResult,
 };
 
 #[cfg(target_os = "macos")]
@@ -32,6 +32,16 @@ extern "C" {
         nw: f32,
         nh: f32,
         scale: f32,
+        out_w: *mut i32,
+        out_h: *mut i32,
+        out_len: *mut i32,
+    ) -> *mut u8;
+    fn folio_pdf_render_page_jpeg(
+        handle: *mut c_void,
+        page_idx: i32,
+        dpi: f32,
+        max_edge_px: i32,
+        quality: f32,
         out_w: *mut i32,
         out_h: *mut i32,
         out_len: *mut i32,
@@ -239,6 +249,46 @@ impl NativePdfBackend for MacOsPdfBridge {
             height,
             png_bytes,
             from_cache: false,
+        })
+    }
+
+    fn render_page_jpeg(
+        &self,
+        doc_id: &str,
+        page_idx: u32,
+        dpi: u32,
+        max_edge_px: u32,
+    ) -> Result<RenderedImage, PdfNativeError> {
+        let doc = self.get_doc_handle(doc_id)?;
+        let handle = doc
+            .lock()
+            .map_err(|_| PdfNativeError::RenderFailed("PDF 文档锁异常".into()))?;
+        let mut out_w = 0_i32;
+        let mut out_h = 0_i32;
+        let mut out_len = 0_i32;
+        let ptr = unsafe {
+            folio_pdf_render_page_jpeg(
+                handle.0,
+                page_idx as i32,
+                dpi.clamp(72, 300) as f32,
+                max_edge_px.clamp(64, folio_core::MAX_TILE_EDGE_PX) as i32,
+                0.85,
+                &mut out_w,
+                &mut out_h,
+                &mut out_len,
+            )
+        };
+        if ptr.is_null() || out_w <= 0 || out_h <= 0 || out_len <= 0 {
+            return Err(PdfNativeError::RenderFailed(
+                "CoreGraphics JPEG 页面渲染失败".into(),
+            ));
+        }
+        let bytes = Self::read_owned_bytes(ptr, out_len);
+        Ok(RenderedImage {
+            width: out_w as u32,
+            height: out_h as u32,
+            mime_type: "image/jpeg".to_string(),
+            bytes,
         })
     }
 
@@ -717,6 +767,97 @@ mod tests {
         .unwrap();
 
         bridge.close_document("arp_doc");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_page_jpeg_emits_valid_jpeg_handles_rotation_clamping_and_extreme_mediabox() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("pdf_jpeg_{}", folio_core::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bridge = MacOsPdfBridge::default();
+
+        // 1) Rotations 0/90/180/270 + valid JPEG SOI (FF D8) and EOI (FF D9) markers.
+        for rot in [0, 90, 180, 270] {
+            let doc_id = format!("jpeg_rot_{rot}");
+            let pdf_path = dir.join(format!("{doc_id}.pdf"));
+            std::fs::write(&pdf_path, build_quadrant_pdf(20, 30, 300, 150, rot)).unwrap();
+            bridge.open_document(&doc_id, &pdf_path).unwrap();
+
+            let img = bridge.render_page_jpeg(&doc_id, 0, 144, 2048).unwrap();
+            assert_eq!(img.mime_type, "image/jpeg");
+            assert!(
+                img.bytes.len() > 32 && img.bytes.starts_with(&[0xFF, 0xD8]),
+                "missing JPEG SOI for rot={rot}"
+            );
+            assert!(
+                img.bytes.ends_with(&[0xFF, 0xD9]),
+                "missing JPEG EOI for rot={rot}"
+            );
+            if rot == 90 || rot == 270 {
+                assert_eq!((img.width, img.height), (300, 600), "rot={rot}");
+            } else {
+                assert_eq!((img.width, img.height), (600, 300), "rot={rot}");
+            }
+
+            // 2) Aspect-preserving max_edge_px clamping (300x150 at 300 DPI would be 1250x625 -> clamp to 400).
+            let clamped = bridge.render_page_jpeg(&doc_id, 0, 300, 400).unwrap();
+            assert_eq!(clamped.mime_type, "image/jpeg");
+            assert!(clamped.width.max(clamped.height) <= 400);
+            if rot == 90 || rot == 270 {
+                assert_eq!((clamped.width, clamped.height), (200, 400));
+            } else {
+                assert_eq!((clamped.width, clamped.height), (400, 200));
+            }
+            bridge.close_document(&doc_id);
+        }
+
+        // 3) IEEE-754 +1 px overshoot regression: 546x400 pt at 300 DPI clamped to max_edge_px = 1536
+        //    must never yield 1537 > 1536.
+        {
+            let doc_id = "jpeg_ieee754_546";
+            let pdf_path = dir.join(format!("{doc_id}.pdf"));
+            std::fs::write(&pdf_path, build_quadrant_pdf(0, 0, 546, 400, 0)).unwrap();
+            bridge.open_document(doc_id, &pdf_path).unwrap();
+            let img = bridge.render_page_jpeg(doc_id, 0, 300, 1536).unwrap();
+            assert_eq!(img.mime_type, "image/jpeg");
+            assert!(
+                img.width <= 1536 && img.height <= 1536,
+                "IEEE-754 overshoot: got {}x{}, expected <= 1536",
+                img.width,
+                img.height
+            );
+            assert!(img.bytes.starts_with(&[0xFF, 0xD8]) && img.bytes.ends_with(&[0xFF, 0xD9]));
+            bridge.close_document(doc_id);
+        }
+
+        // 4) Extreme MediaBox returns RenderFailed cleanly without SIGTRAP.
+        for (doc_id, box_spec) in [
+            (
+                "j_mb_1e20",
+                "0 0 100000000000000000000 100000000000000000000",
+            ),
+            (
+                "j_mb_1e30",
+                "0 0 1000000000000000000000000000000.0 1000000000000000000000000000000.0",
+            ),
+        ] {
+            let pdf_path = dir.join(format!("{doc_id}.pdf"));
+            std::fs::write(&pdf_path, build_single_page_pdf_with_mediabox(box_spec)).unwrap();
+            if bridge.open_document(doc_id, &pdf_path).is_ok() {
+                assert!(
+                    matches!(
+                        bridge.render_page_jpeg(doc_id, 0, 120, 2048),
+                        Err(PdfNativeError::RenderFailed(_))
+                    ),
+                    "extreme MediaBox {doc_id} must return RenderFailed without SIGTRAP"
+                );
+                bridge.close_document(doc_id);
+            }
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

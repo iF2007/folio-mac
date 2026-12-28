@@ -75,7 +75,7 @@ pub use engine::memory_guard::{
 pub use engine::pdf_native::{
     dark_filter_preserve_images, encode_png_rgba, normalize_pdf_rect_to_top_left, parse_tile_query,
     validate_doc_id, FallbackPdfBackend, NativePdfBackend, PdfNativeError, PdfPageInfo,
-    PdfTocEntry, TileCache, TileCacheKey, TileCacheStats, TileRequest, TileResult,
+    PdfTocEntry, RenderedImage, TileCache, TileCacheKey, TileCacheStats, TileRequest, TileResult,
     DEFAULT_TILE_CACHE_BYTES, MAX_TILE_BYTES, MAX_TILE_EDGE_PX,
 };
 pub use engine::rag::{
@@ -106,6 +106,13 @@ pub use providers::llm::{
     ChatResponse, ChatRole, ContentPart, LlmError, LlmGateway, OpenAiCompatDriver,
     OverrideLlmGateway, RerankItem, StreamEvent, ThinkingMode, VisionLlmOcrDriver,
 };
+pub use providers::local_server::{
+    build_llama_server_args, check_llama_server_health, ensure_local_vlm_ready,
+    probe_llama_server_capabilities, reclaim_listener, resolve_llama_server_binary,
+    resolve_local_vlm_weights, wait_vlm_ready_unlocked, LlamaServerCapabilities,
+    LoadedVlmSignature, LocalServerError, LocalVlmRuntimeManager, ManagedLocalServer,
+    ResolvedVlmWeights, VlmInFlightGuard,
+};
 pub use providers::mineru::{
     build_mineru_api_args, build_mineru_env, check_mineru_health_endpoint,
     effective_mineru_tier_ceiling, list_mineru_tiers_endpoint, mineru_version_near,
@@ -127,14 +134,18 @@ pub use providers::model_hub::{
     MINERU_COMPLETE_MARKER,
 };
 pub use providers::ocr::{
-    apply_source_transform_bbox, extract_mineru_zip, normalize_azure_v4, normalize_llamaparse_bbox,
+    apply_source_transform_bbox, clean_truncated_repeats, extract_mineru_zip,
+    interpolate_unaligned_bboxes, normalize_azure_v4, normalize_llamaparse_bbox,
     normalize_llamaparse_v2, normalize_mistral_ocr_4_1, normalize_paddleocr_vl,
     normalize_reducto_parse, normalize_textin_xparse, parse_docvortex_middle_json,
-    repair_inline_math_from_native, repair_ocr_recognition_text,
-    repair_parsed_document_from_native, repair_parsed_document_ocr_text,
-    validate_llamaparse_tier_version, validate_mineru_filename, validate_mistral_ocr_model,
-    validate_textin_dpi, BboxAligner, DocumentParser, ExtractedMinerUZip, MinerUV1Driver,
-    NativeLineRect, OcrError, OcrRequest, StructuredDocApiDriver, StructuredOcrKind,
+    parse_ovis_markdown_blocks, parse_ovis_structured_blocks, repair_inline_math_from_native,
+    repair_ocr_recognition_text, repair_parsed_document_from_native,
+    repair_parsed_document_ocr_text, validate_llamaparse_tier_version, validate_mineru_filename,
+    validate_mistral_ocr_model, validate_textin_dpi, vlm_ocr_profile, BboxAligner, DocumentParser,
+    ExtractedMinerUZip, MinerUV1Driver, NativeLineRect, OcrError, OcrRequest,
+    StructuredDocApiDriver, StructuredOcrKind, VlmOcrDriver, VlmOcrProfile, VlmOutputFormat,
+    GENERIC_VISION_PROFILE, GLM_OCR_PROFILE, OVIS_OCR3_DOCUMENT_MARKDOWN_PROMPT,
+    OVIS_OCR3_DOCUMENT_STRUCTURED_PROMPT, OVIS_OCR3_PROFILE,
 };
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

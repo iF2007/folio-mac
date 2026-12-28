@@ -35,10 +35,23 @@ function Harness() {
 }
 
 describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
-  it('syncs all 30 provider presets (including google_translate) and filters models per runtime', async () => {
+  it('syncs all 31 provider presets (including ovis_ocr3 & google_translate) and filters models per runtime', async () => {
     const { FALLBACK_MODELS } = await import('./defaults')
-    expect(FALLBACK_PROVIDERS).toHaveLength(30)
+    expect(FALLBACK_PROVIDERS).toHaveLength(31)
+    expect(FALLBACK_PROVIDERS.filter((p) => p.kind === 'local')).toHaveLength(9)
     expect(FALLBACK_PROVIDERS.some((p) => p.id === 'custom_local')).toBe(true)
+
+    const ovisOcr3 = FALLBACK_PROVIDERS.find((p) => p.id === 'ovis_ocr3')
+    expect(ovisOcr3).toBeDefined()
+    expect(ovisOcr3?.name).toBe('OvisOCR 3.0（本地 Metal）')
+    expect(ovisOcr3?.protocol).toBe('local_vlm_ocr')
+    expect(ovisOcr3?.base_url).toBe('http://127.0.0.1:18090/v1')
+    expect(ovisOcr3?.requires_api_key).toBe(false)
+    expect(ovisOcr3?.secret_key_id).toBeNull()
+    expect(ovisOcr3?.estimated_memory_mb).toBe(1390)
+    expect(ovisOcr3?.capabilities).toEqual(['ocr'])
+    expect(ovisOcr3?.default_models).toEqual(['OvisOCR3-Q4_K_M', 'OvisOCR3-Q8_0'])
+
     const googleTranslate = FALLBACK_PROVIDERS.find((p) => p.id === 'google_translate')
     expect(googleTranslate).toBeDefined()
     expect(googleTranslate?.protocol).toBe('google_translate_free')
@@ -46,12 +59,39 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(googleTranslate?.capabilities).toEqual(['translation'])
     expect(googleTranslate?.default_models).toEqual(['google-translate-free'])
 
-    expect(FALLBACK_MODELS).toHaveLength(9)
+    expect(FALLBACK_MODELS).toHaveLength(10)
     expect(FALLBACK_MODELS.find((m) => m.entry.id === 'MinerU-4.5_models_torch')?.entry.default_files).toHaveLength(15)
     expect(FALLBACK_MODELS.find((m) => m.entry.id === 'MinerU-4.5_models_onnx')?.entry.default_files).toHaveLength(15)
+    const ovisModel = FALLBACK_MODELS.find((m) => m.entry.id === 'OvisOCR3-GGUF')
+    expect(ovisModel).toBeDefined()
+    expect(ovisModel?.entry.purpose).toBe('ocr_vlm_ovis')
+    expect(ovisModel?.entry.hf_repo).toBe('prithivMLmods/ATH-MaaS-OvisOCR3-GGUF')
+    expect(ovisModel?.entry.modelscope_repo).toBe('prithivMLmods/ATH-MaaS-OvisOCR3-GGUF')
+    expect(ovisModel?.entry.total_size_bytes).toBe(736_644_000)
+    expect(ovisModel?.entry.default_files).toEqual([
+      {
+        filename: 'OvisOCR3.Q4_K_M.gguf',
+        size_bytes: 529_297_568,
+        sha256: 'c7b0faf006f146883dedaf1e3c886088e3a36eb8abbbb21f95122ec5c0166e1e',
+      },
+      {
+        filename: 'OvisOCR3.mmproj-bf16.gguf',
+        size_bytes: 207_346_432,
+        sha256: 'b75172bce7c24944f02b8dd6cf434b3d027b7cd89f94cde73dfd07f863d281ec',
+      },
+    ])
+
     expect(filterModelsForProvider('mdx_local', FALLBACK_MODELS)).toHaveLength(0)
     expect(filterModelsForProvider('ollama', FALLBACK_MODELS)).toHaveLength(0)
     expect(filterModelsForProvider('mineru_local', FALLBACK_MODELS).length).toBeGreaterThan(0)
+    expect(filterModelsForProvider('ovis_ocr3', FALLBACK_MODELS).map((m) => m.entry.id)).toEqual([
+      'OvisOCR3-GGUF',
+    ])
+    expect(
+      filterModelsForProvider('llama_cpp', FALLBACK_MODELS).some(
+        (m) => m.entry.purpose === 'ocr_vlm_ovis',
+      ),
+    ).toBe(false)
     expect(
       filterModelsForProvider('omlx', FALLBACK_MODELS).some((m) => m.entry.purpose === 'ocr_small_mps'),
     ).toBe(false)
@@ -213,7 +253,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       textParts.push(container.textContent ?? '')
     }
     fireEvent.click(screen.getByTestId('settings-tab-providers'))
-    for (const pid of ['zhipu_glm', 'openrouter', 'custom_local', 'google_translate']) {
+    for (const pid of ['ovis_ocr3', 'zhipu_glm', 'openrouter', 'custom_local', 'google_translate']) {
       fireEvent.click(screen.getByTestId(`provider-tab-${pid}`))
       textParts.push(container.textContent ?? '')
     }
@@ -690,6 +730,8 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(pickDefaultModelForCapability(byId('openai'), 'chat')).toBe('gpt-6.3-astra')
     expect(pickDefaultModelForCapability(byId('openai'), 'embedding')).toBe('text-embedding-3-small')
     expect(pickDefaultModelForCapability(byId('mineru_local'), 'ocr')).toBe('MinerU-4.5-standard')
+    expect(pickDefaultModelForCapability(byId('ovis_ocr3'), 'ocr')).toBe('OvisOCR3-Q4_K_M')
+    expect(pickDefaultModelForCapability(byId('ovis_ocr3'), 'chat')).toBeNull()
     expect(pickDefaultModelForCapability(byId('google_translate'), 'translation')).toBe(
       'google-translate-free',
     )
@@ -1092,5 +1134,137 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       expect(onSaveKey).toHaveBeenCalledTimes(2)
       expect(input.value).toBe('')
     })
+  })
+
+  it('renders OvisOCR 3.0 zero-friction card without API key clutter, shows OvisOCR3-GGUF download/Finder controls, and lights up ready dot when installed', async () => {
+    const { FALLBACK_PRESETS, FALLBACK_MODELS } = await import('./defaults')
+    const { ipc, isOvisOcrModelId } = await import('@/lib/ipc')
+
+    expect(isOvisOcrModelId('OvisOCR3-Q4_K_M')).toBe(true)
+    expect(isOvisOcrModelId('OvisOCR3-GGUF')).toBe(true)
+    expect(isOvisOcrModelId('ovisocr3-q4')).toBe(true)
+    expect(isOvisOcrModelId('MinerU-4.5-standard')).toBe(false)
+
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
+    const installedOvisCatalog = FALLBACK_MODELS.map((m) =>
+      m.entry.id === 'OvisOCR3-GGUF' ? { ...m, installed: true } : m,
+    )
+
+    const spyGetSettings = vi
+      .spyOn(ipc, 'getSettings')
+      .mockResolvedValue(createDefaultAppSettings('hybrid_fast'))
+    const spyGetPresets = vi
+      .spyOn(ipc, 'getPresets')
+      .mockResolvedValue(structuredClone(FALLBACK_PRESETS))
+    const spyListProviders = vi
+      .spyOn(ipc, 'listProviders')
+      .mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
+    const spyListModels = vi
+      .spyOn(ipc, 'listModelCatalog')
+      .mockResolvedValueOnce(structuredClone(FALLBACK_MODELS))
+      .mockResolvedValue(installedOvisCatalog)
+    const spyGetMemory = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
+      device_profile: 'M1 Pro 16GB',
+      total_unified_memory_mb: 16384,
+      app_safe_limit_mb: 8704,
+      naive_sum_mb: 1670,
+      peak_active_mb: 1670,
+      resident_mb: 0,
+      active_local_providers: ['ovis_ocr3', 'omlx', 'mdx_local'],
+      mutual_exclusion_groups: [],
+      over_safe_limit: false,
+      pressure_level: 'normal',
+      vlm_idle_unload_secs: 90,
+      translator_idle_unload_secs: 180,
+      summary: 'ok',
+    })
+    const spySecrets = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: false,
+      status: 'stopped',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+    const spyReveal = vi
+      .spyOn(ipc, 'revealModelInFinder')
+      .mockResolvedValue('/Users/test/Library/Application Support/com.folio-mac.app/models/OvisOCR3-GGUF')
+    const spyTestConn = vi
+      .spyOn(ipc, 'testProviderConnection')
+      .mockResolvedValue(['OvisOCR3-Q4_K_M'])
+
+    try {
+      // Uninstalled state: shows one-click download button (703 MB), no API Key / custom gateway clutter
+      const firstRender = render(
+        <TooltipProvider>
+          <ServiceHub
+            offlineLock={false}
+            initialTab="providers"
+            initialProviderId="ovis_ocr3"
+            onOfflineLockChange={vi.fn()}
+            onActiveCloudCountChange={vi.fn()}
+          />
+        </TooltipProvider>,
+      )
+
+      await waitFor(() => {
+        expect(screen.getByTestId('provider-editor-ovis_ocr3')).toBeInTheDocument()
+      })
+      expect(screen.getByTestId('local-vlm-ocr-summary')).toBeInTheDocument()
+      expect(screen.getByTestId('no-api-key-badge')).toHaveTextContent(
+        SERVICE_HUB_COPY.noApiKeyRequired,
+      )
+      expect(screen.queryByPlaceholderText(SERVICE_HUB_COPY.apiKeyPlaceholder)).not.toBeInTheDocument()
+      expect(screen.queryByTestId('custom-gateway-config')).not.toBeInTheDocument()
+      expect(screen.getByTestId('readonly-model-dir')).toHaveTextContent(DEFAULT_MODEL_DIR)
+      expect(screen.getByTestId('model-card-OvisOCR3-GGUF')).toBeInTheDocument()
+      expect(screen.getByTestId('download-model-OvisOCR3-GGUF')).toHaveTextContent(
+        SERVICE_HUB_COPY.downloadOvisOcr3,
+      )
+      expect(screen.queryByTestId('reveal-model-OvisOCR3-GGUF')).not.toBeInTheDocument()
+      expect(screen.getByTestId('test-connection-btn')).toHaveTextContent(
+        SERVICE_HUB_COPY.checkLocalVlmReady,
+      )
+
+      // Readiness check succeeds cleanly via testProviderConnection
+      fireEvent.click(screen.getByTestId('test-connection-btn'))
+      await waitFor(() => {
+        expect(spyTestConn).toHaveBeenCalledWith('ovis_ocr3', 'http://127.0.0.1:18090/v1')
+        expect(screen.getByTestId('connection-test-result')).toHaveTextContent(/OvisOCR3-Q4_K_M/)
+      })
+
+      firstRender.unmount()
+
+      // Installed state: green status dot in sidebar + Reveal in Finder control
+      render(
+        <TooltipProvider>
+          <ServiceHub
+            offlineLock={false}
+            initialTab="providers"
+            initialProviderId="ovis_ocr3"
+            onOfflineLockChange={vi.fn()}
+            onActiveCloudCountChange={vi.fn()}
+          />
+        </TooltipProvider>,
+      )
+
+      const revealBtn = await screen.findByTestId('reveal-model-OvisOCR3-GGUF')
+      const ovisTab = screen.getByTestId('provider-tab-ovis_ocr3')
+      expect(ovisTab.querySelector('.bg-status-ok')).not.toBeNull()
+
+      fireEvent.click(revealBtn)
+      await waitFor(() => {
+        expect(spyReveal).toHaveBeenCalledWith('OvisOCR3-GGUF')
+      })
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      spyGetSettings.mockRestore()
+      spyGetPresets.mockRestore()
+      spyListProviders.mockRestore()
+      spyListModels.mockRestore()
+      spyGetMemory.mockRestore()
+      spySecrets.mockRestore()
+      spyHealth.mockRestore()
+      spyReveal.mockRestore()
+      spyTestConn.mockRestore()
+    }
   })
 })

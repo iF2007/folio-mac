@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.0-alpha.8). Leave empty to build artifacts only.'
+        description: 'Release tag name (e.g. v0.1.1-alpha.1). Leave empty to build artifacts only.'
         required: false
         type: string
       create_release:
@@ -121,7 +121,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    runs-on: ubuntu-24.04
+    runs-on: macos-15
     needs: [build-macos-arm64]
     if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.create_release == true && inputs.tag != '') }}
     steps:
@@ -159,13 +159,13 @@ jobs:
               ;;
           esac
 
-          (cd release-assets && sha256sum -- * | sort -k2 > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt ./SHA256SUMS.txt)
+          (cd release-assets && shasum -a 256 -- * | sort -k2 > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt ./SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
 
           cat <<EOF > RELEASE_NOTES.md
           ## Folio ${TAG}
 
-          > **Target platform:** **macOS Apple Silicon (\`arm64\`, macOS 14.0+)** with native CoreGraphics/PDFKit rendering and local **MinerU 4.5.6** OCR reflow (16 GB M1 Pro baseline).
+          > **Target platform:** **macOS Apple Silicon (\`arm64\`, macOS 14.0+)** with native CoreGraphics/PDFKit rendering and local **OvisOCR 3.0 (Metal)** + **MinerU 4.5.6** OCR reflow (16 GB M1 Pro baseline).
 
           ### Install on macOS Apple Silicon (un-notarized build)
 
@@ -185,7 +185,7 @@ jobs:
 
           ### Documentation
 
-          - [OCR Benchmark (MinerU 4.5.6 on Apple Silicon)](https://github.com/${{ github.repository }}/blob/${TAG}/docs/OCR_BENCHMARK.md)
+          - [OCR Benchmark (OvisOCR 3.0 & MinerU 4.5.6 on Apple Silicon)](https://github.com/${{ github.repository }}/blob/${TAG}/docs/OCR_BENCHMARK.md)
           - [macOS Packaging & Signing](https://github.com/${{ github.repository }}/blob/${TAG}/docs/PACKAGING_MACOS.md)
           - [Release Policy](https://github.com/${{ github.repository }}/blob/${TAG}/docs/RELEASE.md)
           - [End-to-End Verification Report](https://github.com/${{ github.repository }}/blob/${TAG}/docs/E2E_VERIFICATION_REPORT.md)

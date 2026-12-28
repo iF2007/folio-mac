@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Reproducible OCR accuracy & performance benchmark harness for MinerU 4.5.x.
+"""Reproducible OCR accuracy & performance benchmark harness for MinerU 4.5.x and OvisOCR 3.0.
 
-Runs the 10-case CC0 synthetic dataset in tests/ocr_cases/ through MinerU 4.5.x
-locally (ONNX for `flash`, `basic_auto`, `basic_ocr`; local `llama-cpp` Metal
-VLM via `--local-vlm` or an OpenAI-compatible VLM server via `--vlm-server-url`
-for `standard` / `advanced`).
+Runs the 10-case CC0 synthetic dataset in tests/ocr_cases/ through either:
+  - `--engine mineru` (default): MinerU 4.5.x locally (ONNX for `flash`,
+    `basic_auto`, `basic_ocr`; local `llama-cpp` Metal VLM via `--local-vlm`
+    or an OpenAI-compatible VLM server via `--vlm-server-url` for `standard`
+    / `advanced`).
+  - `--engine ovis_ocr3`: OvisOCR 3.0 (`OvisOCR3-GGUF`) via bundled
+    `llama-server` Metal (`structured` / `markdown` modes, `--parallel 2`,
+    `--dpi 120`, `--image-max-tokens 1024`).
 
 Uses a temporary read-only-linked MINERU_HOME and temp output directory so
 neither the source --model-dir / --mineru-home nor the repository working tree
@@ -16,6 +20,13 @@ Usage:
         --model-dir "$HOME/Library/Application Support/com.folio-mac.app/models" \
         --modes flash,basic_auto,basic_ocr \
         --output-json tests/ocr_cases/results/mineru_4_5_6_apple_silicon_onnx.json
+
+    # Local OvisOCR 3.0 (Metal llama-server, Q4_K_M + mmproj-bf16)
+    ~/mineru-venv/bin/python scripts/eval_ocr.py \
+        --engine ovis_ocr3 \
+        --modes structured,markdown \
+        --parallel 2 \
+        --output-json tests/ocr_cases/results/ovisocr3_q4km_apple_silicon.json
 
     # Local llama-cpp Metal VLM (standard, simple single-page cases only on 16 GB)
     ~/mineru-venv/bin/python scripts/eval_ocr.py \
@@ -37,20 +48,26 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
+import concurrent.futures
 import html
 import importlib.metadata as importlib_metadata
+import io
 import json
 import math
 import os
 import platform
 import re
 import resource
+import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from collections import Counter
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -785,6 +802,836 @@ MODE_SPECS: dict[str, ModeSpec] = {
     "advanced": ModeSpec("advanced", "advanced", "auto"),
 }
 
+OVIS_OCR3_MODES: tuple[str, ...] = ("structured", "markdown")
+
+OVIS_OCR3_STRUCTURED_PROMPT = """Analyze the document structure and extract text content. Return a single JSON array in natural reading order.
+
+Each element follows this schema:
+`{"bbox": [x_min, y_min, x_max, y_max], "category": "string", "content": "string"}`
+
+Rules:
+1. The bbox coordinates are integers scaled to [0, 1000).
+2. The category is exactly one of:
+["abstract", "algorithm", "aside_text", "chart", "content", "display_formula", "doc_title", "figure_title", "footer", "footer_image", "footnote", "formula_number", "header", "header_image", "image", "inline_formula", "number", "paragraph_title", "reference_content", "seal", "table", "text", "vertical_text", "vision_footnote"].
+3. The content formatting depends on category:
+- For "footer_image", "header_image", "image", or "chart": write as an HTML image tag <img src="images/bbox_{x_min}_{y_min}_{x_max}_{y_max}.jpg" />.
+- For "display_formula" or "inline_formula": write in LaTeX.
+- For "table": write as a standard HTML `<table>...</table>`.
+- Otherwise: write in Markdown.
+4. Output must be strictly valid JSON. Properly escape quotes and special characters inside content."""
+
+OVIS_OCR3_MARKDOWN_PROMPT = (
+    "Extract all readable content from the image in natural human reading order and "
+    "output the result as a single Markdown document. For charts or images, represent "
+    'them using an HTML image tag: <img src="images/bbox_{left}_{top}_{right}_{bottom}.jpg" />, '
+    "where left, top, right, bottom are bounding box coordinates scaled to [0, 1000). "
+    "Format formulas as LaTeX. Format tables as HTML: <table>...</table>. Transcribe all "
+    "other text as standard Markdown. Preserve the original text without translation or paraphrasing."
+)
+
+
+def _sanitize_display_path(path: Path) -> str:
+    home = str(Path.home())
+    raw = str(path)
+    if raw == home:
+        return "~"
+    if raw.startswith(home + os.sep):
+        return "~" + raw[len(home) :]
+    return raw
+
+
+def _resolve_llama_server_bin(explicit: str | None = None) -> Path:
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    env_bin = os.environ.get("FOLIO_LLAMA_SERVER_BIN", "").strip()
+    if env_bin:
+        candidates.append(Path(env_bin).expanduser())
+    venv_roots: list[Path] = []
+    for root in (
+        Path(sys.executable).parent.parent,
+        Path.home() / "mineru-venv",
+        Path(sys.executable).resolve().parent.parent,
+    ):
+        if root not in venv_roots:
+            venv_roots.append(root)
+    for venv_root in venv_roots:
+        lib_dir = venv_root / "lib"
+        if lib_dir.is_dir():
+            for py_dir in sorted(lib_dir.glob("python3.*")):
+                candidates.append(py_dir / "site-packages" / "mineru_llama_cpp" / "bin" / "llama-server")
+    for fixed in ("/opt/homebrew/bin/llama-server", "/usr/local/bin/llama-server", str(Path.home() / ".local/bin/llama-server")):
+        candidates.append(Path(fixed))
+    which_bin = shutil.which("llama-server")
+    if which_bin:
+        candidates.append(Path(which_bin))
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    raise FileNotFoundError(
+        "Unable to locate executable llama-server (checked FOLIO_LLAMA_SERVER_BIN, ~/mineru-venv, Homebrew, PATH)."
+    )
+
+
+def _resolve_ovis_weights(model_dir: Path, requested_quant: str = "Q4_K_M") -> tuple[Path, Path]:
+    roots = [
+        model_dir / "OvisOCR3-GGUF",
+        model_dir / "prithivMLmods--ATH-MaaS-OvisOCR3-GGUF",
+        model_dir,
+    ]
+    models: list[Path] = []
+    mmprojs: list[Path] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for entry in sorted(root.iterdir()):
+            if not entry.is_file() or not entry.name.lower().endswith(".gguf"):
+                continue
+            if "mmproj" in entry.name.lower():
+                mmprojs.append(entry)
+            else:
+                models.append(entry)
+    if not models or not mmprojs:
+        raise FileNotFoundError(
+            f"Missing OvisOCR3 GGUF or mmproj weights under {model_dir / 'OvisOCR3-GGUF'}"
+        )
+    quant_low = requested_quant.lower()
+    model_path = next((p for p in models if quant_low in p.name.lower()), None) or next(
+        (p for p in models if "q4_k_m" in p.name.lower()), models[0]
+    )
+    mmproj_path = next((p for p in mmprojs if "bf16" in p.name.lower()), mmprojs[0])
+    return model_path, mmproj_path
+
+
+def _probe_llama_optional_flags(llama_bin: Path) -> set[str]:
+    try:
+        proc = subprocess.run(
+            [str(llama_bin), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        help_text = f"{proc.stdout}\n{proc.stderr}"
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return {
+        flag
+        for flag in ("--kv-unified", "--reasoning-budget", "--image-min-tokens", "--image-max-tokens")
+        if flag in help_text
+    }
+
+
+def _pick_free_loopback_port(preferred: int = 18940) -> int:
+    for port in (preferred, 0):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(("127.0.0.1", port))
+                return int(sock.getsockname()[1])
+            except OSError:
+                continue
+    raise RuntimeError("Unable to bind an ephemeral loopback port for llama-server.")
+
+
+def _render_ovis_case_jpegs(
+    case_path: Path,
+    dpi: int = 120,
+    jpeg_quality: int = 85,
+    max_edge_px: int = 1536,
+) -> list[tuple[bytes, str, tuple[int, int]]]:
+    """Mirror Folio's render_page_for_vlm: JPEG rasterization for PDFs, lossless passthrough for images."""
+    from PIL import Image
+
+    def _encode_jpeg(pil_img: Any) -> tuple[bytes, str, tuple[int, int]]:
+        img = pil_img.convert("RGB")
+        w, h = img.size
+        if max(w, h) > max_edge_px:
+            scale = max_edge_px / float(max(w, h))
+            img = img.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=jpeg_quality)
+        return buf.getvalue(), "image/jpeg", img.size
+
+    if case_path.suffix.lower() == ".pdf":
+        import pypdfium2 as pdfium
+
+        pdf = pdfium.PdfDocument(str(case_path))
+        pages: list[tuple[bytes, str, tuple[int, int]]] = []
+        scale = dpi / 72.0
+        for idx in range(len(pdf)):
+            bitmap = pdf[idx].render(scale=scale)
+            pages.append(_encode_jpeg(bitmap.to_pil()))
+        return pages
+
+    ext = case_path.suffix.lower()
+    mime_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+    with Image.open(case_path) as img:
+        w, h = img.size
+        if ext in mime_map and max(w, h) <= max_edge_px:
+            return [(case_path.read_bytes(), mime_map[ext], (w, h))]
+        return [_encode_jpeg(img)]
+
+
+def _strip_ovis_think_and_fences(raw: str) -> str:
+    s = raw.strip()
+    if "</think>" in s:
+        s = s.split("</think>", 1)[1].strip()
+    s = re.sub(r"^```(?:json|markdown|md)?\s*\n?", "", s, flags=re.I)
+    s = re.sub(r"\n?```\s*$", "", s)
+    return s.strip()
+
+
+def _strip_ovis_md_heading(text: str) -> str:
+    return re.sub(r"^#{1,6}\s+", "", text.strip())
+
+
+def _clean_ovis_latex(expr: str) -> str:
+    s = expr.strip()
+    for open_tok, close_tok in (("$$", "$$"), ("\\[", "\\]"), ("$", "$")):
+        if s.startswith(open_tok) and s.endswith(close_tok) and len(s) >= len(open_tok) + len(close_tok):
+            inner = s[len(open_tok) : len(s) - len(close_tok)].strip()
+            if inner or len(open_tok) > 1:
+                return inner
+    return s
+
+
+def _clean_ovis_truncated_repeats(text: str) -> str:
+    n = len(text)
+    if n < 24:
+        return text
+    for pat in range(4, min(n // 3, 200) + 1):
+        tail = text[n - pat :]
+        count = 1
+        start = n - pat
+        while start >= pat and text[start - pat : start] == tail:
+            start -= pat
+            count += 1
+        if count >= 3 and pat * count >= 24:
+            return text[: start + pat].rstrip()
+    return text
+
+
+def _scale_ovis_bbox(raw_bbox: Any) -> list[float]:
+    if (
+        isinstance(raw_bbox, list)
+        and len(raw_bbox) == 4
+        and all(isinstance(v, (int, float)) and math.isfinite(v) for v in raw_bbox)
+    ):
+        x0 = max(0.0, min(1.0, float(raw_bbox[0]) / 1000.0))
+        y0 = max(0.0, min(1.0, float(raw_bbox[1]) / 1000.0))
+        x1 = max(0.0, min(1.0, float(raw_bbox[2]) / 1000.0))
+        y1 = max(0.0, min(1.0, float(raw_bbox[3]) / 1000.0))
+        if x1 <= x0:
+            x1 = min(1.0, x0 + 0.001)
+        if y1 <= y0:
+            y1 = min(1.0, y0 + 0.001)
+        if x1 <= x0:
+            x0 = max(0.0, x1 - 0.001)
+        if y1 <= y0:
+            y0 = max(0.0, y1 - 0.001)
+        return [round(x0, 6), round(y0, 6), round(x1, 6), round(y1, 6)]
+    return [0.01, 0.01, 0.99, 0.99]
+
+
+def ovis_structured_to_middle_page(raw_text: str, page_idx: int) -> tuple[dict[str, Any], bool]:
+    """Adapt OvisOCR 3.0 document_structured JSON array to docvortex.middle page dict."""
+    cleaned = _strip_ovis_think_and_fences(raw_text)
+    parsed: Any = None
+    try:
+        parsed = json.loads(cleaned)
+    except Exception:
+        m = re.search(r"\[.*\]", cleaned, flags=re.S)
+        if m:
+            try:
+                parsed = json.loads(m.group(0))
+            except Exception:
+                parsed = None
+    if not isinstance(parsed, list):
+        return ovis_markdown_to_middle_page(raw_text, page_idx), False
+
+    blocks: list[dict[str, Any]] = []
+    for idx, item in enumerate(parsed):
+        if not isinstance(item, dict):
+            continue
+        cat = str(item.get("category", "text")).strip().lower()
+        content = str(item.get("content", "") or "")
+        bbox = _scale_ovis_bbox(item.get("bbox"))
+        if cat in ("display_formula", "inline_formula"):
+            blocks.append({
+                "type": "equation",
+                "index": idx,
+                "bbox": bbox,
+                "content": _clean_ovis_latex(content),
+            })
+        elif cat == "table":
+            blocks.append({
+                "type": "table",
+                "index": idx,
+                "bbox": bbox,
+                "content": [{"type": "table_body", "content": content}],
+            })
+        elif cat in ("doc_title", "paragraph_title"):
+            blocks.append({
+                "type": cat,
+                "index": idx,
+                "bbox": bbox,
+                "content": _strip_ovis_md_heading(content),
+            })
+        elif cat in ("image", "chart", "header_image", "footer_image", "seal"):
+            blocks.append({
+                "type": "image",
+                "index": idx,
+                "bbox": bbox,
+                "content": "",
+            })
+        else:
+            blocks.append({
+                "type": "text",
+                "index": idx,
+                "bbox": bbox,
+                "content": _strip_ovis_md_heading(content),
+            })
+    return {"page_idx": page_idx, "blocks": blocks}, True
+
+
+def ovis_markdown_to_middle_page(raw_text: str, page_idx: int) -> dict[str, Any]:
+    """Adapt OvisOCR 3.0 document_markdown output to docvortex.middle page dict."""
+    cleaned = _clean_ovis_truncated_repeats(_strip_ovis_think_and_fences(raw_text))
+    blocks: list[dict[str, Any]] = []
+    # Match only real `<table ...>` / `<table>` tags (never `<tablet>`).
+    pattern = re.compile(r"(<table(?=[\s>])[^>]*>.*?</table>|\$\$.*?\$\$|\\\[.*?\\\])", flags=re.S | re.I)
+    img_bbox_re = re.compile(r"<img\b[^>]*bbox_(\d+)_(\d+)_(\d+)_(\d+)[^>]*>", flags=re.I)
+    heading_re = re.compile(r"^(#{1,6})\s+(.+)$")
+
+    def _push_prose_lines(buf: list[str]) -> None:
+        text = "\n".join(buf).strip()
+        buf.clear()
+        if text:
+            blocks.append({
+                "type": "text",
+                "index": len(blocks),
+                "bbox": [0.05, 0.05, 0.95, 0.95],
+                "content": text,
+            })
+
+    for part in pattern.split(cleaned):
+        p = part.strip()
+        if not p:
+            continue
+        if re.match(r"^<table(?=[\s>])", p, flags=re.I):
+            blocks.append({
+                "type": "table",
+                "index": len(blocks),
+                "bbox": [0.05, 0.05, 0.95, 0.95],
+                "content": [{"type": "table_body", "content": p}],
+            })
+        elif (p.startswith("$$") and p.endswith("$$")) or (p.startswith("\\[") and p.endswith("\\]")):
+            expr = _clean_ovis_latex(p)
+            if expr:
+                blocks.append({
+                    "type": "equation",
+                    "index": len(blocks),
+                    "bbox": [0.05, 0.05, 0.95, 0.95],
+                    "content": expr,
+                })
+        else:
+            for chunk in re.split(r"\n\s*\n", p):
+                prose_buf: list[str] = []
+                for raw_line in chunk.splitlines():
+                    line = raw_line.strip()
+                    if not line:
+                        _push_prose_lines(prose_buf)
+                        continue
+                    img_m = img_bbox_re.fullmatch(line)
+                    if img_m:
+                        _push_prose_lines(prose_buf)
+                        blocks.append({
+                            "type": "image",
+                            "index": len(blocks),
+                            "bbox": _scale_ovis_bbox([int(g) for g in img_m.groups()]),
+                            "content": "",
+                        })
+                        continue
+                    if img_bbox_re.search(line):
+                        _push_prose_lines(prose_buf)
+                        cursor = 0
+                        for m in img_bbox_re.finditer(line):
+                            before = line[cursor : m.start()].strip()
+                            if before:
+                                blocks.append({
+                                    "type": "text",
+                                    "index": len(blocks),
+                                    "bbox": [0.05, 0.05, 0.95, 0.95],
+                                    "content": before,
+                                })
+                            blocks.append({
+                                "type": "image",
+                                "index": len(blocks),
+                                "bbox": _scale_ovis_bbox([int(g) for g in m.groups()]),
+                                "content": "",
+                            })
+                            cursor = m.end()
+                        after = line[cursor:].strip()
+                        if after:
+                            prose_buf.append(after)
+                        continue
+                    h_m = heading_re.match(line)
+                    if h_m:
+                        _push_prose_lines(prose_buf)
+                        hashes, heading_text = h_m.group(1), h_m.group(2).strip()
+                        if heading_text:
+                            blocks.append({
+                                "type": "doc_title" if len(hashes) == 1 else "paragraph_title",
+                                "index": len(blocks),
+                                "bbox": [0.05, 0.05, 0.95, 0.95],
+                                "content": heading_text,
+                            })
+                        continue
+                    prose_buf.append(line)
+                _push_prose_lines(prose_buf)
+    return {"page_idx": page_idx, "blocks": blocks}
+
+
+def _call_ovis_llama_server(
+    port: int,
+    img_bytes: bytes,
+    mime: str,
+    prompt: str,
+    model_id: str,
+    max_tokens: int = 4096,
+) -> dict[str, Any]:
+    b64 = base64.b64encode(img_bytes).decode("ascii")
+    payload = {
+        "model": model_id,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                    {"type": "text", "text": prompt},
+                ],
+            }
+        ],
+        "temperature": 0.0,
+        "max_tokens": max_tokens,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/chat/completions",
+        data=data,
+        headers={"Content-Type": "application/json"},
+    )
+    t0 = time.perf_counter()
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    choice = body["choices"][0]
+    usage = body.get("usage", {})
+    timings = body.get("timings", {})
+    return {
+        "content": choice["message"].get("content") or "",
+        "finish_reason": choice.get("finish_reason"),
+        "latency_ms": dt_ms,
+        "prompt_tokens": usage.get("prompt_tokens"),
+        "completion_tokens": usage.get("completion_tokens"),
+        "prompt_ms": timings.get("prompt_ms"),
+        "predicted_ms": timings.get("predicted_ms"),
+        "predicted_per_second": timings.get("predicted_per_second"),
+    }
+
+
+def _wait_llama_server_health(port: int, proc: subprocess.Popen[bytes], timeout_s: float = 90.0) -> float:
+    t0 = time.perf_counter()
+    deadline = t0 + timeout_s
+    while time.perf_counter() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"llama-server exited early with rc={proc.returncode}")
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as resp:
+                if resp.status == 200:
+                    return (time.perf_counter() - t0) * 1000.0
+        except Exception:
+            pass
+        time.sleep(0.05)
+    raise TimeoutError(f"llama-server health timeout after {timeout_s:.1f}s on port {port}")
+
+
+def run_ovis_ocr3_benchmark(args: argparse.Namespace) -> int:
+    cases_dir = args.cases_dir.resolve()
+    manifest_path = cases_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"Missing {manifest_path}. Run scripts/generate_ocr_cases.py first.")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    case_ids = [c["case_id"] for c in manifest["cases"]]
+    if args.cases:
+        selected = {c.strip() for c in args.cases.split(",") if c.strip()}
+        case_ids = [cid for cid in case_ids if cid in selected]
+    if not case_ids:
+        raise ValueError("No matching OCR test cases selected.")
+
+    requested_modes = [m.strip() for m in args.modes.split(",") if m.strip()]
+    if requested_modes == ["flash", "basic_auto", "basic_ocr"]:
+        requested_modes = ["structured", "markdown"]
+    for m in requested_modes:
+        if m not in OVIS_OCR3_MODES:
+            raise ValueError(
+                f"Unknown OvisOCR 3.0 mode '{m}'. Supported: {', '.join(OVIS_OCR3_MODES)}"
+            )
+
+    source_models_dir = _resolve_source_models_dir(args.model_dir, args.mineru_home)
+    llama_bin = _resolve_llama_server_bin(args.llama_bin)
+    quant = args.vlm_model or "Q4_K_M"
+    model_path, mmproj_path = _resolve_ovis_weights(source_models_dir, requested_quant=quant)
+    optional_flags = _probe_llama_optional_flags(llama_bin)
+    port = _pick_free_loopback_port(18940)
+    parallel = max(1, int(args.parallel))
+    dpi = max(72, int(args.dpi))
+    image_max_tokens = max(256, int(args.image_max_tokens))
+
+    cmd = [
+        str(llama_bin),
+        "--model", str(model_path),
+        "--mmproj", str(mmproj_path),
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "--ctx-size", "8192",
+        "--parallel", str(parallel),
+        "-ngl", "99",
+        "--flash-attn", "on",
+    ]
+    if "--kv-unified" in optional_flags:
+        cmd.append("--kv-unified")
+    if "--reasoning-budget" in optional_flags:
+        cmd.extend(["--reasoning-budget", "0"])
+    if "--image-min-tokens" in optional_flags:
+        cmd.extend(["--image-min-tokens", "256"])
+    if "--image-max-tokens" in optional_flags:
+        cmd.extend(["--image-max-tokens", str(image_max_tokens)])
+
+    host_meta = collect_host_metadata()
+    model_id = model_path.stem.replace(".", "-")
+    print(
+        f"Running OvisOCR 3.0 ({model_path.name} + {mmproj_path.name}) benchmark "
+        f"({len(case_ids)} cases x {len(requested_modes)} modes, dpi={dpi}, "
+        f"image_max_tokens={image_max_tokens}, parallel={parallel}, "
+        f"host={host_meta['cpu_model']} / {host_meta['memory_gib']} GiB)..."
+    )
+
+    root_pid = os.getpid()
+    proc: subprocess.Popen[bytes] | None = None
+    stderr_file: Any = None
+    scratch_ctx = tempfile.TemporaryDirectory(prefix="folio_ovis_eval_")
+    try:
+        stderr_path = Path(scratch_ctx.name) / "llama_server.stderr.log"
+        stderr_file = open(stderr_path, "wb")
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_file,
+            start_new_session=True,
+        )
+        cold_start_ms = _wait_llama_server_health(port, proc, timeout_s=90.0)
+        _, rss_after_load_mb = read_process_tree_rss_mb(proc.pid)
+        print(
+            f"  [llama-server] ready on 127.0.0.1:{port} in {cold_start_ms:.1f}ms "
+            f"(serverRSS={rss_after_load_mb:.1f}MB)"
+        )
+
+        runs: list[dict[str, Any]] = []
+        aggregates: dict[str, dict[str, Any]] = {}
+
+        for mode_id in requested_modes:
+            prompt = OVIS_OCR3_STRUCTURED_PROMPT if mode_id == "structured" else OVIS_OCR3_MARKDOWN_PROMPT
+            mode_runs: list[dict[str, Any]] = []
+            mode_json_valid_pages = 0
+            mode_total_pages = 0
+            mode_pred_tokens = 0
+            mode_pred_ms = 0.0
+
+            for case_idx, cid in enumerate(case_ids):
+                gt = json.loads((cases_dir / "gt" / f"{cid}.json").read_text(encoding="utf-8"))
+                input_path = cases_dir / gt["input"]
+                rss_before, tree_rss_before = read_process_tree_rss_mb(root_pid)
+                _, srv_rss_before = read_process_tree_rss_mb(proc.pid)
+                t0 = time.perf_counter()
+                parse_error: str | None = None
+                middle_dict: dict[str, Any] = {}
+                render_ms = 0.0
+                page_timings: list[dict[str, Any]] = []
+                img_sizes: list[list[int]] = []
+                img_bytes_list: list[int] = []
+                json_valid_count = 0
+
+                with _TreeRssSampler(root_pid) as self_sampler, _TreeRssSampler(proc.pid) as srv_sampler:
+                    try:
+                        t_r0 = time.perf_counter()
+                        rendered = _render_ovis_case_jpegs(input_path, dpi=dpi, jpeg_quality=85)
+                        render_ms = (time.perf_counter() - t_r0) * 1000.0
+                        img_sizes = [[w, h] for _, _, (w, h) in rendered]
+                        img_bytes_list = [len(b) for b, _, _ in rendered]
+
+                        if len(rendered) > 1 and parallel > 1:
+                            with concurrent.futures.ThreadPoolExecutor(
+                                max_workers=min(parallel, len(rendered))
+                            ) as pool:
+                                resps = list(
+                                    pool.map(
+                                        lambda item: _call_ovis_llama_server(
+                                            port, item[0], item[1], prompt, model_id
+                                        ),
+                                        rendered,
+                                    )
+                                )
+                        else:
+                            resps = [
+                                _call_ovis_llama_server(port, b, mime, prompt, model_id)
+                                for b, mime, _ in rendered
+                            ]
+
+                        middle_pages: list[dict[str, Any]] = []
+                        for p_idx, resp in enumerate(resps):
+                            if mode_id == "structured":
+                                mp, ok = ovis_structured_to_middle_page(resp["content"], p_idx)
+                                if ok:
+                                    json_valid_count += 1
+                            else:
+                                mp = ovis_markdown_to_middle_page(resp["content"], p_idx)
+                                json_valid_count += 1
+                            middle_pages.append(mp)
+                            if resp.get("completion_tokens"):
+                                mode_pred_tokens += int(resp["completion_tokens"])
+                            if resp.get("predicted_ms"):
+                                mode_pred_ms += float(resp["predicted_ms"])
+                            page_timings.append({
+                                "latency_ms": round(float(resp["latency_ms"]), 1),
+                                "prompt_tokens": resp.get("prompt_tokens"),
+                                "completion_tokens": resp.get("completion_tokens"),
+                                "prompt_ms": round(float(resp["prompt_ms"]), 1) if resp.get("prompt_ms") else None,
+                                "predicted_ms": round(float(resp["predicted_ms"]), 1) if resp.get("predicted_ms") else None,
+                                "tok_per_s": round(float(resp["predicted_per_second"]), 1)
+                                if resp.get("predicted_per_second")
+                                else None,
+                                "finish_reason": resp.get("finish_reason"),
+                            })
+                        middle_dict = {
+                            "schema": "docvortex.middle",
+                            "schema_version": "ovisocr-3.0",
+                            "pages": middle_pages,
+                        }
+                    except Exception as exc:
+                        parse_error = f"{type(exc).__name__}: {exc}"
+
+                wall_ms = (time.perf_counter() - t0) * 1000.0
+                rss_after, tree_rss_after = read_process_tree_rss_mb(root_pid)
+                _, srv_rss_after = read_process_tree_rss_mb(proc.pid)
+                rss_peak = max(peak_rss_mb(), self_sampler.peak_self_rss_mb)
+                peak_tree_rss = round(
+                    max(
+                        self_sampler.peak_tree_rss_mb,
+                        tree_rss_before,
+                        tree_rss_after,
+                        srv_sampler.peak_tree_rss_mb,
+                        srv_rss_before,
+                        srv_rss_after,
+                    ),
+                    2,
+                )
+                peak_srv_rss = round(
+                    max(srv_sampler.peak_tree_rss_mb, srv_rss_before, srv_rss_after), 2
+                )
+
+                pages_n = max(1, int(gt.get("pages", 1)))
+                mode_total_pages += pages_n
+                mode_json_valid_pages += json_valid_count
+                is_cold = case_idx == 0
+                metrics = evaluate_prediction(middle_dict, gt) if not parse_error else None
+
+                rec: dict[str, Any] = {
+                    "case_id": cid,
+                    "mode": mode_id,
+                    "tier": "standard" if mode_id == "structured" else "basic",
+                    "parse_mode_requested": "ocr",
+                    "input": gt["input"],
+                    "input_bytes": input_path.stat().st_size,
+                    "category": gt.get("category"),
+                    "is_cold_tier_call": is_cold,
+                    "error": parse_error,
+                    "render_ms": round(render_ms, 2),
+                    "wall_ms": round(wall_ms, 2),
+                    "ms_per_page": round(wall_ms / pages_n, 2),
+                    "pages_per_minute": round((pages_n / (wall_ms / 60000.0)), 2) if wall_ms > 0 else 0.0,
+                    "img_sizes": img_sizes,
+                    "img_bytes": img_bytes_list,
+                    "page_timings": page_timings,
+                    "json_valid_pages": f"{json_valid_count}/{pages_n}",
+                    "rss_mb": rss_after,
+                    "rss_before_mb": rss_before,
+                    "rss_after_mb": rss_after,
+                    "peak_rss_mb": rss_peak,
+                    "server_peak_rss_mb": peak_srv_rss,
+                    "peak_tree_rss_mb": peak_tree_rss,
+                    "metrics": metrics,
+                }
+                runs.append(rec)
+                mode_runs.append(rec)
+
+                if parse_error:
+                    print(f"  [{mode_id:<10}] {cid:<28} ERROR: {parse_error}")
+                else:
+                    assert metrics is not None
+                    kr = metrics["key_terms"]
+                    kt_str = f"{kr['found']}/{kr['total']}"
+                    tbl = metrics["table"]
+                    tbl_str = f"tblF1={tbl['f1']:.2f}" if tbl else "-"
+                    fml = metrics["formula"]
+                    fml_str = f"eqSim={fml['mean_token_similarity']:.2f}" if fml else "-"
+                    print(
+                        f"  [{mode_id:<10}] {cid:<28} {wall_ms:>7.1f}ms "
+                        f"sim={metrics['text_similarity']:.3f} cer={metrics['cer']:.3f} "
+                        f"terms={kt_str:<5} inv={metrics['reading_order']['inversions']} "
+                        f"bboxErr={metrics['bbox_violations']} {tbl_str} {fml_str} "
+                        f"srvRSS={peak_srv_rss:.0f}MB"
+                    )
+
+            # Concurrent batch wall-time check across all cases when parallel > 1
+            concurrent_batch: dict[str, Any] | None = None
+            if parallel > 1 and len(case_ids) >= 2:
+                all_rendered: list[tuple[str, int, bytes, str]] = []
+                for cid in case_ids:
+                    gt = json.loads((cases_dir / "gt" / f"{cid}.json").read_text(encoding="utf-8"))
+                    rendered = _render_ovis_case_jpegs(cases_dir / gt["input"], dpi=dpi, jpeg_quality=85)
+                    for p_idx, (b, mime, _) in enumerate(rendered):
+                        all_rendered.append((cid, p_idx, b, mime))
+                t_batch0 = time.perf_counter()
+                with concurrent.futures.ThreadPoolExecutor(max_workers=parallel) as pool:
+                    batch_resps = list(
+                        pool.map(
+                            lambda item: _call_ovis_llama_server(
+                                port, item[2], item[3], prompt, model_id
+                            ),
+                            all_rendered,
+                        )
+                    )
+                batch_wall_ms = (time.perf_counter() - t_batch0) * 1000.0
+                batch_pages = len(all_rendered)
+                batch_ok = sum(1 for r in batch_resps if r.get("content"))
+                concurrent_batch = {
+                    "parallel_workers": parallel,
+                    "pages": batch_pages,
+                    "pages_nonempty": batch_ok,
+                    "total_wall_ms": round(batch_wall_ms, 2),
+                    "avg_ms_per_page": round(batch_wall_ms / max(1, batch_pages), 2),
+                    "pages_per_minute": round(batch_pages / (batch_wall_ms / 60000.0), 2)
+                    if batch_wall_ms > 0
+                    else 0.0,
+                }
+                print(
+                    f"  [batch p={parallel}] mode={mode_id:<10} {batch_pages}p in "
+                    f"{batch_wall_ms:.1f}ms ({concurrent_batch['avg_ms_per_page']:.1f} ms/p, "
+                    f"{concurrent_batch['pages_per_minute']:.1f} p/min)"
+                )
+
+            ok_mr = [r for r in mode_runs if r["error"] is None and r["metrics"] is not None]
+            warm_mr = [r for r in ok_mr if not r["is_cold_tier_call"]] or ok_mr
+            tot_p = sum(r["metrics"]["pages_expected"] for r in ok_mr)
+            tot_w = sum(r["wall_ms"] for r in ok_mr)
+            warm_p = sum(r["metrics"]["pages_expected"] for r in warm_mr)
+            warm_w = sum(r["wall_ms"] for r in warm_mr)
+            terms_found = sum(r["metrics"]["key_terms"]["found"] for r in ok_mr)
+            terms_total = sum(r["metrics"]["key_terms"]["total"] for r in ok_mr)
+            tbl_scores = [r["metrics"]["table"]["f1"] for r in ok_mr if r["metrics"]["table"] is not None]
+            fml_scores = [
+                r["metrics"]["formula"]["mean_token_similarity"]
+                for r in ok_mr
+                if r["metrics"]["formula"] is not None
+            ]
+            aggregates[mode_id] = {
+                "cases_ok": len(ok_mr),
+                "cases_error": len(mode_runs) - len(ok_mr),
+                "total_pages": tot_p,
+                "total_wall_ms": round(tot_w, 2),
+                "total_completion_tokens": mode_pred_tokens,
+                "mean_decode_tok_s": round(mode_pred_tokens / (mode_pred_ms / 1000.0), 1)
+                if mode_pred_ms > 0
+                else None,
+                "avg_ms_per_page_all": round(tot_w / tot_p, 2) if tot_p else 0.0,
+                "avg_ms_per_page_warm": round(warm_w / warm_p, 2) if warm_p else 0.0,
+                "pages_per_minute_warm": round(warm_p / (warm_w / 60000.0), 2) if warm_w > 0 else 0.0,
+                "mean_text_similarity": round(sum(r["metrics"]["text_similarity"] for r in ok_mr) / len(ok_mr), 4)
+                if ok_mr
+                else 0.0,
+                "mean_cer": round(sum(r["metrics"]["cer"] for r in ok_mr) / len(ok_mr), 4) if ok_mr else 0.0,
+                "key_term_recall": f"{terms_found}/{terms_total}",
+                "key_term_recall_ratio": round(terms_found / terms_total, 4) if terms_total else 0.0,
+                "mean_table_f1": round(sum(tbl_scores) / len(tbl_scores), 4) if tbl_scores else None,
+                "mean_formula_token_sim": round(sum(fml_scores) / len(fml_scores), 4) if fml_scores else None,
+                "total_order_inversions": sum(r["metrics"]["reading_order"]["inversions"] for r in ok_mr),
+                "total_bbox_violations": sum(r["metrics"]["bbox_violations"] for r in ok_mr),
+                "json_valid_pages": f"{mode_json_valid_pages}/{mode_total_pages}",
+                "max_peak_rss_mb": max((r["peak_rss_mb"] for r in ok_mr), default=0.0),
+                "max_server_peak_rss_mb": max((r["server_peak_rss_mb"] for r in ok_mr), default=0.0),
+                "max_peak_tree_rss_mb": max((r["peak_tree_rss_mb"] for r in ok_mr), default=0.0),
+                "concurrent_batch": concurrent_batch,
+            }
+
+        payload = {
+            "benchmark": "folio-mac OCR evaluation",
+            "engine": "ovis_ocr3",
+            "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "execution_mode": "local_vlm_llama_server_metal",
+            "llama_server_bin": _sanitize_display_path(llama_bin),
+            "model_file": model_path.name,
+            "mmproj_file": mmproj_path.name,
+            "dpi": dpi,
+            "image_max_tokens": image_max_tokens,
+            "parallel": parallel,
+            "cold_start_ms": round(cold_start_ms, 2),
+            "server_rss_after_load_mb": round(rss_after_load_mb, 2),
+            "host": host_meta,
+            "dataset_total_input_bytes": manifest["total_input_bytes"],
+            "modes": requested_modes,
+            "cases": case_ids,
+            "aggregates": aggregates,
+            "runs": runs,
+        }
+
+        out_json = args.output_json.resolve()
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        print("\n=== OvisOCR 3.0 Mode Aggregates ===")
+        print("| Mode | Cases | Mean Sim | Mean CER | Key Terms | Table F1 | Formula Sim | Inv | BBox Err | Warm ms/p | Batch ms/p | Server Peak RSS |")
+        print("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+        for m in requested_modes:
+            a = aggregates[m]
+            tf1 = f"{a['mean_table_f1']:.3f}" if a["mean_table_f1"] is not None else "-"
+            fs = f"{a['mean_formula_token_sim']:.3f}" if a["mean_formula_token_sim"] is not None else "-"
+            bm = f"{a['concurrent_batch']['avg_ms_per_page']:.1f}" if a.get("concurrent_batch") else "-"
+            print(
+                f"| `{m}` | {a['cases_ok']}/{a['cases_ok']+a['cases_error']} | "
+                f"{a['mean_text_similarity']:.4f} | {a['mean_cer']:.4f} | {a['key_term_recall']} | "
+                f"{tf1} | {fs} | {a['total_order_inversions']} | {a['total_bbox_violations']} | "
+                f"{a['avg_ms_per_page_warm']:.1f} | {bm} | {a['max_server_peak_rss_mb']:.1f} MB |"
+            )
+        print(f"\nSaved results to {out_json}")
+        return 0
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+        if stderr_file is not None:
+            stderr_file.close()
+        scratch_ctx.cleanup()
+
 
 def run_benchmark(args: argparse.Namespace) -> int:
     cases_dir = args.cases_dir.resolve()
@@ -1182,7 +2029,14 @@ def run_benchmark(args: argparse.Namespace) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Evaluate MinerU 4.5.x OCR accuracy and latency on folio-mac test cases."
+        description="Evaluate MinerU 4.5.x or OvisOCR 3.0 OCR accuracy and latency on folio-mac test cases."
+    )
+    parser.add_argument(
+        "--engine",
+        type=str,
+        default="mineru",
+        choices=["mineru", "ovis_ocr3"],
+        help="OCR engine to benchmark (default: mineru for backwards compatibility).",
     )
     parser.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument(
@@ -1194,7 +2048,7 @@ def main() -> int:
         "--model-dir",
         type=Path,
         default=None,
-        help="Directory containing downloaded MinerU model packs (default: ~/Library/Application Support/com.folio-mac.app/models). Makes --mineru-home optional.",
+        help="Directory containing downloaded model packs (default: ~/Library/Application Support/com.folio-mac.app/models). Makes --mineru-home optional.",
     )
     parser.add_argument(
         "--mineru-home",
@@ -1204,6 +2058,30 @@ def main() -> int:
     )
     parser.add_argument("--modes", type=str, default="flash,basic_auto,basic_ocr")
     parser.add_argument("--cases", type=str, default=None, help="Optional comma-separated subset of case IDs.")
+    parser.add_argument(
+        "--llama-bin",
+        type=str,
+        default=None,
+        help="Optional explicit llama-server executable path for --engine ovis_ocr3.",
+    )
+    parser.add_argument(
+        "--parallel",
+        type=int,
+        default=2,
+        help="Concurrent Metal slot count for --engine ovis_ocr3 (default: 2).",
+    )
+    parser.add_argument(
+        "--dpi",
+        type=int,
+        default=120,
+        help="PDF rasterization DPI for --engine ovis_ocr3 (default: 120).",
+    )
+    parser.add_argument(
+        "--image-max-tokens",
+        type=int,
+        default=1024,
+        help="Vision token budget passed to --image-max-tokens for --engine ovis_ocr3 (default: 1024).",
+    )
     parser.add_argument(
         "--small-backend",
         type=str,
@@ -1240,7 +2118,7 @@ def main() -> int:
     parser.add_argument(
         "--output-json",
         type=Path,
-        default=Path(__file__).resolve().parent.parent / "tests" / "ocr_cases" / "results" / "mineru_4_5_6_apple_silicon_onnx.json",
+        default=None,
     )
     parser.add_argument(
         "--save-golden",
@@ -1251,6 +2129,13 @@ def main() -> int:
     parser.add_argument("--profile-stages-sample-mode", type=str, default="basic_auto")
     parser.add_argument("--skip-page-range-check", action="store_true")
     args = parser.parse_args()
+    if args.output_json is None:
+        default_name = (
+            "ovisocr3_q4km_apple_silicon.json"
+            if args.engine == "ovis_ocr3"
+            else "mineru_4_5_6_apple_silicon_onnx.json"
+        )
+        args.output_json = Path(__file__).resolve().parent.parent / "tests" / "ocr_cases" / "results" / default_name
     if args.model_dir is None and args.mineru_home is None:
         default_model_dir = (
             Path.home() / "Library" / "Application Support" / "com.folio-mac.app" / "models"
@@ -1265,9 +2150,12 @@ def main() -> int:
                 f"Model directory not found at {default_model_dir}. Pass --model-dir or --mineru-home."
             )
     if not [m.strip() for m in args.modes.split(",") if m.strip()]:
+        supported = OVIS_OCR3_MODES if args.engine == "ovis_ocr3" else tuple(MODE_SPECS)
         parser.error(
-            f"--modes must specify at least one mode. Supported: {', '.join(MODE_SPECS)}"
+            f"--modes must specify at least one mode. Supported: {', '.join(supported)}"
         )
+    if args.engine == "ovis_ocr3":
+        return run_ovis_ocr3_benchmark(args)
     return run_benchmark(args)
 
 

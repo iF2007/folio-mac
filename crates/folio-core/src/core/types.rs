@@ -490,6 +490,7 @@ pub enum ProviderRegion {
 pub enum ProviderProtocol {
     MineruLocalV1,
     MineruCloudV4,
+    LocalVlmOcr,
     OpenaiCompat,
     AnthropicMessages,
     StructuredOcrApi,

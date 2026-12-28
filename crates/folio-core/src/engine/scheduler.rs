@@ -208,6 +208,11 @@ impl PriorityScheduler {
         self.lock_inner().max_concurrent
     }
 
+    pub fn set_max_concurrent(&self, limit: usize) {
+        self.lock_inner().max_concurrent = limit.max(1);
+        self.notify.notify_waiters();
+    }
+
     pub fn set_preload_radius(&self, radius: u32) {
         self.lock_inner().preload_radius = radius;
     }
@@ -791,6 +796,40 @@ mod tests {
             .try_claim_next()
             .expect("second job claimed after finish");
         assert_ne!(claimed1.id, claimed2.id);
+    }
+
+    #[test]
+    fn scheduler_set_max_concurrent_updates_cap_dynamically() {
+        let sched = PriorityScheduler::default();
+        assert_eq!(sched.max_concurrent(), DEFAULT_MAX_CONCURRENT_JOBS);
+
+        for page in 0..3 {
+            sched.submit(JobSpec {
+                book_id: "b1".into(),
+                page_idx: Some(page),
+                priority: JobPriority::P1VisiblePage,
+                kind: JobKind::StandardRefine,
+                tier: Some(ParseTier::Standard),
+                engine_id: "ovis_ocr3".into(),
+                label: format!("p{page}"),
+            });
+        }
+
+        let (j1, _) = sched.try_claim_next().unwrap();
+        assert!(sched.try_claim_next().is_none());
+
+        sched.set_max_concurrent(2);
+        assert_eq!(sched.max_concurrent(), 2);
+        let (j2, _) = sched.try_claim_next().expect("second slot unlocked");
+        assert_eq!(sched.running_count(), 2);
+        assert!(sched.try_claim_next().is_none());
+
+        sched.set_max_concurrent(0); // clamps to 1
+        assert_eq!(sched.max_concurrent(), 1);
+        assert!(sched.mark_completed(&j1.id));
+        assert!(sched.try_claim_next().is_none());
+        assert!(sched.mark_completed(&j2.id));
+        assert!(sched.try_claim_next().is_some());
     }
 
     #[test]

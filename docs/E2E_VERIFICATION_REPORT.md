@@ -1,6 +1,83 @@
-# folio-mac v0.1.0-alpha.7 端到端实测、优化与发布验收报告
+# folio-mac 端到端实测与发布验收报告（`v0.1.1-alpha.1` + `v0.1.0-alpha.7` 历史基线）
 
-> **历史实测记录说明**：本报告完整保留 `v0.1.0-alpha.6` 升级至 `v0.1.0-alpha.7` 期间在实机上采集的端到端实测、基准数据与发布验收记录。当前工作区已演进至 `v0.1.0-alpha.8`（最新功能、66 项 IPC、30 个内置供应商、默认 `Hugging Face` 下载源顺序、应用全局代理、自定义网关协议与阅读页复制/伴读交互说明请以 [`README.md`](../README.md) 与 [`PROJECT.md`](../PROJECT.md) 为准）。
+## 0. `v0.1.1-alpha.1` 双档 OCR 实机端到端验收记录（OvisOCR 3.0 + MinerU 4.5.6）
+
+**实测宿主机**：Apple M5（10 cores），`16.0 GiB` 统一内存，macOS `27.3.1`（`26C91` / `arm64`），仅面向 Apple Silicon macOS（`aarch64-apple-darwin`）。  
+**模型目录隔离红线**：Folio 权重统一落盘于 `~/Library/Application Support/com.folio-mac.app/models/OvisOCR3-GGUF/`：
+- `OvisOCR3.Q4_K_M.gguf`：`529,297,568 B`，SHA-256 `c7b0faf006f146883dedaf1e3c886088e3a36eb8abbbb21f95122ec5c0166e1e`
+- `OvisOCR3.mmproj-bf16.gguf`：`207,346,432 B`，SHA-256 `b75172bce7c24944f02b8dd6cf434b3d027b7cd89f94cde73dfd07f863d281ec`
+- `~/.cache/huggingface/hub` 全程零读写：实测前后确定性清单（相对路径 + 字节数 + mtime）完全一致，`count=50`，SHA-256 均为 `3948f97a8f258effff88eea605b3c0afc7b2319eff16f2878ecd6d5dc8298fb6`。
+
+### 0.1 复杂模型档位：OvisOCR 3.0（`Q4_K_M` + `mmproj-bf16`，本地 Metal `llama-server`）
+
+1. **全量 10 用例 / 12 页评测（`scripts/eval_ocr.py --engine ovis_ocr3`）**
+   ```bash
+   HF_HOME=<scratch>/hf_tmp ~/mineru-venv/bin/python scripts/eval_ocr.py \
+     --engine ovis_ocr3 --modes structured,markdown --parallel 2 \
+     --dpi 120 --image-max-tokens 1024 \
+     --output-json tests/ocr_cases/results/ovisocr3_q4km_apple_silicon.json
+   ```
+   - 退出码 `0`，`llama-server` 冷启就绪 **`1,109.0 ms`**（加载后 RSS `1,021.6 MB`）。
+   - **`structured` 模式（10/10 通过，0 错误，12/12 有效 JSON）**：Mean Sim **`0.9923`**，Mean CER `0.0077`，Key Terms `68/70`（`97.1%`），Table F1 **`1.000`**，Formula Sim **`0.972`**（`01` 为 `1.000`，`06` 为 `0.944`），阅读顺序逆序 **`0`**，BBox 违规 **`0`**，2 槽并发 12 页总耗时 `84.67 s`（`7,056.1 ms/p`，相对串行提速 `1.50×`），Server Peak RSS `1,219.8 MB`。
+   - **`markdown` 模式（10/10 通过，0 错误）**：Mean Sim **`0.9955`**，Mean CER `0.0045`，Key Terms `68/70`，Table F1 **`1.000`**，Formula Sim `0.909`，阅读顺序逆序 **`0`**，BBox 违规 **`0`**，解码 token 数由 `7,420` 降至 `2,562`（`-65.5%` / **`2.90×` 更少**），2 槽并发 12 页总耗时 **`29.15 s`**（**`2,429.4 ms/p`** / **`24.7 p/min`**，相对串行提速 `1.80×`），Server Peak RSS `1,311.8 MB`。
+
+2. **Rust 核心实机端到端（6 组独立图片 + `LocalVlmRuntimeManager` + `VlmOcrDriver` + SQLite WAL/FTS5，`offline_lock=true`）**
+   ```bash
+   cargo test -p folio-core --test live_ovisocr3_e2e -- --ignored --nocapture
+   ```
+   - 结果：`1 passed; 0 failed`（总计 `39.74 s`，冷启 `1,815.2 ms`，`http://127.0.0.1:18090/v1`）：
+     - `05_img_clean_printed`：`4 blocks` / `5,890.4 ms`
+     - `06_img_math_block`：`9 blocks` / `9,739.0 ms`
+     - `07_img_table_grid`：`3 blocks` / `6,170.4 ms`
+     - `08_img_bilingual_para`：`3 blocks` / `5,024.7 ms`
+     - `09_img_rotated_90`：`3 blocks` / `4,904.3 ms`
+     - `10_img_low_contrast_small`：`3 blocks` / `4,572.1 ms`
+   - 全部 6 组用例 BBox 合法、零悬空 `image_path`、成功落盘并通过 `hybrid_retrieve` 命中关键词，退出后子进程干净回收。
+
+3. **Tauri 桌面完整链路实机端到端（4 组真实 PDF 含 3 页文档 + `MacOsPdfBridge::render_page_jpeg` + `LocalVlmRuntimeManager` + `VlmOcrDriver` + 图像块裁剪落盘 + SQLite FTS5，`offline_lock=true`）**
+   ```bash
+   cargo test -p folio-mac --lib live_ovisocr3_desktop_pdf_jpeg_e2e -- --ignored --nocapture
+   ```
+   - 结果：`1 passed; 0 failed`（总计 `86.96 s`）：
+     - `01_en_two_col_academic.pdf`（p0）：`17 blocks` / `24,451.1 ms`（含首次冷启）
+     - `02_zh_en_bilingual.pdf`（p0）：`13 blocks` / `17,845.5 ms`
+     - `03_scanned_en_zh_raster.pdf`（p0）：`9 blocks` / `12,972.8 ms`
+     - `04_multipage_reading_order.pdf`（p0/p1/p2）：`8 / 7 / 8 blocks`，`10,315.1 / 10,775.8 / 9,684.8 ms`
+   - 全部 6 页 PDF 均经 CoreGraphics 硬件 JPEG 渲染、合法归一化 BBox 校验、裁剪图像文件存在性校验及 FTS5 `hybrid_retrieve` 命中验证，退出清理无残留。
+
+### 0.2 简单模型档位：MinerU 4.5.6 ONNX（`flash` / `basic_auto`）与 PDFKit 原生 `FlashPreIndex`
+
+1. **MinerU 4.5.6 本地 ONNX 实机复验（`HF_HOME` 指向临时目录，完全离线）**
+   ```bash
+   HF_HOME=<scratch>/hf_tmp MINERU_PROFILE_STAGES=1 MINERU_MODEL_SOURCE=local \
+   MINERU_TELEMETRY_DISABLED=1 HF_HUB_OFFLINE=1 ~/mineru-venv/bin/python scripts/eval_ocr.py \
+     --modes flash,basic_auto \
+     --cases 01_en_two_col_academic,05_img_clean_printed,07_img_table_grid,08_img_bilingual_para \
+     --skip-page-range-check --output-json <scratch>/mineru_simple_tier_check.json
+   ```
+   - 退出码 `0`（总计 `29 s`）：
+     - `flash`（4/4 通过，0 逆序，0 BBox 违规）：Mean Sim `0.818`，Key Terms `23/32`，Warm `1,705.1 ms/p`，Peak Tree RSS `1,292.7 MB`。
+     - `basic_auto`（4/4 通过，0 逆序，0 BBox 违规）：Mean Sim **`0.996`**，Key Terms `30/32`，Table F1 **`1.000`**，Warm `1,577.4 ms/p`，Peak Tree RSS `2,458.1 MB`（`01` `3,626.5 ms` / `05` `1,592.1 ms` / `07` `1,826.0 ms` / `08` `1,314.2 ms`）。
+
+2. **PDFKit 原生 `FlashPreIndex` 与 CoreGraphics 硬件 JPEG 渲染实测（4 组 PDF / 6 页）**
+   - 暖跑原生行矩形抽取耗时：`01_en_two_col_academic` **`7.44 ms`**（43 行 / 1,583 字符）、`02_zh_en_bilingual` `42.14 ms`（32 行 / 520 字符）、`04_multipage_reading_order` p0/p1/p2 **`3.35 / 1.67 / 4.07 ms`**（5 页原生文字 PDF 均值 **`11.73 ms/p`**，相对 MinerU ONNX `flash` `1,426.4 ms/p` 提速 **`121.6×`**）；扫描件 `03_scanned_en_zh_raster` 在 `0.27 ms` 内检出 `0` 字符并回落至所选 OCR 引擎。
+   - CoreGraphics 120 DPI `q=0.85` JPEG 渲染耗时：`04` 三页 `16.68–20.69 ms`（`86.7–128.3 KB`）、`01` `34.01 ms`（`251.0 KB`）、`02` `39.56 ms`（`182.7 KB`）。
+
+3. **SIMD 解析器回归闸门（`perf_bench::bench_01_parse_docvortex_middle_json`，Release 单线程 3 次中位数）**
+   - `18.46 / 17.42 / 16.40 ms` → 中位数 **`17.42 ms`（`172,167.7 docs/s`）**，较 `v0.1.0-alpha.7` 基线（`17.72 ms`）无任何性能回退。
+
+4. **最终代码树自动化测试闸门（`v0.1.1-alpha.1`）**
+   - `cargo test -p folio-core`：**`209 passed`**（8 ignored, 0 failed）
+   - `cargo test -p folio-mac --lib`：**`49 passed`**（1 ignored, 0 failed）
+   - `npm run test`（Vitest）：**`108 passed`**（11 files, 0 failed）
+
+完整 11 组选型矩阵、三行端到端提速对比表与可复现 LOC 对比表见 [`docs/OCR_BENCHMARK.md`](OCR_BENCHMARK.md)。
+
+---
+
+## 历史记录：folio-mac v0.1.0-alpha.7 端到端实测、优化与发布验收报告
+
+> **历史实测记录说明**：以下完整保留 `v0.1.0-alpha.6` 升级至 `v0.1.0-alpha.7` 期间在实机上采集的端到端实测、基准数据与发布验收记录。当前工作区版本已演进至 `v0.1.1-alpha.1`（最新 OvisOCR 3.0 本地 Metal 引擎、31 个内置供应商、10 项模型目录、66 项 IPC 及纯 macOS 发布流程请以上述第 0 节、[`README.md`](../README.md) 与 [`PROJECT.md`](../PROJECT.md) 为准）。
 
 本报告记录 `folio-mac` 从 `v0.1.0-alpha.6`（`main @ 7cc2528`）升级至 `v0.1.0-alpha.7` 的全链路收敛过程与最终验收数据，覆盖从零清空重装实测、中国大陆网络配置化、代码精简与全链路性能优化、双分辨率界面核验、全仓代码审查及边界并发回归验证。
 
