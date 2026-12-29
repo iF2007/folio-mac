@@ -112,9 +112,11 @@ export function ExcerptsView({
 
           <Tooltip
             content={
-              selectedBookTitle
-                ? `导出《${selectedBookTitle}》的 ${bookScopedCount} 条摘录`
-                : `导出全部文档的 ${bookScopedCount} 条摘录`
+              bookScopedCount === 0
+                ? '当前范围暂无可导出的摘录'
+                : selectedBookTitle
+                  ? `导出《${selectedBookTitle}》的 ${bookScopedCount} 条摘录`
+                  : `导出全部文档的 ${bookScopedCount} 条摘录`
             }
             side="bottom"
           >

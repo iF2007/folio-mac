@@ -2,6 +2,7 @@ import { ArrowRight, Route } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { InfoHint } from '@/components/ui/info-hint'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Select } from '@/components/ui/select'
 import { Tooltip } from '@/components/ui/tooltip'
@@ -11,11 +12,13 @@ import {
   OCR_ONLY_MODEL_RE,
   type CapabilityId,
   type CapabilityRoute,
+  type OcrEngineDescriptor,
   type ProviderOverride,
   type ProviderProfile,
   type RouteTargetKind,
   type ServiceHubConfig,
 } from '@/lib/ipc'
+import { FALLBACK_OCR_ENGINE_DESCRIPTORS, withSyncedOcrRoute } from '@/lib/ocrEngines'
 import { cn } from '@/lib/utils'
 
 const CAPABILITY_ORDER: ReadonlyArray<CapabilityId> = [
@@ -84,6 +87,7 @@ function defaultRouteFor(capability: CapabilityId): CapabilityRoute {
 export interface QuickRoutingPopoverProps {
   config: ServiceHubConfig
   providers?: ReadonlyArray<ProviderProfile>
+  ocrDescriptors?: ReadonlyArray<OcrEngineDescriptor>
   offlineLock: boolean
   saving?: boolean
   onOpenChange?: (open: boolean) => void
@@ -94,6 +98,7 @@ export interface QuickRoutingPopoverProps {
 export function QuickRoutingPopover({
   config,
   providers = FALLBACK_PROVIDERS,
+  ocrDescriptors = FALLBACK_OCR_ENGINE_DESCRIPTORS,
   offlineLock,
   saving = false,
   onOpenChange,
@@ -123,9 +128,19 @@ export function QuickRoutingPopover({
     [config.routes],
   )
 
+  function emitRouteUpdate(cap: CapabilityId, draft: CapabilityRoute) {
+    if (cap === 'ocr') {
+      const synced = withSyncedOcrRoute(config, draft, ocrDescriptors)
+      const syncedOcr = synced.routes.find((r) => r.capability === 'ocr') ?? draft
+      void onUpdateRoute(cap, syncedOcr)
+      return
+    }
+    void onUpdateRoute(cap, draft)
+  }
+
   function handleTargetChange(cap: CapabilityId, current: CapabilityRoute, target: RouteTargetKind) {
     if (target === 'disabled') {
-      void onUpdateRoute(cap, {
+      emitRouteUpdate(cap, {
         ...current,
         enabled: false,
         target: 'disabled',
@@ -135,7 +150,7 @@ export function QuickRoutingPopover({
       return
     }
     if (target === 'follow_chat') {
-      void onUpdateRoute(cap, {
+      emitRouteUpdate(cap, {
         ...current,
         enabled: true,
         target: 'follow_chat',
@@ -150,7 +165,7 @@ export function QuickRoutingPopover({
     const chosen =
       candidates.find((p) => p.id === current.provider_id) ?? candidates[0]
     const override = chosen ? config.provider_overrides?.[chosen.id] : undefined
-    void onUpdateRoute(cap, {
+    emitRouteUpdate(cap, {
       ...current,
       enabled: true,
       target,
@@ -162,7 +177,7 @@ export function QuickRoutingPopover({
   function handleProviderChange(cap: CapabilityId, current: CapabilityRoute, providerId: string) {
     const profile = providerById.get(providerId)
     const override = config.provider_overrides?.[providerId]
-    void onUpdateRoute(cap, {
+    emitRouteUpdate(cap, {
       ...current,
       enabled: true,
       target: profile?.kind ?? current.target,
@@ -212,7 +227,17 @@ export function QuickRoutingPopover({
               切换后立即生效并保存；详细模型与参数在设置中调整。
             </p>
           </div>
-          {offlineLock && <Badge tone="ok">离线锁</Badge>}
+          {offlineLock && (
+            <div className="flex items-center gap-1">
+              <Badge tone="ok">离线锁</Badge>
+              <InfoHint
+                content="严格离线锁已开启，禁止切换云端路由"
+                ariaLabel="离线锁路由限制说明"
+                testId="quick-routing-offline-hint"
+                side="bottom"
+              />
+            </div>
+          )}
         </div>
 
         <div className="folio-scroll max-h-[60vh] space-y-1.5 overflow-y-auto pr-0.5">
@@ -226,13 +251,14 @@ export function QuickRoutingPopover({
               (p) => p.kind === 'cloud' && p.capabilities.includes(cap),
             )
             const canFollowChat = cap !== 'ocr' && cap !== 'chat' && cap !== 'dictionary'
+            const cloudDisabled = hasCloud && offlineLock && route.target !== 'cloud'
             const targetOptions: Array<{ value: RouteTargetKind; label: string; disabled?: boolean }> = []
             if (hasLocal) targetOptions.push({ value: 'local', label: '本地' })
             if (hasCloud) {
               targetOptions.push({
                 value: 'cloud',
                 label: '云端',
-                disabled: offlineLock && route.target !== 'cloud',
+                disabled: cloudDisabled,
               })
             }
             if (canFollowChat) {
@@ -256,7 +282,7 @@ export function QuickRoutingPopover({
               <div
                 key={cap}
                 data-testid={`quick-route-row-${cap}`}
-                className="grid grid-cols-[minmax(0,118px)_96px_minmax(0,1fr)] items-center gap-2 rounded-md border border-hairline/70 bg-surface px-2.5 py-1.5"
+                className="grid grid-cols-[minmax(0,118px)_108px_minmax(0,1fr)] items-center gap-2 rounded-md border border-hairline/70 bg-surface px-2.5 py-1.5"
               >
                 <div className="min-w-0">
                   <div className="truncate text-[11px] font-medium text-ink">{meta.label}</div>
@@ -267,15 +293,26 @@ export function QuickRoutingPopover({
                   )}
                 </div>
 
-                <Select
-                  ariaLabel={`${meta.label} 路由目标`}
-                  testId={`quick-route-target-${cap}`}
-                  size="sm"
-                  disabled={saving}
-                  value={currentTarget}
-                  options={targetOptions}
-                  onValueChange={(nextTarget) => handleTargetChange(cap, route, nextTarget)}
-                />
+                <div className="flex items-center gap-1">
+                  <Select
+                    ariaLabel={`${meta.label} 路由目标`}
+                    testId={`quick-route-target-${cap}`}
+                    size="sm"
+                    disabled={saving}
+                    value={currentTarget}
+                    className="min-w-0 flex-1"
+                    options={targetOptions}
+                    onValueChange={(nextTarget) => handleTargetChange(cap, route, nextTarget)}
+                  />
+                  {cloudDisabled && (
+                    <InfoHint
+                      content="严格离线锁已开启，禁止切换云端路由"
+                      ariaLabel={`${meta.label}云端选项禁用说明`}
+                      testId={`quick-route-offline-hint-${cap}`}
+                      side="top"
+                    />
+                  )}
+                </div>
 
                 {showProviderSelect ? (
                   <Select

@@ -14,6 +14,9 @@ import {
 import { ModelSourceSelector } from '@/components/NetworkSourceControls'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/ui/dialog'
+import { InfoHint } from '@/components/ui/info-hint'
+import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Tooltip } from '@/components/ui/tooltip'
@@ -93,12 +96,16 @@ export interface ProviderEditorProps {
   onDownloadModel: (
     modelId: string,
     filename: string,
-    options?: { skipRestart?: boolean },
+    options?: { skipRestart?: boolean; force?: boolean },
   ) => void | boolean | Promise<void | boolean>
   onDownloadAllModels?: (
     modelId: string,
     files: ModelCatalogStatus['entry']['default_files'],
+    options?: { force?: boolean },
   ) => void | Promise<void>
+  onRedownloadModel?: (model: ModelCatalogStatus) => void | Promise<void>
+  onDeleteModel?: (model: ModelCatalogStatus) => void | Promise<void>
+  deletingModels?: Record<string, boolean>
   onAfterModelBatchDownload?: (modelId: string) => void | Promise<void>
   onCancelDownload?: (modelId: string, filename: string) => void | Promise<void>
   onCancelModelBatchDownload?: (modelId: string) => void | Promise<void>
@@ -240,6 +247,9 @@ export function ProviderEditor({
   onSaveConfig,
   onDownloadModel,
   onDownloadAllModels,
+  onRedownloadModel,
+  onDeleteModel,
+  deletingModels = {},
   onAfterModelBatchDownload,
   onCancelDownload,
   onCancelModelBatchDownload,
@@ -271,6 +281,7 @@ export function ProviderEditor({
   const [localBatchProgress, setLocalBatchProgress] = useState<Record<string, ModelBatchProgress>>(
     {},
   )
+  const [pendingDeleteModel, setPendingDeleteModel] = useState<ModelCatalogStatus | null>(null)
 
   const nextHeaderSeqRef = useRef(1)
   const localCancelFlagsRef = useRef<Record<string, boolean>>({})
@@ -321,8 +332,10 @@ export function ProviderEditor({
 
   const headerValidation = useMemo(() => validateCustomHeaderRows(headerRows), [headerRows])
   const extraBodyValidation = useMemo(() => parseExtraBodyText(extraBodyText), [extraBodyText])
-  const hasCustomGatewayErrors =
-    isCustomGateway && Boolean(headerValidation.error || extraBodyValidation.error)
+  const customGatewayErrorMessage = isCustomGateway
+    ? (headerValidation.error || extraBodyValidation.error)
+    : null
+  const hasCustomGatewayErrors = Boolean(customGatewayErrorMessage)
 
   const fetchedModels = connectionTestResult?.models ?? []
 
@@ -419,6 +432,7 @@ export function ProviderEditor({
   function startLocalBatchDownload(
     modelId: string,
     files: ModelCatalogStatus['entry']['default_files'],
+    options?: { force?: boolean },
   ) {
     localCancelFlagsRef.current[modelId] = false
     const activeSet = new Set<string>()
@@ -452,6 +466,7 @@ export function ProviderEditor({
           try {
             const ok = await onDownloadModel(modelId, file.filename, {
               skipRestart: true,
+              ...(options?.force ? { force: true } : {}),
             })
             if (ok === false) {
               throw new Error(`下载失败：${file.filename}`)
@@ -574,26 +589,51 @@ export function ProviderEditor({
                 </span>
               </Badge>
             )}
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={testingConnection || hasCustomGatewayErrors}
-              data-testid="test-connection-btn"
-              onClick={() =>
-                void onTestConnection(provider.id, baseUrl, buildDraftTestOptions())
-              }
-            >
-              {testingConnection ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-              ) : (
-                <PlugZap className="h-3.5 w-3.5" aria-hidden="true" />
-              )}
-              <span>
-                {isLocalVlmOcr
-                  ? SERVICE_HUB_COPY.checkLocalVlmReady
-                  : SERVICE_HUB_COPY.testConnection}
-              </span>
-            </Button>
+            {customGatewayErrorMessage ? (
+              <Tooltip content={customGatewayErrorMessage} side="top">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={testingConnection || hasCustomGatewayErrors}
+                  data-testid="test-connection-btn"
+                  onClick={() =>
+                    void onTestConnection(provider.id, baseUrl, buildDraftTestOptions())
+                  }
+                >
+                  {testingConnection ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <PlugZap className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>
+                    {isLocalVlmOcr
+                      ? SERVICE_HUB_COPY.checkLocalVlmReady
+                      : SERVICE_HUB_COPY.testConnection}
+                  </span>
+                </Button>
+              </Tooltip>
+            ) : (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={testingConnection || hasCustomGatewayErrors}
+                data-testid="test-connection-btn"
+                onClick={() =>
+                  void onTestConnection(provider.id, baseUrl, buildDraftTestOptions())
+                }
+              >
+                {testingConnection ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <PlugZap className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <span>
+                  {isLocalVlmOcr
+                    ? SERVICE_HUB_COPY.checkLocalVlmReady
+                    : SERVICE_HUB_COPY.testConnection}
+                </span>
+              </Button>
+            )}
           </div>
         </div>
 
@@ -633,15 +673,21 @@ export function ProviderEditor({
             <summary className="cursor-pointer select-none text-[11px] font-medium text-ink-secondary hover:text-ink">
               {SERVICE_HUB_COPY.localVlmOcrAdvancedEndpoint}
             </summary>
-            <label className="mt-2.5 block space-y-1 text-xs">
-              <span className="text-ink-secondary">{SERVICE_HUB_COPY.baseUrlLabel}</span>
+            <div className="mt-2.5 space-y-1.5 text-xs">
+              <label
+                htmlFor={`local-vlm-base-url-${provider.id}`}
+                className="flex h-5 items-center text-ink-secondary"
+              >
+                {SERVICE_HUB_COPY.baseUrlLabel}
+              </label>
               <input
+                id={`local-vlm-base-url-${provider.id}`}
                 type="text"
                 value={baseUrl}
                 onChange={(e) => setBaseUrl(e.target.value)}
-                className="w-full rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent-blue focus:outline-none"
+                className="h-8 w-full rounded-md border border-hairline bg-surface px-2.5 font-mono text-xs text-ink focus:border-accent-blue focus:outline-none"
               />
-            </label>
+            </div>
           </details>
         </section>
       ) : (
@@ -655,20 +701,29 @@ export function ProviderEditor({
             )}
           </div>
 
-          <div className="grid gap-3 xl:grid-cols-2">
-            <label className="space-y-1 text-xs">
-              <span className="text-ink-secondary">{SERVICE_HUB_COPY.baseUrlLabel}</span>
+          <div className="grid items-start gap-3 xl:grid-cols-2">
+            <div className="space-y-1.5 text-xs">
+              <label
+                htmlFor={`base-url-${provider.id}`}
+                className="flex h-5 items-center gap-1.5 text-ink-secondary"
+              >
+                {SERVICE_HUB_COPY.baseUrlLabel}
+              </label>
               <input
+                id={`base-url-${provider.id}`}
                 type="text"
                 value={baseUrl}
                 onChange={(e) => setBaseUrl(e.target.value)}
-                className="w-full rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5 font-mono text-xs text-ink focus:border-accent-blue focus:outline-none"
+                className="h-8 w-full rounded-md border border-hairline bg-surface-elevated px-2.5 font-mono text-xs text-ink focus:border-accent-blue focus:outline-none"
               />
-            </label>
+            </div>
 
             {showApiKey && (
-              <div className="space-y-1 text-xs">
-                <label htmlFor={`api-key-${provider.id}`} className="text-ink-secondary block">
+              <div className="space-y-1.5 text-xs">
+                <label
+                  htmlFor={`api-key-${provider.id}`}
+                  className="flex h-5 items-center gap-1.5 text-ink-secondary"
+                >
                   API Key
                 </label>
                 <div className="flex items-center gap-2">
@@ -685,10 +740,10 @@ export function ProviderEditor({
                       }
                     }}
                     placeholder={SERVICE_HUB_COPY.apiKeyPlaceholder}
-                    className="min-w-0 flex-1 rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                    className="h-8 min-w-0 flex-1 rounded-md border border-hairline bg-surface-elevated px-2.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
                   />
                   <Button
-                    size="sm"
+                    size="md"
                     variant="default"
                     disabled={!apiKeyDraft.trim() || savingApiKey}
                     onClick={() => void submitApiKey()}
@@ -698,7 +753,7 @@ export function ProviderEditor({
                   </Button>
                   {keyConfigured && (
                     <Button
-                      size="sm"
+                      size="md"
                       variant="ghost"
                       onClick={() => void onDeleteKey(keyId)}
                     >
@@ -718,29 +773,22 @@ export function ProviderEditor({
             <div className="space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-medium text-ink">接口协议</span>
-                <div
-                  className="inline-flex items-center gap-1 rounded-md border border-hairline bg-canvas/70 p-0.5"
-                  role="group"
-                  aria-label="自定义网关协议"
-                >
-                  {CUSTOM_GATEWAY_PROTOCOLS.map((proto) => {
-                    const active = apiProtocol === proto.id
-                    return (
-                      <Button
-                        key={proto.id}
-                        type="button"
-                        size="sm"
-                        variant={active ? 'default' : 'ghost'}
-                        aria-pressed={active}
-                        data-testid={`custom-protocol-${proto.id}`}
-                        onClick={() => setApiProtocol(proto.id)}
-                      >
+                <SegmentedControl
+                  value={apiProtocol}
+                  onValueChange={setApiProtocol}
+                  ariaLabel="自定义网关协议"
+                  size="sm"
+                  options={CUSTOM_GATEWAY_PROTOCOLS.map((proto) => ({
+                    value: proto.id,
+                    testId: `custom-protocol-${proto.id}`,
+                    label: (
+                      <>
                         <span>{proto.label}</span>
                         <span className="font-mono text-[10px] opacity-80">{proto.path}</span>
-                      </Button>
-                    )
-                  })}
-                </div>
+                      </>
+                    ),
+                  }))}
+                />
               </div>
               <p className="text-[11px] text-ink-muted">{activeProtocolMeta.hint}</p>
             </div>
@@ -749,29 +797,53 @@ export function ProviderEditor({
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-medium text-ink">默认模型选择</span>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="secondary"
-                  disabled={testingConnection || hasCustomGatewayErrors}
-                  data-testid="custom-gateway-fetch-models"
-                  onClick={() =>
-                    void onTestConnection(provider.id, baseUrl, buildDraftTestOptions())
-                  }
-                >
-                  {testingConnection ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                  ) : (
-                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                  )}
-                  <span>{SERVICE_HUB_COPY.fetchModels}</span>
-                </Button>
+                {customGatewayErrorMessage ? (
+                  <Tooltip content={customGatewayErrorMessage} side="top">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      disabled={testingConnection || hasCustomGatewayErrors}
+                      data-testid="custom-gateway-fetch-models"
+                      onClick={() =>
+                        void onTestConnection(provider.id, baseUrl, buildDraftTestOptions())
+                      }
+                    >
+                      {testingConnection ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      <span>{SERVICE_HUB_COPY.fetchModels}</span>
+                    </Button>
+                  </Tooltip>
+                ) : (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    disabled={testingConnection || hasCustomGatewayErrors}
+                    data-testid="custom-gateway-fetch-models"
+                    onClick={() =>
+                      void onTestConnection(provider.id, baseUrl, buildDraftTestOptions())
+                    }
+                  >
+                    {testingConnection ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>{SERVICE_HUB_COPY.fetchModels}</span>
+                  </Button>
+                )}
               </div>
 
-              <div className="grid gap-2.5 md:grid-cols-2">
+              <div className="grid items-start gap-2.5 md:grid-cols-2">
                 {fetchedModels.length > 0 && (
-                  <div className="space-y-1 text-xs">
-                    <span className="text-ink-secondary">已拉取模型（点选自动填入）</span>
+                  <div className="space-y-1.5 text-xs">
+                    <span className="flex h-5 items-center text-ink-secondary">
+                      已拉取模型（点选自动填入）
+                    </span>
                     <Select
                       ariaLabel="从拉取列表选择模型"
                       testId="custom-gateway-model-select"
@@ -787,21 +859,29 @@ export function ProviderEditor({
                   </div>
                 )}
 
-                <label
+                <div
                   className={
-                    fetchedModels.length > 0 ? 'space-y-1 text-xs' : 'space-y-1 text-xs md:col-span-2'
+                    fetchedModels.length > 0
+                      ? 'space-y-1.5 text-xs'
+                      : 'space-y-1.5 text-xs md:col-span-2'
                   }
                 >
-                  <span className="text-ink-secondary">模型 ID（支持手动输入）</span>
+                  <label
+                    htmlFor="custom-gateway-model-id"
+                    className="flex h-5 items-center text-ink-secondary"
+                  >
+                    模型 ID（支持手动输入）
+                  </label>
                   <input
+                    id="custom-gateway-model-id"
                     type="text"
                     value={defaultModel}
                     onChange={(e) => setDefaultModel(e.target.value)}
                     placeholder="例如：qwen3-8b、gpt-4.1-mini 或网关部署名"
                     data-testid="custom-gateway-model-input"
-                    className="w-full rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                    className="h-8 w-full rounded-md border border-hairline bg-surface-elevated px-2.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
                   />
-                </label>
+                </div>
               </div>
 
               {fetchedModels.length > 0 && (
@@ -866,7 +946,7 @@ export function ProviderEditor({
                         placeholder="Header 名称，如 X-Tenant-Id"
                         aria-label={`请求头名称 ${idx + 1}`}
                         data-testid={`custom-header-name-${idx}`}
-                        className="rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                        className="h-8 rounded-md border border-hairline bg-surface-elevated px-2.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
                       />
                       <input
                         type="text"
@@ -875,7 +955,7 @@ export function ProviderEditor({
                         placeholder="Header 值"
                         aria-label={`请求头值 ${idx + 1}`}
                         data-testid={`custom-header-value-${idx}`}
-                        className="rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                        className="h-8 rounded-md border border-hairline bg-surface-elevated px-2.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
                       />
                       <Button
                         type="button"
@@ -983,19 +1063,36 @@ export function ProviderEditor({
           {models.length > 0 ? (
             <div className="space-y-2">
               {models.map((item) => {
-                const sizeText = item.entry.total_size_bytes
-                  ? formatModelBytes(item.entry.total_size_bytes)
-                  : null
+                const displayBytes = item.installed_size_bytes ?? item.entry.total_size_bytes
+                const sizeText = displayBytes ? formatModelBytes(displayBytes) : null
                 const files = item.entry.default_files
                 const hasPresetFiles = files.length >= 1
+                const inferenceSupport = item.local_inference_support ?? 'managed_local'
+                const isDownloadable =
+                  item.downloadable !== false &&
+                  inferenceSupport !== 'unsupported' &&
+                  hasPresetFiles
+                const unsupportedReason =
+                  item.unsupported_reason?.trim() || SERVICE_HUB_COPY.noPresetPackHint
+                const isExternalRuntime = inferenceSupport === 'external_runtime'
+                const canDeleteModel = item.installed && item.deletable !== false
+                const isExternalOnlyCopy = item.installed && item.deletable === false
                 const missingModelscopeRepo =
-                  modelSource === 'modelscope' && !item.entry.modelscope_repo
+                  isDownloadable && modelSource === 'modelscope' && !item.entry.modelscope_repo
                 const isDownloading =
                   Boolean(downloadingAllModels?.[item.entry.id]) ||
                   Boolean(localBatchDownloading[item.entry.id]) ||
                   files.some((file) =>
                     Boolean(activeDownloads[`${item.entry.id}::${file.filename}`]),
                   )
+                const isDeleting = Boolean(deletingModels[item.entry.id])
+                const downloadDisabledReason = offlineLock
+                  ? '已开启严格离线锁，请先关闭离线锁再下载。'
+                  : modelSource === 'local'
+                    ? SERVICE_HUB_COPY.localModeNoRemote
+                    : missingModelscopeRepo
+                      ? SERVICE_HUB_COPY.modelscopeMissingRepo
+                      : null
                 const aggProgress = isDownloading ? resolveModelAggregateProgress(item) : null
                 const aggPct =
                   aggProgress && aggProgress.totalBytes > 0
@@ -1013,13 +1110,39 @@ export function ProviderEditor({
                   >
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-medium text-ink">{item.entry.display_name}</span>
-                          <Badge tone={item.installed ? 'ok' : 'neutral'}>
-                            {item.installed
-                              ? SERVICE_HUB_COPY.installed
-                              : SERVICE_HUB_COPY.notInstalled}
-                          </Badge>
+                          {isDownloadable ? (
+                            <Badge tone={item.installed ? 'ok' : 'neutral'}>
+                              {item.installed
+                                ? SERVICE_HUB_COPY.installed
+                                : SERVICE_HUB_COPY.notInstalled}
+                            </Badge>
+                          ) : (
+                            <span className="inline-flex items-center gap-1">
+                              <Badge tone="neutral">
+                                {SERVICE_HUB_COPY.unsupportedModelDownload}
+                              </Badge>
+                              <InfoHint
+                                content={unsupportedReason}
+                                ariaLabel={`查看 ${item.entry.display_name} 不支持原因`}
+                                testId={`model-unsupported-hint-${item.entry.id}`}
+                              />
+                            </span>
+                          )}
+                          {isDownloadable && isExternalRuntime && (
+                            <span className="inline-flex items-center gap-1">
+                              <Badge tone="amber">需外部服务</Badge>
+                              <InfoHint
+                                content={
+                                  item.unsupported_reason?.trim() ||
+                                  SERVICE_HUB_COPY.externalRuntimeHint
+                                }
+                                ariaLabel={`查看 ${item.entry.display_name} 外部运行说明`}
+                                testId={`model-external-hint-${item.entry.id}`}
+                              />
+                            </span>
+                          )}
                           {sizeText && (
                             <span className="text-[11px] text-ink-muted tabular-nums">
                               {sizeText}
@@ -1031,31 +1154,27 @@ export function ProviderEditor({
                             ? item.entry.modelscope_repo
                             : item.entry.hf_repo}
                         </p>
-                        {!hasPresetFiles && (
-                          <p className="text-[11px] text-ink-secondary">
-                            {SERVICE_HUB_COPY.noPresetPackHint}
-                          </p>
-                        )}
                       </div>
 
-                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                        {item.installed && onRevealModelInFinder && (
-                          <Tooltip content="在访达中选中此模型目录" side="top">
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant="secondary"
-                              data-testid={`reveal-model-${item.entry.id}`}
-                              onClick={() => void onRevealModelInFinder(item.entry.id)}
-                            >
-                              <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>{SERVICE_HUB_COPY.revealInFinder}</span>
-                            </Button>
-                          </Tooltip>
-                        )}
+                      {isDownloadable && (
+                        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                          {item.installed && onRevealModelInFinder && (
+                            <Tooltip content="在访达中选中此模型目录" side="top">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="secondary"
+                                disabled={isDeleting}
+                                data-testid={`reveal-model-${item.entry.id}`}
+                                onClick={() => void onRevealModelInFinder(item.entry.id)}
+                              >
+                                <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>{SERVICE_HUB_COPY.revealInFinder}</span>
+                              </Button>
+                            </Tooltip>
+                          )}
 
-                        {hasPresetFiles &&
-                          (isDownloading ? (
+                          {isDownloading ? (
                             <Button
                               type="button"
                               size="sm"
@@ -1072,36 +1191,107 @@ export function ProviderEditor({
                               <X className="h-3.5 w-3.5" aria-hidden="true" />
                               <span>{SERVICE_HUB_COPY.cancelDownload}</span>
                             </Button>
-                          ) : (
-                            <Button
-                              type="button"
-                              size="sm"
-                              variant={item.installed ? 'secondary' : 'default'}
-                              disabled={
-                                modelSource === 'local' ||
-                                offlineLock ||
-                                missingModelscopeRepo
-                              }
-                              aria-label={`下载模型 ${item.entry.display_name}`}
-                              data-testid={`download-model-${item.entry.id}`}
-                              onClick={() => {
-                                if (isDownloading) return
-                                if (onDownloadAllModels) {
-                                  void onDownloadAllModels(item.entry.id, files)
-                                  return
-                                }
-                                startLocalBatchDownload(item.entry.id, files)
-                              }}
-                            >
-                              <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                              <span>
-                                {!item.installed && item.entry.id === OVIS_OCR3_MODEL_HUB_ID
-                                  ? SERVICE_HUB_COPY.downloadOvisOcr3
-                                  : SERVICE_HUB_COPY.downloadModel}
+                          ) : item.installed ? (
+                            <>
+                              <span className="inline-flex items-center gap-1">
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="secondary"
+                                  disabled={Boolean(downloadDisabledReason) || isDeleting}
+                                  aria-label={`重新下载 ${item.entry.display_name}`}
+                                  data-testid={`redownload-model-${item.entry.id}`}
+                                  onClick={() => {
+                                    if (isDownloading || isDeleting) return
+                                    if (onRedownloadModel) {
+                                      void onRedownloadModel(item)
+                                      return
+                                    }
+                                    if (onDownloadAllModels) {
+                                      void onDownloadAllModels(item.entry.id, files, {
+                                        force: true,
+                                      })
+                                      return
+                                    }
+                                    startLocalBatchDownload(item.entry.id, files, { force: true })
+                                  }}
+                                >
+                                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                                  <span>{SERVICE_HUB_COPY.redownloadModel}</span>
+                                </Button>
+                                {downloadDisabledReason && (
+                                  <InfoHint
+                                    content={downloadDisabledReason}
+                                    ariaLabel={`查看 ${item.entry.display_name} 无法重新下载原因`}
+                                    testId={`model-download-disabled-hint-${item.entry.id}`}
+                                  />
+                                )}
                               </span>
-                            </Button>
-                          ))}
-                      </div>
+
+                              {canDeleteModel && onDeleteModel && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  disabled={isDeleting}
+                                  aria-label={`删除模型 ${item.entry.display_name}`}
+                                  data-testid={`delete-model-${item.entry.id}`}
+                                  onClick={() => setPendingDeleteModel(item)}
+                                  className="text-danger hover:text-danger"
+                                >
+                                  {isDeleting ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                                  ) : (
+                                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  )}
+                                  <span>{SERVICE_HUB_COPY.deleteModel}</span>
+                                </Button>
+                              )}
+
+                              {isExternalOnlyCopy && (
+                                <InfoHint
+                                  content={SERVICE_HUB_COPY.externalOnlyModelHint}
+                                  ariaLabel={`查看 ${item.entry.display_name} 无法应用内删除原因`}
+                                  testId={`model-external-only-hint-${item.entry.id}`}
+                                />
+                              )}
+                            </>
+                          ) : (
+                            <span className="inline-flex items-center gap-1">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="default"
+                                disabled={Boolean(downloadDisabledReason) || isDeleting}
+                                aria-label={`下载模型 ${item.entry.display_name}`}
+                                data-testid={`download-model-${item.entry.id}`}
+                                onClick={() => {
+                                  if (isDownloading || isDeleting) return
+                                  if (onDownloadAllModels) {
+                                    void onDownloadAllModels(item.entry.id, files)
+                                    return
+                                  }
+                                  startLocalBatchDownload(item.entry.id, files)
+                                }}
+                              >
+                                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                                <span>
+                                  {item.entry.id === OVIS_OCR3_MODEL_HUB_ID
+                                    ? SERVICE_HUB_COPY.downloadOvisOcr3
+                                    : SERVICE_HUB_COPY.downloadModel}
+                                </span>
+                              </Button>
+                              {downloadDisabledReason && (
+                                <InfoHint
+                                  content={downloadDisabledReason}
+                                  ariaLabel={`查看 ${item.entry.display_name} 无法下载原因`}
+                                  testId={`model-download-disabled-hint-${item.entry.id}`}
+                                />
+                              )}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     {isDownloading && aggProgress && (
@@ -1155,6 +1345,20 @@ export function ProviderEditor({
                 )
               })}
             </div>
+          ) : provider.id === 'mlx_lm' ? (
+            <div
+              data-testid="mlx-lm-empty-models"
+              className="flex items-center gap-2 rounded-md border border-hairline bg-surface-elevated px-3 py-2.5 text-[11px] text-ink-secondary"
+            >
+              <span>
+                mlx-lm 仅加载 MLX 8-bit 权重，由外部 mlx-lm 进程自行拉取；Folio 不提供应用内 GGUF 预置下载。
+              </span>
+              <InfoHint
+                content="mlx-lm 无法加载 llama.cpp 的 GGUF 权重。请在终端启动 mlx-lm 服务（默认 http://127.0.0.1:8081/v1），由其直接拉取 MLX 权重后连接上方接口地址。"
+                ariaLabel="查看 mlx-lm 本地模型说明"
+                testId="mlx-lm-empty-hint"
+              />
+            </div>
           ) : (
             <p className="text-[11px] text-ink-muted">
               当前运行时无绑定预置下载包，请按服务地址连接本机已有实例或导入本地资源。
@@ -1187,16 +1391,22 @@ export function ProviderEditor({
           )}
 
           {provider.supports_provider_pin && (
-            <label className="block space-y-1 text-xs">
-              <span className="text-ink-secondary">{SERVICE_HUB_COPY.providerPinLabel}</span>
+            <div className="space-y-1.5 text-xs">
+              <label
+                htmlFor={`provider-pin-${provider.id}`}
+                className="flex h-5 items-center text-ink-secondary"
+              >
+                {SERVICE_HUB_COPY.providerPinLabel}
+              </label>
               <input
+                id={`provider-pin-${provider.id}`}
                 type="text"
                 value={providerPin}
                 onChange={(e) => setProviderPin(e.target.value)}
                 placeholder={SERVICE_HUB_COPY.providerPinPlaceholder}
-                className="w-full rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                className="h-8 w-full rounded-md border border-hairline bg-surface-elevated px-2.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
               />
-            </label>
+            </div>
           )}
         </section>
       )}
@@ -1218,16 +1428,64 @@ export function ProviderEditor({
             `协议：${provider.protocol}`
           )}
         </span>
-        <Button
-          type="button"
-          size="sm"
-          variant={isDirty ? 'default' : 'secondary'}
-          disabled={hasCustomGatewayErrors}
-          onClick={handleSave}
-        >
-          {SERVICE_HUB_COPY.saveConfig}
-        </Button>
+        {customGatewayErrorMessage ? (
+          <Tooltip content={customGatewayErrorMessage} side="top">
+            <Button
+              type="button"
+              size="sm"
+              variant={isDirty ? 'default' : 'secondary'}
+              disabled={hasCustomGatewayErrors}
+              onClick={handleSave}
+            >
+              {SERVICE_HUB_COPY.saveConfig}
+            </Button>
+          </Tooltip>
+        ) : (
+          <Button
+            type="button"
+            size="sm"
+            variant={isDirty ? 'default' : 'secondary'}
+            disabled={hasCustomGatewayErrors}
+            onClick={handleSave}
+          >
+            {SERVICE_HUB_COPY.saveConfig}
+          </Button>
+        )}
       </div>
+
+      <ConfirmDialog
+        open={Boolean(pendingDeleteModel)}
+        onOpenChange={(open) => {
+          if (!open) setPendingDeleteModel(null)
+        }}
+        title={SERVICE_HUB_COPY.deleteModelConfirmTitle}
+        description={
+          pendingDeleteModel ? (
+            <>
+              将从 Folio 模型目录永久删除「{pendingDeleteModel.entry.display_name}」
+              {pendingDeleteModel.installed_size_bytes || pendingDeleteModel.entry.total_size_bytes
+                ? `（预计释放 ${formatModelBytes(
+                    pendingDeleteModel.installed_size_bytes ??
+                      pendingDeleteModel.entry.total_size_bytes ??
+                      0,
+                  )}）`
+                : ''}
+              。此操作不会触碰外部 Hugging Face 缓存目录；如需再次使用可随时重新下载。
+            </>
+          ) : (
+            ''
+          )
+        }
+        confirmLabel={SERVICE_HUB_COPY.deleteModelConfirmAction}
+        cancelLabel="取消"
+        destructive
+        onConfirm={() => {
+          if (pendingDeleteModel && onDeleteModel) {
+            void onDeleteModel(pendingDeleteModel)
+          }
+          setPendingDeleteModel(null)
+        }}
+      />
     </div>
   )
 }

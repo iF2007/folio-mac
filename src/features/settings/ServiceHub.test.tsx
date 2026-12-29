@@ -18,6 +18,14 @@ import {
 } from './defaults'
 import { ServiceHub } from './ServiceHub'
 
+function clickSelectOption(option: HTMLElement) {
+  fireEvent.pointerDown(option)
+  fireEvent.mouseDown(option)
+  fireEvent.pointerUp(option)
+  fireEvent.mouseUp(option)
+  fireEvent.click(option)
+}
+
 function Harness() {
   const [offlineLock, setOfflineLock] = useState(false)
   const [cloudCount, setCloudCount] = useState(0)
@@ -201,20 +209,24 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     // Pack-level download button exists for MinerU packs
     expect(screen.getByTestId('download-model-MinerU2.5-Pro-2605-1.2B-GGUF')).toBeInTheDocument()
 
-    // Switch to omlx + ModelScope: shows ModelScope missing repo hint with one-click switch to hf-mirror
+    // Switch to omlx: embedding/reranker models are unsupported for in-app download and show InfoHint
     fireEvent.click(screen.getByTestId('provider-tab-omlx'))
-    fireEvent.click(screen.getByTestId('model-source-modelscope'))
-    expect(screen.getByTestId('modelscope-missing-google/embeddinggemma-2')).toBeInTheDocument()
-    fireEvent.click(screen.getByTestId('switch-hf-mirror-google/embeddinggemma-2'))
-    expect(screen.queryByTestId('modelscope-missing-google/embeddinggemma-2')).not.toBeInTheDocument()
+    expect(screen.getByTestId('model-unsupported-hint-google/embeddinggemma-2')).toBeInTheDocument()
+    expect(
+      screen.queryByTestId('download-model-google/embeddinggemma-2'),
+    ).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('model-source-hf_mirror'))
     expect(screen.getByText(SERVICE_HUB_COPY.hfMirrorEnvHint)).toBeInTheDocument()
 
-    // Back to mineru_local & local offline disables download buttons
+    // Back to mineru_local & local offline disables download buttons and renders disabled reason InfoHint
     fireEvent.click(screen.getByTestId('provider-tab-mineru_local'))
     fireEvent.click(screen.getByTestId('model-source-local'))
     expect(screen.getByText(SERVICE_HUB_COPY.localModeNoRemote)).toBeInTheDocument()
     const dlBtn = screen.getByTestId('download-model-MinerU2.5-Pro-2605-1.2B-GGUF') as HTMLButtonElement
     expect(dlBtn.disabled).toBe(true)
+    expect(
+      screen.getByTestId('model-download-disabled-hint-MinerU2.5-Pro-2605-1.2B-GGUF'),
+    ).toBeInTheDocument()
 
     // Zhipu GLM -> API key + clear_thinking switch
     fireEvent.click(screen.getByTestId('provider-tab-zhipu_glm'))
@@ -829,9 +841,11 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
         expect(spyOpenModelDir).toHaveBeenCalledTimes(1)
       })
 
-      // U2: Advanced tuning title reflects live device_profile
+      // U2: Advanced tuning title reflects live device_profile and separates global vs MinerU tuning
       fireEvent.click(screen.getByTestId('settings-tab-advanced'))
-      expect(screen.getByText('MinerU / Apple M5 16GB 性能调参')).toBeInTheDocument()
+      expect(screen.getByText('本地内存与引擎性能调参（Apple M5 16GB）')).toBeInTheDocument()
+      expect(screen.getByTestId('global-memory-tuning')).toBeInTheDocument()
+      expect(screen.getByTestId('mineru-scoped-tuning')).toBeInTheDocument()
     } finally {
       delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
       spyGetSettings.mockRestore()
@@ -1265,6 +1279,473 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       spyHealth.mockRestore()
       spyReveal.mockRestore()
       spyTestConn.mockRestore()
+    }
+  })
+
+  it('uses ModelCombobox without native <datalist> in Tab 2 capability routing and syncs MinerU model <-> parse tier bidirectionally', async () => {
+    const { FALLBACK_PRESETS, FALLBACK_MODELS } = await import('./defaults')
+    const { ipc } = await import('@/lib/ipc')
+
+    let persistedSettings: AppSettings = createDefaultAppSettings('hybrid_fast')
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
+
+    const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockImplementation(async () =>
+      structuredClone(persistedSettings),
+    )
+    const spySaveSettings = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
+      persistedSettings = structuredClone(next)
+      return structuredClone(persistedSettings)
+    })
+    const spyGetPresets = vi.spyOn(ipc, 'getPresets').mockResolvedValue(structuredClone(FALLBACK_PRESETS))
+    const spyListProviders = vi.spyOn(ipc, 'listProviders').mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
+    const spyListModels = vi.spyOn(ipc, 'listModelCatalog').mockResolvedValue(structuredClone(FALLBACK_MODELS))
+    const spyGetMemory = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
+      device_profile: 'M1 Pro 16GB',
+      total_unified_memory_mb: 16384,
+      app_safe_limit_mb: 8704,
+      naive_sum_mb: 4180,
+      peak_active_mb: 4180,
+      resident_mb: 0,
+      active_local_providers: ['mineru_local', 'omlx', 'mdx_local'],
+      mutual_exclusion_groups: [],
+      over_safe_limit: false,
+      pressure_level: 'normal',
+      vlm_idle_unload_secs: 90,
+      translator_idle_unload_secs: 180,
+      summary: 'ok',
+    })
+    const spySecrets = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: false,
+      status: 'stopped',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+
+    try {
+      const { container } = render(<Harness />)
+      await waitFor(() => {
+        expect(spyGetSettings).toHaveBeenCalledTimes(1)
+      })
+
+      fireEvent.click(screen.getByTestId('settings-tab-routing'))
+      // Native <datalist> MUST be completely removed in favor of ModelCombobox
+      expect(container.querySelectorAll('datalist')).toHaveLength(0)
+
+      // Open MinerU OCR ModelCombobox (fixed options: allowCustom=false) and select MinerU-4.5-basic
+      const ocrModelTrigger = screen.getByTestId('route-model-trigger-ocr')
+      fireEvent.click(ocrModelTrigger)
+      const basicOption = await screen.findByRole('option', { name: 'MinerU-4.5-basic' })
+      fireEvent.click(basicOption)
+
+      await waitFor(() => {
+        expect(persistedSettings.service_hub.default_parse_tier).toBe('basic')
+        expect(
+          persistedSettings.service_hub.routes.find((r) => r.capability === 'ocr')?.model_id,
+        ).toBe('MinerU-4.5-basic')
+      })
+
+      // Switch to Tab 4 -> active engine config reflects basic tier and changing to advanced syncs back to MinerU-4.5-advanced
+      fireEvent.click(screen.getByTestId('settings-tab-typography'))
+      const tierTrigger = screen.getByTestId('default-parse-tier-select')
+      expect(tierTrigger).toHaveTextContent('本地小模型（basic）')
+      fireEvent.click(tierTrigger)
+      clickSelectOption(await screen.findByRole('option', { name: '全量视觉（advanced）' }))
+
+      await waitFor(() => {
+        expect(persistedSettings.service_hub.default_parse_tier).toBe('advanced')
+        expect(
+          persistedSettings.service_hub.routes.find((r) => r.capability === 'ocr')?.model_id,
+        ).toBe('MinerU-4.5-advanced')
+      })
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      spyGetSettings.mockRestore()
+      spySaveSettings.mockRestore()
+      spyGetPresets.mockRestore()
+      spyListProviders.mockRestore()
+      spyListModels.mockRestore()
+      spyGetMemory.mockRestore()
+      spySecrets.mockRestore()
+      spyHealth.mockRestore()
+    }
+  })
+
+  it('dynamically adapts Tab 1 overview & Tab 4 parse engine settings across mineru_local, ovis_ocr3, textin, and paddleocr_vl', async () => {
+    const { FALLBACK_PRESETS, FALLBACK_MODELS } = await import('./defaults')
+    const { ipc } = await import('@/lib/ipc')
+
+    let persistedSettings: AppSettings = createDefaultAppSettings('hybrid_fast')
+    persistedSettings.service_hub.default_parse_tier = 'advanced'
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
+
+    const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockImplementation(async () =>
+      structuredClone(persistedSettings),
+    )
+    const spySaveSettings = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
+      persistedSettings = structuredClone(next)
+      return structuredClone(persistedSettings)
+    })
+    const spyGetPresets = vi.spyOn(ipc, 'getPresets').mockResolvedValue(structuredClone(FALLBACK_PRESETS))
+    const spyListProviders = vi.spyOn(ipc, 'listProviders').mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
+    const spyListModels = vi.spyOn(ipc, 'listModelCatalog').mockResolvedValue(structuredClone(FALLBACK_MODELS))
+    const spyGetMemory = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
+      device_profile: 'M1 Pro 16GB',
+      total_unified_memory_mb: 16384,
+      app_safe_limit_mb: 8704,
+      naive_sum_mb: 4180,
+      peak_active_mb: 4180,
+      resident_mb: 0,
+      active_local_providers: ['mineru_local'],
+      mutual_exclusion_groups: [],
+      over_safe_limit: false,
+      pressure_level: 'normal',
+      vlm_idle_unload_secs: 90,
+      translator_idle_unload_secs: 180,
+      summary: 'ok',
+    })
+    const spySecrets = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: false,
+      status: 'stopped',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+
+    try {
+      render(<Harness />)
+      await waitFor(() => {
+        expect(spyGetSettings).toHaveBeenCalledTimes(1)
+      })
+
+      // 1. MinerU local: Tab 4 shows 4 tiers, parse mode, and image analysis switch
+      fireEvent.click(screen.getByTestId('settings-tab-typography'))
+      expect(screen.getByTestId('active-ocr-engine-badge')).toHaveTextContent('MinerU 4.5.6（本地 ONNX）')
+      expect(screen.getByTestId('default-parse-tier-select')).toBeInTheDocument()
+      expect(screen.getByTestId('default-parse-mode-select')).toBeInTheDocument()
+      expect(screen.getByRole('switch', { name: '图表语义分析' })).toBeInTheDocument()
+      expect(screen.queryByTestId('engine-dpi-select')).not.toBeInTheDocument()
+
+      // 2. Switch OCR route to ovis_ocr3 -> advanced normalizes to standard; Tab 4 shows only 2 OvisOCR tiers and hides parse mode & image analysis
+      fireEvent.click(screen.getByTestId('settings-tab-routing'))
+      fireEvent.click(screen.getByLabelText('OCR / 文档解析供应商'))
+      clickSelectOption(await screen.findByRole('option', { name: 'OvisOCR 3.0（本地 Metal）' }))
+      await waitFor(() => {
+        expect(persistedSettings.service_hub.default_parse_tier).toBe('standard')
+      })
+
+      // Tab 1 now renders OvisOCR 3.0 status card (NOT MinerU hero)
+      fireEvent.click(screen.getByTestId('settings-tab-overview'))
+      expect(screen.getByTestId('ovis-status-badge')).toBeInTheDocument()
+      expect(screen.queryByTestId('mineru-status-badge')).not.toBeInTheDocument()
+
+      // Tab 4 shows OvisOCR 3.0 with 2 tiers only
+      fireEvent.click(screen.getByTestId('settings-tab-typography'))
+      expect(screen.getByTestId('active-ocr-engine-badge')).toHaveTextContent('OvisOCR 3.0（本地 Metal）')
+      expect(screen.queryByTestId('default-parse-mode-select')).not.toBeInTheDocument()
+      expect(screen.queryByRole('switch', { name: '图表语义分析' })).not.toBeInTheDocument()
+      fireEvent.click(screen.getByTestId('default-parse-tier-select'))
+      const ovisOptions = screen.getAllByRole('option').map((el) => el.textContent)
+      expect(ovisOptions).toEqual(['快速 · Markdown 对齐', '标准 · 结构化识别'])
+      clickSelectOption(screen.getByRole('option', { name: '快速 · Markdown 对齐' }))
+      await waitFor(() => {
+        expect(persistedSettings.service_hub.default_parse_tier).toBe('basic')
+      })
+
+      // 3. Switch OCR route to cloud -> TextIn: hides parse tier & image analysis, shows parse mode + allowed DPI (72/144/216)
+      fireEvent.click(screen.getByTestId('settings-tab-routing'))
+      fireEvent.click(screen.getByLabelText('OCR / 文档解析运行位置'))
+      clickSelectOption(await screen.findByRole('option', { name: '云端' }))
+      fireEvent.click(screen.getByLabelText('OCR / 文档解析供应商'))
+      clickSelectOption(await screen.findByRole('option', { name: '合合 TextIn xParse' }))
+      await waitFor(() => {
+        expect(
+          persistedSettings.service_hub.routes.find((r) => r.capability === 'ocr')?.provider_id,
+        ).toBe('textin')
+      })
+
+      fireEvent.click(screen.getByTestId('settings-tab-typography'))
+      expect(screen.getByTestId('active-ocr-engine-badge')).toHaveTextContent('合合 TextIn xParse')
+      expect(screen.queryByTestId('default-parse-tier-select')).not.toBeInTheDocument()
+      expect(screen.getByTestId('default-parse-mode-select')).toBeInTheDocument()
+      expect(screen.getByTestId('engine-dpi-select')).toHaveTextContent('144 DPI')
+      expect(screen.queryByRole('switch', { name: '图表语义分析' })).not.toBeInTheDocument()
+
+      // 4. Switch OCR route to PaddleOCR-VL 1.8: renders crisp no-extra-knobs summary while keeping global guardrails
+      fireEvent.click(screen.getByTestId('settings-tab-routing'))
+      fireEvent.click(screen.getByLabelText('OCR / 文档解析供应商'))
+      clickSelectOption(await screen.findByRole('option', { name: 'PaddleOCR-VL 1.8' }))
+      await waitFor(() => {
+        expect(
+          persistedSettings.service_hub.routes.find((r) => r.capability === 'ocr')?.provider_id,
+        ).toBe('paddleocr_vl')
+      })
+
+      fireEvent.click(screen.getByTestId('settings-tab-typography'))
+      expect(screen.getByTestId('active-ocr-engine-badge')).toHaveTextContent('PaddleOCR-VL 1.8')
+      expect(screen.getByTestId('active-ocr-engine-no-knobs')).toBeInTheDocument()
+      expect(screen.getByTestId('global-guardrails-config')).toBeInTheDocument()
+      expect(screen.getByTestId('translation-target-lang-select')).toBeInTheDocument()
+      expect(screen.getByRole('switch', { name: '引用编号硬校验' })).toBeInTheDocument()
+      expect(screen.getByRole('switch', { name: '翻译 LaTeX 公式保护' })).toBeInTheDocument()
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      spyGetSettings.mockRestore()
+      spySaveSettings.mockRestore()
+      spyGetPresets.mockRestore()
+      spyListProviders.mockRestore()
+      spyListModels.mockRestore()
+      spyGetMemory.mockRestore()
+      spySecrets.mockRestore()
+      spyHealth.mockRestore()
+    }
+  })
+
+  it('supports model delete with confirmation, force re-download (3-arg), normal download (2-arg), unsupported InfoHint, and mlx_lm empty state', async () => {
+    const { FALLBACK_PRESETS, FALLBACK_MODELS } = await import('./defaults')
+    const { ipc } = await import('@/lib/ipc')
+
+    // Verify fixed provider_ids assignments
+    expect(
+      filterModelsForProvider('mineru_local', FALLBACK_MODELS).map((m) => m.entry.id),
+    ).toEqual([
+      'MinerU-4.5_models_torch',
+      'MinerU-4.5_models_onnx',
+      'MinerU2.5-Pro-2605-1.2B-GGUF',
+    ])
+    expect(filterModelsForProvider('mlx_lm', FALLBACK_MODELS)).toHaveLength(0)
+    expect(
+      filterModelsForProvider('llama_cpp', FALLBACK_MODELS).some(
+        (m) => m.entry.id === 'MinerU2.5-Pro-2605-1.2B-GGUF',
+      ),
+    ).toBe(false)
+
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
+    let catalogState = FALLBACK_MODELS.map((m) =>
+      m.entry.id === 'OvisOCR3-GGUF'
+        ? { ...m, installed: true, deletable: true, installed_size_bytes: 736_644_000 }
+        : m,
+    )
+
+    const spyGetSettings = vi
+      .spyOn(ipc, 'getSettings')
+      .mockResolvedValue(createDefaultAppSettings('hybrid_fast'))
+    const spyGetPresets = vi
+      .spyOn(ipc, 'getPresets')
+      .mockResolvedValue(structuredClone(FALLBACK_PRESETS))
+    const spyListProviders = vi
+      .spyOn(ipc, 'listProviders')
+      .mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
+    const spyListModels = vi.spyOn(ipc, 'listModelCatalog').mockImplementation(async () =>
+      structuredClone(catalogState),
+    )
+    const spyGetMemory = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
+      device_profile: 'M1 Pro 16GB',
+      total_unified_memory_mb: 16384,
+      app_safe_limit_mb: 8704,
+      naive_sum_mb: 4180,
+      peak_active_mb: 4180,
+      resident_mb: 0,
+      active_local_providers: ['mineru_local'],
+      mutual_exclusion_groups: [],
+      over_safe_limit: false,
+      pressure_level: 'normal',
+      vlm_idle_unload_secs: 90,
+      translator_idle_unload_secs: 180,
+      summary: 'ok',
+    })
+    const spySecrets = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: false,
+      status: 'stopped',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+    const spyDownload = vi.spyOn(ipc, 'downloadModel').mockResolvedValue({
+      target_path: '/tmp/model.gguf',
+      bytes_written: 1234,
+      sha256: 'abc',
+    })
+    const spyDelete = vi.spyOn(ipc, 'deleteModel').mockImplementation(async (modelId) => {
+      catalogState = catalogState.map((m) =>
+        m.entry.id === modelId
+          ? { ...m, installed: false, deletable: false, installed_size_bytes: null }
+          : m,
+      )
+      return {
+        model_id: modelId,
+        removed_paths: [`/models/${modelId}`],
+        freed_bytes: 736_644_000,
+        external_copy_present: false,
+      }
+    })
+    const onModelsChanged = vi.fn()
+
+    try {
+      render(
+        <TooltipProvider>
+          <ServiceHub
+            offlineLock={false}
+            initialTab="providers"
+            initialProviderId="ovis_ocr3"
+            onOfflineLockChange={vi.fn()}
+            onActiveCloudCountChange={vi.fn()}
+            onModelsChanged={onModelsChanged}
+          />
+        </TooltipProvider>,
+      )
+
+      // 1. Installed OvisOCR 3.0 -> re-download calls 3-arg downloadModel(..., true)
+      const redownloadBtn = await screen.findByTestId('redownload-model-OvisOCR3-GGUF')
+      fireEvent.click(redownloadBtn)
+      await waitFor(() => {
+        expect(spyDownload).toHaveBeenCalledWith('OvisOCR3-GGUF', 'OvisOCR3.Q4_K_M.gguf', true)
+        expect(spyDownload).toHaveBeenCalledWith('OvisOCR3-GGUF', 'OvisOCR3.mmproj-bf16.gguf', true)
+      })
+      spyDownload.mockClear()
+
+      // 2. Delete OvisOCR 3.0 -> opens ConfirmDialog -> confirms -> calls deleteModel & refreshes catalog
+      fireEvent.click(screen.getByTestId('delete-model-OvisOCR3-GGUF'))
+      const confirmBtn = await screen.findByRole('button', {
+        name: SERVICE_HUB_COPY.deleteModelConfirmAction,
+      })
+      fireEvent.click(confirmBtn)
+      await waitFor(() => {
+        expect(spyDelete).toHaveBeenCalledWith('OvisOCR3-GGUF')
+        expect(onModelsChanged).toHaveBeenCalled()
+        expect(screen.getByTestId('download-model-OvisOCR3-GGUF')).toBeInTheDocument()
+      })
+
+      // 3. Normal download on uninstalled model MUST keep 2-arg call (no 3rd arg)
+      fireEvent.click(screen.getByTestId('download-model-OvisOCR3-GGUF'))
+      await waitFor(() => {
+        expect(spyDownload).toHaveBeenCalledWith('OvisOCR3-GGUF', 'OvisOCR3.Q4_K_M.gguf')
+        expect(spyDownload).toHaveBeenCalledWith('OvisOCR3-GGUF', 'OvisOCR3.mmproj-bf16.gguf')
+      })
+
+      // 4. llama_cpp shows Hy-MT3 downloadable with external-runtime InfoHint & GLM-OCR unsupported InfoHint
+      fireEvent.click(screen.getByTestId('provider-tab-llama_cpp'))
+      expect(screen.getByTestId('download-model-tencent/Hy-MT3-1.8B-GGUF')).toBeInTheDocument()
+      expect(screen.getByTestId('model-external-hint-tencent/Hy-MT3-1.8B-GGUF')).toBeInTheDocument()
+      expect(screen.getByTestId('model-unsupported-hint-ggml-org/GLM-OCR-GGUF')).toBeInTheDocument()
+      expect(
+        screen.queryByTestId('download-model-ggml-org/GLM-OCR-GGUF'),
+      ).not.toBeInTheDocument()
+
+      // 5. mlx_lm shows clean empty state with InfoHint (no GGUF misassignment)
+      fireEvent.click(screen.getByTestId('provider-tab-mlx_lm'))
+      expect(screen.getByTestId('mlx-lm-empty-models')).toBeInTheDocument()
+      expect(screen.getByTestId('mlx-lm-empty-hint')).toBeInTheDocument()
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      spyGetSettings.mockRestore()
+      spyGetPresets.mockRestore()
+      spyListProviders.mockRestore()
+      spyListModels.mockRestore()
+      spyGetMemory.mockRestore()
+      spySecrets.mockRestore()
+      spyHealth.mockRestore()
+      spyDownload.mockRestore()
+      spyDelete.mockRestore()
+    }
+  })
+
+  it('enforces Tab 2 target option parity with QuickRoutingPopover, offlineLock hints, and disabled OCR state in Tab 1 & Tab 4', async () => {
+    render(
+      <TooltipProvider>
+        <ServiceHub
+          offlineLock={true}
+          initialTab="routing"
+          onOfflineLockChange={vi.fn()}
+          onActiveCloudCountChange={vi.fn()}
+        />
+      </TooltipProvider>,
+    )
+
+    // Offline lock renders InfoHint next to cloud-capable rows (e.g. ocr) and not next to dictionary (local-only)
+    expect(screen.getByTestId('route-offline-hint-ocr')).toBeInTheDocument()
+    expect(screen.queryByTestId('route-offline-hint-dictionary')).not.toBeInTheDocument()
+
+    // OCR target selector: offers local, disabled cloud, disabled; MUST NOT offer follow_chat
+    fireEvent.click(screen.getByLabelText('OCR / 文档解析运行位置'))
+    const ocrTargetOpts = screen.getAllByRole('option')
+    expect(ocrTargetOpts.map((el) => el.textContent)).toEqual(['本地', '云端', SERVICE_HUB_COPY.disabled])
+    expect(screen.getByRole('option', { name: '云端' })).toHaveAttribute('aria-disabled', 'true')
+    expect(screen.queryByRole('option', { name: SERVICE_HUB_COPY.followChat })).not.toBeInTheDocument()
+
+    // Switch OCR route to disabled
+    clickSelectOption(screen.getByRole('option', { name: SERVICE_HUB_COPY.disabled }))
+
+    // Dictionary target selector: local + disabled ONLY (no cloud, no follow_chat)
+    fireEvent.click(screen.getByLabelText('快速查词运行位置'))
+    expect(screen.getAllByRole('option').map((el) => el.textContent)).toEqual([
+      '本地',
+      SERVICE_HUB_COPY.disabled,
+    ])
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
+
+    // Tab 1 shows disabled OCR engine card (NOT MinerU local service)
+    fireEvent.click(screen.getByTestId('settings-tab-overview'))
+    expect(screen.getByTestId('ocr-disabled-badge')).toHaveTextContent(SERVICE_HUB_COPY.disabled)
+    expect(screen.getByTestId('overview-enable-ocr-btn')).toBeInTheDocument()
+    expect(screen.queryByTestId('mineru-status-badge')).not.toBeInTheDocument()
+
+    // Tab 4 shows disabled OCR engine card with NO MinerU tier/mode/image-analysis controls
+    fireEvent.click(screen.getByTestId('settings-tab-typography'))
+    expect(screen.getByTestId('active-ocr-engine-badge')).toHaveTextContent(
+      SERVICE_HUB_COPY.disabled,
+    )
+    expect(screen.getByTestId('active-ocr-engine-disabled')).toBeInTheDocument()
+    expect(screen.queryByTestId('default-parse-tier-select')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('default-parse-mode-select')).not.toBeInTheDocument()
+    expect(screen.queryByRole('switch', { name: '图表语义分析' })).not.toBeInTheDocument()
+  })
+
+  it('shows validation reason tooltip on disabled Test/Fetch/Save buttons when custom_local has invalid JSON or headers', async () => {
+    const { ProviderEditor } = await import('./ProviderEditor')
+    const customLocal = FALLBACK_PROVIDERS.find((p) => p.id === 'custom_local')!
+
+    render(
+      <TooltipProvider delay={0} closeDelay={0}>
+        <ProviderEditor
+          provider={customLocal}
+          keyConfigured={false}
+          modelDir={DEFAULT_MODEL_DIR}
+          modelSource="huggingface"
+          models={[]}
+          offlineLock={false}
+          onModelSourceChange={vi.fn()}
+          onSaveKey={vi.fn()}
+          onDeleteKey={vi.fn()}
+          onSaveConfig={vi.fn()}
+          onDownloadModel={vi.fn()}
+          onTestConnection={vi.fn()}
+        />
+      </TooltipProvider>,
+    )
+
+    fireEvent.change(screen.getByTestId('custom-extra-body-input'), {
+      target: { value: '[1, 2, 3]' },
+    })
+
+    const expectedReason = '额外请求体必须是 JSON 对象（例如 {"top_p": 0.9}）。'
+    const testBtn = screen.getByTestId('test-connection-btn')
+    const fetchBtn = screen.getByTestId('custom-gateway-fetch-models')
+    const saveBtn = screen.getByRole('button', { name: SERVICE_HUB_COPY.saveConfig })
+
+    expect(testBtn).toBeDisabled()
+    expect(fetchBtn).toBeDisabled()
+    expect(saveBtn).toBeDisabled()
+
+    // Hovering each disabled button's tooltip trigger reveals the exact validation reason
+    for (const btn of [testBtn, fetchBtn, saveBtn]) {
+      const trigger = btn.parentElement!
+      fireEvent.pointerEnter(trigger, { pointerType: 'mouse' })
+      fireEvent.mouseEnter(trigger)
+      fireEvent.mouseMove(trigger, { clientX: 10, clientY: 10 })
+      await waitFor(() => {
+        // At least 2 occurrences: the inline alert + the active tooltip popup
+        expect(screen.getAllByText(expectedReason).length).toBeGreaterThanOrEqual(2)
+      })
+      fireEvent.pointerLeave(trigger, { pointerType: 'mouse' })
+      fireEvent.mouseLeave(trigger)
     }
   })
 })

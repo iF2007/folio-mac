@@ -30,6 +30,9 @@ interface ReflowPaneProps {
   translations: Record<string, TranslateBlockResult>
   translationTargetLang?: string
   translationRouteKey?: string
+  activeOcrEngineName?: string
+  activeOcrProviderId?: string
+  canUpgradeFormula?: boolean
   fontFamily: 'sans' | 'serif'
   fontSizePx: number
   lineHeight: number
@@ -89,12 +92,14 @@ function FormulaBlock({
   latex,
   pageIdx,
   imagePath,
+  canUpgrade = true,
   onUpgradeAdvanced,
 }: {
   bookId: string
   latex?: string | null
   pageIdx: number
   imagePath?: string | null
+  canUpgrade?: boolean
   onUpgradeAdvanced: (pageIdx: number) => void
 }) {
   const normalizedLatex = latex?.trim() ?? ''
@@ -106,10 +111,14 @@ function FormulaBlock({
 
   if (!normalizedLatex || !rendered?.ok || showOriginalImage) {
     const notice = !normalizedLatex
-      ? '预览档仅保留公式原图，点击升档重排识别 LaTeX'
+      ? canUpgrade
+        ? '预览档仅保留公式原图，点击升档重排识别 LaTeX'
+        : '当前引擎未返回该公式的 LaTeX，已保留公式原图。'
       : rendered?.ok
         ? `第 ${pageIdx + 1} 页公式原图预览。`
-        : `第 ${pageIdx + 1} 页公式解析失败，已显示原图。可点击「升档重排」。`
+        : canUpgrade
+          ? `第 ${pageIdx + 1} 页公式解析失败，已显示原图。可点击「升档重排」。`
+          : `第 ${pageIdx + 1} 页公式解析失败，已显示原图。可在工具栏重新解析当前页。`
     return (
       <div
         data-testid={!normalizedLatex ? 'formula-image-only' : undefined}
@@ -128,10 +137,12 @@ function FormulaBlock({
           </pre>
         ) : null}
         <div className="flex items-center gap-2">
-          <Button size="sm" variant="secondary" onClick={() => onUpgradeAdvanced(pageIdx)}>
-            <Sparkles className="h-3 w-3" aria-hidden="true" />
-            升档重排
-          </Button>
+          {canUpgrade && (
+            <Button size="sm" variant="secondary" onClick={() => onUpgradeAdvanced(pageIdx)}>
+              <Sparkles className="h-3 w-3" aria-hidden="true" />
+              升档重排
+            </Button>
+          )}
           {normalizedLatex && rendered?.ok && (
             <Button size="sm" variant="ghost" onClick={() => setShowOriginalImage(false)}>
               返回公式
@@ -324,6 +335,9 @@ export function ReflowPane({
   translations,
   translationTargetLang = 'auto',
   translationRouteKey = '',
+  activeOcrEngineName,
+  activeOcrProviderId,
+  canUpgradeFormula = true,
   fontFamily,
   fontSizePx,
   lineHeight,
@@ -430,15 +444,19 @@ export function ReflowPane({
   }, [activeBlockId, blockIndexById, virtualizer])
 
   if (blocks.length === 0) {
+    const engineHint = activeOcrEngineName?.trim()
+      ? `确认当前解析引擎（${activeOcrEngineName.trim()}）状态`
+      : '确认当前解析引擎状态'
     return (
       <div
         className="flex h-full items-center justify-center p-8 text-center"
         data-testid="reflow-empty-page"
+        data-ocr-provider={activeOcrProviderId ?? undefined}
       >
         <div className="max-w-sm space-y-2">
           <p className="text-sm font-medium text-ink">当前页尚未生成重排内容</p>
           <p className="text-xs text-ink-secondary">
-            可在工具栏「⋯」中点击「重排当前页」，或前往「设置 → 预设与概览」确认 MinerU 4.5.6 状态。
+            可在工具栏「⋯」中点击「重排当前页」，或前往「设置 → 预设与概览」{engineHint}。
           </p>
         </div>
       </div>
@@ -521,6 +539,7 @@ export function ReflowPane({
                     latex={block.latex}
                     pageIdx={block.page_idx}
                     imagePath={block.image_path}
+                    canUpgrade={canUpgradeFormula}
                     onUpgradeAdvanced={onUpgradeAdvanced}
                   />
                 ) : block.block_type === 'table' && block.content_html ? (

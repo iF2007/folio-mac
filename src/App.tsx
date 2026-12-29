@@ -43,7 +43,6 @@ import {
   isTauriRuntime,
   listenCompanionStream,
   listenParseJobUpdated,
-  normalizeParseTier,
   OVIS_OCR3_MODEL_HUB_ID,
   type AppSettings,
   type BookRecord,
@@ -55,6 +54,7 @@ import {
   type ConversationRecord,
   type ExcerptRecord,
   type NormalizedRect,
+  type OcrEngineDescriptor,
   type ParsedBlockRow,
   type ParseTier,
   type PdfTocEntry,
@@ -65,6 +65,12 @@ import {
   type SnapshotMeta,
   type TranslateBlockResult,
 } from '@/lib/ipc'
+import {
+  FALLBACK_OCR_ENGINE_DESCRIPTORS,
+  getOcrEngineDescriptor,
+  normalizeTierForEngine,
+  withSyncedOcrRoute,
+} from '@/lib/ocrEngines'
 import {
   applyTheme,
   loadStoredTheme,
@@ -105,6 +111,22 @@ const THEME_ICONS: Record<ThemeMode, typeof Moon> = {
   dark: Moon,
   light: Sun,
   system: Monitor,
+}
+
+const DISABLED_OCR_DESCRIPTOR: OcrEngineDescriptor = {
+  provider_id: 'disabled',
+  display_name: '已关闭',
+  supports_parse_tier: false,
+  parse_profiles: [],
+  default_tier: 'standard',
+  supports_parse_mode: false,
+  supported_parse_modes: [],
+  supports_image_analysis: false,
+  supports_pdf_dpi: false,
+  allowed_dpi_values: [],
+  supports_mineru_window_tuning: false,
+  manages_local_process: false,
+  runtime_summary: 'OCR 解析路由已关闭',
 }
 
 function formatChatRouteLabel(settings: AppSettings): string {
@@ -175,6 +197,9 @@ export function App() {
   const appSettingsRef = useRef<AppSettings | null>(appSettings)
   appSettingsRef.current = appSettings
   const [providers, setProviders] = useState<ProviderProfile[]>(FALLBACK_PROVIDERS)
+  const [ocrDescriptors, setOcrDescriptors] = useState<ReadonlyArray<OcrEngineDescriptor>>(
+    FALLBACK_OCR_ENGINE_DESCRIPTORS,
+  )
   const [quickRoutingSaving, setQuickRoutingSaving] = useState(false)
   const [translationTargetLang, setTranslationTargetLang] = useState<string>('auto')
   const translationTargetLangRef = useRef(translationTargetLang)
@@ -423,6 +448,17 @@ export function App() {
     const settingsP = ipc.getSettings()
     const readinessP = ipc.checkChatReadiness()
     const setupP = ipc.getSetupStatus()
+    const ocrDescriptorsP = ipc.listOcrEngineDescriptors()
+
+    void ocrDescriptorsP
+      .then((list) => {
+        if (!cancelled && Array.isArray(list) && list.length > 0) {
+          setOcrDescriptors(list)
+        }
+      })
+      .catch(() => {
+        // fallback descriptors already loaded
+      })
 
     const settingsResolved = Promise.allSettled([
       booksP,
@@ -945,22 +981,24 @@ export function App() {
           toast.error('当前配置尚未加载完成，请稍后重试。')
           return
         }
-        const existingIdx = current.service_hub.routes.findIndex(
-          (r) => r.capability === capability,
-        )
-        const nextRoutes =
-          existingIdx >= 0
-            ? current.service_hub.routes.map((r) =>
-                r.capability === capability ? nextRoute : r,
-              )
-            : [...current.service_hub.routes, nextRoute]
+        const nextHub =
+          capability === 'ocr'
+            ? {
+                ...withSyncedOcrRoute(current.service_hub, nextRoute, ocrDescriptors),
+                preset: 'custom' as const,
+              }
+            : {
+                ...current.service_hub,
+                preset: 'custom' as const,
+                routes: current.service_hub.routes.some((r) => r.capability === capability)
+                  ? current.service_hub.routes.map((r) =>
+                      r.capability === capability ? nextRoute : r,
+                    )
+                  : [...current.service_hub.routes, nextRoute],
+              }
         const nextSettings: AppSettings = {
           ...current,
-          service_hub: {
-            ...current.service_hub,
-            preset: 'custom',
-            routes: nextRoutes,
-          },
+          service_hub: nextHub,
         }
 
         if (!desktopConnected) {
@@ -976,7 +1014,13 @@ export function App() {
         if (desktopConnected) setQuickRoutingSaving(false)
       }
     },
-    [desktopConnected, resolveLatestSettingsForWrite, syncSettingsAndRefreshSetup, syncSettingsSummary],
+    [
+      desktopConnected,
+      ocrDescriptors,
+      resolveLatestSettingsForWrite,
+      syncSettingsAndRefreshSetup,
+      syncSettingsSummary,
+    ],
   )
 
   const handleTranslationTargetLangChange = useCallback(
@@ -1359,15 +1403,31 @@ export function App() {
 
   const section = SECTION_EMPTY_STATES[activeNav]
   const ThemeIcon = THEME_ICONS[theme]
-  const activeOcrEngine: ActiveOcrEngine = appSettings?.service_hub
-    ? hasLocalMineruOcrRoute(appSettings.service_hub)
-      ? 'mineru_local'
-      : hasLocalOvisOcrRoute(appSettings.service_hub)
-        ? 'ovis_ocr3'
-        : 'other'
-    : setupStatus?.local_ocr === false
-      ? 'other'
-      : 'mineru_local'
+  const ocrRoute = appSettings?.service_hub?.routes?.find((r) => r.capability === 'ocr')
+  const isOcrDisabled = ocrRoute ? !ocrRoute.enabled || ocrRoute.target === 'disabled' : false
+  const activeOcrProviderId = useMemo(() => {
+    if (isOcrDisabled) return null
+    if (ocrRoute?.enabled && ocrRoute.provider_id) return ocrRoute.provider_id
+    return setupStatus?.local_ocr === false ? 'paddleocr_vl' : 'mineru_local'
+  }, [isOcrDisabled, ocrRoute, setupStatus])
+  const activeOcrDescriptor = useMemo(
+    () =>
+      isOcrDisabled
+        ? DISABLED_OCR_DESCRIPTOR
+        : getOcrEngineDescriptor(activeOcrProviderId, ocrDescriptors),
+    [isOcrDisabled, activeOcrProviderId, ocrDescriptors],
+  )
+  const activeOcrEngine: ActiveOcrEngine = isOcrDisabled
+    ? 'other'
+    : appSettings?.service_hub
+      ? hasLocalMineruOcrRoute(appSettings.service_hub)
+        ? 'mineru_local'
+        : hasLocalOvisOcrRoute(appSettings.service_hub)
+          ? 'ovis_ocr3'
+          : 'other'
+      : setupStatus?.local_ocr === false
+        ? 'other'
+        : 'mineru_local'
   const liveLocalOcr = activeOcrEngine === 'mineru_local'
   const setupNeeded = Boolean(setupStatus && liveLocalOcr && !setupStatus.runtime.runtime_ready)
   const bookExcerpts = useMemo(
@@ -1411,6 +1471,7 @@ export function App() {
             <QuickRoutingPopover
               config={effectiveServiceHubConfig}
               providers={providers}
+              ocrDescriptors={ocrDescriptors}
               offlineLock={offlineLock}
               saving={quickRoutingSaving}
               onOpenChange={handleQuickRoutingOpenChange}
@@ -1537,6 +1598,8 @@ export function App() {
                 desktopConnected={desktopConnected}
                 activePreset={activePreset}
                 activeOcrEngine={activeOcrEngine}
+                activeOcrProviderId={activeOcrProviderId ?? undefined}
+                ocrDescriptors={ocrDescriptors}
                 mineruReachable={mineruReachable}
                 ovisOcr3Installed={ovisOcr3Installed}
                 setupNeeded={setupNeeded}
@@ -1564,6 +1627,7 @@ export function App() {
                     initialTab={settingsTab}
                     initialProviderId={settingsProviderId}
                     typography={typography}
+                    ocrDescriptors={ocrDescriptors}
                     onOfflineLockChange={handleToggleOfflineLock}
                     onOfflineLockSync={setOfflineLock}
                     onActiveCloudCountChange={setActiveCloudCount}
@@ -1576,12 +1640,7 @@ export function App() {
                     onMineruHealthChange={(health) => setMineruReachable(health.reachable)}
                     onModelsChanged={() => {
                       void refreshSetupStatus()
-                      if (
-                        appSettingsRef.current &&
-                        hasLocalOvisOcrRoute(appSettingsRef.current.service_hub)
-                      ) {
-                        void refreshOvisOcr3Installed()
-                      }
+                      void refreshOvisOcr3Installed()
                     }}
                     setupNeeded={setupNeeded}
                     onOpenSetup={() => setSetupOpen(true)}
@@ -1598,6 +1657,8 @@ export function App() {
                     fileUrl={activeBookFileUrl}
                     epubHtml={epubHtml}
                     effectiveTheme={effectiveTheme}
+                    ocrDescriptor={activeOcrDescriptor}
+                    defaultParseTier={appSettings?.service_hub.default_parse_tier}
                     packChoice={
                       activeOcrEngine === 'mineru_local'
                         ? (appSettings?.setup?.pack_choice ??
@@ -1732,7 +1793,13 @@ export function App() {
               }
               onReparseCurrentPage={() =>
                 void handleReparsePage(
-                  normalizeParseTier(appSettingsRef.current?.service_hub.default_parse_tier ?? 'standard'),
+                  isOcrDisabled
+                    ? DISABLED_OCR_DESCRIPTOR.default_tier
+                    : normalizeTierForEngine(
+                        activeOcrProviderId,
+                        appSettingsRef.current?.service_hub.default_parse_tier ?? 'standard',
+                        ocrDescriptors,
+                      ),
                 )
               }
               onSearchDocument={() => {

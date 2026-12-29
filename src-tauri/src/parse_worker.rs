@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use folio_core::{
     enqueue_flash_then_refine, inspect_local_runtime_for_mirror, load_or_create_engine_config,
-    sync_mineru_packs, ParseTier,
+    normalize_tier_for_engine, sync_mineru_packs, ParseTier,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -148,7 +148,7 @@ async fn refresh_library_runtime_with_books(app: &AppHandle, books: Vec<folio_co
         return;
     };
     let settings = load_app_settings(&state).await.ok();
-    let tier = settings
+    let raw_tier = settings
         .as_ref()
         .map(|s| s.service_hub.default_parse_tier)
         .unwrap_or(ParseTier::Standard);
@@ -162,6 +162,7 @@ async fn refresh_library_runtime_with_books(app: &AppHandle, books: Vec<folio_co
                 .and_then(|r| r.provider_id.clone())
         })
         .unwrap_or_else(|| "mineru_local".into());
+    let tier = normalize_tier_for_engine(&ocr, raw_tier);
 
     for mut book in books {
         if book.file_format == "pdf" && state.pdf_backend.is_available() {

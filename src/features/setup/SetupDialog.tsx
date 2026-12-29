@@ -8,6 +8,7 @@ import {
   DialogDescription,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { InfoHint } from '@/components/ui/info-hint'
 import { DEFAULT_MODEL_DIR } from '@/features/settings/defaults'
 import { SETUP_COPY } from '@/lib/copy'
 import { mapPool, SETUP_DOWNLOAD_CONCURRENCY } from '@/lib/downloadPool'
@@ -221,6 +222,18 @@ export function SetupDialog({
   const showInstallSection =
     !status.runtime.mineru_api_found || mineruIncompatible || mineruNeedsUpgrade
   const controlsLocked = busy || installing || downloading
+  const installDisabledReason = offlineLock
+    ? SETUP_COPY.installOffline
+    : !status.runtime.python_ok
+      ? SETUP_COPY.installBlockedPython
+      : null
+  const downloadDisabledReason = offlineLock
+    ? SETUP_COPY.offline
+    : !status.runtime.mineru_api_found
+      ? SETUP_COPY.downloadBlocked
+      : !mineruVersionOk
+        ? SETUP_COPY.downloadBlockedVersion
+        : null
 
   async function persist(next: AppSettings) {
     const saved = await ipc.saveSettings(next)
@@ -595,21 +608,30 @@ export function SetupDialog({
                     <span>{cancelingInstall ? SETUP_COPY.canceling : SETUP_COPY.cancelInstall}</span>
                   </Button>
                 ) : (
-                  <Button
-                    type="button"
-                    variant="default"
-                    size="sm"
-                    disabled={busy || downloading || offlineLock || !status.runtime.python_ok}
-                    data-testid="setup-install-mineru"
-                    onClick={() => void handleInstallMineru()}
-                  >
-                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>
-                      {status.runtime.mineru_api_found
-                        ? SETUP_COPY.reinstallNow
-                        : SETUP_COPY.installNow}
-                    </span>
-                  </Button>
+                  <span className="inline-flex items-center gap-1.5">
+                    <Button
+                      type="button"
+                      variant="default"
+                      size="sm"
+                      disabled={busy || downloading || offlineLock || !status.runtime.python_ok}
+                      data-testid="setup-install-mineru"
+                      onClick={() => void handleInstallMineru()}
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>
+                        {status.runtime.mineru_api_found
+                          ? SETUP_COPY.reinstallNow
+                          : SETUP_COPY.installNow}
+                      </span>
+                    </Button>
+                    {installDisabledReason && (
+                      <InfoHint
+                        content={installDisabledReason}
+                        ariaLabel="查看无法安装原因"
+                        testId="setup-install-disabled-hint"
+                      />
+                    )}
+                  </span>
                 )}
                 <Button
                   type="button"
@@ -810,15 +832,29 @@ export function SetupDialog({
               {SETUP_COPY.start}
             </Button>
           ) : (
-            <Button
-              type="button"
-              variant="default"
-              size="sm"
-              disabled={controlsLocked || !status.runtime.mineru_api_found || !mineruVersionOk}
-              onClick={() => void handleDownload()}
-            >
-              {SETUP_COPY.download}
-            </Button>
+            <span className="inline-flex items-center gap-1.5">
+              <Button
+                type="button"
+                variant="default"
+                size="sm"
+                disabled={
+                  controlsLocked ||
+                  offlineLock ||
+                  !status.runtime.mineru_api_found ||
+                  !mineruVersionOk
+                }
+                onClick={() => void handleDownload()}
+              >
+                {SETUP_COPY.download}
+              </Button>
+              {downloadDisabledReason && (
+                <InfoHint
+                  content={downloadDisabledReason}
+                  ariaLabel="查看无法下载原因"
+                  testId="setup-download-disabled-hint"
+                />
+              )}
+            </span>
           )}
         </div>
       </DialogContent>

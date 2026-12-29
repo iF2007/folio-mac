@@ -7,14 +7,15 @@ use folio_core::{
     build_llm_gateway_with_override, check_llama_server_health, compare_backends,
     enqueue_flash_then_refine, ensure_local_vlm_ready, expand_user_path, export_library_backup,
     extract_epub_chapter_at, extract_epub_chapters, handle_mcp_jsonrpc, hybrid_retrieve,
-    interpolate_unaligned_bboxes, list_mineru_tiers_endpoint, parse_mineru_profile_stages,
-    persist_parsed_document, provider_presets, repair_parsed_document_from_native,
-    repair_parsed_document_ocr_text, resolve_llama_server_binary, resolve_local_vlm_weights,
-    restore_library_backup_staged, start_mcp_http_server, tokenize_for_fts,
-    translate_blocks_cached, translate_blocks_google_free_cached, translate_via_google_free,
-    unix_now_ms, validate_citations, validate_custom_headers, validate_doc_id, vlm_ocr_profile,
-    AppSettings, BackendBenchmarkReport, BackupManifest, BboxAligner, BenchmarkComparison,
-    BlockType, BookRecord, CapabilityId, CapabilityRoute, ChatMessage, ChatRequest, ChatRole,
+    interpolate_unaligned_bboxes, list_mineru_tiers_endpoint, normalize_dpi_for_engine,
+    normalize_tier_for_engine, parse_mineru_profile_stages, persist_parsed_document,
+    provider_presets, repair_parsed_document_from_native, repair_parsed_document_ocr_text,
+    resolve_llama_server_binary, resolve_local_vlm_weights, restore_library_backup_staged,
+    start_mcp_http_server, tokenize_for_fts, translate_blocks_cached,
+    translate_blocks_google_free_cached, translate_via_google_free, unix_now_ms,
+    validate_citations, validate_custom_headers, validate_doc_id, vlm_ocr_profile, AppSettings,
+    BackendBenchmarkReport, BackupManifest, BboxAligner, BenchmarkComparison, BlockType,
+    BookRecord, CapabilityId, CapabilityRoute, ChatMessage, ChatRequest, ChatRole,
     CitationCandidate, ConversationRecord, CustomGatewayProtocol, DbHandle, DictionaryRecord,
     DocumentBlock, DocumentParser, EmbeddingSpace, ExcerptRecord, LocalVlmRuntimeManager,
     McpServerConfig, MdxDictionary, MessageRecord, MinerUV1Driver, NativeLineRect, NormalizedRect,
@@ -1309,12 +1310,14 @@ pub(crate) async fn import_book_inner(
         let has_missing_page = (0..pages).any(|page| !indexed.contains(&page));
         if has_missing_page {
             let visible = [record.last_page_idx.min(pages.saturating_sub(1))];
+            let target_tier =
+                normalize_tier_for_engine(&ocr_provider, settings.service_hub.default_parse_tier);
             enqueue_flash_then_refine(
                 &state.scheduler,
                 &book_id,
                 pages,
                 &visible,
-                settings.service_hub.default_parse_tier,
+                target_tier,
                 &ocr_provider,
             );
         }
@@ -1536,6 +1539,8 @@ pub async fn reparse_page_inner(
     .then(|| build_native_flash_document(&book_id, page_idx, &chosen_provider, &native_lines))
     .flatten();
 
+    let effective_tier = normalize_tier_for_engine(&chosen_provider, tier);
+
     let (mut parsed, raw_snapshot_bytes) = if let Some(doc) = fast_doc {
         let raw = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
         (doc, raw)
@@ -1547,7 +1552,7 @@ pub async fn reparse_page_inner(
             ocr_route,
             &chosen_provider,
             page_idx,
-            tier,
+            effective_tier,
             mode,
             explicit_manual,
             &native_lines,
@@ -1787,6 +1792,7 @@ async fn parse_via_provider(
 
     if let Some(kind) = structured_ocr_kind_for_provider(chosen_provider) {
         let file_bytes = read_source_bytes(state, &book.file_path).await?;
+        let engine_dpi = normalize_dpi_for_engine(chosen_provider, dpi);
         let req = build_ocr_request(
             &book.id,
             format!("source.{}", book.file_format),
@@ -1796,7 +1802,7 @@ async fn parse_via_provider(
             tier,
             mode,
             page_idx,
-            dpi,
+            engine_dpi,
             model_override,
         );
         let app_id = if kind == StructuredOcrKind::TextInXParse {

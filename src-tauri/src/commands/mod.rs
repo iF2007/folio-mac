@@ -9,26 +9,28 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use folio_core::{
-    active_cloud_count, build_mineru_api_args, check_mineru_health_endpoint, default_app_settings,
+    active_cloud_count, build_mineru_api_args, check_mineru_health_endpoint,
+    clear_mineru_deleted_marker, default_app_settings, delete_installed_model,
     download_verified_file_with_progress, effective_mineru_tier_ceiling,
     ensure_mineru_complete_manifests, existing_download_outcome_checked, expand_user_path,
     find_model_entry, inspect_local_runtime_for_mirror, is_mineru_pack, is_model_installed,
     list_hf_repo_files, list_model_catalog_status_with_mineru, load_or_create_engine_config,
     loose_series_match, migrate_legacy_model_id, mineru_models_dir, mineru_version_near,
-    mineru_version_supported, normalize_hf_repo, provider_presets, reclaim_mineru_listener,
+    mineru_version_supported, model_capability_meta, normalize_hf_repo, normalize_tier_for_engine,
+    ocr_engine_descriptors, provider_presets, reclaim_mineru_listener,
     recommended_app_safe_limit_mb, redact_proxy_credentials, required_mineru_model_ids,
     resolve_download_url, resolve_hf_repo_file_url, resolve_install_command_spec,
     resolve_installed_model_dir, resolve_model_target_path, sample_system_pressure,
     save_engine_config, scene_preset_config, sync_mineru_packs, validate_custom_headers,
     validate_model_filename, validate_proxy_config, wait_mineru_ready_unlocked, AppSettings,
-    CapabilityId, DbHandle, DownloadOutcome, FolioEngineConfig, HfModelPreview, HttpClient,
-    JobSnapshot, KeyStatus, LocalRuntimeStatus, LocalVlmRuntimeManager, McpServerConfig,
-    McpServerHandle, MdxDictionary, MemoryBudgetReport, MemoryGuard, MinerUError,
+    CapabilityId, DbHandle, DeleteModelOutcome, DownloadOutcome, FolioEngineConfig, HfModelPreview,
+    HttpClient, JobSnapshot, KeyStatus, LocalRuntimeStatus, LocalVlmRuntimeManager,
+    McpServerConfig, McpServerHandle, MdxDictionary, MemoryBudgetReport, MemoryGuard, MinerUError,
     MinerUHealthStatus, MinerUInstallPlan, MinerULaunchConfig, MinerUManager, MinerUPackChoice,
     MinerUSmallBackend, MinerUVlmEngine, ModelCatalogStatus, ModelSource, NativePdfBackend,
-    ParseTier, PresetId, PriorityScheduler, ProviderProfile, ProxyConfig, ProxyMode, PypiMirror,
-    RouteTargetKind, SecretVault, ServiceHubConfig, SubprocessProxyEnv, TileCache,
-    PROXY_PASSWORD_SECRET_ID,
+    OcrEngineDescriptor, ParseTier, PresetId, PriorityScheduler, ProviderProfile, ProxyConfig,
+    ProxyMode, PypiMirror, RouteTargetKind, SecretVault, ServiceHubConfig, SubprocessProxyEnv,
+    TileCache, PROXY_PASSWORD_SECRET_ID,
 };
 use serde::Serialize;
 use tauri::{Emitter, State};
@@ -92,6 +94,8 @@ pub struct AppState {
     pub mcp_config: Arc<Mutex<McpServerConfig>>,
     pub mcp_server: Arc<tokio::sync::Mutex<Option<McpServerHandle>>>,
     pub download_tokens: Arc<Mutex<HashMap<String, Arc<CancellationToken>>>>,
+    /// Per-model RwLock serializing concurrent model downloads (read) against `delete_model` (write).
+    pub model_ops_lock: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::RwLock<()>>>>>,
     /// Serializes MinerU pack sync so parallel downloads cannot race on hard links.
     pub pack_sync: Arc<Mutex<()>>,
     /// book_id -> absolute source path, used by `folio://tile` to reopen PDFs after restart.
@@ -180,6 +184,44 @@ impl AppState {
         for tok in tokens {
             tok.cancel();
         }
+    }
+
+    pub fn cancel_downloads_for_model(&self, model_id: &str) -> usize {
+        let tokens: Vec<Arc<CancellationToken>> = {
+            let mut map = self
+                .download_tokens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<String> = map
+                .keys()
+                .filter(|k| {
+                    serde_json::from_str::<(String, String)>(k)
+                        .ok()
+                        .is_some_and(|(mid, _)| mid == model_id)
+                })
+                .cloned()
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        let count = tokens.len();
+        for tok in tokens {
+            tok.cancel();
+        }
+        count
+    }
+
+    pub fn model_op_lock(&self, model_id: &str) -> Arc<tokio::sync::RwLock<()>> {
+        let mut map = self
+            .model_ops_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(model_id).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        map.insert(model_id.to_string(), Arc::downgrade(&lock));
+        lock
     }
 }
 
@@ -321,30 +363,106 @@ fn migrate_legacy_route_models(settings: &mut AppSettings) -> bool {
     changed
 }
 
-/// Keep local `mineru_local` OCR route's `model_id` aligned with `default_parse_tier`
-/// when it uses the canonical `MinerU-4.5-*` naming (G1-N1).
-fn sync_local_ocr_route_model_id(settings: &mut AppSettings) -> bool {
-    let expected = format!(
-        "MinerU-4.5-{}",
-        settings.service_hub.default_parse_tier.as_str()
-    );
+pub(crate) fn active_ocr_provider_id(settings: &AppSettings) -> String {
+    settings
+        .service_hub
+        .routes
+        .iter()
+        .find(|r| r.capability == CapabilityId::Ocr && r.enabled)
+        .and_then(|r| r.provider_id.clone())
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| "mineru_local".to_string())
+}
+
+pub(crate) fn is_local_mineru_ocr_active(settings: &AppSettings) -> bool {
+    settings.service_hub.routes.iter().any(|r| {
+        r.capability == CapabilityId::Ocr
+            && r.enabled
+            && r.target == RouteTargetKind::Local
+            && r.provider_id.as_deref() == Some("mineru_local")
+    })
+}
+
+fn parse_mineru_route_tier(model_id: Option<&str>) -> Option<ParseTier> {
+    let trimmed = model_id?.trim();
+    let suffix = trimmed.strip_prefix("MinerU-4.5-")?;
+    ParseTier::from_mineru_wire(suffix)
+}
+
+/// Synchronize `default_parse_tier` with the active OCR engine and bidirectionally sync
+/// `mineru_local`'s `MinerU-4.5-<tier>` route model ID.
+///
+/// When `prev_settings` is provided and the user explicitly changed `mineru_local`'s
+/// `route.model_id` (while leaving `default_parse_tier` unchanged), `default_parse_tier`
+/// follows the newly selected MinerU model ID instead of clobbering the route back.
+fn sync_ocr_tier_and_route_model(
+    settings: &mut AppSettings,
+    prev_settings: Option<&AppSettings>,
+) -> bool {
     let mut changed = false;
-    for route in &mut settings.service_hub.routes {
-        if route.capability == CapabilityId::Ocr
-            && route.target == RouteTargetKind::Local
-            && route.provider_id.as_deref() == Some("mineru_local")
-        {
-            let is_mineru_tier_model = route
-                .model_id
-                .as_deref()
-                .map(str::trim)
-                .is_none_or(|id| id.is_empty() || id.starts_with("MinerU-4.5-"));
-            if is_mineru_tier_model && route.model_id.as_deref() != Some(expected.as_str()) {
-                route.model_id = Some(expected.clone());
-                changed = true;
+    let active_ocr = active_ocr_provider_id(settings);
+
+    if is_local_mineru_ocr_active(settings) {
+        if let Some(prev) = prev_settings {
+            let cur_route_model = settings
+                .service_hub
+                .routes
+                .iter()
+                .find(|r| r.capability == CapabilityId::Ocr)
+                .and_then(|r| r.model_id.as_deref())
+                .map(str::to_string);
+            let prev_route_model = prev
+                .service_hub
+                .routes
+                .iter()
+                .find(|r| r.capability == CapabilityId::Ocr)
+                .and_then(|r| r.model_id.as_deref())
+                .map(str::to_string);
+            let route_model_changed = prev_route_model.as_deref() != cur_route_model.as_deref();
+            let tier_unchanged =
+                prev.service_hub.default_parse_tier == settings.service_hub.default_parse_tier;
+
+            if route_model_changed && tier_unchanged {
+                if let Some(model_tier) = parse_mineru_route_tier(cur_route_model.as_deref()) {
+                    if settings.service_hub.default_parse_tier != model_tier {
+                        settings.service_hub.default_parse_tier = model_tier;
+                        changed = true;
+                    }
+                }
             }
         }
     }
+
+    let normalized_tier =
+        normalize_tier_for_engine(&active_ocr, settings.service_hub.default_parse_tier);
+    if settings.service_hub.default_parse_tier != normalized_tier {
+        settings.service_hub.default_parse_tier = normalized_tier;
+        changed = true;
+    }
+
+    if is_local_mineru_ocr_active(settings) {
+        let expected = format!(
+            "MinerU-4.5-{}",
+            settings.service_hub.default_parse_tier.as_str()
+        );
+        for route in &mut settings.service_hub.routes {
+            if route.capability == CapabilityId::Ocr
+                && route.target == RouteTargetKind::Local
+                && route.provider_id.as_deref() == Some("mineru_local")
+            {
+                let is_mineru_tier_model = route
+                    .model_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(|id| id.is_empty() || id.starts_with("MinerU-4.5-"));
+                if is_mineru_tier_model && route.model_id.as_deref() != Some(expected.as_str()) {
+                    route.model_id = Some(expected.clone());
+                    changed = true;
+                }
+            }
+        }
+    }
+
     changed
 }
 
@@ -442,7 +560,7 @@ pub async fn load_app_settings(state: &AppState) -> Result<AppSettings, String> 
         Some(raw) => match serde_json::from_str::<AppSettings>(&raw) {
             Ok(mut parsed) => {
                 let mut changed = migrate_legacy_route_models(&mut parsed);
-                changed |= sync_local_ocr_route_model_id(&mut parsed);
+                changed |= sync_ocr_tier_and_route_model(&mut parsed, None);
                 if parsed.service_hub.model_dir.trim().is_empty() {
                     parsed.service_hub.model_dir = DEFAULT_MODEL_DIR_DISPLAY.to_string();
                     changed = true;
@@ -645,6 +763,13 @@ pub(crate) async fn save_settings_inner(
     mut settings: AppSettings,
 ) -> Result<AppSettings, String> {
     let db = state.db_handle().await?;
+    let prev_settings = db
+        .get_setting(SETTINGS_DB_KEY.to_string())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<AppSettings>(&raw).ok())
+        .unwrap_or_else(default_app_settings);
     let was_locked = state.http.is_offline_locked();
     let prev_proxy = state.http.proxy_config();
     let (prev_tier_ceiling, existing_vlm_url) = {
@@ -655,7 +780,9 @@ pub(crate) async fn save_settings_inner(
     if settings.service_hub.model_dir.trim().is_empty() {
         settings.service_hub.model_dir = DEFAULT_MODEL_DIR_DISPLAY.to_string();
     }
-    sync_local_ocr_route_model_id(&mut settings);
+    migrate_legacy_route_models(&mut settings);
+    sync_ocr_tier_and_route_model(&mut settings, Some(&prev_settings));
+    let mineru_active = is_local_mineru_ocr_active(&settings);
 
     // Validate global proxy configuration and provider override custom headers BEFORE
     // writing SQLite or mutating any runtime state.
@@ -677,6 +804,7 @@ pub(crate) async fn save_settings_inner(
             &mineru_models_root,
             &settings_for_engine,
             existing_vlm_url,
+            mineru_active,
         )
     })
     .await
@@ -710,7 +838,7 @@ pub(crate) async fn save_settings_inner(
     apply_runtime_settings(state, &settings).await;
     let next_tier_ceiling = { state.mineru.lock().await.config().tier_ceiling };
     let locked_now = !was_locked && target_lock;
-    let tier_changed = next_tier_ceiling != prev_tier_ceiling;
+    let tier_changed = mineru_active && next_tier_ceiling != prev_tier_ceiling;
     let proxy_changed = settings.proxy != prev_proxy;
     if locked_now || tier_changed || proxy_changed {
         restart_running_mineru_if_active(state).await;
@@ -794,19 +922,22 @@ fn persist_engine_fields_from_settings(
     mineru_models_root: &Path,
     settings: &AppSettings,
     existing_vlm_url: Option<String>,
+    mineru_active: bool,
 ) -> Result<(), String> {
     let mut engine = load_or_create_engine_config(data_dir).map_err(|e| e.to_string())?;
-    let model_dir = expand_user_path(&settings.service_hub.model_dir);
-    let (effective_ceiling, _, _, _) = compute_ceiling_from_engine(
-        mineru_models_root,
-        &model_dir,
-        &engine,
-        settings.service_hub.default_parse_tier,
-        settings.setup.pack_choice,
-        settings.service_hub.offline_lock,
-        existing_vlm_url.as_deref(),
-    );
-    engine.mineru.tier_ceiling = effective_ceiling;
+    if mineru_active {
+        let model_dir = expand_user_path(&settings.service_hub.model_dir);
+        let (effective_ceiling, _, _, _) = compute_ceiling_from_engine(
+            mineru_models_root,
+            &model_dir,
+            &engine,
+            settings.service_hub.default_parse_tier,
+            settings.setup.pack_choice,
+            settings.service_hub.offline_lock,
+            existing_vlm_url.as_deref(),
+        );
+        engine.mineru.tier_ceiling = effective_ceiling;
+    }
     engine.mineru.image_analysis = settings.service_hub.image_analysis_enabled;
     engine.mineru.pdf_render_dpi = settings.service_hub.memory_budget.pdf_render_dpi;
     engine.mineru.auto_upscale = settings.service_hub.memory_budget.auto_upscale;
@@ -892,6 +1023,11 @@ pub fn get_presets() -> PresetBundle {
 #[tauri::command]
 pub fn list_providers() -> Vec<ProviderProfile> {
     provider_presets()
+}
+
+#[tauri::command]
+pub fn list_ocr_engine_descriptors() -> Vec<OcrEngineDescriptor> {
+    ocr_engine_descriptors()
 }
 
 #[tauri::command]
@@ -1176,6 +1312,7 @@ struct TrackedDownloadSpec<'a> {
     expected_sha256: Option<String>,
     is_mineru: bool,
     model_dir: PathBuf,
+    force: bool,
 }
 
 async fn run_tracked_download<F>(
@@ -1186,41 +1323,56 @@ async fn run_tracked_download<F>(
 where
     F: Fn(ModelDownloadProgressEvent) + Send + Sync + 'static,
 {
-    let target_for_check = spec.target.clone();
-    let expected_size = spec.expected_size;
-    let expected_sha_for_check = spec.expected_sha256.clone();
-    let is_mineru = spec.is_mineru;
-    let model_dir_for_check = spec.model_dir.clone();
-    let mineru_models = state.mineru_models_root.clone();
-    let pack_sync = Arc::clone(&state.pack_sync);
+    let _op_guard = state.model_op_lock(spec.token_model_id).read_owned().await;
 
-    let existing = tokio::task::spawn_blocking(move || {
-        if is_mineru {
-            let _sync = pack_sync.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = sync_mineru_packs(&mineru_models, &model_dir_for_check);
-        }
-        let outcome = existing_download_outcome_checked(
-            &target_for_check,
-            expected_size,
-            expected_sha_for_check.as_deref(),
-        );
-        if outcome.is_some() && is_mineru {
-            let _sync = pack_sync.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = ensure_mineru_complete_manifests(&model_dir_for_check);
-        }
-        outcome
-    })
-    .await
-    .map_err(|e| format!("检查本地模型文件失败：{e}"))?;
+    if spec.is_mineru {
+        let dir_clear = spec.model_dir.clone();
+        let mid_clear = spec.token_model_id.to_string();
+        let pack_sync_clear = Arc::clone(&state.pack_sync);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _sync = pack_sync_clear.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = clear_mineru_deleted_marker(&dir_clear, &mid_clear);
+        })
+        .await;
+    }
 
-    if let Some(existing) = existing {
-        emit_progress(ModelDownloadProgressEvent {
-            model_id: spec.token_model_id.to_string(),
-            filename: spec.filename.to_string(),
-            downloaded_bytes: existing.bytes_written,
-            total_bytes: spec.expected_size.or(Some(existing.bytes_written)),
-        });
-        return Ok(existing);
+    if !spec.force {
+        let target_for_check = spec.target.clone();
+        let expected_size = spec.expected_size;
+        let expected_sha_for_check = spec.expected_sha256.clone();
+        let is_mineru = spec.is_mineru;
+        let model_dir_for_check = spec.model_dir.clone();
+        let mineru_models = state.mineru_models_root.clone();
+        let pack_sync = Arc::clone(&state.pack_sync);
+
+        let existing = tokio::task::spawn_blocking(move || {
+            if is_mineru {
+                let _sync = pack_sync.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = sync_mineru_packs(&mineru_models, &model_dir_for_check);
+            }
+            let outcome = existing_download_outcome_checked(
+                &target_for_check,
+                expected_size,
+                expected_sha_for_check.as_deref(),
+            );
+            if outcome.is_some() && is_mineru {
+                let _sync = pack_sync.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = ensure_mineru_complete_manifests(&model_dir_for_check);
+            }
+            outcome
+        })
+        .await
+        .map_err(|e| format!("检查本地模型文件失败：{e}"))?;
+
+        if let Some(existing) = existing {
+            emit_progress(ModelDownloadProgressEvent {
+                model_id: spec.token_model_id.to_string(),
+                filename: spec.filename.to_string(),
+                downloaded_bytes: existing.bytes_written,
+                total_bytes: spec.expected_size.or(Some(existing.bytes_written)),
+            });
+            return Ok(existing);
+        }
     }
 
     let key = download_key(spec.token_model_id, spec.filename);
@@ -1244,6 +1396,7 @@ where
     let emit_cb = Arc::clone(&emit_arc);
     let model_id_owned = spec.token_model_id.to_string();
     let filename_owned = spec.filename.to_string();
+    let expected_size = spec.expected_size;
     let mut last_emitted_bytes: u64 = 0;
     let mut last_emitted_at: Option<Instant> = None;
 
@@ -1280,9 +1433,11 @@ where
 
     if spec.is_mineru {
         let model_dir_done = spec.model_dir.clone();
+        let mid_done = spec.token_model_id.to_string();
         let pack_sync_done = Arc::clone(&state.pack_sync);
         let _ = tokio::task::spawn_blocking(move || {
             let _sync = pack_sync_done.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = clear_mineru_deleted_marker(&model_dir_done, &mid_done);
             let _ = ensure_mineru_complete_manifests(&model_dir_done);
         })
         .await;
@@ -1304,10 +1459,15 @@ pub async fn download_model(
     state: State<'_, AppState>,
     model_id: String,
     filename: String,
+    force: Option<bool>,
 ) -> Result<DownloadOutcome, String> {
     let _validated = validate_model_filename(&filename).map_err(|e| e.to_string())?;
     let settings = load_app_settings(&state).await?;
     let entry = find_model_entry(&model_id).ok_or_else(|| format!("未知模型标识：{model_id}。"))?;
+    let (downloadable, _, reason, _) = model_capability_meta(&entry.id);
+    if !downloadable {
+        return Err(reason.unwrap_or_else(|| format!("模型 {model_id} 当前不支持应用内下载。")));
+    }
     let url = resolve_download_url(&entry, &filename, settings.service_hub.model_source)
         .map_err(|e| e.to_string())?;
 
@@ -1328,12 +1488,83 @@ pub async fn download_model(
             expected_sha256: spec.and_then(|s| s.sha256.clone()),
             is_mineru: is_mineru_pack(&entry.id),
             model_dir,
+            force: force.unwrap_or(false),
         },
         move |evt| {
             let _ = app.emit("model-download-progress", evt);
         },
     )
     .await
+}
+
+fn delete_model_lock_keys(entry: &folio_core::ModelEntry) -> Vec<String> {
+    let mut keys = vec![entry.id.clone()];
+    if !entry.hf_repo.is_empty() && entry.hf_repo != entry.id {
+        keys.push(entry.hf_repo.clone());
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+pub(crate) async fn delete_model_inner(
+    state: &AppState,
+    model_id: &str,
+) -> Result<DeleteModelOutcome, String> {
+    let entry = find_model_entry(model_id).ok_or_else(|| format!("未知模型标识：{model_id}。"))?;
+
+    // 1. Cancel any active downloads for this model (both catalog ID and HF repo token ID),
+    //    then acquire exclusive write locks in canonical sorted order so all cancelled
+    //    in-flight downloads (both `download_model` and `download_hf_model_file`) finish
+    //    cleaning up `.part` before deleting.
+    let lock_keys = delete_model_lock_keys(&entry);
+    for key in &lock_keys {
+        state.cancel_downloads_for_model(key);
+    }
+    let mut _op_guards = Vec::with_capacity(lock_keys.len());
+    for key in &lock_keys {
+        _op_guards.push(state.model_op_lock(key).write_owned().await);
+    }
+
+    // 2. Stop managed local runtime holding weights (or refuse if OvisOCR has active requests).
+    if is_mineru_pack(&entry.id) {
+        stop_mineru_inner(state).await;
+    } else if entry.id == "OvisOCR3-GGUF" {
+        let mut vlm = state.local_vlm.lock().await;
+        if vlm.in_flight_count() > 0 {
+            return Err("OvisOCR 3.0 正在解析文档，请等待当前页面完成后再删除模型。".to_string());
+        }
+        if vlm.is_running() {
+            vlm.stop().await;
+        }
+    }
+
+    // 3. Delete strictly inside Folio's configured model_dir while holding `pack_sync`.
+    let settings = load_app_settings(state).await?;
+    let model_dir = expand_user_path(&settings.service_hub.model_dir);
+    let mineru_models = state.mineru_models_root.clone();
+    let pack_sync = Arc::clone(&state.pack_sync);
+    let model_id_owned = entry.id.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let _sync = pack_sync.lock().unwrap_or_else(|e| e.into_inner());
+        let mut outcome =
+            delete_installed_model(&model_dir, &model_id_owned).map_err(|e| e.to_string())?;
+        if is_mineru_pack(&model_id_owned) && mineru_models != model_dir {
+            outcome.external_copy_present = is_model_installed(&mineru_models, &entry);
+        }
+        Ok(outcome)
+    })
+    .await
+    .map_err(|e| format!("删除本地模型任务失败：{e}"))?
+}
+
+#[tauri::command]
+pub async fn delete_model(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<DeleteModelOutcome, String> {
+    delete_model_inner(&state, &model_id).await
 }
 
 #[tauri::command]
@@ -1387,6 +1618,7 @@ pub async fn download_hf_model_file(
             expected_sha256: None,
             is_mineru: false,
             model_dir,
+            force: false,
         },
         move |evt| {
             let _ = app.emit("model-download-progress", evt);
@@ -2244,6 +2476,7 @@ mod tests {
             mcp_config: Arc::new(Mutex::new(McpServerConfig::default())),
             mcp_server: Arc::new(tokio::sync::Mutex::new(None)),
             download_tokens: Arc::new(Mutex::new(HashMap::new())),
+            model_ops_lock: Arc::new(Mutex::new(HashMap::new())),
             pack_sync: Arc::new(Mutex::new(())),
             book_paths: Arc::new(Mutex::new(HashMap::new())),
             source_bytes: Mutex::new(None),
@@ -2745,6 +2978,7 @@ mod tests {
                 expected_sha256: None,
                 is_mineru: true,
                 model_dir: model_dir.clone(),
+                force: false,
             },
             move |evt| progress_cb.lock().unwrap().push(evt),
         )
@@ -3092,6 +3326,309 @@ mod tests {
             .find(|r| r.capability == CapabilityId::Ocr)
             .expect("loaded ocr route");
         assert_eq!(loaded_ocr.model_id.as_deref(), Some("MinerU-4.5-basic"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn save_settings_bidirectional_mineru_sync_and_non_mineru_folio_yaml_isolation() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("m1_bidir_sync_{}", folio_core::new_uuid()));
+        let state = build_isolated_test_state(&dir, Arc::new(folio_core::FallbackPdfBackend));
+        let model_dir = dir.join("models");
+        std::fs::create_dir_all(&model_dir).unwrap();
+
+        // 1) Baseline: mineru_local with standard tier.
+        let mut settings = default_app_settings();
+        settings.service_hub.model_dir = model_dir.to_string_lossy().into_owned();
+        settings.service_hub.default_parse_tier = ParseTier::Standard;
+        let saved = save_settings_inner(&state, settings).await.unwrap();
+        assert_eq!(saved.service_hub.default_parse_tier, ParseTier::Standard);
+
+        // 2) Reverse sync: changing OCR route.model_id to `MinerU-4.5-basic` updates default_parse_tier!
+        let mut reverse = saved.clone();
+        for r in &mut reverse.service_hub.routes {
+            if r.capability == CapabilityId::Ocr {
+                r.model_id = Some("MinerU-4.5-basic".into());
+            }
+        }
+        let saved_reverse = save_settings_inner(&state, reverse).await.unwrap();
+        assert_eq!(
+            saved_reverse.service_hub.default_parse_tier,
+            ParseTier::Basic
+        );
+        let ocr = saved_reverse
+            .service_hub
+            .routes
+            .iter()
+            .find(|r| r.capability == CapabilityId::Ocr)
+            .unwrap();
+        assert_eq!(ocr.model_id.as_deref(), Some("MinerU-4.5-basic"));
+
+        // 3) Set MinerU ceiling to Advanced in folio.yaml, then switch OCR to ovis_ocr3 with Advanced:
+        //    default_parse_tier must normalize to Standard for ovis_ocr3, while folio.yaml mineru.tier_ceiling stays untouched!
+        let mut adv_mineru = saved_reverse.clone();
+        adv_mineru.service_hub.default_parse_tier = ParseTier::Advanced;
+        save_settings_inner(&state, adv_mineru.clone())
+            .await
+            .unwrap();
+        let engine_before = load_or_create_engine_config(&dir).unwrap();
+        assert_eq!(engine_before.mineru.tier_ceiling, ParseTier::Advanced);
+
+        let mut switched_ovis = adv_mineru;
+        for r in &mut switched_ovis.service_hub.routes {
+            if r.capability == CapabilityId::Ocr {
+                r.target = RouteTargetKind::Local;
+                r.provider_id = Some("ovis_ocr3".into());
+                r.model_id = Some("OvisOCR3-Q4_K_M".into());
+            }
+        }
+        // Keep Advanced on input to verify normalization to Standard for ovis_ocr3.
+        switched_ovis.service_hub.default_parse_tier = ParseTier::Advanced;
+        let saved_ovis = save_settings_inner(&state, switched_ovis).await.unwrap();
+        assert_eq!(
+            saved_ovis.service_hub.default_parse_tier,
+            ParseTier::Standard
+        );
+        let engine_after = load_or_create_engine_config(&dir).unwrap();
+        assert_eq!(
+            engine_after.mineru.tier_ceiling,
+            ParseTier::Advanced,
+            "switching OCR to ovis_ocr3 must not overwrite folio.yaml mineru.tier_ceiling"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delete_model_inner_respects_ovis_in_flight_and_detects_external_mineru_copy() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("m1_delete_cmd_{}", folio_core::new_uuid()));
+        let state = build_isolated_test_state(&dir, Arc::new(folio_core::FallbackPdfBackend));
+        let model_dir = dir.join("models");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::create_dir_all(&state.mineru_models_root).unwrap();
+
+        let mut settings = default_app_settings();
+        settings.service_hub.model_dir = model_dir.to_string_lossy().into_owned();
+        save_settings_inner(&state, settings).await.unwrap();
+
+        // Seed OvisOCR weights in model_dir.
+        let ovis_dir = model_dir.join("OvisOCR3-GGUF");
+        std::fs::create_dir_all(&ovis_dir).unwrap();
+        std::fs::write(ovis_dir.join("OvisOCR3.Q4_K_M.gguf"), b"GGUF-test").unwrap();
+
+        // Holding an in-flight VLM request must reject deletion cleanly.
+        let in_flight_guard = { state.local_vlm.lock().await.acquire_in_flight() };
+        let busy_err = delete_model_inner(&state, "OvisOCR3-GGUF")
+            .await
+            .unwrap_err();
+        assert!(busy_err.contains("正在解析文档"), "err: {busy_err}");
+        assert!(ovis_dir.is_dir());
+        drop(in_flight_guard);
+
+        // Once idle, deletion succeeds.
+        let ovis_out = delete_model_inner(&state, "OvisOCR3-GGUF").await.unwrap();
+        assert_eq!(ovis_out.model_id, "OvisOCR3-GGUF");
+        assert!(!ovis_out.external_copy_present);
+        assert!(!ovis_dir.exists());
+
+        // Seed MinerU GGUF in both Folio model_dir and external mineru_models_root.
+        seed_model_pack(&model_dir, "MinerU2.5-Pro-2605-1.2B-GGUF");
+        seed_model_pack(&state.mineru_models_root, "MinerU2.5-Pro-2605-1.2B-GGUF");
+
+        let mineru_out = delete_model_inner(&state, "MinerU2.5-Pro-2605-1.2B-GGUF")
+            .await
+            .unwrap();
+        assert!(mineru_out.external_copy_present);
+        assert!(!model_dir.join("MinerU2.5-Pro-2605-1.2B-GGUF").exists());
+        assert!(state
+            .mineru_models_root
+            .join("MinerU2.5-Pro-2605-1.2B-GGUF")
+            .is_dir());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn run_tracked_download_force_redownloads_and_clears_deleted_marker() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("m1_force_redl_{}", folio_core::new_uuid()));
+        let state = build_isolated_test_state(&dir, Arc::new(folio_core::FallbackPdfBackend));
+        let model_dir = dir.join("models");
+        let entry = folio_core::model_registry()
+            .into_iter()
+            .find(|e| e.purpose == "ocr_small_onnx")
+            .expect("onnx small pack");
+        let pack_id = entry.id.as_str();
+        let pack_dir = model_dir.join(pack_id);
+        std::fs::create_dir_all(&pack_dir).unwrap();
+
+        let target = pack_dir.join("sample.onnx");
+        let old_payload = b"old-payload-same-length-123456";
+        let new_payload = b"NEW-PAYLOAD-SAME-LENGTH-987654";
+        assert_eq!(old_payload.len(), new_payload.len());
+        std::fs::write(&target, old_payload).unwrap();
+        folio_core::write_mineru_deleted_marker(&model_dir, pack_id).unwrap();
+        assert!(folio_core::has_mineru_deleted_marker(&model_dir, pack_id));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                new_payload.len()
+            );
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            sock.write_all(new_payload).await.unwrap();
+        });
+
+        let expected_sha = folio_core::sha256_hex(new_payload);
+        let out = run_tracked_download(
+            &state,
+            TrackedDownloadSpec {
+                source: ModelSource::Huggingface,
+                token_model_id: pack_id,
+                filename: "sample.onnx",
+                url: &format!("http://{addr}/sample.onnx"),
+                target: target.clone(),
+                expected_size: Some(new_payload.len() as u64),
+                expected_sha256: Some(expected_sha.clone()),
+                is_mineru: true,
+                model_dir: model_dir.clone(),
+                force: true,
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out.sha256, expected_sha);
+        assert_eq!(std::fs::read(&target).unwrap(), new_payload);
+        assert!(!folio_core::has_mineru_deleted_marker(&model_dir, pack_id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn model_op_lock_allows_concurrent_readers_blocks_writer_prunes_dead_entries_and_covers_hf_repo(
+    ) {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("m1_op_rwlock_{}", folio_core::new_uuid()));
+        let state = Arc::new(build_isolated_test_state(
+            &dir,
+            Arc::new(folio_core::FallbackPdfBackend),
+        ));
+
+        // 1) Two concurrent read guards for the same model key must NOT block each other.
+        let r1 = state.model_op_lock("OvisOCR3-GGUF").read_owned().await;
+        let r2 = tokio::time::timeout(
+            Duration::from_millis(200),
+            state.model_op_lock("OvisOCR3-GGUF").read_owned(),
+        )
+        .await
+        .expect("concurrent readers must not serialize");
+
+        // 2) Writer must wait until ALL readers drop.
+        let lock_for_writer = state.model_op_lock("OvisOCR3-GGUF");
+        let writer_acquired = Arc::new(AtomicBool::new(false));
+        let flag_bg = Arc::clone(&writer_acquired);
+        let writer_task = tokio::spawn(async move {
+            let _w = lock_for_writer.write_owned().await;
+            flag_bg.store(true, Ordering::SeqCst);
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !writer_acquired.load(Ordering::SeqCst),
+            "writer must wait while readers are active"
+        );
+        drop(r1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !writer_acquired.load(Ordering::SeqCst),
+            "writer must still wait while second reader is active"
+        );
+        drop(r2);
+        tokio::time::timeout(Duration::from_millis(500), writer_task)
+            .await
+            .expect("writer should acquire once all readers drop")
+            .unwrap();
+        assert!(writer_acquired.load(Ordering::SeqCst));
+
+        // 3) Dead Weak entries are pruned when no guard holds the Arc.
+        {
+            let _ephemeral = state.model_op_lock("arbitrary/hf-variant-repo-1");
+            let _ephemeral2 = state.model_op_lock("arbitrary/hf-variant-repo-2");
+        }
+        // Trigger prune via next lookup; only the live lookup key remains in map.
+        let live = state.model_op_lock("live/repo");
+        {
+            let map = state.model_ops_lock.lock().unwrap();
+            assert_eq!(map.len(), 1);
+            assert!(map.contains_key("live/repo"));
+            assert!(!map.contains_key("OvisOCR3-GGUF"));
+            assert!(!map.contains_key("arbitrary/hf-variant-repo-1"));
+        }
+        drop(live);
+
+        // 4) delete_model_lock_keys covers both entry.id and entry.hf_repo in canonical sorted order.
+        let ovis = find_model_entry("OvisOCR3-GGUF").unwrap();
+        let ovis_keys = delete_model_lock_keys(&ovis);
+        assert_eq!(
+            ovis_keys,
+            vec![
+                "OvisOCR3-GGUF".to_string(),
+                "prithivMLmods/ATH-MaaS-OvisOCR3-GGUF".to_string()
+            ]
+        );
+        let hymt = find_model_entry("tencent/Hy-MT3-1.8B-GGUF").unwrap();
+        assert_eq!(
+            delete_model_lock_keys(&hymt),
+            vec!["tencent/Hy-MT3-1.8B-GGUF".to_string()]
+        );
+
+        // Verify delete_model_inner actually waits for an active reader on entry.hf_repo.
+        let model_dir = dir.join("models");
+        let ovis_dir = model_dir.join("OvisOCR3-GGUF");
+        std::fs::create_dir_all(&ovis_dir).unwrap();
+        std::fs::write(ovis_dir.join("OvisOCR3.Q4_K_M.gguf"), b"GGUF-data").unwrap();
+        let mut settings = default_app_settings();
+        settings.service_hub.model_dir = model_dir.to_string_lossy().into_owned();
+        save_settings_inner(&state, settings).await.unwrap();
+
+        let hf_reader = state.model_op_lock(&ovis.hf_repo).read_owned().await;
+        let state_del = Arc::clone(&state);
+        let del_done = Arc::new(AtomicBool::new(false));
+        let del_done_bg = Arc::clone(&del_done);
+        let del_task = tokio::spawn(async move {
+            let res = delete_model_inner(&state_del, "OvisOCR3-GGUF").await;
+            del_done_bg.store(true, Ordering::SeqCst);
+            res
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !del_done.load(Ordering::SeqCst),
+            "delete_model_inner must wait for in-flight hf_repo reader"
+        );
+        assert!(ovis_dir.is_dir());
+        drop(hf_reader);
+        let del_res = tokio::time::timeout(Duration::from_millis(1_000), del_task)
+            .await
+            .expect("delete_model_inner should finish once hf_repo reader drops")
+            .unwrap()
+            .unwrap();
+        assert_eq!(del_res.model_id, "OvisOCR3-GGUF");
+        assert!(!ovis_dir.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

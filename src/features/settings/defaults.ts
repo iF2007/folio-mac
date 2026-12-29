@@ -3,6 +3,7 @@ import {
   type AppSettings,
   type CapabilityId,
   type CapabilityRoute,
+  type LocalInferenceSupport,
   type ModelCatalogStatus,
   type PresetBundle,
   type PresetId,
@@ -226,6 +227,13 @@ export const FALLBACK_PROVIDERS: ProviderProfile[] = [
   cloudPreset('azure_doc_intel', 'Azure Document Intelligence v4', 'us', 'structured_ocr_api', 'https://{resource}.cognitiveservices.azure.com', ['ocr'], ['prebuilt-layout'], 'api-version=2024-11-30；PDF 坐标单位为 inch，图片为 pixel。'),
 ]
 
+interface ModelCapabilityMeta {
+  downloadable: boolean
+  local_inference_support: LocalInferenceSupport
+  unsupported_reason?: string | null
+  provider_ids: string[]
+}
+
 function modelStatus(
   id: string,
   display_name: string,
@@ -236,6 +244,7 @@ function modelStatus(
   total_size_bytes: number | null,
   default_files: ModelCatalogStatus['entry']['default_files'],
   notes: string,
+  capability: ModelCapabilityMeta,
 ): ModelCatalogStatus {
   const slug = id.replace(/\//g, '--')
   const sampleFile = default_files[0]?.filename ?? 'config.json'
@@ -245,6 +254,12 @@ function modelStatus(
     local_path: `${DEFAULT_MODEL_DIR}/${slug}`,
     resolved_sample_url: `https://huggingface.co/${hf_repo}/resolve/main/${sampleFile}`,
     mirror_env: [['MINERU_MODEL_SOURCE', 'huggingface']],
+    downloadable: capability.downloadable,
+    local_inference_support: capability.local_inference_support,
+    unsupported_reason: capability.unsupported_reason ?? null,
+    provider_ids: capability.provider_ids,
+    deletable: false,
+    installed_size_bytes: null,
   }
 }
 
@@ -284,26 +299,208 @@ const ONNX_FILES: ModelCatalogStatus['entry']['default_files'] = [
   { filename: 'Table/unet.onnx', size_bytes: 8_335_007 },
 ]
 
+const UNSUPPORTED_EXTERNAL_EMBED_REASON =
+  'Folio 不托管 oMLX / 外部向量推理进程且无固定权重文件清单；请在 oMLX 或 llama.cpp 中加载模型后连接本机端点。'
+
 /** Synced with `crates/folio-core/src/providers/model_hub.rs` (10 model entries). */
 export const FALLBACK_MODELS: ModelCatalogStatus[] = [
-  modelStatus('MinerU-4.5_models_torch', 'MinerU 4.5 小模型（PyTorch MPS）', 'ocr_small_mps', 'opendatalab/MinerU-4.5_models_torch', 'OpenDataLab/MinerU-4.5_models_torch', 15, 411_642_191, TORCH_FILES, '15 个文件，411.6 MB（392.6 MiB），PyTorch MPS 小模型包。'),
-  modelStatus('MinerU-4.5_models_onnx', 'MinerU 4.5 小模型（ONNX）', 'ocr_small_onnx', 'opendatalab/MinerU-4.5_models_onnx', 'OpenDataLab/MinerU-4.5_models_onnx', 15, 433_220_824, ONNX_FILES, '15 个文件，433.2 MB（413.2 MiB），Folio 启动 MinerU 时使用的小模型后端。'),
-  modelStatus('MinerU2.5-Pro-2605-1.2B', 'MinerU2.5-Pro 1.2B（MLX / Safetensors）', 'ocr_vlm_mlx', 'opendatalab/MinerU2.5-Pro-2605-1.2B', 'OpenDataLab/MinerU2.5-Pro-2605-1.2B', null, null, [], 'MinerU 4.5 使用的最新视觉权重（2605）。完整 safetensors，用于进阶 mlx-vlm 8-bit 后端。'),
-  modelStatus('MinerU2.5-Pro-2605-1.2B-GGUF', 'MinerU2.5-Pro 1.2B（GGUF Q8_0）', 'ocr_vlm_gguf', 'jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF', 'jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF', 2, 1_240_476_096, [{ filename: 'MinerU2.5-Pro-2605-1.2B-Q8_0.gguf', size_bytes: 531_066_496 }, { filename: 'mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf', size_bytes: 709_409_600 }], 'MinerU 4.5 默认 llama.cpp 视觉权重（主模型 + mmproj，--parallel 2）。'),
-  modelStatus('OvisOCR3-GGUF', 'OvisOCR 3.0 0.8B（GGUF Q4_K_M + BF16 视觉）', 'ocr_vlm_ovis', 'prithivMLmods/ATH-MaaS-OvisOCR3-GGUF', 'prithivMLmods/ATH-MaaS-OvisOCR3-GGUF', 2, 736_644_000, [{ filename: 'OvisOCR3.Q4_K_M.gguf', size_bytes: 529_297_568, sha256: 'c7b0faf006f146883dedaf1e3c886088e3a36eb8abbbb21f95122ec5c0166e1e' }, { filename: 'OvisOCR3.mmproj-bf16.gguf', size_bytes: 207_346_432, sha256: 'b75172bce7c24944f02b8dd6cf434b3d027b7cd89f94cde73dfd07f863d281ec' }], 'OvisOCR 3.0 0.8B 视觉权重（Q4_K_M 主模型 + BF16 mmproj，702.5 MiB），支持公式、表格与双栏。'),
-  modelStatus('google/embeddinggemma-2', 'EmbeddingGemma 2（768d）', 'embedding', 'google/embeddinggemma-2', null, null, null, [], '740M 参数，768 维原生（纯文本约占 191 MB）。'),
-  modelStatus('Qwen/Qwen3-Embedding-0.6B', 'Qwen3-Embedding-0.6B（1024d）', 'embedding', 'Qwen/Qwen3-Embedding-0.6B', 'Qwen/Qwen3-Embedding-0.6B', null, null, [], '32K 上下文，1024 维原生，支持多语言 MRL。'),
-  modelStatus('Qwen/Qwen3-Reranker-0.6B', 'Qwen3-Reranker-0.6B', 'reranker', 'Qwen/Qwen3-Reranker-0.6B', 'Qwen/Qwen3-Reranker-0.6B', null, null, [], '0.6B 可选重排模型，默认关闭（优先 RRF 融合）。'),
-  modelStatus('tencent/Hy-MT3-1.8B-GGUF', 'Hy-MT3 1.8B 翻译（GGUF）', 'translation', 'tencent/Hy-MT3-1.8B-GGUF', 'Tencent-Hunyuan/Hy-MT3-1.8B-GGUF', 1, 1_908_528_448, [{ filename: 'Hy-MT3-1.8B-Q8_0.gguf', size_bytes: 1_908_528_448, sha256: '03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8' }], 'Hy-MT3 1.8B 本地翻译权重（Q8_0），支持从 Hugging Face、hf-mirror 或 ModelScope 下载。'),
-  modelStatus('ggml-org/GLM-OCR-GGUF', 'GLM-OCR（GGUF Q8_0）', 'ocr_vlm_alt', 'ggml-org/GLM-OCR-GGUF', 'ggml-org/GLM-OCR-GGUF', 2, null, [{ filename: 'GLM-OCR-Q8_0.gguf' }, { filename: 'mmproj-GLM-OCR-Q8_0.gguf' }], '可选本地 GGUF 视觉 OCR 后端。'),
+  modelStatus(
+    'MinerU-4.5_models_torch',
+    'MinerU 4.5 小模型（PyTorch MPS）',
+    'ocr_small_mps',
+    'opendatalab/MinerU-4.5_models_torch',
+    'OpenDataLab/MinerU-4.5_models_torch',
+    15,
+    411_642_191,
+    TORCH_FILES,
+    '15 个文件，411.6 MB（392.6 MiB），PyTorch MPS 小模型包。',
+    {
+      downloadable: true,
+      local_inference_support: 'managed_local',
+      provider_ids: ['mineru_local'],
+    },
+  ),
+  modelStatus(
+    'MinerU-4.5_models_onnx',
+    'MinerU 4.5 小模型（ONNX）',
+    'ocr_small_onnx',
+    'opendatalab/MinerU-4.5_models_onnx',
+    'OpenDataLab/MinerU-4.5_models_onnx',
+    15,
+    433_220_824,
+    ONNX_FILES,
+    '15 个文件，433.2 MB（413.2 MiB），Folio 启动 MinerU 时使用的小模型后端。',
+    {
+      downloadable: true,
+      local_inference_support: 'managed_local',
+      provider_ids: ['mineru_local'],
+    },
+  ),
+  modelStatus(
+    'MinerU2.5-Pro-2605-1.2B',
+    'MinerU2.5-Pro 1.2B（MLX / Safetensors）',
+    'ocr_vlm_mlx',
+    'opendatalab/MinerU2.5-Pro-2605-1.2B',
+    'OpenDataLab/MinerU2.5-Pro-2605-1.2B',
+    null,
+    null,
+    [],
+    'MinerU 4.5 使用的最新视觉权重（2605）。完整 safetensors，用于进阶 mlx-vlm 8-bit 后端。',
+    {
+      downloadable: false,
+      local_inference_support: 'unsupported',
+      unsupported_reason:
+        '完整 safetensors 仓库无固定预置文件清单，且 Folio 不托管 mlx-vlm 进程；请在终端运行 mlx-vlm 服务后通过上方接口地址连接。',
+      provider_ids: ['mlx_vlm'],
+    },
+  ),
+  modelStatus(
+    'MinerU2.5-Pro-2605-1.2B-GGUF',
+    'MinerU2.5-Pro 1.2B（GGUF Q8_0）',
+    'ocr_vlm_gguf',
+    'jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF',
+    'jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF',
+    2,
+    1_240_476_096,
+    [
+      { filename: 'MinerU2.5-Pro-2605-1.2B-Q8_0.gguf', size_bytes: 531_066_496 },
+      { filename: 'mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf', size_bytes: 709_409_600 },
+    ],
+    'MinerU 4.5 默认 llama.cpp 视觉权重（主模型 + mmproj，--parallel 2）。',
+    {
+      downloadable: true,
+      local_inference_support: 'managed_local',
+      provider_ids: ['mineru_local'],
+    },
+  ),
+  modelStatus(
+    'OvisOCR3-GGUF',
+    'OvisOCR 3.0 0.8B（GGUF Q4_K_M + BF16 视觉）',
+    'ocr_vlm_ovis',
+    'prithivMLmods/ATH-MaaS-OvisOCR3-GGUF',
+    'prithivMLmods/ATH-MaaS-OvisOCR3-GGUF',
+    2,
+    736_644_000,
+    [
+      {
+        filename: 'OvisOCR3.Q4_K_M.gguf',
+        size_bytes: 529_297_568,
+        sha256: 'c7b0faf006f146883dedaf1e3c886088e3a36eb8abbbb21f95122ec5c0166e1e',
+      },
+      {
+        filename: 'OvisOCR3.mmproj-bf16.gguf',
+        size_bytes: 207_346_432,
+        sha256: 'b75172bce7c24944f02b8dd6cf434b3d027b7cd89f94cde73dfd07f863d281ec',
+      },
+    ],
+    'OvisOCR 3.0 0.8B 视觉权重（Q4_K_M 主模型 + BF16 mmproj，702.5 MiB），支持公式、表格与双栏。',
+    {
+      downloadable: true,
+      local_inference_support: 'managed_local',
+      provider_ids: ['ovis_ocr3'],
+    },
+  ),
+  modelStatus(
+    'google/embeddinggemma-2',
+    'EmbeddingGemma 2（768d）',
+    'embedding',
+    'google/embeddinggemma-2',
+    null,
+    null,
+    null,
+    [],
+    '740M 参数，768 维原生（纯文本约占 191 MB）。',
+    {
+      downloadable: false,
+      local_inference_support: 'unsupported',
+      unsupported_reason: UNSUPPORTED_EXTERNAL_EMBED_REASON,
+      provider_ids: ['omlx', 'llama_cpp'],
+    },
+  ),
+  modelStatus(
+    'Qwen/Qwen3-Embedding-0.6B',
+    'Qwen3-Embedding-0.6B（1024d）',
+    'embedding',
+    'Qwen/Qwen3-Embedding-0.6B',
+    'Qwen/Qwen3-Embedding-0.6B',
+    null,
+    null,
+    [],
+    '32K 上下文，1024 维原生，支持多语言 MRL。',
+    {
+      downloadable: false,
+      local_inference_support: 'unsupported',
+      unsupported_reason: UNSUPPORTED_EXTERNAL_EMBED_REASON,
+      provider_ids: ['omlx', 'llama_cpp'],
+    },
+  ),
+  modelStatus(
+    'Qwen/Qwen3-Reranker-0.6B',
+    'Qwen3-Reranker-0.6B',
+    'reranker',
+    'Qwen/Qwen3-Reranker-0.6B',
+    'Qwen/Qwen3-Reranker-0.6B',
+    null,
+    null,
+    [],
+    '0.6B 可选重排模型，默认关闭（优先 RRF 融合）。',
+    {
+      downloadable: false,
+      local_inference_support: 'unsupported',
+      unsupported_reason: UNSUPPORTED_EXTERNAL_EMBED_REASON,
+      provider_ids: ['omlx', 'llama_cpp'],
+    },
+  ),
+  modelStatus(
+    'tencent/Hy-MT3-1.8B-GGUF',
+    'Hy-MT3 1.8B 翻译（GGUF）',
+    'translation',
+    'tencent/Hy-MT3-1.8B-GGUF',
+    'Tencent-Hunyuan/Hy-MT3-1.8B-GGUF',
+    1,
+    1_908_528_448,
+    [
+      {
+        filename: 'Hy-MT3-1.8B-Q8_0.gguf',
+        size_bytes: 1_908_528_448,
+        sha256: '03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8',
+      },
+    ],
+    'Hy-MT3 1.8B 本地翻译权重（Q8_0），支持从 Hugging Face、hf-mirror 或 ModelScope 下载。',
+    {
+      downloadable: true,
+      local_inference_support: 'external_runtime',
+      unsupported_reason:
+        'Folio 可直接下载该 GGUF 权重，但不托管通用文本 llama-server；请在外部启动 llama-server（默认端口 30000）加载后连接。',
+      provider_ids: ['llama_cpp'],
+    },
+  ),
+  modelStatus(
+    'ggml-org/GLM-OCR-GGUF',
+    'GLM-OCR（GGUF Q8_0）',
+    'ocr_vlm_alt',
+    'ggml-org/GLM-OCR-GGUF',
+    'ggml-org/GLM-OCR-GGUF',
+    2,
+    null,
+    [{ filename: 'GLM-OCR-Q8_0.gguf' }, { filename: 'mmproj-GLM-OCR-Q8_0.gguf' }],
+    '可选本地 GGUF 视觉 OCR 后端。',
+    {
+      downloadable: false,
+      local_inference_support: 'unsupported',
+      unsupported_reason:
+        '当前后端尚未接入 GLM-OCR 自动托管推理（MinerU 仅支持 MinerU2.5-Pro 视觉权重），暂不开放应用内一键下载。',
+      provider_ids: ['llama_cpp'],
+    },
+  ),
 ]
 
-const PROVIDER_MODEL_PURPOSES: Record<string, ReadonlyArray<string>> = {
-  mineru_local: ['ocr_small_mps', 'ocr_small_onnx', 'ocr_vlm_gguf', 'ocr_vlm_alt'],
+const LEGACY_PROVIDER_MODEL_PURPOSES: Record<string, ReadonlyArray<string>> = {
+  mineru_local: ['ocr_small_mps', 'ocr_small_onnx', 'ocr_vlm_gguf'],
   ovis_ocr3: ['ocr_vlm_ovis'],
-  llama_cpp: ['ocr_vlm_gguf', 'ocr_vlm_alt', 'translation', 'embedding', 'reranker'],
+  llama_cpp: ['ocr_vlm_alt', 'translation', 'embedding', 'reranker'],
   mlx_vlm: ['ocr_vlm_mlx'],
-  mlx_lm: ['translation'],
+  mlx_lm: [],
   omlx: ['embedding', 'reranker'],
   ollama: [],
   mdx_local: [],
@@ -314,9 +511,13 @@ export function filterModelsForProvider(
   providerId: string,
   models: ReadonlyArray<ModelCatalogStatus>,
 ): ModelCatalogStatus[] {
-  const allowed = PROVIDER_MODEL_PURPOSES[providerId]
-  if (!allowed) return []
-  return models.filter((m) => allowed.includes(m.entry.purpose))
+  const legacyAllowed = LEGACY_PROVIDER_MODEL_PURPOSES[providerId]
+  return models.filter((m) => {
+    if (Array.isArray(m.provider_ids)) {
+      return m.provider_ids.includes(providerId)
+    }
+    return legacyAllowed ? legacyAllowed.includes(m.entry.purpose) : false
+  })
 }
 
 export { computeActiveCloudCount } from '@/lib/ipc'

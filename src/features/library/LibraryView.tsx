@@ -10,7 +10,6 @@ import {
   PREVIEW_MODE_NOTICE,
   SECTION_EMPTY_STATES,
   SERVICE_HUB_COPY,
-  TIER_META,
   type ServiceHubTab,
 } from '@/lib/copy'
 import {
@@ -19,8 +18,10 @@ import {
   OVIS_OCR3_PROVIDER_ID,
   type BookRecord,
   type JobSnapshot,
+  type OcrEngineDescriptor,
   type PresetId,
 } from '@/lib/ipc'
+import { FALLBACK_OCR_ENGINE_DESCRIPTORS, getParseProfileOption } from '@/lib/ocrEngines'
 import { cn } from '@/lib/utils'
 
 type FormatFilter = 'all' | 'pdf' | 'epub' | 'image' | 'flash'
@@ -44,6 +45,8 @@ interface LibraryViewProps {
   desktopConnected: boolean
   activePreset?: PresetId
   activeOcrEngine?: ActiveOcrEngine
+  activeOcrProviderId?: string
+  ocrDescriptors?: ReadonlyArray<OcrEngineDescriptor>
   mineruReachable?: boolean | null
   ovisOcr3Installed?: boolean | null
   setupNeeded?: boolean
@@ -63,6 +66,8 @@ export function LibraryView({
   desktopConnected,
   activePreset = 'hybrid_fast',
   activeOcrEngine = 'mineru_local',
+  activeOcrProviderId,
+  ocrDescriptors = FALLBACK_OCR_ENGINE_DESCRIPTORS,
   mineruReachable = null,
   ovisOcr3Installed = null,
   setupNeeded = false,
@@ -432,8 +437,23 @@ export function LibraryView({
               ? Math.min(100, Math.round(((book.last_page_idx + 1) / book.page_count) * 100))
               : 0
             const normalizedTier = normalizeParseTier(book.parse_tier)
-            const tierInfo = TIER_META[normalizedTier]
+            const resolvedEngineId =
+              book.engine_id ||
+              activeOcrProviderId ||
+              (activeOcrEngine === 'ovis_ocr3' ? OVIS_OCR3_PROVIDER_ID : 'mineru_local')
+            const profile = getParseProfileOption(resolvedEngineId, normalizedTier, ocrDescriptors)
+            const isMineruBook =
+              resolvedEngineId === 'mineru_local' ||
+              resolvedEngineId.toLowerCase().startsWith('mineru-4.5') ||
+              resolvedEngineId.toLowerCase() === 'mineru'
             const isEpub = book.file_format.toLowerCase() === 'epub'
+            const tierBadgeText = isEpub
+              ? '已索引'
+              : normalizedTier === 'flash'
+                ? '预览·待精排'
+                : isMineruBook
+                  ? normalizedTier
+                  : profile.short_label
             return (
               <article
                 key={book.id}
@@ -455,12 +475,11 @@ export function LibraryView({
                     </Badge>
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge tone={!isEpub && normalizedTier === 'flash' ? 'amber' : 'neutral'}>
-                      {isEpub
-                        ? '已索引'
-                        : normalizedTier === 'flash'
-                          ? '预览·待精排'
-                          : tierInfo.short}
+                    <Badge
+                      tone={!isEpub && normalizedTier === 'flash' ? 'amber' : 'neutral'}
+                      title={isEpub ? undefined : profile.label}
+                    >
+                      {tierBadgeText}
                     </Badge>
                     {!isEpub && <Badge tone="neutral">{book.parse_mode}</Badge>}
                     {!isEpub && book.engine_id && <Badge tone="neutral">{book.engine_id}</Badge>}
