@@ -76,26 +76,16 @@ pub fn detect_language_hint(text: &str) -> &'static str {
 
     for ch in text.chars() {
         let cp = ch as u32;
-        if (0x3040..=0x309F).contains(&cp)
-            || (0x30A0..=0x30FF).contains(&cp)
-            || (0x31F0..=0x31FF).contains(&cp)
-        {
+        if matches!(cp, 0x3040..=0x309F | 0x30A0..=0x30FF | 0x31F0..=0x31FF) {
             kana += 1;
-        } else if (0xAC00..=0xD7AF).contains(&cp)
-            || (0x1100..=0x11FF).contains(&cp)
-            || (0x3130..=0x318F).contains(&cp)
-        {
+        } else if matches!(cp, 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F) {
             hangul += 1;
-        } else if (0x4E00..=0x9FFF).contains(&cp)
-            || (0x3400..=0x4DBF).contains(&cp)
-            || (0xF900..=0xFAFF).contains(&cp)
-        {
+        } else if matches!(cp, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF) {
             cjk_ideographs += 1;
         } else if (0x0400..=0x04FF).contains(&cp) {
             cyrillic += 1;
         }
     }
-
     if kana > 0 {
         "ja"
     } else if hangul > 0 {
@@ -153,67 +143,44 @@ pub fn resolve_target_lang(
 fn shield_latex_with_delimiters(input: &str, open: &str, close: &str) -> (String, Vec<String>) {
     let mut out = String::with_capacity(input.len());
     let mut slots = Vec::new();
-    let bytes = input.as_bytes();
     let mut i = 0;
 
-    while i < bytes.len() {
+    'outer: while i < input.len() {
+        let rest = &input[i..];
         // Escaped dollar `\$` stays literal.
-        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+        if rest.starts_with("\\$") {
             out.push_str("\\$");
             i += 2;
             continue;
         }
-        // Display math: $$ ... $$
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'$' {
-            if let Some(end_rel) = input[i + 2..].find("$$") {
-                let end = i + 2 + end_rel + 2;
-                let token = format!("{open}{}{close}", slots.len());
-                slots.push(input[i..end].to_string());
-                out.push_str(&token);
-                i = end;
-                continue;
+        // Multi-char math delimiters: $$...$$, \[...\], \(...\)
+        for (start_d, end_d) in [("$$", "$$"), ("\\[", "\\]"), ("\\(", "\\)")] {
+            if let Some(after) = rest.strip_prefix(start_d) {
+                if let Some(end_rel) = after.find(end_d) {
+                    let end = i + start_d.len() + end_rel + end_d.len();
+                    out.push_str(&format!("{open}{}{close}", slots.len()));
+                    slots.push(input[i..end].to_string());
+                    i = end;
+                    continue 'outer;
+                }
             }
         }
-        // Display math: \[ ... \]
-        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-            if let Some(end_rel) = input[i + 2..].find("\\]") {
-                let end = i + 2 + end_rel + 2;
-                let token = format!("{open}{}{close}", slots.len());
-                slots.push(input[i..end].to_string());
-                out.push_str(&token);
-                i = end;
-                continue;
-            }
-        }
-        // Inline math: \( ... \)
-        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
-            if let Some(end_rel) = input[i + 2..].find("\\)") {
-                let end = i + 2 + end_rel + 2;
-                let token = format!("{open}{}{close}", slots.len());
-                slots.push(input[i..end].to_string());
-                out.push_str(&token);
-                i = end;
-                continue;
-            }
-        }
-        // Inline math: $ ... $ (single line, non-empty, not preceded by escape, not currency range)
-        if bytes[i] == b'$' {
+        // Inline math: $ ... $ (single line, non-empty, not currency range)
+        if rest.starts_with('$') {
             if let Some(end) = find_closing_single_dollar(input, i + 1) {
                 let span = &input[i..=end];
                 if span.len() > 2
                     && !span.contains('\n')
                     && !looks_like_currency_span(input, i, end)
                 {
-                    let token = format!("{open}{}{close}", slots.len());
+                    out.push_str(&format!("{open}{}{close}", slots.len()));
                     slots.push(span.to_string());
-                    out.push_str(&token);
                     i = end + 1;
                     continue;
                 }
             }
         }
-
-        let ch = input[i..].chars().next().unwrap();
+        let ch = rest.chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -247,100 +214,54 @@ fn is_close_bracket(ch: char) -> bool {
 /// Returns `Some((end_byte_offset, slot_index))`.
 fn match_google_placeholder_at(text: &str, start: usize) -> Option<(usize, usize)> {
     let mut chars = text[start..].char_indices().peekable();
-    // First open bracket
+    let skip_ws = |it: &mut std::iter::Peekable<std::str::CharIndices<'_>>| {
+        while it.peek().is_some_and(|(_, c)| c.is_whitespace()) {
+            it.next();
+        }
+    };
+    let take_match = |it: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+                      pred: fn(char) -> bool| {
+        skip_ws(it);
+        let (off, ch) = it.next()?;
+        pred(ch).then_some((off, ch))
+    };
+
     let (_, c1) = chars.next()?;
     if !is_open_bracket(c1) {
         return None;
     }
-    while chars.peek().is_some_and(|(_, c)| c.is_whitespace()) {
-        chars.next();
-    }
-    // Second open bracket
-    let (_, c2) = chars.next()?;
-    if !is_open_bracket(c2) {
-        return None;
-    }
-    while chars.peek().is_some_and(|(_, c)| c.is_whitespace()) {
-        chars.next();
-    }
-    // 'F' / 'f'
-    let (_, cf) = chars.next()?;
-    if !matches!(cf, 'F' | 'f') {
-        return None;
-    }
-    while chars.peek().is_some_and(|(_, c)| c.is_whitespace()) {
-        chars.next();
-    }
-    // 'M' / 'm'
-    let (_, cm) = chars.next()?;
-    if !matches!(cm, 'M' | 'm') {
-        return None;
-    }
-    while chars.peek().is_some_and(|(_, c)| c.is_whitespace()) {
-        chars.next();
-    }
-    // Digits (ASCII or fullwidth ０-９)
+    take_match(&mut chars, is_open_bracket)?;
+    take_match(&mut chars, |c| matches!(c, 'F' | 'f'))?;
+    take_match(&mut chars, |c| matches!(c, 'M' | 'm'))?;
+    skip_ws(&mut chars);
+
     let mut digits = String::new();
     while let Some(&(_, cd)) = chars.peek() {
         if cd.is_ascii_digit() {
             digits.push(cd);
-            chars.next();
         } else if ('０'..='９').contains(&cd) {
-            let ascii = (b'0' + (cd as u32 - '０' as u32) as u8) as char;
-            digits.push(ascii);
-            chars.next();
+            digits.push((b'0' + (cd as u32 - '０' as u32) as u8) as char);
         } else {
             break;
         }
-    }
-    if digits.is_empty() {
-        return None;
+        chars.next();
     }
     let idx = digits.parse::<usize>().ok()?;
-    while chars.peek().is_some_and(|(_, c)| c.is_whitespace()) {
-        chars.next();
-    }
-    // First close bracket
-    let (_, r1) = chars.next()?;
-    if !is_close_bracket(r1) {
-        return None;
-    }
-    while chars.peek().is_some_and(|(_, c)| c.is_whitespace()) {
-        chars.next();
-    }
-    // Second close bracket
-    let (r2_off, r2) = chars.next()?;
-    if !is_close_bracket(r2) {
-        return None;
-    }
-    let end = start + r2_off + r2.len_utf8();
-    Some((end, idx))
+    take_match(&mut chars, is_close_bracket)?;
+    let (r2_off, r2) = take_match(&mut chars, is_close_bracket)?;
+    Some((start + r2_off + r2.len_utf8(), idx))
 }
 
-/// Strictly verify 1-to-1 preservation of all `[[FM{i}]]` placeholders (tolerating
-/// spacing/fullwidth bracket mangling) and restore original LaTeX in a single scan.
-pub fn restore_latex_google(translated: &str, slots: &[String]) -> Result<String, ShieldError> {
-    if slots.is_empty() {
-        return Ok(translated.to_string());
-    }
-
+fn restore_placeholders(
+    translated: &str,
+    slots: &[String],
+    spans: Vec<(usize, usize, usize)>,
+    fmt_token: impl Fn(usize) -> String,
+) -> Result<String, ShieldError> {
     let mut counts: HashMap<usize, usize> = HashMap::new();
-    let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(slots.len());
-    let mut offset = 0usize;
-
-    while offset < translated.len() {
-        let ch = translated[offset..].chars().next().unwrap();
-        if is_open_bracket(ch) {
-            if let Some((end, idx)) = match_google_placeholder_at(translated, offset) {
-                *counts.entry(idx).or_insert(0) += 1;
-                spans.push((offset, end, idx));
-                offset = end;
-                continue;
-            }
-        }
-        offset += ch.len_utf8();
+    for &(_, _, idx) in &spans {
+        *counts.entry(idx).or_insert(0) += 1;
     }
-
     let total_found: usize = counts.values().sum();
     if total_found != slots.len() {
         return Err(ShieldError::CountMismatch {
@@ -348,16 +269,21 @@ pub fn restore_latex_google(translated: &str, slots: &[String]) -> Result<String
             actual: total_found,
         });
     }
-
     for idx in 0..slots.len() {
-        let token = format!("[[FM{idx}]]");
         match counts.get(&idx).copied().unwrap_or(0) {
-            0 => return Err(ShieldError::MissingPlaceholder { token }),
+            0 => {
+                return Err(ShieldError::MissingPlaceholder {
+                    token: fmt_token(idx),
+                })
+            }
             1 => {}
-            _ => return Err(ShieldError::DuplicatePlaceholder { token }),
+            _ => {
+                return Err(ShieldError::DuplicatePlaceholder {
+                    token: fmt_token(idx),
+                })
+            }
         }
     }
-
     let mut restored = String::with_capacity(translated.len());
     let mut last = 0usize;
     for (start, end, idx) in spans {
@@ -366,8 +292,29 @@ pub fn restore_latex_google(translated: &str, slots: &[String]) -> Result<String
         last = end;
     }
     restored.push_str(&translated[last..]);
-
     Ok(restored)
+}
+
+/// Strictly verify 1-to-1 preservation of all `[[FM{i}]]` placeholders (tolerating
+/// spacing/fullwidth bracket mangling) and restore original LaTeX in a single scan.
+pub fn restore_latex_google(translated: &str, slots: &[String]) -> Result<String, ShieldError> {
+    if slots.is_empty() {
+        return Ok(translated.to_string());
+    }
+    let mut spans = Vec::with_capacity(slots.len());
+    let mut offset = 0usize;
+    while offset < translated.len() {
+        let ch = translated[offset..].chars().next().unwrap();
+        if is_open_bracket(ch) {
+            if let Some((end, idx)) = match_google_placeholder_at(translated, offset) {
+                spans.push((offset, end, idx));
+                offset = end;
+                continue;
+            }
+        }
+        offset += ch.len_utf8();
+    }
+    restore_placeholders(translated, slots, spans, |idx| format!("[[FM{idx}]]"))
 }
 
 fn looks_like_currency_span(input: &str, start_dollar: usize, end_dollar: usize) -> bool {
@@ -430,13 +377,9 @@ pub fn restore_latex(translated: &str, slots: &[String]) -> Result<String, Shiel
     if slots.is_empty() {
         return Ok(translated.to_string());
     }
-
-    let mut counts: HashMap<usize, usize> = HashMap::new();
-    let mut spans: Vec<(usize, usize, usize)> = Vec::with_capacity(slots.len());
-    let mut offset = 0_usize;
-    let open_len = "⟪M".len();
-    let close_len = '⟫'.len_utf8();
-
+    let mut spans = Vec::with_capacity(slots.len());
+    let mut offset = 0usize;
+    let (open_len, close_len) = ("⟪M".len(), '⟫'.len_utf8());
     while let Some(rel_start) = translated[offset..].find("⟪M") {
         let start = offset + rel_start;
         let after_open = start + open_len;
@@ -445,39 +388,11 @@ pub fn restore_latex(translated: &str, slots: &[String]) -> Result<String, Shiel
         };
         let end = after_open + rel_end + close_len;
         if let Ok(idx) = translated[after_open..after_open + rel_end].parse::<usize>() {
-            *counts.entry(idx).or_insert(0) += 1;
             spans.push((start, end, idx));
         }
         offset = end;
     }
-
-    let total_found: usize = counts.values().sum();
-    if total_found != slots.len() {
-        return Err(ShieldError::CountMismatch {
-            expected: slots.len(),
-            actual: total_found,
-        });
-    }
-
-    for idx in 0..slots.len() {
-        let token = format!("⟪M{idx}⟫");
-        match counts.get(&idx).copied().unwrap_or(0) {
-            0 => return Err(ShieldError::MissingPlaceholder { token }),
-            1 => {}
-            _ => return Err(ShieldError::DuplicatePlaceholder { token }),
-        }
-    }
-
-    let mut restored = String::with_capacity(translated.len());
-    let mut last = 0_usize;
-    for (start, end, idx) in spans {
-        restored.push_str(&translated[last..start]);
-        restored.push_str(&slots[idx]);
-        last = end;
-    }
-    restored.push_str(&translated[last..]);
-
-    Ok(restored)
+    restore_placeholders(translated, slots, spans, |idx| format!("⟪M{idx}⟫"))
 }
 
 /// Compute stable cache key covering source text, model, language pair, and glossary hash.
@@ -600,33 +515,12 @@ pub fn chunk_text_for_google_query(text: &str, max_encoded_bytes: usize) -> Vec<
         }
         let window = &rest[..max_end];
         let min_preferred = max_end / 3;
-        // Prefer splitting cleanly on newline, Chinese/Latin sentence end, semicolon, or whitespace.
-        let raw_split_at = window
-            .rfind('\n')
-            .map(|p| p + 1)
-            .filter(|&p| p >= min_preferred)
-            .or_else(|| {
+        let raw_split_at = ["\n", "。", ". ", "; ", " "]
+            .iter()
+            .find_map(|sep| {
                 window
-                    .rfind('。')
-                    .map(|p| p + '。'.len_utf8())
-                    .filter(|&p| p >= min_preferred)
-            })
-            .or_else(|| {
-                window
-                    .rfind(". ")
-                    .map(|p| p + 2)
-                    .filter(|&p| p >= min_preferred)
-            })
-            .or_else(|| {
-                window
-                    .rfind("; ")
-                    .map(|p| p + 2)
-                    .filter(|&p| p >= min_preferred)
-            })
-            .or_else(|| {
-                window
-                    .rfind(' ')
-                    .map(|p| p + 1)
+                    .rfind(sep)
+                    .map(|p| p + sep.len())
                     .filter(|&p| p >= min_preferred)
             })
             .unwrap_or(max_end);
@@ -789,31 +683,20 @@ pub async fn translate_via_google_free(
         });
     }
 
-    let (first_out, detected) =
+    let (mut first_out, detected) =
         call_google_free_chunk(http, base, sl, &tl, &chunks[0], &cancel).await?;
-
-    let mut translated_parts = Vec::with_capacity(chunks.len());
     if is_auto_target {
-        if let Some(ref det) = detected {
-            if same_lang_family(det, &tl) {
-                let corrected_tl = resolve_target_lang(source_text, Some(det), "auto");
-                if corrected_tl != tl {
-                    tl = corrected_tl;
-                    let (retranslated_first, _) =
-                        call_google_free_chunk(http, base, sl, &tl, &chunks[0], &cancel).await?;
-                    translated_parts.push(retranslated_first);
-                } else {
-                    translated_parts.push(first_out);
-                }
-            } else {
-                translated_parts.push(first_out);
+        if let Some(det) = detected.as_deref().filter(|d| same_lang_family(d, &tl)) {
+            let corrected_tl = resolve_target_lang(source_text, Some(det), "auto");
+            if corrected_tl != tl {
+                tl = corrected_tl;
+                (first_out, _) =
+                    call_google_free_chunk(http, base, sl, &tl, &chunks[0], &cancel).await?;
             }
-        } else {
-            translated_parts.push(first_out);
         }
-    } else {
-        translated_parts.push(first_out);
     }
+    let mut translated_parts = Vec::with_capacity(chunks.len());
+    translated_parts.push(first_out);
 
     for chunk in &chunks[1..] {
         let (part, _) = call_google_free_chunk(http, base, sl, &tl, chunk, &cancel).await?;
@@ -825,6 +708,208 @@ pub async fn translate_via_google_free(
         detected_source_lang: detected,
         resolved_target_lang: tl,
     })
+}
+
+enum BlockBackend<'a> {
+    GoogleFree {
+        http: &'a HttpClient,
+        base_url: &'a str,
+        norm_source: &'a str,
+        norm_target: &'a str,
+    },
+    Llm {
+        gateway: &'a dyn LlmGateway,
+        http: &'a HttpClient,
+        model_id: &'a str,
+        source_lang: &'a str,
+        target_lang: &'a str,
+        src_is_auto: bool,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn translate_blocks_cached_with(
+    db: &DbHandle,
+    backend: BlockBackend<'_>,
+    book_id: Option<&str>,
+    glossary_hash: &str,
+    latex_shield: bool,
+    blocks: Vec<TranslateBlockInput>,
+    cancel: CancellationToken,
+) -> Result<Vec<TranslateBlockResult>, TranslateError> {
+    let mut results = Vec::with_capacity(blocks.len());
+    for blk in blocks {
+        if cancel.is_cancelled() && matches!(backend, BlockBackend::GoogleFree { .. }) {
+            return Err(TranslateError::Canceled);
+        }
+        let trimmed = blk.text.trim();
+        if trimmed.is_empty() {
+            results.push(TranslateBlockResult {
+                block_id: blk.block_id,
+                source_text: blk.text,
+                translated_text: String::new(),
+                from_cache: true,
+                shield_fallback: false,
+                detected_source_lang: None,
+                resolved_target_lang: None,
+            });
+            continue;
+        }
+        let (is_google, model_id, key_source, key_target, llm_det_hint) = match &backend {
+            BlockBackend::GoogleFree {
+                norm_source,
+                norm_target,
+                ..
+            } => (
+                true,
+                GOOGLE_TRANSLATE_FREE_MODEL_ID,
+                *norm_source,
+                (*norm_target).to_string(),
+                None,
+            ),
+            BlockBackend::Llm {
+                model_id,
+                source_lang,
+                target_lang,
+                src_is_auto,
+                ..
+            } => {
+                let det = src_is_auto.then(|| detect_language_hint(trimmed).to_string());
+                let resolved = resolve_target_lang(trimmed, det.as_deref(), target_lang);
+                (false, *model_id, *source_lang, resolved, det)
+            }
+        };
+        let cache_key =
+            translation_cache_key(trimmed, model_id, key_source, &key_target, glossary_hash);
+        if let Some(hit) = db
+            .get_translation(cache_key.clone())
+            .await?
+            .filter(|h| !h.shield_fallback)
+        {
+            let (det, res_tl) = if is_google {
+                (
+                    (!hit.source_lang.is_empty() && hit.source_lang != "auto")
+                        .then_some(hit.source_lang),
+                    (!hit.target_lang.is_empty()).then_some(hit.target_lang),
+                )
+            } else {
+                (llm_det_hint, Some(key_target))
+            };
+            results.push(TranslateBlockResult {
+                block_id: blk.block_id,
+                source_text: blk.text,
+                translated_text: hit.translated_text,
+                from_cache: true,
+                shield_fallback: false,
+                detected_source_lang: det,
+                resolved_target_lang: res_tl,
+            });
+            continue;
+        }
+        let (payload_text, slots) = if !latex_shield {
+            (trimmed.to_string(), Vec::new())
+        } else if is_google {
+            shield_latex_google(trimmed)
+        } else {
+            shield_latex(trimmed)
+        };
+        let (raw_translated, store_src, det_out, res_tl_out) = match &backend {
+            BlockBackend::GoogleFree {
+                http,
+                base_url,
+                norm_source,
+                norm_target,
+            } => {
+                let tr = translate_via_google_free(
+                    http,
+                    base_url,
+                    &payload_text,
+                    norm_source,
+                    norm_target,
+                    cancel.clone(),
+                )
+                .await?;
+                let src = tr
+                    .detected_source_lang
+                    .clone()
+                    .unwrap_or_else(|| (*norm_source).to_string());
+                (
+                    tr.translated_text,
+                    src,
+                    tr.detected_source_lang,
+                    tr.resolved_target_lang,
+                )
+            }
+            BlockBackend::Llm {
+                gateway,
+                http,
+                model_id,
+                source_lang,
+                src_is_auto,
+                ..
+            } => {
+                let prompt = if *src_is_auto {
+                    format!("自动识别以下学术段落的原始语言并翻译为 {key_target}。保留所有 ⟪M0⟫、⟪M1⟫ 等占位符原样不改，仅输出译文：\n\n{payload_text}")
+                } else {
+                    format!("将以下学术段落从 {source_lang} 翻译为 {key_target}。保留所有 ⟪M0⟫、⟪M1⟫ 等占位符原样不改，仅输出译文：\n\n{payload_text}")
+                };
+                let resp = gateway
+                    .complete(
+                        ChatRequest::simple(
+                            *model_id,
+                            vec![ChatMessage::text(ChatRole::User, prompt)],
+                        ),
+                        http,
+                        cancel.clone(),
+                    )
+                    .await?;
+                (
+                    resp.content,
+                    (*source_lang).to_string(),
+                    llm_det_hint,
+                    key_target,
+                )
+            }
+        };
+        let out_trimmed = raw_translated.trim();
+        let (final_text, shield_fallback) = if !latex_shield {
+            (out_trimmed.to_string(), false)
+        } else {
+            let restored = if is_google {
+                restore_latex_google(out_trimmed, &slots)
+            } else {
+                restore_latex(out_trimmed, &slots)
+            };
+            restored.map_or_else(|_| (trimmed.to_string(), true), |ok| (ok, false))
+        };
+        if !shield_fallback && (!is_google || !final_text.trim().is_empty()) {
+            db.put_translation(TranslationCacheRecord {
+                cache_key,
+                book_id: book_id.map(str::to_string),
+                page_idx: Some(blk.page_idx),
+                block_id: Some(blk.block_id.clone()),
+                model_id: model_id.to_string(),
+                source_lang: store_src,
+                target_lang: res_tl_out.clone(),
+                glossary_hash: glossary_hash.to_string(),
+                source_text: trimmed.to_string(),
+                translated_text: final_text.clone(),
+                shield_fallback: false,
+                updated_at: unix_now_ms(),
+            })
+            .await?;
+        }
+        results.push(TranslateBlockResult {
+            block_id: blk.block_id,
+            source_text: blk.text,
+            translated_text: final_text,
+            from_cache: false,
+            shield_fallback,
+            detected_source_lang: det_out,
+            resolved_target_lang: Some(res_tl_out),
+        });
+    }
+    Ok(results)
 }
 
 /// Translate a batch of blocks using the keyless Google Translate engine with SQLite
@@ -842,120 +927,33 @@ pub async fn translate_blocks_google_free_cached(
     blocks: Vec<TranslateBlockInput>,
     cancel: CancellationToken,
 ) -> Result<Vec<TranslateBlockResult>, TranslateError> {
-    let normalized_source =
+    let norm_source =
         if source_lang.trim().is_empty() || source_lang.trim().eq_ignore_ascii_case("auto") {
             "auto"
         } else {
             source_lang.trim()
         };
-    let normalized_req_target =
+    let norm_target =
         if target_lang.trim().is_empty() || target_lang.trim().eq_ignore_ascii_case("auto") {
             "auto".to_string()
         } else {
             normalize_explicit_target_lang(target_lang)
         };
-
-    let mut results = Vec::with_capacity(blocks.len());
-    for blk in blocks {
-        if cancel.is_cancelled() {
-            return Err(TranslateError::Canceled);
-        }
-        let trimmed = blk.text.trim();
-        if trimmed.is_empty() {
-            results.push(TranslateBlockResult {
-                block_id: blk.block_id,
-                source_text: blk.text,
-                translated_text: String::new(),
-                from_cache: true,
-                shield_fallback: false,
-                detected_source_lang: None,
-                resolved_target_lang: None,
-            });
-            continue;
-        }
-
-        let cache_key = translation_cache_key(
-            trimmed,
-            GOOGLE_TRANSLATE_FREE_MODEL_ID,
-            normalized_source,
-            &normalized_req_target,
-            glossary_hash,
-        );
-        if let Some(hit) = db.get_translation(cache_key.clone()).await? {
-            if !hit.shield_fallback {
-                let detected_hint = (!hit.source_lang.is_empty() && hit.source_lang != "auto")
-                    .then(|| hit.source_lang.clone());
-                let resolved_tl = (!hit.target_lang.is_empty()).then(|| hit.target_lang.clone());
-                results.push(TranslateBlockResult {
-                    block_id: blk.block_id,
-                    source_text: blk.text,
-                    translated_text: hit.translated_text,
-                    from_cache: true,
-                    shield_fallback: false,
-                    detected_source_lang: detected_hint,
-                    resolved_target_lang: resolved_tl,
-                });
-                continue;
-            }
-        }
-
-        let (payload_text, slots) = if latex_shield {
-            shield_latex_google(trimmed)
-        } else {
-            (trimmed.to_string(), Vec::new())
-        };
-
-        let tr = translate_via_google_free(
+    translate_blocks_cached_with(
+        db,
+        BlockBackend::GoogleFree {
             http,
             base_url,
-            &payload_text,
-            normalized_source,
-            &normalized_req_target,
-            cancel.clone(),
-        )
-        .await?;
-
-        let (final_text, shield_fallback) = if latex_shield {
-            match restore_latex_google(tr.translated_text.trim(), &slots) {
-                Ok(ok) => (ok, false),
-                Err(_) => (trimmed.to_string(), true),
-            }
-        } else {
-            (tr.translated_text.trim().to_string(), false)
-        };
-
-        if !shield_fallback && !final_text.trim().is_empty() {
-            db.put_translation(TranslationCacheRecord {
-                cache_key,
-                book_id: book_id.map(str::to_string),
-                page_idx: Some(blk.page_idx),
-                block_id: Some(blk.block_id.clone()),
-                model_id: GOOGLE_TRANSLATE_FREE_MODEL_ID.to_string(),
-                source_lang: tr
-                    .detected_source_lang
-                    .clone()
-                    .unwrap_or_else(|| normalized_source.to_string()),
-                target_lang: tr.resolved_target_lang.clone(),
-                glossary_hash: glossary_hash.to_string(),
-                source_text: trimmed.to_string(),
-                translated_text: final_text.clone(),
-                shield_fallback: false,
-                updated_at: unix_now_ms(),
-            })
-            .await?;
-        }
-
-        results.push(TranslateBlockResult {
-            block_id: blk.block_id,
-            source_text: blk.text,
-            translated_text: final_text,
-            from_cache: false,
-            shield_fallback,
-            detected_source_lang: tr.detected_source_lang,
-            resolved_target_lang: Some(tr.resolved_target_lang),
-        });
-    }
-    Ok(results)
+            norm_source,
+            norm_target: &norm_target,
+        },
+        book_id,
+        glossary_hash,
+        latex_shield,
+        blocks,
+        cancel,
+    )
+    .await
 }
 
 /// Translate a batch of blocks using SQLite hash caching and LaTeX placeholder protection.
@@ -973,111 +971,25 @@ pub async fn translate_blocks_cached(
     blocks: Vec<TranslateBlockInput>,
     cancel: CancellationToken,
 ) -> Result<Vec<TranslateBlockResult>, TranslateError> {
-    let mut results = Vec::with_capacity(blocks.len());
     let src_is_auto =
         source_lang.trim().is_empty() || source_lang.trim().eq_ignore_ascii_case("auto");
-    for blk in blocks {
-        let trimmed = blk.text.trim();
-        if trimmed.is_empty() {
-            results.push(TranslateBlockResult {
-                block_id: blk.block_id,
-                source_text: blk.text,
-                translated_text: String::new(),
-                from_cache: true,
-                shield_fallback: false,
-                detected_source_lang: None,
-                resolved_target_lang: None,
-            });
-            continue;
-        }
-        let detected_hint = if src_is_auto {
-            Some(detect_language_hint(trimmed).to_string())
-        } else {
-            None
-        };
-        let resolved_target = resolve_target_lang(trimmed, detected_hint.as_deref(), target_lang);
-        let cache_key = translation_cache_key(
-            trimmed,
+    translate_blocks_cached_with(
+        db,
+        BlockBackend::Llm {
+            gateway,
+            http,
             model_id,
             source_lang,
-            &resolved_target,
-            glossary_hash,
-        );
-        if let Some(hit) = db.get_translation(cache_key.clone()).await? {
-            if !hit.shield_fallback {
-                results.push(TranslateBlockResult {
-                    block_id: blk.block_id,
-                    source_text: blk.text,
-                    translated_text: hit.translated_text,
-                    from_cache: true,
-                    shield_fallback: false,
-                    detected_source_lang: detected_hint,
-                    resolved_target_lang: Some(resolved_target),
-                });
-                continue;
-            }
-        }
-
-        let (payload_text, slots) = if latex_shield {
-            shield_latex(trimmed)
-        } else {
-            (trimmed.to_string(), Vec::new())
-        };
-        let prompt = if src_is_auto {
-            format!(
-                "自动识别以下学术段落的原始语言并翻译为 {resolved_target}。保留所有 ⟪M0⟫、⟪M1⟫ 等占位符原样不改，仅输出译文：\n\n{payload_text}"
-            )
-        } else {
-            format!(
-                "将以下学术段落从 {source_lang} 翻译为 {resolved_target}。保留所有 ⟪M0⟫、⟪M1⟫ 等占位符原样不改，仅输出译文：\n\n{payload_text}"
-            )
-        };
-        let resp = gateway
-            .complete(
-                ChatRequest::simple(model_id, vec![ChatMessage::text(ChatRole::User, prompt)]),
-                http,
-                cancel.clone(),
-            )
-            .await?;
-
-        let (final_text, shield_fallback) = if latex_shield {
-            match restore_latex(resp.content.trim(), &slots) {
-                Ok(ok) => (ok, false),
-                Err(_) => (trimmed.to_string(), true),
-            }
-        } else {
-            (resp.content.trim().to_string(), false)
-        };
-
-        if !shield_fallback {
-            db.put_translation(TranslationCacheRecord {
-                cache_key,
-                book_id: book_id.map(str::to_string),
-                page_idx: Some(blk.page_idx),
-                block_id: Some(blk.block_id.clone()),
-                model_id: model_id.to_string(),
-                source_lang: source_lang.to_string(),
-                target_lang: resolved_target.clone(),
-                glossary_hash: glossary_hash.to_string(),
-                source_text: trimmed.to_string(),
-                translated_text: final_text.clone(),
-                shield_fallback: false,
-                updated_at: unix_now_ms(),
-            })
-            .await?;
-        }
-
-        results.push(TranslateBlockResult {
-            block_id: blk.block_id,
-            source_text: blk.text,
-            translated_text: final_text,
-            from_cache: false,
-            shield_fallback,
-            detected_source_lang: detected_hint,
-            resolved_target_lang: Some(resolved_target),
-        });
-    }
-    Ok(results)
+            target_lang,
+            src_is_auto,
+        },
+        book_id,
+        glossary_hash,
+        latex_shield,
+        blocks,
+        cancel,
+    )
+    .await
 }
 
 #[cfg(test)]

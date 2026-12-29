@@ -280,62 +280,103 @@ impl DbHandle {
             .map_err(|_| DbError::ChannelClosed)?;
         reply_rx.await.map_err(|_| DbError::ChannelClosed)?
     }
+}
+
+macro_rules! map_row {
+    ($r:expr, $T:ident { $($idx:expr => $field:ident),* $(,)? }) => {
+        Ok($T { $($field: $r.get($idx)?,)* })
+    };
+}
+
+impl DbHandle {
+    async fn exec_cached<P: rusqlite::Params + Send + 'static>(
+        &self,
+        sql: &'static str,
+        p: P,
+    ) -> Result<(), DbError> {
+        self.call(move |conn| {
+            conn.prepare_cached(sql)?.execute(p)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn query_opt<T, P, F>(
+        &self,
+        sql: &'static str,
+        p: P,
+        map: F,
+    ) -> Result<Option<T>, DbError>
+    where
+        T: Send + 'static,
+        P: rusqlite::Params + Send + 'static,
+        F: FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T> + Send + 'static,
+    {
+        self.call(move |conn| {
+            conn.prepare_cached(sql)?
+                .query_row(p, map)
+                .optional()
+                .map_err(DbError::from)
+        })
+        .await
+    }
+
+    async fn query_by_param<T, P, F>(
+        &self,
+        sql: &'static str,
+        p: P,
+        map: F,
+    ) -> Result<Vec<T>, DbError>
+    where
+        T: Send + 'static,
+        P: rusqlite::Params + Send + 'static,
+        F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T> + Send + 'static,
+    {
+        self.call(move |conn| {
+            conn.prepare_cached(sql)?
+                .query_map(p, map)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(DbError::from)
+        })
+        .await
+    }
 
     pub async fn pragma_status(&self) -> Result<DbPragmaStatus, DbError> {
         self.call(|conn| {
-            let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-            let mmap_size: i64 = conn.query_row("PRAGMA mmap_size", [], |r| r.get(0))?;
-            let cache_size: i64 = conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?;
-            let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
-            let busy_timeout: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
             Ok(DbPragmaStatus {
-                journal_mode,
-                mmap_size,
-                cache_size,
-                foreign_keys,
-                busy_timeout,
+                journal_mode: conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?,
+                mmap_size: conn.query_row("PRAGMA mmap_size", [], |r| r.get(0))?,
+                cache_size: conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?,
+                foreign_keys: conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?,
+                busy_timeout: conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?,
             })
         })
         .await
     }
 
     pub async fn applied_migrations(&self) -> Result<Vec<SchemaMigration>, DbError> {
-        self.call(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok(SchemaMigration {
-                    version: row.get(0)?,
-                    name: row.get(1)?,
-                    applied_at: row.get(2)?,
-                })
-            })?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
-        })
+        self.query_all(
+            "SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC",
+            |r| map_row!(r, SchemaMigration { 0 => version, 1 => name, 2 => applied_at }),
+        )
         .await
     }
 
     pub async fn set_setting(&self, key: String, value_json: String) -> Result<(), DbError> {
-        let now = unix_now_ms();
-        self.call(move |conn| {
-            let mut stmt = conn.prepare_cached(
-                "INSERT INTO settings (key, value_json, updated_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
-            )?;
-            stmt.execute(params![key, value_json, now])?;
-            Ok(())
-        })
+        self.exec_cached(
+            "INSERT INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+            (key, value_json, unix_now_ms()),
+        )
         .await
     }
 
     pub async fn get_setting(&self, key: String) -> Result<Option<String>, DbError> {
-        self.call(move |conn| {
-            let mut stmt = conn.prepare_cached("SELECT value_json FROM settings WHERE key = ?1")?;
-            let val = stmt.query_row(params![key], |r| r.get(0)).optional()?;
-            Ok(val)
-        })
+        self.query_opt(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            [key],
+            |r| r.get(0),
+        )
         .await
     }
 
@@ -345,50 +386,61 @@ impl DbHandle {
         nonce: Vec<u8>,
         ciphertext: Vec<u8>,
     ) -> Result<(), DbError> {
-        let now = unix_now_ms();
-        self.call(move |conn| {
-            conn.execute(
-                "INSERT INTO secrets (key_id, nonce, ciphertext, updated_at)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(key_id) DO UPDATE SET
-                   nonce = excluded.nonce,
-                   ciphertext = excluded.ciphertext,
-                   updated_at = excluded.updated_at",
-                params![key_id, nonce, ciphertext, now],
-            )?;
-            Ok(())
-        })
+        self.exec_cached(
+            "INSERT INTO secrets (key_id, nonce, ciphertext, updated_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(key_id) DO UPDATE SET nonce = excluded.nonce, ciphertext = excluded.ciphertext, updated_at = excluded.updated_at",
+            (key_id, nonce, ciphertext, unix_now_ms()),
+        )
         .await
     }
 
     pub async fn get_secret(&self, key_id: String) -> Result<Option<(Vec<u8>, Vec<u8>)>, DbError> {
-        self.call(move |conn| {
-            let row = conn
-                .query_row(
-                    "SELECT nonce, ciphertext FROM secrets WHERE key_id = ?1",
-                    params![key_id],
-                    |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
-                )
-                .optional()?;
-            Ok(row)
-        })
+        self.query_opt(
+            "SELECT nonce, ciphertext FROM secrets WHERE key_id = ?1",
+            [key_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .await
+    }
+
+    async fn delete_by_id(&self, sql: &'static str, id: String) -> Result<bool, DbError> {
+        self.call(move |conn| Ok(conn.prepare_cached(sql)?.execute([id])? > 0))
+            .await
+    }
+
+    async fn query_all<T, F>(&self, sql: &'static str, map: F) -> Result<Vec<T>, DbError>
+    where
+        T: Send + 'static,
+        F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T> + Send + 'static,
+    {
+        self.query_by_param(sql, [], map).await
+    }
+
+    async fn query_optional_book<T, F>(
+        &self,
+        book_id: Option<String>,
+        sql_with_book: &'static str,
+        sql_all: &'static str,
+        map: F,
+    ) -> Result<Vec<T>, DbError>
+    where
+        T: Send + 'static,
+        F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T> + Send + 'static,
+    {
+        match book_id {
+            Some(bid) => self.query_by_param(sql_with_book, [bid], map).await,
+            None => self.query_all(sql_all, map).await,
+        }
     }
 
     pub async fn delete_secret(&self, key_id: String) -> Result<bool, DbError> {
-        self.call(move |conn| {
-            let affected =
-                conn.execute("DELETE FROM secrets WHERE key_id = ?1", params![key_id])?;
-            Ok(affected > 0)
-        })
-        .await
+        self.delete_by_id("DELETE FROM secrets WHERE key_id = ?1", key_id)
+            .await
     }
 
     pub async fn list_secret_ids(&self) -> Result<Vec<String>, DbError> {
-        self.call(|conn| {
-            let mut stmt = conn.prepare("SELECT key_id FROM secrets ORDER BY key_id ASC")?;
-            let rows = stmt.query_map([], |r| r.get(0))?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
+        self.query_all("SELECT key_id FROM secrets ORDER BY key_id ASC", |r| {
+            r.get(0)
         })
         .await
     }
@@ -494,86 +546,45 @@ impl DbHandle {
 
     // ---- Books ----
 
-    pub async fn upsert_book(&self, book: BookRecord) -> Result<(), DbError> {
-        self.call(move |conn| {
-            conn.execute(
-                "INSERT INTO books (id, title, authors_json, file_path, file_sha256, file_format, page_count, last_page_idx, parse_tier, parse_mode, engine_id, added_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-                 ON CONFLICT(id) DO UPDATE SET
-                   title = excluded.title,
-                   authors_json = excluded.authors_json,
-                   file_path = excluded.file_path,
-                   file_sha256 = excluded.file_sha256,
-                   file_format = excluded.file_format,
-                   page_count = excluded.page_count,
-                   last_page_idx = excluded.last_page_idx,
-                   parse_tier = excluded.parse_tier,
-                   parse_mode = excluded.parse_mode,
-                   engine_id = excluded.engine_id,
-                   updated_at = excluded.updated_at",
-                params![
-                    book.id,
-                    book.title,
-                    book.authors_json,
-                    book.file_path,
-                    book.file_sha256,
-                    book.file_format,
-                    book.page_count,
-                    book.last_page_idx,
-                    book.parse_tier,
-                    book.parse_mode,
-                    book.engine_id,
-                    book.added_at,
-                    book.updated_at,
-                ],
-            )?;
-            Ok(())
-        })
+    pub async fn upsert_book(&self, b: BookRecord) -> Result<(), DbError> {
+        self.exec_cached(
+            "INSERT INTO books (id, title, authors_json, file_path, file_sha256, file_format, page_count, last_page_idx, parse_tier, parse_mode, engine_id, added_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET title = excluded.title, authors_json = excluded.authors_json, file_path = excluded.file_path, file_sha256 = excluded.file_sha256, file_format = excluded.file_format, page_count = excluded.page_count, last_page_idx = excluded.last_page_idx, parse_tier = excluded.parse_tier, parse_mode = excluded.parse_mode, engine_id = excluded.engine_id, updated_at = excluded.updated_at",
+            (b.id, b.title, b.authors_json, b.file_path, b.file_sha256, b.file_format, b.page_count, b.last_page_idx, b.parse_tier, b.parse_mode, b.engine_id, b.added_at, b.updated_at),
+        )
         .await
     }
 
     pub async fn list_books(&self) -> Result<Vec<BookRecord>, DbError> {
-        self.call(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, title, authors_json, file_path, file_sha256, file_format, page_count, last_page_idx, parse_tier, parse_mode, engine_id, added_at, updated_at
-                 FROM books ORDER BY updated_at DESC",
-            )?;
-            let rows = stmt.query_map([], map_book_row)?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
-        })
+        self.query_all(
+            "SELECT id, title, authors_json, file_path, file_sha256, file_format, page_count, last_page_idx, parse_tier, parse_mode, engine_id, added_at, updated_at FROM books ORDER BY updated_at DESC",
+            map_book_row,
+        )
         .await
     }
 
     pub async fn get_book(&self, book_id: String) -> Result<Option<BookRecord>, DbError> {
-        self.call(move |conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, title, authors_json, file_path, file_sha256, file_format, page_count, last_page_idx, parse_tier, parse_mode, engine_id, added_at, updated_at
-                 FROM books WHERE id = ?1",
-            )?;
-            stmt.query_row(params![book_id], map_book_row)
-                .optional()
-                .map_err(DbError::from)
-        })
+        self.query_opt(
+            "SELECT id, title, authors_json, file_path, file_sha256, file_format, page_count, last_page_idx, parse_tier, parse_mode, engine_id, added_at, updated_at FROM books WHERE id = ?1",
+            [book_id],
+            map_book_row,
+        )
         .await
     }
 
     pub async fn delete_book(&self, book_id: String) -> Result<bool, DbError> {
         self.call(move |conn| {
             let tx = conn.transaction()?;
-            tx.execute(
+            for sql in [
                 "DELETE FROM blocks_fts WHERE book_id = ?1",
-                params![book_id],
-            )?;
-            tx.execute(
                 "DELETE FROM blocks_trigram WHERE book_id = ?1",
-                params![book_id],
-            )?;
-            tx.execute(
                 "DELETE FROM translations WHERE book_id = ?1",
-                params![book_id],
-            )?;
-            tx.execute("DELETE FROM tasks WHERE book_id = ?1", params![book_id])?;
-            let affected = tx.execute("DELETE FROM books WHERE id = ?1", params![book_id])?;
+                "DELETE FROM tasks WHERE book_id = ?1",
+            ] {
+                tx.execute(sql, [&book_id])?;
+            }
+            let affected = tx.execute("DELETE FROM books WHERE id = ?1", [&book_id])?;
             tx.commit()?;
             Ok(affected > 0)
         })
@@ -585,14 +596,10 @@ impl DbHandle {
         book_id: String,
         last_page_idx: u32,
     ) -> Result<(), DbError> {
-        let now = unix_now_ms();
-        self.call(move |conn| {
-            conn.execute(
-                "UPDATE books SET last_page_idx = ?2, updated_at = ?3 WHERE id = ?1",
-                params![book_id, last_page_idx, now],
-            )?;
-            Ok(())
-        })
+        self.exec_cached(
+            "UPDATE books SET last_page_idx = ?2, updated_at = ?3 WHERE id = ?1",
+            (book_id, last_page_idx, unix_now_ms()),
+        )
         .await
     }
 
@@ -605,21 +612,10 @@ impl DbHandle {
         page_count: Option<u32>,
     ) -> Result<(), DbError> {
         let now = unix_now_ms();
-        self.call(move |conn| {
-            if let Some(pc) = page_count {
-                conn.execute(
-                    "UPDATE books SET parse_tier = ?2, parse_mode = ?3, engine_id = ?4, page_count = ?5, updated_at = ?6 WHERE id = ?1",
-                    params![book_id, parse_tier, parse_mode, engine_id, pc, now],
-                )?;
-            } else {
-                conn.execute(
-                    "UPDATE books SET parse_tier = ?2, parse_mode = ?3, engine_id = ?4, updated_at = ?5 WHERE id = ?1",
-                    params![book_id, parse_tier, parse_mode, engine_id, now],
-                )?;
-            }
-            Ok(())
-        })
-        .await
+        match page_count {
+            Some(pc) => self.exec_cached("UPDATE books SET parse_tier = ?2, parse_mode = ?3, engine_id = ?4, page_count = ?5, updated_at = ?6 WHERE id = ?1", (book_id, parse_tier, parse_mode, engine_id, pc, now)).await,
+            None => self.exec_cached("UPDATE books SET parse_tier = ?2, parse_mode = ?3, engine_id = ?4, updated_at = ?5 WHERE id = ?1", (book_id, parse_tier, parse_mode, engine_id, now)).await,
+        }
     }
 
     // ---- Blocks & Snapshots ----
@@ -629,24 +625,11 @@ impl DbHandle {
         book_id: String,
         page_idx: u32,
     ) -> Result<Vec<SnapshotMeta>, DbError> {
-        self.call(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT book_id, page_idx, tier, engine_id, schema_version, updated_at
-                 FROM parse_snapshots WHERE book_id = ?1 AND page_idx = ?2
-                 ORDER BY updated_at DESC",
-            )?;
-            let rows = stmt.query_map(params![book_id, page_idx], |r| {
-                Ok(SnapshotMeta {
-                    book_id: r.get(0)?,
-                    page_idx: r.get(1)?,
-                    tier: r.get(2)?,
-                    engine_id: r.get(3)?,
-                    schema_version: r.get(4)?,
-                    updated_at: r.get(5)?,
-                })
-            })?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
-        })
+        self.query_by_param(
+            "SELECT book_id, page_idx, tier, engine_id, schema_version, updated_at FROM parse_snapshots WHERE book_id = ?1 AND page_idx = ?2 ORDER BY updated_at DESC",
+            (book_id, page_idx),
+            |r| map_row!(r, SnapshotMeta { 0 => book_id, 1 => page_idx, 2 => tier, 3 => engine_id, 4 => schema_version, 5 => updated_at }),
+        )
         .await
     }
 
@@ -660,7 +643,6 @@ impl DbHandle {
             .await
     }
 
-    /// Atomically replace blocks and FTS5/trigram rows for multiple pages of a book in one transaction.
     pub async fn replace_book_blocks_batch(
         &self,
         book_id: String,
@@ -678,18 +660,12 @@ impl DbHandle {
         .await
     }
 
-    /// Page indexes that already have blocks or a parse snapshot.
     pub async fn list_indexed_pages(&self, book_id: String) -> Result<Vec<u32>, DbError> {
-        self.call(move |conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT page_idx FROM blocks WHERE book_id = ?1
-                 UNION
-                 SELECT page_idx FROM parse_snapshots WHERE book_id = ?1
-                 ORDER BY 1 ASC",
-            )?;
-            let rows = stmt.query_map(params![book_id], |r| r.get::<_, u32>(0))?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
-        })
+        self.query_by_param(
+            "SELECT page_idx FROM blocks WHERE book_id = ?1 UNION SELECT page_idx FROM parse_snapshots WHERE book_id = ?1 ORDER BY 1 ASC",
+            [book_id],
+            |r| r.get(0),
+        )
         .await
     }
 
@@ -698,24 +674,10 @@ impl DbHandle {
         book_id: String,
         page_idx: Option<u32>,
     ) -> Result<Vec<ParsedBlockRow>, DbError> {
-        self.call(move |conn| {
-            if let Some(p) = page_idx {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path, level, rotation_deg
-                     FROM blocks WHERE book_id = ?1 AND page_idx = ?2 ORDER BY block_index ASC",
-                )?;
-                let rows = stmt.query_map(params![book_id, p], map_block_row)?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
-            } else {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path, level, rotation_deg
-                     FROM blocks WHERE book_id = ?1 ORDER BY page_idx ASC, block_index ASC",
-                )?;
-                let rows = stmt.query_map(params![book_id], map_block_row)?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
-            }
-        })
-        .await
+        match page_idx {
+            Some(p) => self.query_by_param("SELECT id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path, level, rotation_deg FROM blocks WHERE book_id = ?1 AND page_idx = ?2 ORDER BY block_index ASC", (book_id, p), map_block_row).await,
+            None => self.query_by_param("SELECT id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path, level, rotation_deg FROM blocks WHERE book_id = ?1 ORDER BY page_idx ASC, block_index ASC", [book_id], map_block_row).await,
+        }
     }
 
     pub async fn get_blocks_by_ids(
@@ -782,78 +744,23 @@ impl DbHandle {
         .await
     }
 
-    pub async fn list_embeddings_for_book_space(
-        &self,
-        book_id: Option<String>,
-        embedding_model_id: String,
-        dim: u32,
-        space_version: u32,
-    ) -> Result<Vec<(EmbeddingRecord, String, u32)>, DbError> {
-        self.call(move |conn| {
-            if let Some(bid) = book_id {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT e.block_id, e.embedding_model_id, e.dim, e.space_version, e.f16_blob, e.bin_blob, b.book_id, b.page_idx
-                     FROM embeddings e JOIN blocks b ON b.id = e.block_id
-                     WHERE b.book_id = ?1 AND e.embedding_model_id = ?2 AND e.dim = ?3 AND e.space_version = ?4",
-                )?;
-                let rows = stmt.query_map(params![bid, embedding_model_id, dim, space_version], map_embedding_join)?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
-            } else {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT e.block_id, e.embedding_model_id, e.dim, e.space_version, e.f16_blob, e.bin_blob, b.book_id, b.page_idx
-                     FROM embeddings e JOIN blocks b ON b.id = e.block_id
-                     WHERE e.embedding_model_id = ?1 AND e.dim = ?2 AND e.space_version = ?3",
-                )?;
-                let rows = stmt.query_map(params![embedding_model_id, dim, space_version], map_embedding_join)?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
-            }
-        })
-        .await
-    }
-
     pub async fn list_embedding_spaces(&self) -> Result<Vec<(String, u32, u32, u64)>, DbError> {
-        self.call(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT embedding_model_id, dim, space_version, COUNT(*)
-                 FROM embeddings GROUP BY embedding_model_id, dim, space_version",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, u32>(1)?,
-                    r.get::<_, u32>(2)?,
-                    r.get::<_, i64>(3)?.max(0) as u64,
-                ))
-            })?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
-        })
+        self.query_all(
+            "SELECT embedding_model_id, dim, space_version, COUNT(*) FROM embeddings GROUP BY embedding_model_id, dim, space_version",
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?.max(0) as u64)),
+        )
         .await
     }
 
     // ---- Conversations & Messages ----
 
-    pub async fn upsert_conversation(&self, conv: ConversationRecord) -> Result<(), DbError> {
-        self.call(move |conn| {
-            conn.execute(
-                "INSERT INTO conversations (id, book_id, title, provider_id, model_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(id) DO UPDATE SET
-                   title = excluded.title,
-                   provider_id = excluded.provider_id,
-                   model_id = excluded.model_id,
-                   updated_at = excluded.updated_at",
-                params![
-                    conv.id,
-                    conv.book_id,
-                    conv.title,
-                    conv.provider_id,
-                    conv.model_id,
-                    conv.created_at,
-                    conv.updated_at,
-                ],
-            )?;
-            Ok(())
-        })
+    pub async fn upsert_conversation(&self, c: ConversationRecord) -> Result<(), DbError> {
+        self.exec_cached(
+            "INSERT INTO conversations (id, book_id, title, provider_id, model_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET title = excluded.title, provider_id = excluded.provider_id, model_id = excluded.model_id, updated_at = excluded.updated_at",
+            (c.id, c.book_id, c.title, c.provider_id, c.model_id, c.created_at, c.updated_at),
+        )
         .await
     }
 
@@ -861,23 +768,12 @@ impl DbHandle {
         &self,
         book_id: Option<String>,
     ) -> Result<Vec<ConversationRecord>, DbError> {
-        self.call(move |conn| {
-            if let Some(bid) = book_id {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT id, book_id, title, provider_id, model_id, created_at, updated_at
-                     FROM conversations WHERE book_id = ?1 ORDER BY updated_at DESC",
-                )?;
-                let rows = stmt.query_map(params![bid], map_conversation_row)?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
-            } else {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT id, book_id, title, provider_id, model_id, created_at, updated_at
-                     FROM conversations ORDER BY updated_at DESC",
-                )?;
-                let rows = stmt.query_map([], map_conversation_row)?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
-            }
-        })
+        self.query_optional_book(
+            book_id,
+            "SELECT id, book_id, title, provider_id, model_id, created_at, updated_at FROM conversations WHERE book_id = ?1 ORDER BY updated_at DESC",
+            "SELECT id, book_id, title, provider_id, model_id, created_at, updated_at FROM conversations ORDER BY updated_at DESC",
+            map_conversation_row,
+        )
         .await
     }
 
@@ -885,47 +781,27 @@ impl DbHandle {
         &self,
         conv_id: String,
     ) -> Result<Option<ConversationRecord>, DbError> {
-        self.call(move |conn| {
-            conn.query_row(
-                "SELECT id, book_id, title, provider_id, model_id, created_at, updated_at
-                 FROM conversations WHERE id = ?1",
-                params![conv_id],
-                map_conversation_row,
-            )
-            .optional()
-            .map_err(DbError::from)
-        })
+        self.query_opt(
+            "SELECT id, book_id, title, provider_id, model_id, created_at, updated_at FROM conversations WHERE id = ?1",
+            [conv_id],
+            map_conversation_row,
+        )
         .await
     }
 
     pub async fn delete_conversation(&self, conv_id: String) -> Result<bool, DbError> {
-        self.call(move |conn| {
-            let affected =
-                conn.execute("DELETE FROM conversations WHERE id = ?1", params![conv_id])?;
-            Ok(affected > 0)
-        })
-        .await
+        self.delete_by_id("DELETE FROM conversations WHERE id = ?1", conv_id)
+            .await
     }
 
-    pub async fn insert_message(&self, msg: MessageRecord) -> Result<(), DbError> {
+    pub async fn insert_message(&self, m: MessageRecord) -> Result<(), DbError> {
         self.call(move |conn| {
-            conn.execute(
-                "INSERT INTO messages (id, conversation_id, role, content, reasoning_content, citations_json, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    msg.id,
-                    msg.conversation_id,
-                    msg.role,
-                    msg.content,
-                    msg.reasoning_content,
-                    msg.citations_json,
-                    msg.created_at,
-                ],
-            )?;
-            conn.execute(
-                "UPDATE conversations SET updated_at = ?2 WHERE id = ?1",
-                params![msg.conversation_id, msg.created_at],
-            )?;
+            conn.prepare_cached(
+                "INSERT INTO messages (id, conversation_id, role, content, reasoning_content, citations_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?
+            .execute((&m.id, &m.conversation_id, &m.role, &m.content, &m.reasoning_content, &m.citations_json, m.created_at))?;
+            conn.prepare_cached("UPDATE conversations SET updated_at = ?2 WHERE id = ?1")?
+                .execute((&m.conversation_id, m.created_at))?;
             Ok(())
         })
         .await
@@ -935,24 +811,11 @@ impl DbHandle {
         &self,
         conversation_id: String,
     ) -> Result<Vec<MessageRecord>, DbError> {
-        self.call(move |conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, conversation_id, role, content, reasoning_content, citations_json, created_at
-                 FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC",
-            )?;
-            let rows = stmt.query_map(params![conversation_id], |r| {
-                Ok(MessageRecord {
-                    id: r.get(0)?,
-                    conversation_id: r.get(1)?,
-                    role: r.get(2)?,
-                    content: r.get(3)?,
-                    reasoning_content: r.get(4)?,
-                    citations_json: r.get(5)?,
-                    created_at: r.get(6)?,
-                })
-            })?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
-        })
+        self.query_by_param(
+            "SELECT id, conversation_id, role, content, reasoning_content, citations_json, created_at FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC",
+            [conversation_id],
+            |r| map_row!(r, MessageRecord { 0 => id, 1 => conversation_id, 2 => role, 3 => content, 4 => reasoning_content, 5 => citations_json, 6 => created_at }),
+        )
         .await
     }
 
@@ -962,89 +825,33 @@ impl DbHandle {
         &self,
         cache_key: String,
     ) -> Result<Option<TranslationCacheRecord>, DbError> {
-        self.call(move |conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT cache_key, book_id, page_idx, block_id, model_id, source_lang, target_lang, glossary_hash, source_text, translated_text, shield_fallback, updated_at
-                 FROM translations WHERE cache_key = ?1",
-            )?;
-            stmt.query_row(params![cache_key], |r| {
-                Ok(TranslationCacheRecord {
-                    cache_key: r.get(0)?,
-                    book_id: r.get(1)?,
-                    page_idx: r.get(2)?,
-                    block_id: r.get(3)?,
-                    model_id: r.get(4)?,
-                    source_lang: r.get(5)?,
-                    target_lang: r.get(6)?,
-                    glossary_hash: r.get(7)?,
-                    source_text: r.get(8)?,
-                    translated_text: r.get(9)?,
-                    shield_fallback: r.get::<_, i64>(10)? != 0,
-                    updated_at: r.get(11)?,
-                })
-            })
-            .optional()
-            .map_err(DbError::from)
-        })
+        self.query_opt(
+            "SELECT cache_key, book_id, page_idx, block_id, model_id, source_lang, target_lang, glossary_hash, source_text, translated_text, shield_fallback, updated_at FROM translations WHERE cache_key = ?1",
+            [cache_key],
+            |r| Ok(TranslationCacheRecord { cache_key: r.get(0)?, book_id: r.get(1)?, page_idx: r.get(2)?, block_id: r.get(3)?, model_id: r.get(4)?, source_lang: r.get(5)?, target_lang: r.get(6)?, glossary_hash: r.get(7)?, source_text: r.get(8)?, translated_text: r.get(9)?, shield_fallback: r.get::<_, i64>(10)? != 0, updated_at: r.get(11)? }),
+        )
         .await
     }
 
-    pub async fn put_translation(&self, rec: TranslationCacheRecord) -> Result<(), DbError> {
-        self.call(move |conn| {
-            let mut stmt = conn.prepare_cached(
-                "INSERT INTO translations (cache_key, book_id, page_idx, block_id, model_id, source_lang, target_lang, glossary_hash, source_text, translated_text, shield_fallback, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-                 ON CONFLICT(cache_key) DO UPDATE SET
-                   translated_text = excluded.translated_text,
-                   shield_fallback = excluded.shield_fallback,
-                   updated_at = excluded.updated_at",
-            )?;
-            stmt.execute(params![
-                rec.cache_key,
-                rec.book_id,
-                rec.page_idx,
-                rec.block_id,
-                rec.model_id,
-                rec.source_lang,
-                rec.target_lang,
-                rec.glossary_hash,
-                rec.source_text,
-                rec.translated_text,
-                if rec.shield_fallback { 1_i64 } else { 0_i64 },
-                rec.updated_at,
-            ])?;
-            Ok(())
-        })
+    pub async fn put_translation(&self, r: TranslationCacheRecord) -> Result<(), DbError> {
+        self.exec_cached(
+            "INSERT INTO translations (cache_key, book_id, page_idx, block_id, model_id, source_lang, target_lang, glossary_hash, source_text, translated_text, shield_fallback, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+             ON CONFLICT(cache_key) DO UPDATE SET translated_text = excluded.translated_text, shield_fallback = excluded.shield_fallback, updated_at = excluded.updated_at",
+            (r.cache_key, r.book_id, r.page_idx, r.block_id, r.model_id, r.source_lang, r.target_lang, r.glossary_hash, r.source_text, r.translated_text, i64::from(r.shield_fallback), r.updated_at),
+        )
         .await
     }
 
     // ---- Excerpts ----
 
-    pub async fn upsert_excerpt(&self, exc: ExcerptRecord) -> Result<(), DbError> {
-        self.call(move |conn| {
-            conn.execute(
-                "INSERT INTO excerpts (id, book_id, page_idx, block_id, bbox_json, quote_text, note_text, color, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(id) DO UPDATE SET
-                   quote_text = excluded.quote_text,
-                   note_text = excluded.note_text,
-                   color = excluded.color,
-                   updated_at = excluded.updated_at",
-                params![
-                    exc.id,
-                    exc.book_id,
-                    exc.page_idx,
-                    exc.block_id,
-                    exc.bbox_json,
-                    exc.quote_text,
-                    exc.note_text,
-                    exc.color,
-                    exc.created_at,
-                    exc.updated_at,
-                ],
-            )?;
-            Ok(())
-        })
+    pub async fn upsert_excerpt(&self, e: ExcerptRecord) -> Result<(), DbError> {
+        self.exec_cached(
+            "INSERT INTO excerpts (id, book_id, page_idx, block_id, bbox_json, quote_text, note_text, color, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(id) DO UPDATE SET quote_text = excluded.quote_text, note_text = excluded.note_text, color = excluded.color, updated_at = excluded.updated_at",
+            (e.id, e.book_id, e.page_idx, e.block_id, e.bbox_json, e.quote_text, e.note_text, e.color, e.created_at, e.updated_at),
+        )
         .await
     }
 
@@ -1052,94 +859,43 @@ impl DbHandle {
         &self,
         book_id: Option<String>,
     ) -> Result<Vec<ExcerptRecord>, DbError> {
-        self.call(move |conn| {
-            if let Some(bid) = book_id {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT id, book_id, page_idx, block_id, bbox_json, quote_text, note_text, color, created_at, updated_at
-                     FROM excerpts WHERE book_id = ?1 ORDER BY page_idx ASC, created_at DESC",
-                )?;
-                let rows = stmt.query_map(params![bid], map_excerpt_row)?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
-            } else {
-                let mut stmt = conn.prepare_cached(
-                    "SELECT id, book_id, page_idx, block_id, bbox_json, quote_text, note_text, color, created_at, updated_at
-                     FROM excerpts ORDER BY updated_at DESC",
-                )?;
-                let rows = stmt.query_map([], map_excerpt_row)?;
-                rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
-            }
-        })
+        self.query_optional_book(
+            book_id,
+            "SELECT id, book_id, page_idx, block_id, bbox_json, quote_text, note_text, color, created_at, updated_at FROM excerpts WHERE book_id = ?1 ORDER BY page_idx ASC, created_at DESC",
+            "SELECT id, book_id, page_idx, block_id, bbox_json, quote_text, note_text, color, created_at, updated_at FROM excerpts ORDER BY updated_at DESC",
+            map_excerpt_row,
+        )
         .await
     }
 
     pub async fn delete_excerpt(&self, excerpt_id: String) -> Result<bool, DbError> {
-        self.call(move |conn| {
-            let affected =
-                conn.execute("DELETE FROM excerpts WHERE id = ?1", params![excerpt_id])?;
-            Ok(affected > 0)
-        })
-        .await
+        self.delete_by_id("DELETE FROM excerpts WHERE id = ?1", excerpt_id)
+            .await
     }
 
     // ---- Dictionaries ----
 
-    pub async fn upsert_dictionary(&self, dict: DictionaryRecord) -> Result<(), DbError> {
-        self.call(move |conn| {
-            conn.execute(
-                "INSERT INTO dictionaries (id, name, file_path, format_version, entry_count, enabled, priority, added_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(file_path) DO UPDATE SET
-                   name = excluded.name,
-                   format_version = excluded.format_version,
-                   entry_count = excluded.entry_count,
-                   enabled = excluded.enabled,
-                   priority = excluded.priority",
-                params![
-                    dict.id,
-                    dict.name,
-                    dict.file_path,
-                    dict.format_version,
-                    dict.entry_count as i64,
-                    if dict.enabled { 1_i64 } else { 0_i64 },
-                    dict.priority,
-                    dict.added_at,
-                ],
-            )?;
-            Ok(())
-        })
+    pub async fn upsert_dictionary(&self, d: DictionaryRecord) -> Result<(), DbError> {
+        self.exec_cached(
+            "INSERT INTO dictionaries (id, name, file_path, format_version, entry_count, enabled, priority, added_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(file_path) DO UPDATE SET name = excluded.name, format_version = excluded.format_version, entry_count = excluded.entry_count, enabled = excluded.enabled, priority = excluded.priority",
+            (d.id, d.name, d.file_path, d.format_version, d.entry_count as i64, i64::from(d.enabled), d.priority, d.added_at),
+        )
         .await
     }
 
     pub async fn list_dictionaries(&self) -> Result<Vec<DictionaryRecord>, DbError> {
-        self.call(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, name, file_path, format_version, entry_count, enabled, priority, added_at
-                 FROM dictionaries ORDER BY priority DESC, added_at ASC",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok(DictionaryRecord {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    file_path: r.get(2)?,
-                    format_version: r.get(3)?,
-                    entry_count: r.get::<_, i64>(4)?.max(0) as u64,
-                    enabled: r.get::<_, i64>(5)? != 0,
-                    priority: r.get(6)?,
-                    added_at: r.get(7)?,
-                })
-            })?;
-            rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
-        })
+        self.query_all(
+            "SELECT id, name, file_path, format_version, entry_count, enabled, priority, added_at FROM dictionaries ORDER BY priority DESC, added_at ASC",
+            |r| Ok(DictionaryRecord { id: r.get(0)?, name: r.get(1)?, file_path: r.get(2)?, format_version: r.get(3)?, entry_count: r.get::<_, i64>(4)?.max(0) as u64, enabled: r.get::<_, i64>(5)? != 0, priority: r.get(6)?, added_at: r.get(7)? }),
+        )
         .await
     }
 
     pub async fn delete_dictionary(&self, dict_id: String) -> Result<bool, DbError> {
-        self.call(move |conn| {
-            let affected =
-                conn.execute("DELETE FROM dictionaries WHERE id = ?1", params![dict_id])?;
-            Ok(affected > 0)
-        })
-        .await
+        self.delete_by_id("DELETE FROM dictionaries WHERE id = ?1", dict_id)
+            .await
     }
 }
 
@@ -1200,21 +956,7 @@ pub(crate) fn replace_book_blocks_tx(
 }
 
 fn map_book_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BookRecord> {
-    Ok(BookRecord {
-        id: r.get(0)?,
-        title: r.get(1)?,
-        authors_json: r.get(2)?,
-        file_path: r.get(3)?,
-        file_sha256: r.get(4)?,
-        file_format: r.get(5)?,
-        page_count: r.get(6)?,
-        last_page_idx: r.get(7)?,
-        parse_tier: r.get(8)?,
-        parse_mode: r.get(9)?,
-        engine_id: r.get(10)?,
-        added_at: r.get(11)?,
-        updated_at: r.get(12)?,
-    })
+    map_row!(r, BookRecord { 0 => id, 1 => title, 2 => authors_json, 3 => file_path, 4 => file_sha256, 5 => file_format, 6 => page_count, 7 => last_page_idx, 8 => parse_tier, 9 => parse_mode, 10 => engine_id, 11 => added_at, 12 => updated_at })
 }
 
 fn map_block_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ParsedBlockRow> {
@@ -1234,21 +976,6 @@ fn map_block_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ParsedBlockRow> {
         level: level_opt.and_then(|v| u8::try_from(v).ok()),
         rotation_deg: r.get::<_, Option<f64>>(12)?.unwrap_or(0.0) as f32,
     })
-}
-
-fn map_embedding_join(r: &rusqlite::Row<'_>) -> rusqlite::Result<(EmbeddingRecord, String, u32)> {
-    Ok((
-        EmbeddingRecord {
-            block_id: r.get(0)?,
-            embedding_model_id: r.get(1)?,
-            dim: r.get(2)?,
-            space_version: r.get(3)?,
-            f16_blob: r.get(4)?,
-            bin_blob: r.get(5)?,
-        },
-        r.get(6)?,
-        r.get(7)?,
-    ))
 }
 
 fn push_in_placeholders(sql: &mut String, count: usize) {
@@ -1335,30 +1062,20 @@ pub(crate) fn list_embedding_bins_conn(
             r.get::<_, u32>(3)?,
         ))
     };
-    let mut out = Vec::new();
-    if let Some(bid) = book_id {
-        let mut stmt = conn.prepare_cached(
-            "SELECT e.block_id, e.bin_blob, b.book_id, b.page_idx
-             FROM embeddings e JOIN blocks b ON b.id = e.block_id
-             WHERE b.book_id = ?1 AND e.embedding_model_id = ?2 AND e.dim = ?3 AND e.space_version = ?4",
-        )?;
-        for r in stmt.query_map(
+    let (sql, has_book) = if book_id.is_some() {
+        ("SELECT e.block_id, e.bin_blob, b.book_id, b.page_idx FROM embeddings e JOIN blocks b ON b.id = e.block_id WHERE b.book_id = ?1 AND e.embedding_model_id = ?2 AND e.dim = ?3 AND e.space_version = ?4", true)
+    } else {
+        ("SELECT e.block_id, e.bin_blob, b.book_id, b.page_idx FROM embeddings e JOIN blocks b ON b.id = e.block_id WHERE e.embedding_model_id = ?1 AND e.dim = ?2 AND e.space_version = ?3", false)
+    };
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = match (has_book, book_id) {
+        (true, Some(bid)) => stmt.query_map(
             params![bid, embedding_model_id, dim, space_version],
             map_bin,
-        )? {
-            out.push(r?);
-        }
-    } else {
-        let mut stmt = conn.prepare_cached(
-            "SELECT e.block_id, e.bin_blob, b.book_id, b.page_idx
-             FROM embeddings e JOIN blocks b ON b.id = e.block_id
-             WHERE e.embedding_model_id = ?1 AND e.dim = ?2 AND e.space_version = ?3",
-        )?;
-        for r in stmt.query_map(params![embedding_model_id, dim, space_version], map_bin)? {
-            out.push(r?);
-        }
-    }
-    Ok(out)
+        )?,
+        _ => stmt.query_map(params![embedding_model_id, dim, space_version], map_bin)?,
+    };
+    rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
 }
 
 /// Stage-2 on-demand `f16_blob` fetch for only the coarse top-K candidates.
@@ -1401,30 +1118,11 @@ pub(crate) fn get_embedding_f16_by_ids_conn(
 }
 
 fn map_conversation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationRecord> {
-    Ok(ConversationRecord {
-        id: r.get(0)?,
-        book_id: r.get(1)?,
-        title: r.get(2)?,
-        provider_id: r.get(3)?,
-        model_id: r.get(4)?,
-        created_at: r.get(5)?,
-        updated_at: r.get(6)?,
-    })
+    map_row!(r, ConversationRecord { 0 => id, 1 => book_id, 2 => title, 3 => provider_id, 4 => model_id, 5 => created_at, 6 => updated_at })
 }
 
 fn map_excerpt_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExcerptRecord> {
-    Ok(ExcerptRecord {
-        id: r.get(0)?,
-        book_id: r.get(1)?,
-        page_idx: r.get(2)?,
-        block_id: r.get(3)?,
-        bbox_json: r.get(4)?,
-        quote_text: r.get(5)?,
-        note_text: r.get(6)?,
-        color: r.get(7)?,
-        created_at: r.get(8)?,
-        updated_at: r.get(9)?,
-    })
+    map_row!(r, ExcerptRecord { 0 => id, 1 => book_id, 2 => page_idx, 3 => block_id, 4 => bbox_json, 5 => quote_text, 6 => note_text, 7 => color, 8 => created_at, 9 => updated_at })
 }
 
 /// Compress bytes using Zstandard (level 3 default) with content checksum enabled.
@@ -1507,73 +1205,44 @@ fn run_migrations(conn: &mut Connection) -> Result<(), DbError> {
     }
 
     if current < 2 {
+        let tier_case = |col: &str| {
+            format!(
+                "CASE LOWER(TRIM({col})) \
+                 WHEN 'flash' THEN 'flash' \
+                 WHEN 'basic' THEN 'basic' \
+                 WHEN 'medium' THEN 'basic' \
+                 WHEN 'standard' THEN 'standard' \
+                 WHEN 'high' THEN 'standard' \
+                 WHEN 'advanced' THEN 'advanced' \
+                 WHEN 'xhigh' THEN 'advanced' \
+                 ELSE {col} END"
+            )
+        };
+        let valid_tiers = "('flash', 'basic', 'medium', 'standard', 'high', 'advanced', 'xhigh')";
+        let book_case = tier_case("parse_tier");
+        let snap_case = tier_case("tier");
         let tx = conn.transaction()?;
-        tx.execute_batch(
-            "UPDATE books
-             SET parse_tier = CASE LOWER(TRIM(parse_tier))
-                 WHEN 'flash' THEN 'flash'
-                 WHEN 'basic' THEN 'basic'
-                 WHEN 'medium' THEN 'basic'
-                 WHEN 'standard' THEN 'standard'
-                 WHEN 'high' THEN 'standard'
-                 WHEN 'advanced' THEN 'advanced'
-                 WHEN 'xhigh' THEN 'advanced'
-                 ELSE parse_tier
-             END
-             WHERE LOWER(TRIM(parse_tier)) IN ('flash', 'basic', 'medium', 'standard', 'high', 'advanced', 'xhigh');",
-        )?;
-
-        // Deduplicate any multi-variant rows (e.g. `'High'`, `'high'`, `' high '`, `'standard'`)
-        // that map to the same canonical composite PK `(book_id, page_idx, tier, engine_id)` by
-        // keeping the single winner ordered by `updated_at DESC`, canonical lowercase first, `rowid DESC`.
-        tx.execute_batch(
-            "DELETE FROM parse_snapshots
+        // Deduplicate multi-variant rows (e.g. 'High', 'high', 'standard') mapping to the same
+        // canonical composite PK (book_id, page_idx, tier, engine_id), keeping updated_at DESC,
+        // canonical lowercase first, rowid DESC.
+        tx.execute_batch(&format!(
+            "UPDATE books SET parse_tier = {book_case} WHERE LOWER(TRIM(parse_tier)) IN {valid_tiers};
+             DELETE FROM parse_snapshots
              WHERE rowid IN (
                  SELECT rowid FROM (
                      SELECT rowid,
                             ROW_NUMBER() OVER (
-                                PARTITION BY book_id, page_idx, engine_id,
-                                    CASE LOWER(TRIM(tier))
-                                        WHEN 'flash' THEN 'flash'
-                                        WHEN 'basic' THEN 'basic'
-                                        WHEN 'medium' THEN 'basic'
-                                        WHEN 'standard' THEN 'standard'
-                                        WHEN 'high' THEN 'standard'
-                                        WHEN 'advanced' THEN 'advanced'
-                                        WHEN 'xhigh' THEN 'advanced'
-                                        ELSE tier
-                                    END
+                                PARTITION BY book_id, page_idx, engine_id, {snap_case}
                                 ORDER BY updated_at DESC,
-                                    CASE WHEN tier = CASE LOWER(TRIM(tier))
-                                        WHEN 'flash' THEN 'flash'
-                                        WHEN 'basic' THEN 'basic'
-                                        WHEN 'medium' THEN 'basic'
-                                        WHEN 'standard' THEN 'standard'
-                                        WHEN 'high' THEN 'standard'
-                                        WHEN 'advanced' THEN 'advanced'
-                                        WHEN 'xhigh' THEN 'advanced'
-                                        ELSE tier
-                                    END THEN 1 ELSE 0 END DESC,
+                                    CASE WHEN tier = {snap_case} THEN 1 ELSE 0 END DESC,
                                     rowid DESC
                             ) AS rn
                      FROM parse_snapshots
                  )
                  WHERE rn > 1
              );
-             UPDATE parse_snapshots
-             SET tier = CASE LOWER(TRIM(tier))
-                 WHEN 'flash' THEN 'flash'
-                 WHEN 'basic' THEN 'basic'
-                 WHEN 'medium' THEN 'basic'
-                 WHEN 'standard' THEN 'standard'
-                 WHEN 'high' THEN 'standard'
-                 WHEN 'advanced' THEN 'advanced'
-                 WHEN 'xhigh' THEN 'advanced'
-                 ELSE tier
-             END
-             WHERE LOWER(TRIM(tier)) IN ('flash', 'basic', 'medium', 'standard', 'high', 'advanced', 'xhigh');",
-        )?;
-
+             UPDATE parse_snapshots SET tier = {snap_case} WHERE LOWER(TRIM(tier)) IN {valid_tiers};"
+        ))?;
         tx.execute(
             "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
             params![2_i64, "normalize_parse_tiers_v2", unix_now_ms()],
@@ -1617,175 +1286,24 @@ fn ensure_block_column(conn: &Connection, col: &str, sql_type: &str) -> Result<(
 }
 
 const MIGRATION_V1_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS books (
-    id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    authors_json TEXT NOT NULL DEFAULT '[]',
-    file_path TEXT NOT NULL,
-    file_sha256 TEXT NOT NULL,
-    file_format TEXT NOT NULL DEFAULT 'pdf',
-    page_count INTEGER NOT NULL DEFAULT 0,
-    last_page_idx INTEGER NOT NULL DEFAULT 0,
-    parse_tier TEXT NOT NULL DEFAULT 'standard',
-    parse_mode TEXT NOT NULL DEFAULT 'auto',
-    engine_id TEXT,
-    added_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS parse_snapshots (
-    book_id TEXT NOT NULL,
-    page_idx INTEGER NOT NULL,
-    tier TEXT NOT NULL,
-    engine_id TEXT NOT NULL,
-    schema_version TEXT NOT NULL,
-    payload_zstd BLOB NOT NULL,
-    updated_at INTEGER NOT NULL,
-    PRIMARY KEY (book_id, page_idx, tier, engine_id),
-    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
-);
-
-CREATE TABLE IF NOT EXISTS blocks (
-    id TEXT PRIMARY KEY,
-    book_id TEXT NOT NULL,
-    page_idx INTEGER NOT NULL,
-    block_index INTEGER NOT NULL,
-    block_type TEXT NOT NULL,
-    bbox_json TEXT NOT NULL,
-    text TEXT NOT NULL DEFAULT '',
-    tokenized_text TEXT NOT NULL DEFAULT '',
-    content_html TEXT,
-    latex TEXT,
-    image_path TEXT,
-    level INTEGER,
-    rotation_deg REAL NOT NULL DEFAULT 0.0,
-    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
-);
+CREATE TABLE IF NOT EXISTS books (id TEXT PRIMARY KEY, title TEXT NOT NULL, authors_json TEXT NOT NULL DEFAULT '[]', file_path TEXT NOT NULL, file_sha256 TEXT NOT NULL, file_format TEXT NOT NULL DEFAULT 'pdf', page_count INTEGER NOT NULL DEFAULT 0, last_page_idx INTEGER NOT NULL DEFAULT 0, parse_tier TEXT NOT NULL DEFAULT 'standard', parse_mode TEXT NOT NULL DEFAULT 'auto', engine_id TEXT, added_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS parse_snapshots (book_id TEXT NOT NULL, page_idx INTEGER NOT NULL, tier TEXT NOT NULL, engine_id TEXT NOT NULL, schema_version TEXT NOT NULL, payload_zstd BLOB NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (book_id, page_idx, tier, engine_id), FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS blocks (id TEXT PRIMARY KEY, book_id TEXT NOT NULL, page_idx INTEGER NOT NULL, block_index INTEGER NOT NULL, block_type TEXT NOT NULL, bbox_json TEXT NOT NULL, text TEXT NOT NULL DEFAULT '', tokenized_text TEXT NOT NULL DEFAULT '', content_html TEXT, latex TEXT, image_path TEXT, level INTEGER, rotation_deg REAL NOT NULL DEFAULT 0.0, FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS idx_blocks_book_page ON blocks(book_id, page_idx, block_index);
-
--- FTS5 unicode61 index (fed by jieba-rs tokenized_text in Phase 3)
-CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts USING fts5(
-    block_id UNINDEXED,
-    book_id UNINDEXED,
-    page_idx UNINDEXED,
-    content,
-    tokenize = 'unicode61'
-);
-
--- FTS5 trigram index for CJK substrings, formulas, and symbol queries
-CREATE VIRTUAL TABLE IF NOT EXISTS blocks_trigram USING fts5(
-    block_id UNINDEXED,
-    book_id UNINDEXED,
-    page_idx UNINDEXED,
-    content,
-    tokenize = 'trigram'
-);
-
--- Vector embeddings with strict semantic space keying (Audit #5)
-CREATE TABLE IF NOT EXISTS embeddings (
-    block_id TEXT NOT NULL,
-    embedding_model_id TEXT NOT NULL,
-    dim INTEGER NOT NULL,
-    space_version INTEGER NOT NULL,
-    f16_blob BLOB NOT NULL,
-    bin_blob BLOB NOT NULL,
-    created_at INTEGER NOT NULL,
-    PRIMARY KEY (block_id, embedding_model_id, dim, space_version),
-    FOREIGN KEY (block_id) REFERENCES blocks(id) ON DELETE CASCADE
-);
+CREATE VIRTUAL TABLE IF NOT EXISTS blocks_fts USING fts5(block_id UNINDEXED, book_id UNINDEXED, page_idx UNINDEXED, content, tokenize = 'unicode61');
+CREATE VIRTUAL TABLE IF NOT EXISTS blocks_trigram USING fts5(block_id UNINDEXED, book_id UNINDEXED, page_idx UNINDEXED, content, tokenize = 'trigram');
+CREATE TABLE IF NOT EXISTS embeddings (block_id TEXT NOT NULL, embedding_model_id TEXT NOT NULL, dim INTEGER NOT NULL, space_version INTEGER NOT NULL, f16_blob BLOB NOT NULL, bin_blob BLOB NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (block_id, embedding_model_id, dim, space_version), FOREIGN KEY (block_id) REFERENCES blocks(id) ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS idx_embeddings_space ON embeddings(embedding_model_id, dim, space_version);
-
-CREATE TABLE IF NOT EXISTS conversations (
-    id TEXT PRIMARY KEY,
-    book_id TEXT,
-    title TEXT NOT NULL,
-    provider_id TEXT,
-    model_id TEXT,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE SET NULL
-);
-
-CREATE TABLE IF NOT EXISTS messages (
-    id TEXT PRIMARY KEY,
-    conversation_id TEXT NOT NULL,
-    role TEXT NOT NULL,
-    content TEXT NOT NULL,
-    reasoning_content TEXT,
-    citations_json TEXT NOT NULL DEFAULT '[]',
-    created_at INTEGER NOT NULL,
-    FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
-);
+CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, book_id TEXT, title TEXT NOT NULL, provider_id TEXT, model_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE SET NULL);
+CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, reasoning_content TEXT, citations_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL, FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at);
-
--- Hash-keyed bilingual translation cache
-CREATE TABLE IF NOT EXISTS translations (
-    cache_key TEXT PRIMARY KEY,
-    book_id TEXT,
-    page_idx INTEGER,
-    block_id TEXT,
-    model_id TEXT NOT NULL,
-    source_lang TEXT NOT NULL,
-    target_lang TEXT NOT NULL,
-    glossary_hash TEXT NOT NULL DEFAULT '',
-    source_text TEXT NOT NULL,
-    translated_text TEXT NOT NULL,
-    shield_fallback INTEGER NOT NULL DEFAULT 0,
-    updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS excerpts (
-    id TEXT PRIMARY KEY,
-    book_id TEXT NOT NULL,
-    page_idx INTEGER NOT NULL,
-    block_id TEXT,
-    bbox_json TEXT NOT NULL,
-    quote_text TEXT NOT NULL,
-    note_text TEXT NOT NULL DEFAULT '',
-    color TEXT NOT NULL DEFAULT 'amber',
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
-);
+CREATE TABLE IF NOT EXISTS translations (cache_key TEXT PRIMARY KEY, book_id TEXT, page_idx INTEGER, block_id TEXT, model_id TEXT NOT NULL, source_lang TEXT NOT NULL, target_lang TEXT NOT NULL, glossary_hash TEXT NOT NULL DEFAULT '', source_text TEXT NOT NULL, translated_text TEXT NOT NULL, shield_fallback INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS excerpts (id TEXT PRIMARY KEY, book_id TEXT NOT NULL, page_idx INTEGER NOT NULL, block_id TEXT, bbox_json TEXT NOT NULL, quote_text TEXT NOT NULL, note_text TEXT NOT NULL DEFAULT '', color TEXT NOT NULL DEFAULT 'amber', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS idx_excerpts_book ON excerpts(book_id, page_idx);
-
-CREATE TABLE IF NOT EXISTS dictionaries (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    file_path TEXT NOT NULL UNIQUE,
-    format_version TEXT NOT NULL,
-    entry_count INTEGER NOT NULL DEFAULT 0,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    priority INTEGER NOT NULL DEFAULT 0,
-    added_at INTEGER NOT NULL
-);
-
--- Encrypted API keys only (single DEK held in Keychain or 0600 dev file)
-CREATE TABLE IF NOT EXISTS secrets (
-    key_id TEXT PRIMARY KEY,
-    nonce BLOB NOT NULL,
-    ciphertext BLOB NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS settings (
-    key TEXT PRIMARY KEY,
-    value_json TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS tasks (
-    id TEXT PRIMARY KEY,
-    kind TEXT NOT NULL,
-    book_id TEXT,
-    page_idx INTEGER,
-    priority INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL,
-    payload_json TEXT NOT NULL DEFAULT '{}',
-    error_message TEXT,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-);
+CREATE TABLE IF NOT EXISTS dictionaries (id TEXT PRIMARY KEY, name TEXT NOT NULL, file_path TEXT NOT NULL UNIQUE, format_version TEXT NOT NULL, entry_count INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1, priority INTEGER NOT NULL DEFAULT 0, added_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS secrets (key_id TEXT PRIMARY KEY, nonce BLOB NOT NULL, ciphertext BLOB NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, kind TEXT NOT NULL, book_id TEXT, page_idx INTEGER, priority INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', error_message TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, priority DESC, created_at ASC);
 "#;
 

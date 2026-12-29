@@ -73,7 +73,7 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     expect(screen.getByText('已索引')).toBeInTheDocument()
     expect(screen.queryByText('预览·待精排')).not.toBeInTheDocument()
 
-    fireEvent.change(screen.getByRole('searchbox', { name: '搜索书库' }), {
+    fireEvent.change(screen.getByRole('searchbox', { name: '搜索资源库' }), {
       target: { value: 'Attention' },
     })
     fireEvent.click(screen.getByRole('button', { name: '打开阅读' }))

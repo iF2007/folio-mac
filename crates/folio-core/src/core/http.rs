@@ -186,23 +186,16 @@ pub fn build_proxy_url(
     let user = username.map(str::trim).filter(|s| !s.is_empty());
     let pass = password.filter(|s| !s.is_empty());
     if protocol == CustomProxyProtocol::Socks5 {
-        if let Some(u) = user {
-            if u.len() > MAX_SOCKS5_CREDENTIAL_BYTES {
-                return Err(HttpError::InvalidProxy(
-                    "SOCKS5 代理用户名长度不能超过 255 字节（RFC 1929 限制）。".into(),
-                ));
-            }
-        }
-        if let Some(p) = pass {
-            if p.len() > MAX_SOCKS5_CREDENTIAL_BYTES {
-                return Err(HttpError::InvalidProxy(
-                    "SOCKS5 代理密码长度不能超过 255 字节（RFC 1929 限制）。".into(),
-                ));
+        for (val, label) in [(user, "用户名"), (pass, "密码")] {
+            if val.is_some_and(|v| v.len() > MAX_SOCKS5_CREDENTIAL_BYTES) {
+                return Err(HttpError::InvalidProxy(format!(
+                    "SOCKS5 代理{label}长度不能超过 255 字节（RFC 1929 限制）。"
+                )));
             }
         }
     }
-    if let Some(u) = user {
-        let encoded_u = encode_proxy_userinfo(u);
+    if user.is_some() || pass.is_some() {
+        let encoded_u = user.map(encode_proxy_userinfo).unwrap_or_default();
         url.set_username(&encoded_u)
             .map_err(|_| HttpError::InvalidProxy("代理用户名无法编码。".into()))?;
         if let Some(p) = pass {
@@ -210,12 +203,6 @@ pub fn build_proxy_url(
             url.set_password(Some(&encoded_p))
                 .map_err(|_| HttpError::InvalidProxy("代理密码无法编码。".into()))?;
         }
-    } else if let Some(p) = pass {
-        let encoded_p = encode_proxy_userinfo(p);
-        url.set_username("")
-            .map_err(|_| HttpError::InvalidProxy("代理用户名无法编码。".into()))?;
-        url.set_password(Some(&encoded_p))
-            .map_err(|_| HttpError::InvalidProxy("代理密码无法编码。".into()))?;
     }
     Ok(url)
 }
@@ -612,10 +599,6 @@ impl HttpClient {
         self.offline_lock.store(locked, Ordering::Release);
     }
 
-    pub fn offline_lock_handle(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.offline_lock)
-    }
-
     pub fn parse_and_check(&self, raw_url: &str) -> Result<Url, HttpError> {
         let url = Url::parse(raw_url)?;
         check_outbound_allowed(&url, self.is_offline_locked())?;
@@ -647,22 +630,6 @@ impl HttpClient {
 
     pub async fn put(&self, raw_url: &str) -> Result<Response, HttpError> {
         self.request(Method::PUT, raw_url)?.send().await
-    }
-
-    pub async fn put_bytes(
-        &self,
-        raw_url: &str,
-        bytes: impl Into<Body>,
-    ) -> Result<Response, HttpError> {
-        self.request(Method::PUT, raw_url)?.body(bytes).send().await
-    }
-
-    pub async fn post_json<T: Serialize + ?Sized>(
-        &self,
-        raw_url: &str,
-        body: &T,
-    ) -> Result<Response, HttpError> {
-        self.request(Method::POST, raw_url)?.json(body).send().await
     }
 
     /// Execute a pre-built `reqwest::Request`, enforcing the offline lock and
@@ -748,9 +715,31 @@ impl HttpClient {
             };
 
             if cross_origin {
-                next_req.headers_mut().remove(AUTHORIZATION);
-                next_req.headers_mut().remove(PROXY_AUTHORIZATION);
-                next_req.headers_mut().remove(COOKIE);
+                let hdrs = next_req.headers_mut();
+                hdrs.remove(AUTHORIZATION);
+                hdrs.remove(PROXY_AUTHORIZATION);
+                hdrs.remove(COOKIE);
+                let to_strip: Vec<_> = hdrs
+                    .keys()
+                    .filter(|k| {
+                        let s = k.as_str();
+                        matches!(
+                            s,
+                            "x-api-key"
+                                | "api-key"
+                                | "ocp-apim-subscription-key"
+                                | "x-ti-app-id"
+                                | "x-ti-secret-code"
+                                | "x-goog-api-key"
+                        ) || s.contains("token")
+                            || s.contains("secret")
+                            || s.contains("api-key")
+                    })
+                    .cloned()
+                    .collect();
+                for key in to_strip {
+                    hdrs.remove(&key);
+                }
             }
 
             hops += 1;
@@ -770,7 +759,7 @@ fn is_redirect_status(status: StatusCode) -> bool {
     )
 }
 
-fn same_origin(a: &Url, b: &Url) -> bool {
+pub(crate) fn same_origin(a: &Url, b: &Url) -> bool {
     a.scheme().eq_ignore_ascii_case(b.scheme())
         && a.host() == b.host()
         && a.port_or_known_default() == b.port_or_known_default()

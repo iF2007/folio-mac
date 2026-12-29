@@ -1,5 +1,6 @@
 import {
   DEFAULT_TYPOGRAPHY,
+  OCR_ONLY_MODEL_RE,
   type AppSettings,
   type CapabilityId,
   type CapabilityRoute,
@@ -7,13 +8,14 @@ import {
   type ModelCatalogStatus,
   type PresetBundle,
   type PresetId,
+  type ProviderOverride,
   type ProviderProfile,
   type ProxyConfig,
+  type RouteTargetKind,
   type ServiceHubConfig,
 } from '@/lib/ipc'
 
 export const DEFAULT_MODEL_DIR = '~/Library/Application Support/com.folio-mac.app/models'
-
 export const DEFAULT_PROXY_CONFIG: ProxyConfig = {
   mode: 'system',
   protocol: 'http',
@@ -32,25 +34,52 @@ export function createDefaultAppSettings(preset: PresetId = 'hybrid_fast'): AppS
   }
 }
 
-function route(
+const route = (
   capability: CapabilityId,
   enabled: boolean,
-  target: CapabilityRoute['target'],
+  target: RouteTargetKind,
   provider_id: string | null = null,
   model_id: string | null = null,
-): CapabilityRoute {
-  return {
-    capability,
-    enabled,
-    target,
-    provider_id,
-    model_id,
-    fallback_policy: 'never_escalate_to_cloud',
-  }
+): CapabilityRoute => ({
+  capability,
+  enabled,
+  target,
+  provider_id,
+  model_id,
+  fallback_policy: 'never_escalate_to_cloud',
+})
+
+const BASE_ROUTES: ReadonlyArray<CapabilityRoute> = [
+  route('ocr', true, 'local', 'mineru_local', 'MinerU-4.5-standard'),
+  route('chat', true, 'local', 'omlx', null),
+  route('vision_qa', true, 'follow_chat'),
+  route('translation', true, 'follow_chat'),
+  route('embedding', true, 'local', 'omlx', 'embeddinggemma-2'),
+  route('reranker', false, 'disabled'),
+  route('dictionary', true, 'local', 'mdx_local'),
+  route('postprocess', false, 'disabled'),
+]
+
+const PRESET_ROUTE_OVERRIDES: Partial<Record<PresetId, { mem: number; routes: CapabilityRoute[] }>> = {
+  local_offline: {
+    mem: 6_080,
+    routes: [route('translation', true, 'local', 'llama_cpp', 'Hy-MT3-1.8B-Q8_0')],
+  },
+  cloud_lite: {
+    mem: 24,
+    routes: [
+      route('ocr', true, 'cloud', 'mineru_cloud', 'vlm'),
+      route('chat', true, 'cloud', 'deepseek', 'deepseek-v4-pro'),
+      route('translation', true, 'cloud', 'deepseek', 'deepseek-flash'),
+      route('embedding', true, 'cloud', 'openai', 'text-embedding-3-small'),
+    ],
+  },
 }
 
 export function createDefaultServiceHubConfig(preset: PresetId = 'hybrid_fast'): ServiceHubConfig {
-  const base: ServiceHubConfig = {
+  const override = PRESET_ROUTE_OVERRIDES[preset]
+  const overrideMap = new Map(override?.routes.map((r) => [r.capability, r]))
+  return {
     preset,
     offline_lock: preset === 'local_offline',
     model_dir: DEFAULT_MODEL_DIR,
@@ -67,7 +96,7 @@ export function createDefaultServiceHubConfig(preset: PresetId = 'hybrid_fast'):
       device_profile: 'M1 Pro 16GB',
       total_unified_memory_mb: 16_384,
       app_safe_limit_mb: 8_704,
-      estimated_active_mb: 4_180,
+      estimated_active_mb: override?.mem ?? 4_180,
       vlm_idle_unload_secs: 90,
       processing_window_size: 16,
       max_concurrent_windows: 1,
@@ -75,47 +104,8 @@ export function createDefaultServiceHubConfig(preset: PresetId = 'hybrid_fast'):
       pdf_render_dpi: 168,
       auto_upscale: true,
     },
-    routes: [
-      route('ocr', true, 'local', 'mineru_local', 'MinerU-4.5-standard'),
-      route('chat', true, 'local', 'omlx', null),
-      route('vision_qa', true, 'follow_chat', null, null),
-      route('translation', true, 'follow_chat', null, null),
-      route('embedding', true, 'local', 'omlx', 'embeddinggemma-2'),
-      route('reranker', false, 'disabled', null, null),
-      route('dictionary', true, 'local', 'mdx_local', null),
-      route('postprocess', false, 'disabled', null, null),
-    ],
+    routes: BASE_ROUTES.map((r) => ({ ...(overrideMap.get(r.capability) ?? r) })),
   }
-
-  if (preset === 'local_offline') {
-    base.offline_lock = true
-    base.routes = [
-      route('ocr', true, 'local', 'mineru_local', 'MinerU-4.5-standard'),
-      route('chat', true, 'local', 'omlx', null),
-      route('vision_qa', true, 'follow_chat', null, null),
-      route('translation', true, 'local', 'llama_cpp', 'Hy-MT3-1.8B-Q8_0'),
-      route('embedding', true, 'local', 'omlx', 'embeddinggemma-2'),
-      route('reranker', false, 'disabled', null, null),
-      route('dictionary', true, 'local', 'mdx_local', null),
-      route('postprocess', false, 'disabled', null, null),
-    ]
-    base.memory_budget.estimated_active_mb = 6_080
-  } else if (preset === 'cloud_lite') {
-    base.offline_lock = false
-    base.routes = [
-      route('ocr', true, 'cloud', 'mineru_cloud', 'vlm'),
-      route('chat', true, 'cloud', 'deepseek', 'deepseek-v4-pro'),
-      route('vision_qa', true, 'follow_chat', null, null),
-      route('translation', true, 'cloud', 'deepseek', 'deepseek-flash'),
-      route('embedding', true, 'cloud', 'openai', 'text-embedding-3-small'),
-      route('reranker', false, 'disabled', null, null),
-      route('dictionary', true, 'local', 'mdx_local', null),
-      route('postprocess', false, 'disabled', null, null),
-    ]
-    base.memory_budget.estimated_active_mb = 24
-  }
-
-  return base
 }
 
 export const FALLBACK_PRESETS: PresetBundle = {
@@ -136,21 +126,9 @@ function localPreset(
   secret_key_id: string | null = null,
 ): ProviderProfile {
   return {
-    id,
-    name,
-    kind: 'local',
-    region: 'local',
-    protocol,
-    base_url,
-    capabilities,
-    default_models,
-    secret_key_id,
-    requires_api_key: false,
-    estimated_memory_mb,
-    supports_clear_thinking: false,
-    rejects_thinking_disabled: false,
-    supports_provider_pin: false,
-    notes,
+    id, name, kind: 'local', region: 'local', protocol, base_url, capabilities, default_models,
+    secret_key_id, requires_api_key: false, estimated_memory_mb,
+    supports_clear_thinking: false, rejects_thinking_disabled: false, supports_provider_pin: false, notes,
   }
 }
 
@@ -166,28 +144,15 @@ function cloudPreset(
   extra?: Partial<ProviderProfile>,
 ): ProviderProfile {
   return {
-    id,
-    name,
-    kind: 'cloud',
-    region,
-    protocol,
-    base_url,
-    capabilities,
-    default_models,
-    secret_key_id: id,
-    requires_api_key: true,
-    estimated_memory_mb: 0,
-    supports_clear_thinking: false,
-    rejects_thinking_disabled: false,
-    supports_provider_pin: false,
-    notes,
+    id, name, kind: 'cloud', region, protocol, base_url, capabilities, default_models,
+    secret_key_id: id, requires_api_key: true, estimated_memory_mb: 0,
+    supports_clear_thinking: false, rejects_thinking_disabled: false, supports_provider_pin: false, notes,
     ...extra,
   }
 }
 
 /** Synced 1:1 with `crates/folio-core/src/core/presets.rs` (28 curated providers, sorted A→Z within each group). */
 export const FALLBACK_PROVIDERS: ProviderProfile[] = [
-  // 9 local Apple Silicon runtimes (sorted A→Z within purpose/group)
   localPreset('mineru_local', 'MinerU 4.5.6（本地 ONNX）', 'mineru_local_v1', 'http://127.0.0.1:8000/v1', ['ocr'], ['MinerU-4.5-standard', 'MinerU-4.5-basic', 'MinerU-4.5-flash', 'MinerU-4.5-advanced'], 3900, 'Folio 托管本地 ONNX 小模型（433 MB）+ 可选 VLM，专注复杂 PDF 版面/表格/公式 OCR，窗口 16 页，空闲 90 秒卸载。', 'mineru_local_api_key'),
   localPreset('ovis_ocr3', 'OvisOCR 3.0（本地 Metal）', 'local_vlm_ocr', 'http://127.0.0.1:18090/v1', ['ocr'], ['OvisOCR3-Q4_K_M', 'OvisOCR3-Q8_0'], 1260, 'Folio 托管本地 Metal llama-server 0.8B 视觉 OCR（703 MB），低内存快速离线解析公式、表格与双栏。'),
   localPreset('mlx_vlm', 'mlx-vlm', 'openai_compat', 'http://127.0.0.1:8080/v1', ['ocr', 'vision_qa'], ['MinerU2.5-Pro-2605-1.2B-8bit'], 1800, '独立 MLX 视觉服务（127.0.0.1:8080/v1），专用于 MLX 8-bit 视觉 OCR 与框选视觉问答，约占 1.76 GB 内存。'),
@@ -198,7 +163,6 @@ export const FALLBACK_PROVIDERS: ProviderProfile[] = [
   localPreset('custom_local', '自定义本地网关', 'openai_compat', 'http://127.0.0.1:1234/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], [], 0, '自定义本地 OpenAI 兼容网关，支持 Chat Completions / Responses、推理强度（Reasoning Level）、可选 API Key、自定义请求头与额外请求体。', 'custom_local_api_key'),
   localPreset('mdx_local', '本地 .mdx 词典', 'local_mdx', 'file://local-mdx', ['dictionary'], [], 24, '本地只读 .mdx 词典映射（memmap2），支持 MDict v1.2 / v2.0 词库。'),
 
-  // 6 curated CN cloud LLM providers (sorted A→Z ascending)
   cloudPreset('dashscope', 'Alibaba DashScope（阿里云百炼 / Qwen）', 'cn', 'openai_compat', 'https://dashscope.aliyuncs.com/compatible-mode/v1', ['ocr', 'chat', 'vision_qa', 'translation', 'embedding', 'reranker', 'postprocess'], ['qwen3.5-ocr', 'qwen-vl-ocr-2025-11-20', 'qwen3.7-text-embedding', 'text-embedding-v4', 'qwen3.7-text-rerank', 'qwen3-rerank'], '重排接口使用复数路径 /compatible-api/v1/reranks。', { rerank_url: 'https://dashscope.aliyuncs.com/compatible-api/v1/reranks' }),
   cloudPreset('deepseek', 'DeepSeek', 'cn', 'openai_compat', 'https://api.deepseek.com/v1', ['chat', 'translation', 'postprocess'], ['deepseek-v4-pro', 'deepseek-flash'], '支持 reasoning_content 思考流；工作日高峰计费为离峰 2 倍。'),
   cloudPreset('moonshot', 'Moonshot Kimi', 'cn', 'openai_compat', 'https://api.moonshot.cn/v1', ['chat', 'translation', 'postprocess'], ['kimi-k3.1-pro', 'kimi-k3'], '长上下文对话与推理，支持 stream_options.include_usage。'),
@@ -206,18 +170,14 @@ export const FALLBACK_PROVIDERS: ProviderProfile[] = [
   cloudPreset('volc_ark', 'Volcengine Ark（火山引擎豆包）', 'cn', 'openai_compat', 'https://ark.cn-beijing.volces.com/api/v3', ['chat', 'vision_qa', 'translation', 'postprocess'], [], '需填写控制台部署的推理接入点 ID（ep-...）。'),
   cloudPreset('zhipu_glm', 'Zhipu GLM（智谱 Z.ai）', 'cn', 'openai_compat', 'https://open.bigmodel.cn/api/paas/v4', ['ocr', 'chat', 'vision_qa', 'translation', 'postprocess'], ['glm-5.4', 'glm-5.3-flash', 'zai-org/glm-ocr'], '支持 clear_thinking 裁剪；GLM-5.4 不接受 thinking.type=disabled。', { supports_clear_thinking: true, rejects_thinking_disabled: true }),
 
-  // 6 curated US cloud LLM providers (sorted A→Z ascending; Fireworks & Together removed)
   cloudPreset('anthropic', 'Anthropic Claude', 'us', 'anthropic_messages', 'https://api.anthropic.com', ['chat', 'vision_qa', 'translation', 'postprocess'], ['claude-sonnet-5-6', 'claude-opus-5-6'], '原生 Messages API（x-api-key，anthropic-version: 2023-06-01）。'),
   cloudPreset('gemini', 'Google Gemini', 'us', 'openai_compat', 'https://generativelanguage.googleapis.com/v1beta/openai/', ['chat', 'vision_qa', 'translation', 'postprocess'], ['gemini-helium', 'gemini-3.8-flash'], 'Base URL 需保留末尾 /v1beta/openai/；部分 OpenAI 参数兼容。'),
   cloudPreset('mistral', 'Mistral AI', 'us', 'openai_compat', 'https://api.mistral.ai/v1', ['ocr', 'chat', 'translation', 'postprocess'], ['mistral-ocr-4-1', 'mistral-ocr-latest'], 'OCR 使用 mistral-ocr-4-1（美国区勿用 mistral-ocr-4 别名）。'),
   cloudPreset('openai', 'OpenAI', 'us', 'openai_compat', 'https://api.openai.com/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], ['gpt-6.3-astra', 'gpt-6.2-sol', 'text-embedding-3-small'], '支持对话、视觉、reasoning_effort 与向量接口。'),
   cloudPreset('openrouter', 'OpenRouter', 'us', 'openai_compat', 'https://openrouter.ai/api/v1', ['chat', 'vision_qa', 'translation', 'postprocess'], [], '支持 provider 路由固定与 ZDR；已拦截 HTTP 200 content: null 异常响应。', { supports_provider_pin: true }),
   cloudPreset('xai', 'xAI Grok', 'us', 'openai_compat', 'https://api.grok.com/v1', ['chat', 'vision_qa', 'translation', 'postprocess'], ['grok-4.7'], 'OpenAI 兼容接口，支持视觉与推理。'),
-
-  // Keyless specialty translation service
   cloudPreset('google_translate', 'Google 翻译（免 API Key）', 'us', 'google_translate_free', 'https://translate.googleapis.com/translate_a/single', ['translation'], ['google-translate-free'], '免 API Key，支持自动探测源语言、默认中英互译与显式目标语言，遵循全局代理与离线锁。', { secret_key_id: null, requires_api_key: false }),
 
-  // 6 dedicated structured OCR cloud presets (sorted A→Z ascending)
   cloudPreset('azure_doc_intel', 'Azure Document Intelligence v4', 'us', 'structured_ocr_api', 'https://{resource}.cognitiveservices.azure.com', ['ocr'], ['prebuilt-layout'], 'api-version=2024-11-30；PDF 坐标单位为 inch，图片为 pixel。'),
   cloudPreset('llamaparse', 'LlamaParse v2', 'us', 'structured_ocr_api', 'https://api.cloud.llamaindex.ai', ['ocr'], ['agentic'], 'tier 必须同时指定 version；查询需携带 expand=markdown,items。'),
   cloudPreset('mineru_cloud', 'MinerU Cloud（/api/v4）', 'cn', 'mineru_cloud_v4', 'https://mineru.net/api/v4', ['ocr'], ['vlm', 'pipeline'], 'JWT 鉴权，本地文件经 /file-urls/batch 预签名上传。'),
@@ -226,12 +186,13 @@ export const FALLBACK_PROVIDERS: ProviderProfile[] = [
   cloudPreset('textin', 'TextIn xParse（合合）', 'cn', 'structured_ocr_api', 'https://api.textin.com/ai/service/v1/pdf_to_markdown', ['ocr'], ['auto', 'scan', 'parse'], '裸二进制请求体；DPI 仅支持 72 / 144 / 216。', { secret_key_id: 'textin_secret' }),
 ]
 
-interface ModelCapabilityMeta {
-  downloadable: boolean
-  local_inference_support: LocalInferenceSupport
-  unsupported_reason?: string | null
-  provider_ids: string[]
-}
+type FileTuple = readonly [string, number?, string?]
+const toFiles = (specs: ReadonlyArray<FileTuple>) =>
+  specs.map(([filename, size_bytes, sha256]) => ({
+    filename,
+    ...(size_bytes !== undefined ? { size_bytes } : {}),
+    ...(sha256 !== undefined ? { sha256 } : {}),
+  }))
 
 function modelStatus(
   id: string,
@@ -241,61 +202,62 @@ function modelStatus(
   modelscope_repo: string | null,
   file_count: number | null,
   total_size_bytes: number | null,
-  default_files: ModelCatalogStatus['entry']['default_files'],
+  files: ReadonlyArray<FileTuple>,
   notes: string,
-  capability: ModelCapabilityMeta,
+  provider_ids: string[],
+  local_inference_support: LocalInferenceSupport,
+  unsupported_reason?: string | null,
 ): ModelCatalogStatus {
-  const slug = id.replace(/\//g, '--')
-  const sampleFile = default_files[0]?.filename ?? 'config.json'
+  const default_files = toFiles(files)
   return {
     entry: { id, display_name, purpose, hf_repo, modelscope_repo, file_count, total_size_bytes, default_files, notes },
     installed: false,
-    local_path: `${DEFAULT_MODEL_DIR}/${slug}`,
-    resolved_sample_url: `https://huggingface.co/${hf_repo}/resolve/main/${sampleFile}`,
+    local_path: `${DEFAULT_MODEL_DIR}/${id.replace(/\//g, '--')}`,
+    resolved_sample_url: `https://huggingface.co/${hf_repo}/resolve/main/${default_files[0]?.filename ?? 'config.json'}`,
     mirror_env: [['MINERU_MODEL_SOURCE', 'huggingface']],
-    downloadable: capability.downloadable,
-    local_inference_support: capability.local_inference_support,
-    unsupported_reason: capability.unsupported_reason ?? null,
-    provider_ids: capability.provider_ids,
+    downloadable: local_inference_support !== 'unsupported',
+    local_inference_support,
+    unsupported_reason: unsupported_reason ?? null,
+    provider_ids,
     deletable: false,
     installed_size_bytes: null,
   }
 }
 
-const TORCH_FILES: ModelCatalogStatus['entry']['default_files'] = [
-  { filename: 'Layout/PP-DocLayoutV4/config.json', size_bytes: 4_811 },
-  { filename: 'Layout/PP-DocLayoutV4/inference.yml', size_bytes: 1_482 },
-  { filename: 'Layout/PP-DocLayoutV4/model.safetensors', size_bytes: 137_713_624 },
-  { filename: 'Layout/PP-DocLayoutV4/preprocessor_config.json', size_bytes: 323 },
-  { filename: 'MFR/pp_formulanet_plus_m_lite/PP-FormulaNet_plus-M.safetensors', size_bytes: 166_586_082 },
-  { filename: 'MFR/pp_formulanet_plus_m_lite/PP-FormulaNet_plus-M_inference.json', size_bytes: 1_392_609 },
-  { filename: 'MFR/pp_formulanet_plus_m_lite/original_ids.npy', size_bytes: 102_528 },
-  { filename: 'MFR/pp_formulanet_plus_m_lite/plus_m_draft.safetensors', size_bytes: 2_190_968 },
-  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_det_infer.safetensors', size_bytes: 9_938_124 },
-  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_rec_infer.safetensors', size_bytes: 21_204_736 },
-  { filename: 'OCR/paddleocr/ch_PP-OCRv6_tiny_det_infer.safetensors', size_bytes: 1_786_412 },
-  { filename: 'OCR/paddleocr/seal_PP-OCRv4_det_infer.safetensors', size_bytes: 14_402_056 },
-  { filename: 'Table/LynxTSR/eyes_splitter.onnx', size_bytes: 43_789_130 },
-  { filename: 'Table/LynxTSR/head.onnx', size_bytes: 4_194_299 },
-  { filename: 'Table/unet.onnx', size_bytes: 8_335_007 },
+const TORCH_FILES: ReadonlyArray<FileTuple> = [
+  ['Layout/PP-DocLayoutV4/config.json', 4_811],
+  ['Layout/PP-DocLayoutV4/inference.yml', 1_482],
+  ['Layout/PP-DocLayoutV4/model.safetensors', 137_713_624],
+  ['Layout/PP-DocLayoutV4/preprocessor_config.json', 323],
+  ['MFR/pp_formulanet_plus_m_lite/PP-FormulaNet_plus-M.safetensors', 166_586_082],
+  ['MFR/pp_formulanet_plus_m_lite/PP-FormulaNet_plus-M_inference.json', 1_392_609],
+  ['MFR/pp_formulanet_plus_m_lite/original_ids.npy', 102_528],
+  ['MFR/pp_formulanet_plus_m_lite/plus_m_draft.safetensors', 2_190_968],
+  ['OCR/paddleocr/ch_PP-OCRv6_small_det_infer.safetensors', 9_938_124],
+  ['OCR/paddleocr/ch_PP-OCRv6_small_rec_infer.safetensors', 21_204_736],
+  ['OCR/paddleocr/ch_PP-OCRv6_tiny_det_infer.safetensors', 1_786_412],
+  ['OCR/paddleocr/seal_PP-OCRv4_det_infer.safetensors', 14_402_056],
+  ['Table/LynxTSR/eyes_splitter.onnx', 43_789_130],
+  ['Table/LynxTSR/head.onnx', 4_194_299],
+  ['Table/unet.onnx', 8_335_007],
 ]
 
-const ONNX_FILES: ModelCatalogStatus['entry']['default_files'] = [
-  { filename: 'Layout/PP-DocLayoutV4/inference.onnx', size_bytes: 136_832_715 },
-  { filename: 'Layout/PP-DocLayoutV4/inference.yml', size_bytes: 1_482 },
-  { filename: 'MFR/pp_formulanet_plus_m_lite/graphs.zip', size_bytes: 20_678_475 },
-  { filename: 'MFR/pp_formulanet_plus_m_lite/weights.data', size_bytes: 181_646_464 },
-  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_det_infer.onnx', size_bytes: 9_880_512 },
-  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_det_inference.yml', size_bytes: 1_070 },
-  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_rec_infer.onnx', size_bytes: 21_159_378 },
-  { filename: 'OCR/paddleocr/ch_PP-OCRv6_small_rec_inference.yml', size_bytes: 150_752 },
-  { filename: 'OCR/paddleocr/ch_PP-OCRv6_tiny_det_infer.onnx', size_bytes: 1_780_590 },
-  { filename: 'OCR/paddleocr/ch_PP-OCRv6_tiny_det_inference.yml', size_bytes: 1_068 },
-  { filename: 'OCR/paddleocr/seal_PP-OCRv4_det_infer.onnx', size_bytes: 4_769_171 },
-  { filename: 'OCR/paddleocr/seal_PP-OCRv4_det_inference.yml', size_bytes: 711 },
-  { filename: 'Table/LynxTSR/eyes_splitter.onnx', size_bytes: 43_789_130 },
-  { filename: 'Table/LynxTSR/head.onnx', size_bytes: 4_194_299 },
-  { filename: 'Table/unet.onnx', size_bytes: 8_335_007 },
+const ONNX_FILES: ReadonlyArray<FileTuple> = [
+  ['Layout/PP-DocLayoutV4/inference.onnx', 136_832_715],
+  ['Layout/PP-DocLayoutV4/inference.yml', 1_482],
+  ['MFR/pp_formulanet_plus_m_lite/graphs.zip', 20_678_475],
+  ['MFR/pp_formulanet_plus_m_lite/weights.data', 181_646_464],
+  ['OCR/paddleocr/ch_PP-OCRv6_small_det_infer.onnx', 9_880_512],
+  ['OCR/paddleocr/ch_PP-OCRv6_small_det_inference.yml', 1_070],
+  ['OCR/paddleocr/ch_PP-OCRv6_small_rec_infer.onnx', 21_159_378],
+  ['OCR/paddleocr/ch_PP-OCRv6_small_rec_inference.yml', 150_752],
+  ['OCR/paddleocr/ch_PP-OCRv6_tiny_det_infer.onnx', 1_780_590],
+  ['OCR/paddleocr/ch_PP-OCRv6_tiny_det_inference.yml', 1_068],
+  ['OCR/paddleocr/seal_PP-OCRv4_det_infer.onnx', 4_769_171],
+  ['OCR/paddleocr/seal_PP-OCRv4_det_inference.yml', 711],
+  ['Table/LynxTSR/eyes_splitter.onnx', 43_789_130],
+  ['Table/LynxTSR/head.onnx', 4_194_299],
+  ['Table/unet.onnx', 8_335_007],
 ]
 
 const UNSUPPORTED_EXTERNAL_EMBED_REASON =
@@ -303,195 +265,16 @@ const UNSUPPORTED_EXTERNAL_EMBED_REASON =
 
 /** Synced with `crates/folio-core/src/providers/model_hub.rs` (10 model entries). */
 export const FALLBACK_MODELS: ModelCatalogStatus[] = [
-  modelStatus(
-    'MinerU-4.5_models_torch',
-    'MinerU 4.5 小模型（PyTorch MPS）',
-    'ocr_small_mps',
-    'opendatalab/MinerU-4.5_models_torch',
-    'OpenDataLab/MinerU-4.5_models_torch',
-    15,
-    411_642_191,
-    TORCH_FILES,
-    '15 个文件，411.6 MB（392.6 MiB），PyTorch MPS 小模型包。',
-    {
-      downloadable: true,
-      local_inference_support: 'managed_local',
-      provider_ids: ['mineru_local'],
-    },
-  ),
-  modelStatus(
-    'MinerU-4.5_models_onnx',
-    'MinerU 4.5 小模型（ONNX）',
-    'ocr_small_onnx',
-    'opendatalab/MinerU-4.5_models_onnx',
-    'OpenDataLab/MinerU-4.5_models_onnx',
-    15,
-    433_220_824,
-    ONNX_FILES,
-    '15 个文件，433.2 MB（413.2 MiB），Folio 启动 MinerU 时使用的小模型后端。',
-    {
-      downloadable: true,
-      local_inference_support: 'managed_local',
-      provider_ids: ['mineru_local'],
-    },
-  ),
-  modelStatus(
-    'MinerU2.5-Pro-2605-1.2B',
-    'MinerU2.5-Pro 1.2B（MLX / Safetensors）',
-    'ocr_vlm_mlx',
-    'opendatalab/MinerU2.5-Pro-2605-1.2B',
-    'OpenDataLab/MinerU2.5-Pro-2605-1.2B',
-    null,
-    null,
-    [],
-    'MinerU 4.5 使用的最新视觉权重（2605）。完整 safetensors，用于进阶 mlx-vlm 8-bit 后端。',
-    {
-      downloadable: false,
-      local_inference_support: 'unsupported',
-      unsupported_reason:
-        '完整 safetensors 仓库无固定预置文件清单，且 Folio 不托管 mlx-vlm 进程；请在终端运行 mlx-vlm 服务后通过上方接口地址连接。',
-      provider_ids: ['mlx_vlm'],
-    },
-  ),
-  modelStatus(
-    'MinerU2.5-Pro-2605-1.2B-GGUF',
-    'MinerU2.5-Pro 1.2B（GGUF Q8_0）',
-    'ocr_vlm_gguf',
-    'jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF',
-    'jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF',
-    2,
-    1_240_476_096,
-    [
-      { filename: 'MinerU2.5-Pro-2605-1.2B-Q8_0.gguf', size_bytes: 531_066_496 },
-      { filename: 'mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf', size_bytes: 709_409_600 },
-    ],
-    'MinerU 4.5 默认 llama.cpp 视觉权重（主模型 + mmproj，--parallel 2）。',
-    {
-      downloadable: true,
-      local_inference_support: 'managed_local',
-      provider_ids: ['mineru_local'],
-    },
-  ),
-  modelStatus(
-    'OvisOCR3-GGUF',
-    'OvisOCR 3.0 0.8B（GGUF Q4_K_M + BF16 视觉）',
-    'ocr_vlm_ovis',
-    'prithivMLmods/ATH-MaaS-OvisOCR3-GGUF',
-    'prithivMLmods/ATH-MaaS-OvisOCR3-GGUF',
-    2,
-    736_644_000,
-    [
-      {
-        filename: 'OvisOCR3.Q4_K_M.gguf',
-        size_bytes: 529_297_568,
-        sha256: 'c7b0faf006f146883dedaf1e3c886088e3a36eb8abbbb21f95122ec5c0166e1e',
-      },
-      {
-        filename: 'OvisOCR3.mmproj-bf16.gguf',
-        size_bytes: 207_346_432,
-        sha256: 'b75172bce7c24944f02b8dd6cf434b3d027b7cd89f94cde73dfd07f863d281ec',
-      },
-    ],
-    'OvisOCR 3.0 0.8B 视觉权重（Q4_K_M 主模型 + BF16 mmproj，702.5 MiB），支持公式、表格与双栏。',
-    {
-      downloadable: true,
-      local_inference_support: 'managed_local',
-      provider_ids: ['ovis_ocr3'],
-    },
-  ),
-  modelStatus(
-    'google/embeddinggemma-2',
-    'EmbeddingGemma 2（768d · MLX）',
-    'embedding',
-    'google/embeddinggemma-2',
-    null,
-    null,
-    null,
-    [],
-    '740M 参数，768 维原生（纯文本约占 191 MB），通过 oMLX MLX 端点加载。',
-    {
-      downloadable: false,
-      local_inference_support: 'unsupported',
-      unsupported_reason: UNSUPPORTED_EXTERNAL_EMBED_REASON,
-      provider_ids: ['omlx'],
-    },
-  ),
-  modelStatus(
-    'Qwen/Qwen3-Embedding-0.6B',
-    'Qwen3-Embedding-0.6B（1024d · MLX）',
-    'embedding',
-    'Qwen/Qwen3-Embedding-0.6B',
-    'Qwen/Qwen3-Embedding-0.6B',
-    null,
-    null,
-    [],
-    '32K 上下文，1024 维原生，支持多语言 MRL；llama.cpp 请使用 GGUF（Qwen3-Embedding-0.6B-Q8_0）。',
-    {
-      downloadable: false,
-      local_inference_support: 'unsupported',
-      unsupported_reason: UNSUPPORTED_EXTERNAL_EMBED_REASON,
-      provider_ids: ['omlx'],
-    },
-  ),
-  modelStatus(
-    'Qwen/Qwen3-Reranker-0.6B',
-    'Qwen3-Reranker-0.6B（GGUF）',
-    'reranker',
-    'Qwen/Qwen3-Reranker-0.6B',
-    'Qwen/Qwen3-Reranker-0.6B',
-    null,
-    null,
-    [],
-    '0.6B 可选重排模型（需支持 /rerank 的 llama.cpp GGUF 服务），默认关闭（优先 RRF 融合）。',
-    {
-      downloadable: false,
-      local_inference_support: 'unsupported',
-      unsupported_reason: UNSUPPORTED_EXTERNAL_EMBED_REASON,
-      provider_ids: ['llama_cpp'],
-    },
-  ),
-  modelStatus(
-    'tencent/Hy-MT3-1.8B-GGUF',
-    'Hy-MT3 1.8B 翻译（GGUF）',
-    'translation',
-    'tencent/Hy-MT3-1.8B-GGUF',
-    'Tencent-Hunyuan/Hy-MT3-1.8B-GGUF',
-    1,
-    1_908_528_448,
-    [
-      {
-        filename: 'Hy-MT3-1.8B-Q8_0.gguf',
-        size_bytes: 1_908_528_448,
-        sha256: '03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8',
-      },
-    ],
-    'Hy-MT3 1.8B 本地翻译权重（Q8_0），支持从 Hugging Face、hf-mirror 或 ModelScope 下载。',
-    {
-      downloadable: true,
-      local_inference_support: 'external_runtime',
-      unsupported_reason:
-        'Folio 可直接下载该 GGUF 权重，但不托管通用文本 llama-server；请在外部启动 llama-server（默认端口 30000）加载后连接。',
-      provider_ids: ['llama_cpp'],
-    },
-  ),
-  modelStatus(
-    'ggml-org/GLM-OCR-GGUF',
-    'GLM-OCR（GGUF Q8_0）',
-    'ocr_vlm_alt',
-    'ggml-org/GLM-OCR-GGUF',
-    'ggml-org/GLM-OCR-GGUF',
-    2,
-    null,
-    [{ filename: 'GLM-OCR-Q8_0.gguf' }, { filename: 'mmproj-GLM-OCR-Q8_0.gguf' }],
-    '可选本地 GGUF 视觉 OCR 后端。',
-    {
-      downloadable: false,
-      local_inference_support: 'unsupported',
-      unsupported_reason:
-        '当前后端尚未接入 GLM-OCR 自动托管推理（MinerU 仅支持 MinerU2.5-Pro 视觉权重），暂不开放应用内一键下载。',
-      provider_ids: ['llama_cpp'],
-    },
-  ),
+  modelStatus('MinerU-4.5_models_torch', 'MinerU 4.5 小模型（PyTorch MPS）', 'ocr_small_mps', 'opendatalab/MinerU-4.5_models_torch', 'OpenDataLab/MinerU-4.5_models_torch', 15, 411_642_191, TORCH_FILES, '15 个文件，411.6 MB（392.6 MiB），PyTorch MPS 小模型包。', ['mineru_local'], 'managed_local'),
+  modelStatus('MinerU-4.5_models_onnx', 'MinerU 4.5 小模型（ONNX）', 'ocr_small_onnx', 'opendatalab/MinerU-4.5_models_onnx', 'OpenDataLab/MinerU-4.5_models_onnx', 15, 433_220_824, ONNX_FILES, '15 个文件，433.2 MB（413.2 MiB），Folio 启动 MinerU 时使用的小模型后端。', ['mineru_local'], 'managed_local'),
+  modelStatus('MinerU2.5-Pro-2605-1.2B', 'MinerU2.5-Pro 1.2B（MLX / Safetensors）', 'ocr_vlm_mlx', 'opendatalab/MinerU2.5-Pro-2605-1.2B', 'OpenDataLab/MinerU2.5-Pro-2605-1.2B', null, null, [], 'MinerU 4.5 使用的最新视觉权重（2605）。完整 safetensors，用于进阶 mlx-vlm 8-bit 后端。', ['mlx_vlm'], 'unsupported', '完整 safetensors 仓库无固定预置文件清单，且 Folio 不托管 mlx-vlm 进程；请在终端运行 mlx-vlm 服务后通过上方接口地址连接。'),
+  modelStatus('MinerU2.5-Pro-2605-1.2B-GGUF', 'MinerU2.5-Pro 1.2B（GGUF Q8_0）', 'ocr_vlm_gguf', 'jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF', 'jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF', 2, 1_240_476_096, [['MinerU2.5-Pro-2605-1.2B-Q8_0.gguf', 531_066_496], ['mmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf', 709_409_600]], 'MinerU 4.5 默认 llama.cpp 视觉权重（主模型 + mmproj，--parallel 2）。', ['mineru_local'], 'managed_local'),
+  modelStatus('OvisOCR3-GGUF', 'OvisOCR 3.0 0.8B（GGUF Q4_K_M + BF16 视觉）', 'ocr_vlm_ovis', 'prithivMLmods/ATH-MaaS-OvisOCR3-GGUF', 'prithivMLmods/ATH-MaaS-OvisOCR3-GGUF', 2, 736_644_000, [['OvisOCR3.Q4_K_M.gguf', 529_297_568, 'c7b0faf006f146883dedaf1e3c886088e3a36eb8abbbb21f95122ec5c0166e1e'], ['OvisOCR3.mmproj-bf16.gguf', 207_346_432, 'b75172bce7c24944f02b8dd6cf434b3d027b7cd89f94cde73dfd07f863d281ec']], 'OvisOCR 3.0 0.8B 视觉权重（Q4_K_M 主模型 + BF16 mmproj，702.5 MiB），支持公式、表格与双栏。', ['ovis_ocr3'], 'managed_local'),
+  modelStatus('google/embeddinggemma-2', 'EmbeddingGemma 2（768d · MLX）', 'embedding', 'google/embeddinggemma-2', null, null, null, [], '740M 参数，768 维原生（纯文本约占 191 MB），通过 oMLX MLX 端点加载。', ['omlx'], 'unsupported', UNSUPPORTED_EXTERNAL_EMBED_REASON),
+  modelStatus('Qwen/Qwen3-Embedding-0.6B', 'Qwen3-Embedding-0.6B（1024d · MLX）', 'embedding', 'Qwen/Qwen3-Embedding-0.6B', 'Qwen/Qwen3-Embedding-0.6B', null, null, [], '32K 上下文，1024 维原生，支持多语言 MRL；llama.cpp 请使用 GGUF（Qwen3-Embedding-0.6B-Q8_0）。', ['omlx'], 'unsupported', UNSUPPORTED_EXTERNAL_EMBED_REASON),
+  modelStatus('Qwen/Qwen3-Reranker-0.6B', 'Qwen3-Reranker-0.6B（GGUF）', 'reranker', 'Qwen/Qwen3-Reranker-0.6B', 'Qwen/Qwen3-Reranker-0.6B', null, null, [], '0.6B 可选重排模型（需支持 /rerank 的 llama.cpp GGUF 服务），默认关闭（优先 RRF 融合）。', ['llama_cpp'], 'unsupported', UNSUPPORTED_EXTERNAL_EMBED_REASON),
+  modelStatus('tencent/Hy-MT3-1.8B-GGUF', 'Hy-MT3 1.8B 翻译（GGUF）', 'translation', 'tencent/Hy-MT3-1.8B-GGUF', 'Tencent-Hunyuan/Hy-MT3-1.8B-GGUF', 1, 1_908_528_448, [['Hy-MT3-1.8B-Q8_0.gguf', 1_908_528_448, '03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8']], 'Hy-MT3 1.8B 本地翻译权重（Q8_0），支持从 Hugging Face、hf-mirror 或 ModelScope 下载。', ['llama_cpp'], 'external_runtime', 'Folio 可直接下载该 GGUF 权重，但不托管通用文本 llama-server；请在外部启动 llama-server（默认端口 30000）加载后连接。'),
+  modelStatus('ggml-org/GLM-OCR-GGUF', 'GLM-OCR（GGUF Q8_0）', 'ocr_vlm_alt', 'ggml-org/GLM-OCR-GGUF', 'ggml-org/GLM-OCR-GGUF', 2, null, [['GLM-OCR-Q8_0.gguf'], ['mmproj-GLM-OCR-Q8_0.gguf']], '可选本地 GGUF 视觉 OCR 后端。', ['llama_cpp'], 'unsupported', '当前后端尚未接入 GLM-OCR 自动托管推理（MinerU 仅支持 MinerU2.5-Pro 视觉权重），暂不开放应用内一键下载。'),
 ]
 
 const LEGACY_PROVIDER_MODEL_PURPOSES: Record<string, ReadonlyArray<string>> = {
@@ -511,12 +294,76 @@ export function filterModelsForProvider(
   models: ReadonlyArray<ModelCatalogStatus>,
 ): ModelCatalogStatus[] {
   const legacyAllowed = LEGACY_PROVIDER_MODEL_PURPOSES[providerId]
-  return models.filter((m) => {
-    if (Array.isArray(m.provider_ids)) {
-      return m.provider_ids.includes(providerId)
-    }
-    return legacyAllowed ? legacyAllowed.includes(m.entry.purpose) : false
-  })
+  return models.filter((m) =>
+    Array.isArray(m.provider_ids)
+      ? m.provider_ids.includes(providerId)
+      : Boolean(legacyAllowed?.includes(m.entry.purpose)),
+  )
+}
+
+const RERANK_MODEL_RE = /rerank/i
+const EMBEDDING_MODEL_RE = /embed|bge-m3/i
+
+export function filterModelsForCapability(
+  models: ReadonlyArray<string>,
+  capability: CapabilityId,
+): string[] {
+  if (capability === 'dictionary') return []
+  if (capability === 'reranker') return models.filter((m) => RERANK_MODEL_RE.test(m))
+  if (capability === 'embedding') {
+    return models.filter((m) => EMBEDDING_MODEL_RE.test(m) && !RERANK_MODEL_RE.test(m))
+  }
+  if (capability === 'ocr') {
+    const ocrSpecific = models.filter((m) => OCR_ONLY_MODEL_RE.test(m))
+    return ocrSpecific.length > 0
+      ? ocrSpecific
+      : models.filter((m) => !EMBEDDING_MODEL_RE.test(m) && !RERANK_MODEL_RE.test(m))
+  }
+  return models.filter(
+    (m) => !EMBEDDING_MODEL_RE.test(m) && !RERANK_MODEL_RE.test(m) && !OCR_ONLY_MODEL_RE.test(m),
+  )
+}
+
+export function pickModelForCapability(
+  provider: ProviderProfile | undefined,
+  capability: CapabilityId,
+  override?: ProviderOverride,
+): string | null {
+  const overrideModel = override?.default_model?.trim()
+  if (overrideModel) return overrideModel
+  if (!provider || provider.default_models.length === 0) return null
+  return filterModelsForCapability(provider.default_models, capability)[0] ?? null
+}
+
+export function buildRouteTargetOptions(
+  providers: ReadonlyArray<ProviderProfile>,
+  capability: CapabilityId,
+  currentTarget: RouteTargetKind,
+  offlineLock: boolean,
+  labels: { followChat: string; disabled: string },
+  includeCurrentMissing = false,
+): {
+  hasLocal: boolean
+  hasCloud: boolean
+  cloudDisabled: boolean
+  options: Array<{ value: RouteTargetKind; label: string; disabled?: boolean }>
+} {
+  const hasLocal = providers.some((p) => p.kind === 'local' && p.capabilities.includes(capability))
+  const hasCloud = providers.some((p) => p.kind === 'cloud' && p.capabilities.includes(capability))
+  const canFollowChat = capability !== 'ocr' && capability !== 'chat' && capability !== 'dictionary'
+  const cloudDisabled = offlineLock && currentTarget !== 'cloud'
+  const options: Array<{ value: RouteTargetKind; label: string; disabled?: boolean }> = []
+  if (hasLocal || (includeCurrentMissing && currentTarget === 'local')) {
+    options.push({ value: 'local', label: '本地' })
+  }
+  if (hasCloud || (includeCurrentMissing && currentTarget === 'cloud')) {
+    options.push({ value: 'cloud', label: '云端', disabled: cloudDisabled })
+  }
+  if (canFollowChat || (includeCurrentMissing && currentTarget === 'follow_chat')) {
+    options.push({ value: 'follow_chat', label: labels.followChat })
+  }
+  options.push({ value: 'disabled', label: labels.disabled })
+  return { hasLocal, hasCloud, cloudDisabled, options }
 }
 
 export { computeActiveCloudCount } from '@/lib/ipc'
@@ -531,15 +378,14 @@ export function computeDynamicMemoryMb(
 
   for (const r of config.routes) {
     if (!r.enabled) continue
-    let pid: string | null | undefined = null
-    if (r.target === 'local') {
-      pid = r.provider_id
-    } else if (r.target === 'follow_chat' && chat?.enabled && chat.target === 'local') {
-      pid = chat.provider_id
-    }
-    if (!pid) continue
-    const profile = map.get(pid)
-    if (profile && profile.kind === 'local') {
+    const pid =
+      r.target === 'local'
+        ? r.provider_id
+        : r.target === 'follow_chat' && chat?.enabled && chat.target === 'local'
+          ? chat.provider_id
+          : null
+    const profile = pid ? map.get(pid) : undefined
+    if (profile?.kind === 'local') {
       const entry = distinctLocal.get(profile.id) ?? {
         mb: profile.estimated_memory_mb,
         caps: new Set<CapabilityId>(),
@@ -558,12 +404,10 @@ export function computeDynamicMemoryMb(
 
   for (const { mb, caps } of distinctLocal.values()) {
     naiveMb += mb
-    const isHeavyOcr = caps.has('ocr') && mb >= 2800
-    const isHeavyLlm = (caps.has('chat') || caps.has('translation')) && mb >= 2800
-    if (isHeavyOcr) {
+    if (caps.has('ocr') && mb >= 2800) {
       heavyOcrMax = Math.max(heavyOcrMax, mb)
       heavyOcrCount += 1
-    } else if (isHeavyLlm) {
+    } else if ((caps.has('chat') || caps.has('translation')) && mb >= 2800) {
       heavyLlmMax = Math.max(heavyLlmMax, mb)
       heavyLlmCount += 1
     } else {
@@ -572,19 +416,8 @@ export function computeDynamicMemoryMb(
   }
 
   const canMutuallyExclude = config.memory_budget.total_unified_memory_mb <= 16_384
-  if (canMutuallyExclude && heavyOcrCount > 0 && heavyLlmCount > 0) {
-    return {
-      naiveMb,
-      peakMb: shared + Math.max(heavyOcrMax, heavyLlmMax),
-      mutualExcluded: true,
-    }
-  }
-  if (canMutuallyExclude && heavyLlmCount >= 2) {
-    return {
-      naiveMb,
-      peakMb: shared + heavyLlmMax,
-      mutualExcluded: true,
-    }
+  if (canMutuallyExclude && ((heavyOcrCount > 0 && heavyLlmCount > 0) || heavyLlmCount >= 2)) {
+    return { naiveMb, peakMb: shared + Math.max(heavyOcrMax, heavyLlmMax), mutualExcluded: true }
   }
   return { naiveMb, peakMb: naiveMb, mutualExcluded: false }
 }

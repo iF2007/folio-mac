@@ -14,9 +14,9 @@ use crate::core::types::{
 };
 use crate::providers::llm::{ChatMessage, ChatRequest, LlmGateway};
 use crate::providers::ocr::{
-    auto_crop_image_margins, localize_markdown_blocks_from_image_bytes, make_block,
-    parse_block_type, send_and_read_ok_until, DocumentParser, OcrError, OcrRequest,
-    MAX_HTTP_JSON_BYTES,
+    apply_source_transform_bbox, auto_crop_image_margins,
+    localize_markdown_blocks_from_image_bytes, make_block, parse_block_type, read_bounded_body,
+    send_cancellable_until, DocumentParser, OcrError, OcrRequest, MAX_HTTP_JSON_BYTES,
 };
 
 pub const OVIS_OCR3_DOCUMENT_STRUCTURED_PROMPT: &str = r#"Analyze the document structure and extract text content. Return a single JSON array in natural reading order.
@@ -79,8 +79,8 @@ pub const OVIS_OCR3_PROFILE: VlmOcrProfile = VlmOcrProfile {
     max_edge_px: 1536,
     min_image_tokens: 256,
     max_image_tokens: 1024,
-    default_parallel: 3,
-    ctx_size: 8192,
+    default_parallel: 6,
+    ctx_size: 12_288,
     disable_thinking: true,
     default_port: 18090,
     estimated_memory_mb: 1_260,
@@ -153,6 +153,129 @@ pub struct VlmOcrDriver {
     transport: VlmTransport,
 }
 
+const SSE_REPEAT_MIN_BYTES: usize = 384;
+const SSE_REPEAT_CHECK_STEP: usize = 64;
+const SSE_REPEAT_MIN_PATTERN: usize = 24;
+const SSE_REPEAT_MIN_REPEATS: usize = 5;
+
+/// Detect a runaway tail repetition loop (`>= 24`-byte pattern repeated `>= 5` consecutive
+/// times at the end of `text`), back up to the true start of the loop, and return the
+/// trimmed prefix keeping one clean copy.
+fn detect_and_trim_tail_repeat(text: &str) -> Option<String> {
+    let b = text.as_bytes();
+    let n = b.len();
+    if n < SSE_REPEAT_MIN_PATTERN * SSE_REPEAT_MIN_REPEATS {
+        return None;
+    }
+    let max_pat = (n / SSE_REPEAT_MIN_REPEATS).min(512);
+    for pat in SSE_REPEAT_MIN_PATTERN..=max_pat {
+        let tail = &b[n - pat..];
+        let (mut count, mut start) = (1usize, n - pat);
+        while start >= pat && &b[start - pat..start] == tail {
+            start -= pat;
+            count += 1;
+        }
+        if count >= SSE_REPEAT_MIN_REPEATS {
+            // Rewind to the earliest byte where the periodic pattern begins so a chunk cut
+            // mid-pattern never truncates in the middle of a repeated token.
+            while start > 0 && b[start - 1] == b[start + pat - 1] {
+                start -= 1;
+            }
+            let mut end = (start + pat).min(n);
+            while end < n && !text.is_char_boundary(end) {
+                end += 1;
+            }
+            return Some(text[..end].trim_end().to_string());
+        }
+    }
+    None
+}
+
+fn crop_rect_matrix(r: [f32; 4]) -> Option<[[f64; 3]; 3]> {
+    if !r.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let [x0, y0, x1, y1] = r.map(f64::from);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some([[x1 - x0, 0.0, x0], [0.0, y1 - y0, y0], [0.0, 0.0, 1.0]])
+}
+
+/// Process a single SSE line, appending delta content to `accum`. Returns `true` on `[DONE]`.
+fn consume_sse_line(line: &str, accum: &mut String) -> Result<bool, OcrError> {
+    let Some(rest) = line.strip_prefix("data:") else {
+        return Ok(false);
+    };
+    let payload = rest.trim();
+    if payload.is_empty() {
+        return Ok(false);
+    }
+    if payload == "[DONE]" {
+        return Ok(true);
+    }
+    let val: serde_json::Value =
+        sonic_rs::from_str(payload).map_err(|e| OcrError::Json(e.to_string()))?;
+    if let Some(delta) = val["choices"][0]["delta"]["content"].as_str() {
+        accum.push_str(delta);
+    }
+    Ok(false)
+}
+
+async fn read_sse_stream_with_repeat_abort(
+    mut resp: reqwest::Response,
+    cancel: &CancellationToken,
+    dl: tokio::time::Instant,
+    label: &str,
+) -> Result<String, OcrError> {
+    let (mut line_buf, mut accum, mut last_check) = (Vec::<u8>::new(), String::new(), 0usize);
+    let mut done = false;
+    while !done {
+        let next = tokio::time::timeout_at(dl, async {
+            tokio::select! {
+                _ = cancel.cancelled() => Err(OcrError::Canceled),
+                c = resp.chunk() => Ok(c?),
+            }
+        })
+        .await
+        .map_err(|_| OcrError::Timeout(label.into()))??;
+        let Some(chunk) = next else {
+            break;
+        };
+        if (accum.len() as u64).saturating_add(chunk.len() as u64) > MAX_HTTP_JSON_BYTES {
+            return Err(OcrError::InvalidInput("SSE 响应超过上限".into()));
+        }
+        line_buf.extend_from_slice(&chunk);
+        while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
+            let raw = line_buf.drain(..=nl).collect::<Vec<u8>>();
+            let line = String::from_utf8_lossy(&raw);
+            if consume_sse_line(line.trim_end_matches(['\r', '\n']), &mut accum)? {
+                done = true;
+                break;
+            }
+        }
+        if accum.len() >= SSE_REPEAT_MIN_BYTES
+            && accum.len().saturating_sub(last_check) >= SSE_REPEAT_CHECK_STEP
+        {
+            last_check = accum.len();
+            if let Some(trimmed) = detect_and_trim_tail_repeat(&accum) {
+                drop(resp);
+                return Ok(trimmed);
+            }
+        }
+    }
+    if !done && !line_buf.is_empty() {
+        let tail = String::from_utf8_lossy(&line_buf);
+        let _ = consume_sse_line(tail.trim_end_matches(['\r', '\n']), &mut accum)?;
+    }
+    if accum.len() >= SSE_REPEAT_MIN_BYTES {
+        if let Some(trimmed) = detect_and_trim_tail_repeat(&accum) {
+            return Ok(trimmed);
+        }
+    }
+    Ok(accum)
+}
+
 impl VlmOcrDriver {
     pub fn local_endpoint(
         profile: VlmOcrProfile,
@@ -208,14 +331,18 @@ impl VlmOcrDriver {
                 api_key,
                 timeout,
             } => {
+                // Place text prompt BEFORE image_url + enable cache_prompt so llama-server
+                // reuses the static prompt KV prefix across pages (1.49x pure-GPU speedup).
                 let mut body = json!({
                     "model": model,
                     "messages": [{ "role": "user", "content": [
-                        { "type": "image_url", "image_url": { "url": format!("data:{media_type};base64,{b64}") } },
-                        { "type": "text", "text": prompt }
+                        { "type": "text", "text": prompt },
+                        { "type": "image_url", "image_url": { "url": format!("data:{media_type};base64,{b64}") } }
                     ] }],
                     "temperature": 0.0,
-                    "max_tokens": max_tokens
+                    "max_tokens": max_tokens,
+                    "cache_prompt": true,
+                    "stream": true
                 });
                 if self.profile.disable_thinking {
                     body["chat_template_kwargs"] = json!({ "enable_thinking": false });
@@ -227,8 +354,44 @@ impl VlmOcrDriver {
                     req = req.bearer_auth(k);
                 }
                 let dl = tokio::time::Instant::now() + *timeout;
-                let bytes =
-                    send_and_read_ok_until(req, MAX_HTTP_JSON_BYTES, &cancel, dl, doc_id).await?;
+                let resp = send_cancellable_until(req, &cancel, dl, doc_id).await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let err_b =
+                        tokio::time::timeout_at(dl, read_bounded_body(resp, 64 * 1024, &cancel))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or_default();
+                    return Err(OcrError::HttpStatus {
+                        status: status.as_u16(),
+                        body: String::from_utf8_lossy(&err_b).into_owned(),
+                    });
+                }
+                let is_sse = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+                if is_sse {
+                    return read_sse_stream_with_repeat_abort(resp, &cancel, dl, doc_id).await;
+                }
+                // Transparent fallback when a compatible proxy ignores `stream: true`.
+                let bytes = tokio::time::timeout_at(
+                    dl,
+                    read_bounded_body(resp, MAX_HTTP_JSON_BYTES, &cancel),
+                )
+                .await
+                .map_err(|_| OcrError::Timeout(doc_id.into()))??;
+                if bytes.starts_with(b"data:") {
+                    let mut accum = String::new();
+                    for line in String::from_utf8_lossy(&bytes).lines() {
+                        if consume_sse_line(line.trim_end(), &mut accum)? {
+                            break;
+                        }
+                    }
+                    return Ok(detect_and_trim_tail_repeat(&accum).unwrap_or(accum));
+                }
                 let val: serde_json::Value =
                     sonic_rs::from_slice(&bytes).map_err(|e| OcrError::Json(e.to_string()))?;
                 Ok(val["choices"][0]["message"]["content"]
@@ -252,6 +415,156 @@ impl VlmOcrDriver {
                     })
             }
         }
+    }
+
+    /// Parse a single page image with optional pre-cropped normalized bounds (`[x0, y0, x1, y1]`)
+    /// and option to skip XY-cut visual bbox localization when PDFKit `BboxAligner` will run.
+    #[allow(dead_code)]
+    pub async fn parse_page_image(
+        &self,
+        req: OcrRequest,
+        http: &HttpClient,
+        cancel: CancellationToken,
+        pre_cropped: Option<[f32; 4]>,
+        skip_visual_bbox: bool,
+    ) -> Result<ParsedDocument, OcrError> {
+        let orig_media = validate_vlm_image_mime(&req)?;
+        let use_md = self.profile.prompt_markdown.is_some()
+            && self
+                .force_markdown_mode
+                .unwrap_or(!matches!(req.tier, ParseTier::Advanced));
+        let prompt = if use_md {
+            self.profile
+                .prompt_markdown
+                .unwrap_or(self.profile.prompt_structured)
+        } else {
+            self.profile.prompt_structured
+        };
+        let max_tokens = if use_md { 2048 } else { 4096 };
+
+        // Skip redundant image decode/crop/re-encode when the caller already cropped.
+        let cropped = (pre_cropped.is_none() && self.auto_crop_margins)
+            .then(|| auto_crop_image_margins(req.file_bytes.as_slice(), 16, 0.15))
+            .flatten();
+        let (send_bytes, send_media, crop_tf): (&[u8], &str, Option<_>) = match &cropped {
+            Some((jpg, tf)) => (jpg.as_slice(), "image/jpeg", Some(*tf)),
+            None => (req.file_bytes.as_slice(), orig_media, None),
+        };
+        let pre_mat = pre_cropped.and_then(crop_rect_matrix);
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(send_bytes);
+        let model = req
+            .model_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.model);
+        let raw = self
+            .send_vlm_chat(
+                &req.doc_id,
+                model,
+                prompt,
+                send_media,
+                b64,
+                max_tokens,
+                http,
+                cancel,
+            )
+            .await?;
+        let map_pre = |blks: &mut [DocumentBlock]| {
+            if let Some(m) = pre_mat.as_ref() {
+                for blk in blks {
+                    blk.bbox = apply_source_transform_bbox(blk.bbox, m).unwrap_or(blk.bbox);
+                }
+            }
+        };
+        let mut blocks = match (self.profile.output_format, use_md) {
+            (VlmOutputFormat::OvisStructuredJson, false) => {
+                let mut blks = parse_ovis_structured_blocks(&req.doc_id, 0, &raw);
+                if let Some(tf) = crop_tf {
+                    tf.map_blocks_to_full_page(&mut blks);
+                } else {
+                    map_pre(&mut blks);
+                }
+                blks
+            }
+            (VlmOutputFormat::OvisStructuredJson, true) | (VlmOutputFormat::OvisMarkdown, _) => {
+                let mut blks = parse_ovis_markdown_blocks(&req.doc_id, 0, &raw);
+                if let Some(tf) = crop_tf {
+                    for blk in blks
+                        .iter_mut()
+                        .filter(|b| matches!(b.block_type, BlockType::Image | BlockType::Chart))
+                    {
+                        blk.bbox = tf.map_rect_to_full_page(blk.bbox);
+                    }
+                }
+                if !skip_visual_bbox {
+                    localize_markdown_blocks_from_image_bytes(&mut blks, req.file_bytes.as_slice());
+                }
+                map_pre(&mut blks);
+                blks
+            }
+            (VlmOutputFormat::GenericVisionJson, _) => {
+                let mut blks = parse_generic_vision_blocks(&req.doc_id, 0, &raw);
+                if let Some(tf) = crop_tf {
+                    tf.map_blocks_to_full_page(&mut blks);
+                } else {
+                    map_pre(&mut blks);
+                }
+                blks
+            }
+        };
+        for (i, blk) in blocks.iter_mut().enumerate() {
+            blk.index = i as u32;
+        }
+        Ok(ParsedDocument {
+            schema_version: self.profile.schema_version.into(),
+            doc_id: req.doc_id,
+            tier: req.tier,
+            parse_mode: ParseMode::Ocr,
+            engine_id: self.engine_id.clone(),
+            pages: vec![ParsedPage {
+                page_idx: 0,
+                width_pt: None,
+                height_pt: None,
+                blocks,
+            }],
+        })
+    }
+
+    /// Send a single cropped region (e.g. `"table"`, `"formula"`, `"region"`) to OvisOCR3
+    /// using `OVIS_OCR3_DOCUMENT_MARKDOWN_PROMPT` (`max_tokens: 1024`, `text`-first,
+    /// `cache_prompt: true`) and return parsed blocks with relative `[0, 1]` bboxes.
+    #[allow(dead_code)]
+    pub async fn parse_region_crop(
+        &self,
+        jpeg_bytes: Vec<u8>,
+        region_hint: &str,
+        http: &HttpClient,
+        cancel: CancellationToken,
+    ) -> Result<Vec<DocumentBlock>, OcrError> {
+        if jpeg_bytes.is_empty() {
+            return Err(OcrError::InvalidInput("区域图像内容为空".into()));
+        }
+        let doc_id = format!("region-{region_hint}");
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+        let raw = self
+            .send_vlm_chat(
+                &doc_id,
+                &self.model,
+                OVIS_OCR3_DOCUMENT_MARKDOWN_PROMPT,
+                "image/jpeg",
+                b64,
+                1024,
+                http,
+                cancel,
+            )
+            .await?;
+        let mut blocks = parse_ovis_markdown_blocks(&doc_id, 0, &raw);
+        for (i, blk) in blocks.iter_mut().enumerate() {
+            blk.index = i as u32;
+        }
+        Ok(blocks)
     }
 }
 
@@ -305,103 +618,7 @@ impl DocumentParser for VlmOcrDriver {
         http: &HttpClient,
         cancel: CancellationToken,
     ) -> Result<ParsedDocument, OcrError> {
-        let orig_media = validate_vlm_image_mime(&req)?;
-        // Default fast path for OvisOCR 3.0 (`Flash` / `Basic` / `Standard`): decode compact
-        // Markdown (`~2.9x` fewer autoregressive tokens with equal or higher accuracy) and
-        // localize real ink-tight bboxes in `< 3 ms` via XY-cut projection profiles (or PDFKit
-        // `BboxAligner` when native lines exist). `ParseTier::Advanced` (or `force_markdown_mode
-        // = Some(false)`) preserves explicit native structured JSON output.
-        let use_md = self.profile.prompt_markdown.is_some()
-            && self
-                .force_markdown_mode
-                .unwrap_or(!matches!(req.tier, ParseTier::Advanced));
-        let prompt = if use_md {
-            self.profile
-                .prompt_markdown
-                .unwrap_or(self.profile.prompt_structured)
-        } else {
-            self.profile.prompt_structured
-        };
-        let max_tokens = if use_md { 2048 } else { 4096 };
-
-        // Optional whitespace margin auto-crop (`< 2 ms`): trims >= 15% empty paper border so
-        // vision prefill processes fewer patches while preserving exact full-page coordinates.
-        let cropped = self
-            .auto_crop_margins
-            .then(|| auto_crop_image_margins(req.file_bytes.as_slice(), 16, 0.15))
-            .flatten();
-        let (send_bytes, send_media, crop_tf): (&[u8], &str, Option<_>) = match &cropped {
-            Some((jpg, tf)) => (jpg.as_slice(), "image/jpeg", Some(*tf)),
-            None => (req.file_bytes.as_slice(), orig_media, None),
-        };
-
-        let b64 = base64::engine::general_purpose::STANDARD.encode(send_bytes);
-        let model = req
-            .model_override
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&self.model);
-        let raw = self
-            .send_vlm_chat(
-                &req.doc_id,
-                model,
-                prompt,
-                send_media,
-                b64,
-                max_tokens,
-                http,
-                cancel,
-            )
-            .await?;
-        let mut blocks = match (self.profile.output_format, use_md) {
-            (VlmOutputFormat::OvisStructuredJson, false) => {
-                let mut blks = parse_ovis_structured_blocks(&req.doc_id, 0, &raw);
-                if let Some(tf) = crop_tf {
-                    tf.map_blocks_to_full_page(&mut blks);
-                }
-                blks
-            }
-            (VlmOutputFormat::OvisStructuredJson, true) | (VlmOutputFormat::OvisMarkdown, _) => {
-                let mut blks = parse_ovis_markdown_blocks(&req.doc_id, 0, &raw);
-                // Any `<img src="images/bbox_...">` returned by the VLM is in cropped-image space;
-                // map those exact image bboxes back to full-page coordinates before localizing the
-                // remaining markdown blocks against the full-page grayscale image.
-                if let Some(tf) = crop_tf {
-                    for blk in &mut blks {
-                        if matches!(blk.block_type, BlockType::Image | BlockType::Chart) {
-                            blk.bbox = tf.map_rect_to_full_page(blk.bbox);
-                        }
-                    }
-                }
-                localize_markdown_blocks_from_image_bytes(&mut blks, req.file_bytes.as_slice());
-                blks
-            }
-            (VlmOutputFormat::GenericVisionJson, _) => {
-                let mut blks = parse_generic_vision_blocks(&req.doc_id, 0, &raw);
-                if let Some(tf) = crop_tf {
-                    tf.map_blocks_to_full_page(&mut blks);
-                }
-                blks
-            }
-        };
-        // Ensure every block carries valid sequential indices after any fallback parsing.
-        for (i, blk) in blocks.iter_mut().enumerate() {
-            blk.index = i as u32;
-        }
-        Ok(ParsedDocument {
-            schema_version: self.profile.schema_version.into(),
-            doc_id: req.doc_id,
-            tier: req.tier,
-            parse_mode: ParseMode::Ocr,
-            engine_id: self.engine_id.clone(),
-            pages: vec![ParsedPage {
-                page_idx: 0,
-                width_pt: None,
-                height_pt: None,
-                blocks,
-            }],
-        })
+        self.parse_page_image(req, http, cancel, None, false).await
     }
 }
 
@@ -1022,12 +1239,191 @@ mod tests {
         assert_eq!(r0["temperature"], 0.0);
         assert_eq!(r0["max_tokens"], 4096);
         assert_eq!(r1["max_tokens"], 2048);
+        assert_eq!(r0["cache_prompt"], true);
+        assert_eq!(r0["stream"], true);
+        assert_eq!(r1["cache_prompt"], true);
+        assert_eq!(r1["stream"], true);
         assert_eq!(r0["chat_template_kwargs"]["enable_thinking"], false);
-        assert!(r0["messages"][0]["content"][1]["text"]
+        assert_eq!(r0["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(r0["messages"][0]["content"][1]["type"], "image_url");
+        assert!(r0["messages"][0]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("single JSON array"));
-        assert!(r1["messages"][0]["content"][1]["text"]
+        assert!(r1["messages"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("single Markdown document"));
+    }
+
+    #[tokio::test]
+    async fn sse_streaming_early_aborts_repetition_loop_and_region_crop_uses_1024_tokens() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let aborted_early = Arc::new(AtomicBool::new(false));
+        let cap_bg = Arc::clone(&captured);
+        let abort_bg = Arc::clone(&aborted_early);
+
+        let srv = tokio::spawn(async move {
+            // Request 0: SSE stream that enters a runaway 28-byte repetition loop after intro.
+            let (mut s0, _) = listener.accept().await.unwrap();
+            let _ = s0.read(&mut [0u8; 4096]).await;
+            let _ = s0
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let intro = "Header line.\n\n".to_string()
+                + &"The quick brown fox jumps over the lazy dog while scanning clean prose. "
+                    .repeat(4);
+            let ev_intro = format!(
+                "data: {}\n\n",
+                json!({ "choices": [{ "delta": { "content": intro } }] })
+            );
+            let _ = s0.write_all(ev_intro.as_bytes()).await;
+            let pat = "repeat-loop-pattern-01234567"; // 28 bytes
+            let mut broke = false;
+            for _ in 0..80 {
+                let ev = format!(
+                    "data: {}\n\n",
+                    json!({ "choices": [{ "delta": { "content": pat } }] })
+                );
+                if s0.write_all(ev.as_bytes()).await.is_err() {
+                    broke = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(8)).await;
+            }
+            if broke {
+                abort_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            drop(s0);
+
+            // Request 1: Region crop SSE response split cleanly across chunks + pre_cropped test.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let (mut buf, mut tmp, mut cl, mut he) = (Vec::new(), [0u8; 4096], None, None);
+            loop {
+                let n = s1.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if he.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        he = Some(pos + 4);
+                        for line in String::from_utf8_lossy(&buf[..pos]).lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    cl = v.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if he.zip(cl).is_some_and(|(h, c)| buf.len() >= h + c) {
+                    break;
+                }
+            }
+            cap_bg
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[he.unwrap_or(0)..]).into_owned());
+            let _ = s1
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"<table><tr><td>\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"OK</td></tr></table>\"}}]}\n\ndata: [DONE]\n\n",
+                )
+                .await;
+            drop(s1);
+
+            // Request 2: pre_cropped + skip_visual_bbox
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut [0u8; 4096]).await;
+            let body = json!({ "choices": [{ "message": { "content": "<img src=\"images/bbox_0_0_500_500.jpg\" />\n\nBody" } }] }).to_string();
+            let _ = s2
+                .write_all(
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes(),
+                )
+                .await;
+        });
+
+        let http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
+        let drv = VlmOcrDriver::local_endpoint(
+            OVIS_OCR3_PROFILE,
+            format!("http://{addr}/v1"),
+            "OvisOCR3-Q4_K_M",
+            None,
+        );
+        let req0 = OcrRequest {
+            doc_id: "d-sse".into(),
+            file_name: "p.jpg".into(),
+            file_bytes: Arc::new(vec![0xFF, 0xD8, 0xFF, 0xD9]),
+            mime_type: "image/jpeg".into(),
+            tier: ParseTier::Standard,
+            parse_mode: ParseMode::Ocr,
+            page_range: None,
+            dpi: None,
+            model_override: None,
+            version_override: None,
+        };
+        let doc_loop = drv
+            .parse_page_image(req0.clone(), &http, CancellationToken::new(), None, true)
+            .await
+            .unwrap();
+        let blocks = &doc_loop.pages[0].blocks;
+        assert_eq!(
+            blocks.len(),
+            2,
+            "expected header + trimmed body block: {blocks:?}"
+        );
+        assert_eq!(blocks[0].text, "Header line.");
+        let txt = &blocks[1].text;
+        assert!(
+            txt.matches("repeat-loop-pattern-01234567").count() == 1,
+            "expected trimmed single copy, got: {txt:?}"
+        );
+
+        let reg_blocks = drv
+            .parse_region_crop(
+                vec![0xFF, 0xD8, 0xFF, 0xD9],
+                "table",
+                &http,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reg_blocks.len(), 1);
+        assert_eq!(reg_blocks[0].block_type, BlockType::Table);
+        assert_eq!(reg_blocks[0].text, "OK");
+
+        let pre_doc = drv
+            .parse_page_image(
+                req0,
+                &http,
+                CancellationToken::new(),
+                Some([0.2, 0.1, 0.8, 0.9]),
+                true,
+            )
+            .await
+            .unwrap();
+        // Cropped image bbox [0, 0, 0.5, 0.5] mapped into [0.2, 0.1, 0.8, 0.9] -> [0.2, 0.1, 0.5, 0.5].
+        let img_bb = pre_doc.pages[0].blocks[0].bbox;
+        assert!((img_bb.x0 - 0.2).abs() < 1e-3 && (img_bb.y0 - 0.1).abs() < 1e-3);
+        assert!((img_bb.x1 - 0.5).abs() < 1e-3 && (img_bb.y1 - 0.5).abs() < 1e-3);
+
+        srv.await.unwrap();
+        assert!(
+            aborted_early.load(std::sync::atomic::Ordering::SeqCst),
+            "client must close SSE stream early on repetition loop"
+        );
+        let r1: serde_json::Value = serde_json::from_str(&captured.lock().unwrap()[0]).unwrap();
+        assert_eq!(r1["max_tokens"], 1024);
+        assert_eq!(r1["cache_prompt"], true);
+        assert_eq!(r1["messages"][0]["content"][0]["type"], "text");
+        assert!(r1["messages"][0]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("single Markdown document"));

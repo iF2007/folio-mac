@@ -6,7 +6,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
@@ -629,6 +629,65 @@ pub fn resolve_local_vlm_weights(
     })
 }
 
+const FAST_READY_TTL: Duration = Duration::from_secs(30);
+
+pub fn recommended_vlm_parallel(total_mem_mb: u32) -> u32 {
+    if total_mem_mb >= 24_576 {
+        8
+    } else if total_mem_mb >= 15_000 {
+        6
+    } else {
+        4
+    }
+}
+
+pub fn recommended_vlm_ctx(parallel: u32) -> u32 {
+    match parallel {
+        8.. => 16_384,
+        6.. => 12_288,
+        4.. => 10_240,
+        _ => 8_192,
+    }
+}
+
+fn detected_host_memory_mb() -> u32 {
+    static MEM: OnceLock<u32> = OnceLock::new();
+    *MEM.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(out) = std::process::Command::new("/usr/sbin/sysctl")
+                .args(["-n", "hw.memsize"])
+                .output()
+            {
+                if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
+                    let mb = bytes / (1024 * 1024);
+                    if mb > 0 {
+                        return mb.min(u64::from(u32::MAX)) as u32;
+                    }
+                }
+            }
+        }
+        crate::engine::memory_guard::DEFAULT_TOTAL_UNIFIED_MEMORY_MB
+    })
+}
+
+fn normalize_requested_model(requested_model_id: Option<&str>) -> Option<String> {
+    requested_model_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+#[derive(Debug, Clone)]
+struct FastReadyCache {
+    profile_id: &'static str,
+    model_dir: PathBuf,
+    requested_model: Option<String>,
+    base_url: String,
+    weights: ResolvedVlmWeights,
+    verified_at: Instant,
+}
+
 pub fn build_llama_server_args(
     profile: &VlmOcrProfile,
     model_path: &Path,
@@ -657,32 +716,32 @@ pub fn build_llama_server_args(
     if caps.kv_unified {
         args.push("--kv-unified".into());
     }
-    if caps.cache_type_k {
-        args.extend(["-ctk".into(), "q8_0".into()]);
-    }
-    if caps.cache_type_v {
-        args.extend(["-ctv".into(), "q8_0".into()]);
-    }
-    if caps.batch_size {
-        args.extend(["-b".into(), "2048".into()]);
-    }
-    if caps.ubatch_size {
-        args.extend(["-ub".into(), "512".into()]);
-    }
-    if profile.disable_thinking && caps.reasoning_budget {
-        args.extend(["--reasoning-budget".into(), "0".into()]);
-    }
-    if caps.image_min_tokens && profile.min_image_tokens > 0 {
-        args.extend([
-            "--image-min-tokens".into(),
-            profile.min_image_tokens.to_string(),
-        ]);
-    }
-    if caps.image_max_tokens && profile.max_image_tokens > 0 {
-        args.extend([
-            "--image-max-tokens".into(),
-            profile.max_image_tokens.to_string(),
-        ]);
+    let min_tok = profile.min_image_tokens.to_string();
+    let max_tok = profile.max_image_tokens.to_string();
+    for (enabled, flag, val) in [
+        (caps.cache_type_k, "-ctk", "q8_0"),
+        (caps.cache_type_v, "-ctv", "q8_0"),
+        (caps.batch_size, "-b", "2048"),
+        (caps.ubatch_size, "-ub", "512"),
+        (
+            profile.disable_thinking && caps.reasoning_budget,
+            "--reasoning-budget",
+            "0",
+        ),
+        (
+            caps.image_min_tokens && profile.min_image_tokens > 0,
+            "--image-min-tokens",
+            min_tok.as_str(),
+        ),
+        (
+            caps.image_max_tokens && profile.max_image_tokens > 0,
+            "--image-max-tokens",
+            max_tok.as_str(),
+        ),
+    ] {
+        if enabled {
+            args.extend([flag.into(), val.into()]);
+        }
     }
     args
 }
@@ -706,6 +765,7 @@ pub struct LocalVlmRuntimeManager {
     server: ManagedLocalServer,
     active_signature: Option<LoadedVlmSignature>,
     active_port: Arc<AtomicU16>,
+    fast_ready: RwLock<Option<FastReadyCache>>,
     lifecycle: Arc<tokio::sync::Mutex<()>>,
     in_flight: Arc<AtomicUsize>,
     last_used_ms: Arc<AtomicU64>,
@@ -744,11 +804,36 @@ impl LocalVlmRuntimeManager {
     pub fn last_stderr_tail(&self) -> Vec<String> {
         self.server.last_stderr_tail()
     }
+    /// Clear the cached fast-path readiness entry so the next `ensure_local_vlm_ready`
+    /// runs a full health check / restart (e.g. after an inference connection error).
+    pub fn invalidate_fast_path(&self) {
+        *self.fast_ready.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn record_fast_ready(
+        &self,
+        profile_id: &'static str,
+        model_dir: &Path,
+        requested_model: Option<String>,
+        base_url: &str,
+        weights: &ResolvedVlmWeights,
+    ) {
+        *self.fast_ready.write().unwrap_or_else(|e| e.into_inner()) = Some(FastReadyCache {
+            profile_id,
+            model_dir: model_dir.to_path_buf(),
+            requested_model,
+            base_url: base_url.to_string(),
+            weights: weights.clone(),
+            verified_at: Instant::now(),
+        });
+    }
+
     pub fn is_running(&mut self) -> bool {
         let ok = self.server.is_running();
         if !ok {
             self.active_signature = None;
             self.active_port.store(0, Ordering::Release);
+            self.invalidate_fast_path();
         }
         ok
     }
@@ -757,6 +842,7 @@ impl LocalVlmRuntimeManager {
         if res.is_some() {
             self.active_signature = None;
             self.active_port.store(0, Ordering::Release);
+            self.invalidate_fast_path();
         }
         res
     }
@@ -786,13 +872,25 @@ impl LocalVlmRuntimeManager {
         caps: &LlamaServerCapabilities,
         port: u16,
     ) -> Result<String, LocalServerError> {
+        let mut launch_profile = *profile;
+        let rec_par = recommended_vlm_parallel(detected_host_memory_mb());
+        if launch_profile.id == "ovis_ocr3" {
+            launch_profile.default_parallel = rec_par;
+            launch_profile.ctx_size = recommended_vlm_ctx(rec_par);
+        } else {
+            launch_profile.default_parallel = launch_profile.default_parallel.min(rec_par).max(1);
+            launch_profile.ctx_size = launch_profile
+                .ctx_size
+                .min(recommended_vlm_ctx(launch_profile.default_parallel));
+        }
         let args = build_llama_server_args(
-            profile,
+            &launch_profile,
             &weights.model_path,
             &weights.mmproj_path,
             port,
             caps,
         );
+        self.invalidate_fast_path();
         self.server.spawn(
             binary,
             &args,
@@ -813,49 +911,10 @@ impl LocalVlmRuntimeManager {
         Ok(format!("http://127.0.0.1:{port}/v1"))
     }
 
-    pub async fn start_for_profile(
-        &mut self,
-        profile: &VlmOcrProfile,
-        requested_model_id: Option<&str>,
-        model_dir: &Path,
-    ) -> Result<(String, ResolvedVlmWeights, bool), LocalServerError> {
-        let weights = resolve_local_vlm_weights(profile, requested_model_id, model_dir)?;
-        if self.is_running() {
-            if let Some(sig) = self.active_signature.as_ref().filter(|s| {
-                s.profile_id == profile.id
-                    && s.model_path == weights.model_path
-                    && s.mmproj_path == weights.mmproj_path
-            }) {
-                self.last_used_ms
-                    .store(unix_now_ms().max(0) as u64, Ordering::Relaxed);
-                return Ok((format!("http://127.0.0.1:{}/v1", sig.port), weights, false));
-            }
-            self.stop().await;
-        }
-        let binary = resolve_llama_server_binary().ok_or_else(|| {
-            LocalServerError::MissingBinary(
-                "未找到 llama-server（请安装 MinerU 环境或 Homebrew llama.cpp）".into(),
-            )
-        })?;
-        let caps = probe_llama_server_capabilities(&binary);
-        if let Err(err) = reclaim_listener(profile.default_port, "llama-server") {
-            eprintln!(
-                "[local_vlm] reclaim port {} warning: {err}",
-                profile.default_port
-            );
-        }
-        let port = if TcpListener::bind(("127.0.0.1", profile.default_port)).is_ok() {
-            profile.default_port
-        } else {
-            TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port()
-        };
-        let url = self.spawn_prepared(profile, &weights, &binary, &caps, port)?;
-        Ok((url, weights, true))
-    }
-
     pub async fn stop(&mut self) {
         let port = self.active_signature.take().map(|s| s.port);
         self.active_port.store(0, Ordering::Release);
+        self.invalidate_fast_path();
         self.server
             .stop(port.map(|p| (p, "llama-server".into())))
             .await;
@@ -967,9 +1026,34 @@ pub async fn ensure_local_vlm_ready(
         return Ok((ext, weights, guard));
     }
 
+    let req_norm = normalize_requested_model(requested_model_id);
+    // Lock-free-I/O fast path: if already verified within FAST_READY_TTL for the same
+    // `(profile.id, model_dir, requested_model)` and child is still alive, return immediately
+    // with zero `spawn_blocking` FS scans, zero `lifecycle.lock()`, and zero HTTP `/health`.
+    if let Ok(mut g) = manager.try_lock() {
+        let cached = g
+            .fast_ready
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .filter(|c| {
+                c.profile_id == profile.id
+                    && c.model_dir == model_dir
+                    && c.requested_model == req_norm
+                    && c.verified_at.elapsed() < FAST_READY_TTL
+            })
+            .map(|c| (c.base_url.clone(), c.weights.clone()));
+        if let Some((url, weights)) = cached {
+            if g.is_running() {
+                let guard = g.acquire_in_flight();
+                return Ok((url, weights, guard));
+            }
+        }
+    }
+
     // Resolve weights, binary, and capability probe off the Tokio worker & outside manager.lock().
     let prof_copy = *profile;
-    let req_owned = requested_model_id.map(str::to_string);
+    let req_owned = req_norm.clone();
     let model_dir_owned = model_dir.to_path_buf();
     let (weights, binary, caps) = tokio::task::spawn_blocking(move || {
         let weights =
@@ -995,7 +1079,7 @@ pub async fn ensure_local_vlm_ready(
         guard = lifecycle.lock() => guard,
     };
 
-    // Fast path: already running with matching signature -> wait for readiness before ever restarting.
+    // Running-match path: wait for readiness before ever restarting.
     let running_match_url = {
         let mut g = manager.lock().await;
         if g.is_running() {
@@ -1019,6 +1103,7 @@ pub async fn ensure_local_vlm_ready(
                 .is_ok();
         if healthy {
             let g = manager.lock().await;
+            g.record_fast_ready(profile.id, model_dir, req_norm, &url, &weights);
             let guard = g.acquire_in_flight();
             return Ok((url, weights, guard));
         }
@@ -1071,7 +1156,9 @@ pub async fn ensure_local_vlm_ready(
         g.spawn_prepared(profile, &weights, &binary, &caps, port)?
     };
     wait_vlm_ready_unlocked(manager, http, &base_url, timeout, cancel).await?;
-    let guard = manager.lock().await.acquire_in_flight();
+    let g = manager.lock().await;
+    g.record_fast_ready(profile.id, model_dir, req_norm, &base_url, &weights);
+    let guard = g.acquire_in_flight();
     Ok((base_url, weights, guard))
 }
 
@@ -1504,5 +1591,90 @@ with S(("127.0.0.1", port), H) as httpd:
         let port = listener.local_addr().unwrap().port();
         reclaim_listener(port, "llama-server-nonexistent-xyz").unwrap();
         drop(listener);
+    }
+
+    #[test]
+    fn recommended_vlm_parallel_and_ctx_scale_with_ram() {
+        assert_eq!(recommended_vlm_parallel(8_192), 4);
+        assert_eq!(recommended_vlm_parallel(16_384), 6);
+        assert_eq!(recommended_vlm_parallel(24_576), 8);
+        assert_eq!(recommended_vlm_parallel(65_536), 8);
+        assert_eq!(recommended_vlm_ctx(2), 8_192);
+        assert_eq!(recommended_vlm_ctx(4), 10_240);
+        assert_eq!(recommended_vlm_ctx(6), 12_288);
+        assert_eq!(recommended_vlm_ctx(8), 16_384);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fast_ready_cache_skips_health_and_invalidate_forces_recheck() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test_tmp")
+            .join(format!("vlm_fast_ready_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let sleeper = root.join("fake_llama.sh");
+        std::fs::write(&sleeper, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&sleeper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let weights = ResolvedVlmWeights {
+            model_path: root.join("m.gguf"),
+            mmproj_path: root.join("mm.gguf"),
+            active_model_id: "OvisOCR3-Q4_K_M".into(),
+        };
+        let mut mgr = LocalVlmRuntimeManager::new();
+        mgr.server
+            .spawn(
+                &sleeper,
+                &[],
+                &BTreeMap::new(),
+                &SubprocessProxyEnv::default(),
+                true,
+                None,
+            )
+            .unwrap();
+        // Deliberately point at an unbound port so any HTTP /health roundtrip would fail!
+        mgr.record_fast_ready(
+            OVIS_OCR3_PROFILE.id,
+            &root,
+            Some("OvisOCR3-Q4_K_M".into()),
+            "http://127.0.0.1:1/v1",
+            &weights,
+        );
+        let shared = Arc::new(tokio::sync::Mutex::new(mgr));
+        let http = HttpClient::new(Arc::new(std::sync::atomic::AtomicBool::new(true))).unwrap();
+        let t0 = Instant::now();
+        let (url, w, g) = ensure_local_vlm_ready(
+            &shared,
+            &OVIS_OCR3_PROFILE,
+            Some("OvisOCR3-Q4_K_M"),
+            None,
+            &root,
+            &http,
+            Duration::from_secs(2),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(50));
+        assert_eq!(url, "http://127.0.0.1:1/v1");
+        assert_eq!(w.active_model_id, "OvisOCR3-Q4_K_M");
+        drop(g);
+
+        shared.lock().await.invalidate_fast_path();
+        let err = ensure_local_vlm_ready(
+            &shared,
+            &OVIS_OCR3_PROFILE,
+            Some("OvisOCR3-Q4_K_M"),
+            None,
+            &root,
+            &http,
+            Duration::from_secs(1),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(err, Err(LocalServerError::MissingWeights(_))));
+        shared.lock().await.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

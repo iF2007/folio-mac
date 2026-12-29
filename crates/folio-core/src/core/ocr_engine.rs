@@ -29,6 +29,26 @@ pub struct OcrEngineDescriptor {
     pub runtime_summary: String,
 }
 
+impl Default for OcrEngineDescriptor {
+    fn default() -> Self {
+        Self {
+            provider_id: String::new(),
+            display_name: String::new(),
+            supports_parse_tier: false,
+            parse_profiles: Vec::new(),
+            default_tier: ParseTier::Standard,
+            supports_parse_mode: false,
+            supported_parse_modes: Vec::new(),
+            supports_image_analysis: false,
+            supports_pdf_dpi: false,
+            allowed_dpi_values: Vec::new(),
+            supports_mineru_window_tuning: false,
+            manages_local_process: false,
+            runtime_summary: String::new(),
+        }
+    }
+}
+
 fn canonical_provider_id(provider_id: &str) -> &str {
     match provider_id.trim() {
         "mistral_ocr" => "mistral",
@@ -58,44 +78,19 @@ fn mineru_local_descriptor() -> OcrEngineDescriptor {
         display_name: "MinerU 4.5.6（本地 ONNX）".into(),
         supports_parse_tier: true,
         parse_profiles: vec![
-            profile_option(
-                ParseTier::Flash,
-                "flash",
-                "极速",
-                "极速预览（flash）",
-                "快速提取文字与基础版面，适合首次导入预览。",
-            ),
-            profile_option(
-                ParseTier::Basic,
-                "basic",
-                "基础",
-                "本地小模型（basic）",
-                "ONNX 小模型负责版面、OCR、表格与公式，无需加载 VLM。",
-            ),
-            profile_option(
-                ParseTier::Standard,
-                "standard",
-                "标准",
-                "均衡精排（standard）",
-                "小模型 + 1.2B VLM 精修复杂公式与图表，兼顾速度与精度。",
-            ),
-            profile_option(
-                ParseTier::Advanced,
-                "advanced",
-                "高精",
-                "全量视觉（advanced）",
-                "整页交由 1.2B VLM 视觉模型解析，适合扫描件与密集公式页。",
-            ),
+            profile_option(ParseTier::Flash, "flash", "极速", "极速预览（flash）", "快速提取文字与基础版面，适合首次导入预览。"),
+            profile_option(ParseTier::Basic, "basic", "基础", "本地小模型（basic）", "ONNX 小模型负责版面、OCR、表格与公式，无需加载 VLM。"),
+            profile_option(ParseTier::Standard, "standard", "标准", "均衡精排（standard）", "小模型 + 1.2B VLM 精修复杂公式与图表，兼顾速度与精度。"),
+            profile_option(ParseTier::Advanced, "advanced", "高精", "全量视觉（advanced）", "整页交由 1.2B VLM 视觉模型解析，适合扫描件与密集公式页。"),
         ],
-        default_tier: ParseTier::Standard,
         supports_parse_mode: true,
         supported_parse_modes: vec![ParseMode::Auto, ParseMode::Txt, ParseMode::Ocr],
         supports_image_analysis: true,
         supports_pdf_dpi: true,
-        allowed_dpi_values: vec![],
         supports_mineru_window_tuning: true,
         manages_local_process: true,
         runtime_summary: "Folio 自动托管本地 mineru-api（ONNX 小模型 + 1.2B GGUF VLM），按需启动并在空闲后自动卸载。".into(),
+        ..Default::default()
     }
 }
 
@@ -105,38 +100,14 @@ fn ovis_ocr3_descriptor() -> OcrEngineDescriptor {
         display_name: "OvisOCR 3.0（本地 Metal）".into(),
         supports_parse_tier: true,
         parse_profiles: vec![
-            profile_option(
-                ParseTier::Basic,
-                "markdown_fast",
-                "快速",
-                "快速 · Markdown 对齐",
-                "Markdown 快速识别并结合 PDF 原生文本行或版面投影对齐坐标。",
-            ),
-            profile_option(
-                ParseTier::Standard,
-                "standard_markdown",
-                "标准",
-                "标准 · Markdown + 版面定位",
-                "高速 Markdown 识别并结合原生文本行 / 图像版面定位输出完整块级坐标、LaTeX 公式与表格。",
-            ),
-            profile_option(
-                ParseTier::Advanced,
-                "structured",
-                "高精",
-                "高精 · 原生结构化 JSON",
-                "端到端输出带归一化坐标的结构化 JSON、LaTeX 公式与 HTML 表格。",
-            ),
+            profile_option(ParseTier::Basic, "markdown_fast", "快速", "快速 · Markdown 对齐", "Markdown 快速识别并结合 PDF 原生文本行或版面投影对齐坐标。"),
+            profile_option(ParseTier::Standard, "standard_markdown", "标准", "标准 · Markdown + 版面定位", "高速 Markdown 识别并结合原生文本行 / 图像版面定位输出完整块级坐标、LaTeX 公式与表格。"),
+            profile_option(ParseTier::Advanced, "structured", "高精", "高精 · 原生结构化 JSON", "端到端输出带归一化坐标的结构化 JSON、LaTeX 公式与 HTML 表格。"),
         ],
-        default_tier: ParseTier::Standard,
-        supports_parse_mode: false,
-        supported_parse_modes: vec![],
-        supports_image_analysis: false,
         supports_pdf_dpi: true,
-        allowed_dpi_values: vec![],
-        supports_mineru_window_tuning: false,
         manages_local_process: true,
-        runtime_summary:
-            "Folio 自动托管本机 llama-server（Metal 3 并发槽），空闲后自动卸载释放统一内存。".into(),
+        runtime_summary: "Folio 自动托管本机 llama-server（Metal 6 并发槽，按内存自适应），空闲后自动卸载释放统一内存。".into(),
+        ..Default::default()
     }
 }
 
@@ -144,17 +115,10 @@ fn mineru_cloud_descriptor() -> OcrEngineDescriptor {
     OcrEngineDescriptor {
         provider_id: "mineru_cloud".into(),
         display_name: "MinerU Cloud（/api/v4）".into(),
-        supports_parse_tier: false,
-        parse_profiles: vec![],
-        default_tier: ParseTier::Standard,
         supports_parse_mode: true,
         supported_parse_modes: vec![ParseMode::Auto, ParseMode::Ocr],
-        supports_image_analysis: false,
-        supports_pdf_dpi: false,
-        allowed_dpi_values: vec![],
-        supports_mineru_window_tuning: false,
-        manages_local_process: false,
         runtime_summary: "云端 MinerU /api/v4，按路由模型（vlm / pipeline）与解析模式执行。".into(),
+        ..Default::default()
     }
 }
 
@@ -162,19 +126,14 @@ fn textin_descriptor() -> OcrEngineDescriptor {
     OcrEngineDescriptor {
         provider_id: "textin".into(),
         display_name: "TextIn xParse（合合）".into(),
-        supports_parse_tier: false,
-        parse_profiles: vec![],
-        default_tier: ParseTier::Standard,
         supports_parse_mode: true,
         supported_parse_modes: vec![ParseMode::Auto, ParseMode::Txt, ParseMode::Ocr],
-        supports_image_analysis: false,
         supports_pdf_dpi: true,
         allowed_dpi_values: vec![72, 144, 216],
-        supports_mineru_window_tuning: false,
-        manages_local_process: false,
         runtime_summary:
             "云端 TextIn xParse，支持自动 / 文本 / 扫描模式，渲染 DPI 仅支持 72 / 144 / 216。"
                 .into(),
+        ..Default::default()
     }
 }
 
@@ -186,17 +145,8 @@ fn structured_cloud_descriptor(
     OcrEngineDescriptor {
         provider_id: provider_id.into(),
         display_name: display_name.into(),
-        supports_parse_tier: false,
-        parse_profiles: vec![],
-        default_tier: ParseTier::Standard,
-        supports_parse_mode: false,
-        supported_parse_modes: vec![],
-        supports_image_analysis: false,
-        supports_pdf_dpi: false,
-        allowed_dpi_values: vec![],
-        supports_mineru_window_tuning: false,
-        manages_local_process: false,
         runtime_summary: runtime_summary.into(),
+        ..Default::default()
     }
 }
 
@@ -208,17 +158,9 @@ fn vision_llm_ocr_descriptor(
     OcrEngineDescriptor {
         provider_id: provider_id.into(),
         display_name: display_name.into(),
-        supports_parse_tier: false,
-        parse_profiles: vec![],
-        default_tier: ParseTier::Standard,
-        supports_parse_mode: false,
-        supported_parse_modes: vec![],
-        supports_image_analysis: false,
         supports_pdf_dpi: true,
-        allowed_dpi_values: vec![],
-        supports_mineru_window_tuning: false,
-        manages_local_process: false,
         runtime_summary: runtime_summary.into(),
+        ..Default::default()
     }
 }
 
@@ -371,7 +313,7 @@ mod tests {
         assert_eq!(ovis.parse_profiles[1].tier, ParseTier::Standard);
         assert_eq!(ovis.parse_profiles[2].tier, ParseTier::Advanced);
         assert_eq!(ovis.default_tier, ParseTier::Standard);
-        assert!(ovis.runtime_summary.contains("Metal 3 并发槽"));
+        assert!(ovis.runtime_summary.contains("Metal 6 并发槽"));
         assert!(!ovis.supports_parse_mode);
         assert!(ovis.supported_parse_modes.is_empty());
         assert!(!ovis.supports_image_analysis);

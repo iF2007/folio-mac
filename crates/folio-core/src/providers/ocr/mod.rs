@@ -101,12 +101,10 @@ pub trait DocumentParser: Send + Sync {
 }
 
 pub(crate) fn same_origin(base: &str, target: &str) -> bool {
-    let (Ok(b), Ok(t)) = (Url::parse(base), Url::parse(target)) else {
-        return false;
-    };
-    b.scheme().eq_ignore_ascii_case(t.scheme())
-        && b.host_str().map(str::to_ascii_lowercase) == t.host_str().map(str::to_ascii_lowercase)
-        && b.port_or_known_default() == t.port_or_known_default()
+    matches!(
+        (Url::parse(base), Url::parse(target)),
+        (Ok(b), Ok(t)) if crate::core::http::same_origin(&b, &t)
+    )
 }
 
 pub(crate) async fn send_cancellable_until(
@@ -197,7 +195,8 @@ pub(crate) enum PollOutcome<T> {
 }
 
 pub(crate) async fn poll_until_ready<T, F, Fut, OnCancel, CancelFut>(
-    interval: Duration,
+    initial_interval: Duration,
+    max_interval: Duration,
     deadline: tokio::time::Instant,
     label: &str,
     cancel: &CancellationToken,
@@ -210,6 +209,8 @@ where
     OnCancel: FnMut() -> CancelFut,
     CancelFut: std::future::Future<Output = ()>,
 {
+    let cap = max_interval.max(initial_interval);
+    let mut wait = initial_interval;
     loop {
         if cancel.is_cancelled() {
             on_cancel().await;
@@ -220,10 +221,13 @@ where
         }
         match step().await? {
             PollOutcome::Ready(val) => return Ok(val),
-            PollOutcome::Pending => tokio::select! {
-                _ = cancel.cancelled() => { on_cancel().await; return Err(OcrError::Canceled); }
-                _ = tokio::time::sleep(interval) => {}
-            },
+            PollOutcome::Pending => {
+                tokio::select! {
+                    _ = cancel.cancelled() => { on_cancel().await; return Err(OcrError::Canceled); }
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                wait = wait.saturating_mul(2).min(cap);
+            }
         }
     }
 }

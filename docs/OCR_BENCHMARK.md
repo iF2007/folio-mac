@@ -2,6 +2,25 @@
 
 This document reports reproducible accuracy, latency, memory, and architecture measurements on Apple Silicon (**Apple M5 `Mac17,3` fanless, 10 cores [4P + 6E], 16.0 GiB unified memory, macOS `27.3.1` / `arm64`**) using both the self-authored `CC0-1.0` 10-case / 12-page suite in [`tests/ocr_cases/`](../tests/ocr_cases/) and a real local PDF (`bk_0e728ff4fc42ff32/source.pdf`).
 
+## 0A. `v0.1.1-alpha.4` 4-Layer Single-PDF OCR Pipeline & Codebase Slimming
+
+**Verdict: Faster (`6.72×` on 12-page default `Auto` vs `v0.1.1-alpha.3` sequential, `13.60×` vs `d144a9e`; `4.53×` on strict `ParseMode::Ocr`; `2.70×` on pure 6-slot Metal VLM batch vs `alpha.3` 3-slot; `18.8×–21.2×` on real local PDF), with higher accuracy (`MeanSim 0.9972` Auto / `0.9935` Ocr, `KeyTerms 70/70`, `TableF1 1.000`, `EqSim 0.972`, `Inv 0`, `BBoxErr 0`) and `-5,571` net production LOC (`-11.7%`).**
+
+### Measured Results (`--release`, idle Apple M5 `uptime` load `4.63`, zero errors)
+
+| Workload | `d144a9e` (`alpha.2`) | `v0.1.1-alpha.3` | `v0.1.1-alpha.4` | Speedup vs `alpha.3` / `d144a9e` | Quality & Peak RSS |
+| :--- | :--- | :--- | :--- | :---: | :--- |
+| **4-Layer Single-PDF `Auto` (12p)** (`live_single_pdf_4layer_e2e_benchmark`) | `167.95 s` seq | `82.96 s` seq | **`12.35 s`** (`1,029 ms/p`, `58.3 p/m`) | **`6.72×`** / **`13.60×`** | `MeanSim 0.9972`, `KeyTerms 70/70`, `TableF1 1.000`, `EqSim 0.972`, `Inv 0`, `BBoxErr 0`, RSS `1,169 MiB` |
+| **4-Layer Strict `Ocr` (12p)** (`live_single_pdf_4layer_e2e_benchmark`) | `167.95 s` seq | `82.96 s` seq | **`18.31 s`** (`1,526 ms/p`, `39.3 p/m`) | **`4.53×`** / **`9.17×`** | `MeanSim 0.9935`, `KeyTerms 70/70`, `TableF1 1.000`, `EqSim 0.972`, `Inv 0`, `BBoxErr 0` |
+| **Pure Metal VLM Batch (12p)** (`eval_ocr.py`, `p=6`, `text-first`, `cache-prompt`, `q8_0` KV, `-ub 512`, auto-crop) | `101.45 s` (`p=2`) | `31.91 s` (`p=3`) | **`11.81 s`** (`984 ms/p`, `61.0 p/m`, cold `480 ms`) | **`2.70×`** / **`8.59×`** | `MeanSim 0.9951`, `KeyTerms 68/70`, `TableF1 1.000`, `EqSim 0.972`, `Inv 0`, `BBoxErr 0`, srvRSS `1,203 MB` |
+| **Live Rust Image E2E** (`live_ovisocr3_e2e`, 6 images + FTS5) | `53.66 s` | `21.83 s` | **`9.68 s`** (cold `1,040 ms`) | **`2.26×`** / **`5.54×`** | `6/6` images + FTS5 pass, RSS `1,282 MiB` |
+| **Live Rust Desktop PDF E2E** (`live_ovisocr3_desktop_pdf_jpeg_e2e`, 4 PDFs / 6p) | `147.46 s` | `50.62 s` | **`17.29 s`** | **`2.93×`** / **`8.53×`** | `4/4` PDFs + FTS5 pass, RSS `1,212 MiB` |
+| **Real User PDF** (`bk_0e728ff4fc42ff32/source.pdf`, 1p) | `14.64–15.71 s` | `4.91–5.24 s` | **`277.9 ms` (`Auto`) / `232.0 ms` (`Ocr`)** | **`18.8×–21.2×`** / **`56×–63×`** | `13` blocks, `535` chars, `0` errors |
+
+- **Raw JSON**: [`tests/ocr_cases/results/ovisocr3_v0.1.1_alpha4_m5.json`](../tests/ocr_cases/results/ovisocr3_v0.1.1_alpha4_m5.json).
+- **Primary limiter**: On `v0.1.1-alpha.4`, residual wall time in `Auto` (`12.35 s`) is bounded by Metal VLM decoding on scanned tables (`03`, `07`), equations (`06`), and isolated hybrid crops (`01`, `04 p1`).
+- **Production LOC (`v0.1.1-alpha.3` → `v0.1.1-alpha.4`)**: `47,425 → 41,854` prod lines (**`-5,571` / `-11.7%`** net, including all new 4-layer OCR, Vision ANE, and GitHub updater code).
+
 ## 0. `v0.1.1-alpha.3` First-Principles OCR Optimization (vs `d144a9e` Baseline)
 
 **Verdict: Faster (`2.46×–3.18×` paired pure-OCR speedup across all three real `ParseMode::Ocr` workloads; `3.32×–4.47×` cool), with lower peak RSS (`-2 MB` to `-157 MB`), zero accuracy regression, zero bbox violations, zero placeholder bboxes, and zero errors.**

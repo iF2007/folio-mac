@@ -1,19 +1,21 @@
-//! Background parse worker: dynamically sized to `OVIS_OCR3_PROFILE.default_parallel`
-//! gated by per-engine semaphores (`mineru_local = 1`, `ovis_ocr3 = default_parallel`),
-//! overlapping CPU CoreGraphics JPEG rendering with concurrent Metal VLM slots, plus 15s
-//! idle VLM unloader.
+//! Background parse worker sized to `recommended_vlm_parallel + 2`, overlapping CPU rendering
+//! and DB writes with bounded MinerU batching and concurrent local VLM slots.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use folio_core::{
-    enqueue_flash_then_refine, inspect_local_runtime_for_mirror, load_or_create_engine_config,
-    normalize_tier_for_engine, sync_mineru_packs, ParseTier,
+    enqueue_pages_smart, inspect_local_runtime_for_mirror, load_or_create_engine_config,
+    normalize_tier_for_engine, recommended_vlm_parallel, sync_mineru_packs, AppSettings,
+    BookRecord, CapabilityId, JobLease, JobPriority, McpServerConfig, MinerUSetupChoice, ParseTier,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::commands::workspace::reparse_page_inner;
-use crate::commands::{apply_runtime_settings, load_app_settings, start_mineru_and_wait, AppState};
+use crate::commands::workspace::{reparse_mineru_batch_inner, reparse_page_inner};
+use crate::commands::{
+    apply_runtime_settings, host_memory_mb, load_app_settings, start_mineru_and_wait, AppState,
+};
 
 #[derive(Clone, serde::Serialize)]
 struct ParseJobEvent {
@@ -23,16 +25,25 @@ struct ParseJobEvent {
     error: Option<String>,
 }
 
-fn emit_job(app: &AppHandle, book_id: String, page_idx: u32, status: &str, error: Option<String>) {
-    let _ = app.emit(
-        "parse-job-updated",
-        ParseJobEvent {
-            book_id,
-            page_idx: Some(page_idx),
-            status: status.into(),
-            error,
-        },
-    );
+fn ocr_provider(s: &AppSettings, only_enabled: bool) -> Option<&str> {
+    s.service_hub
+        .routes
+        .iter()
+        .find(|r| r.capability == CapabilityId::Ocr && (!only_enabled || r.enabled))
+        .and_then(|r| r.provider_id.as_deref())
+}
+
+fn should_auto_start_local_mineru(s: &AppSettings) -> bool {
+    s.setup.auto_start_mineru
+        && s.setup.mineru_choice != MinerUSetupChoice::Later
+        && ocr_provider(s, true) == Some("mineru_local")
+}
+
+fn insert_book_paths(state: &AppState, books: &[BookRecord]) {
+    let mut paths = state.book_paths.lock().unwrap_or_else(|e| e.into_inner());
+    for book in books {
+        paths.insert(book.id.clone(), PathBuf::from(&book.file_path));
+    }
 }
 
 pub async fn bootstrap_runtime(app: AppHandle) {
@@ -46,18 +57,17 @@ pub async fn bootstrap_runtime(app: AppHandle) {
     };
     insert_book_paths(&state, &books);
 
-    let (mineru_app, idle_app) = (app.clone(), app.clone());
-    tokio::spawn(async move { auto_start_mineru_if_ready(&mineru_app).await });
-    tokio::spawn(async move { run_vlm_idle_unloader(idle_app).await });
-
+    tokio::spawn(auto_start_mineru_if_ready(app.clone()));
+    tokio::spawn(run_vlm_idle_unloader(app.clone()));
     tokio::join!(
         restore_mcp_config(&app),
         refresh_library_runtime_with_books(&app, books)
     );
-    let worker_count = (folio_core::OVIS_OCR3_PROFILE.default_parallel as usize).max(2);
+
+    let host_mb = host_memory_mb().unwrap_or(folio_core::DEFAULT_TOTAL_UNIFIED_MEMORY_MB);
+    let worker_count = (recommended_vlm_parallel(host_mb).max(2) as usize) + 2;
     for _ in 1..worker_count {
-        let worker_app = app.clone();
-        tokio::spawn(async move { run_parse_worker(worker_app).await });
+        tokio::spawn(run_parse_worker(app.clone()));
     }
     run_parse_worker(app).await;
 }
@@ -78,24 +88,7 @@ async fn run_vlm_idle_unloader(app: AppHandle) {
     }
 }
 
-fn insert_book_paths(state: &AppState, books: &[folio_core::BookRecord]) {
-    let mut paths = state.book_paths.lock().unwrap_or_else(|e| e.into_inner());
-    for book in books {
-        paths.insert(book.id.clone(), std::path::PathBuf::from(&book.file_path));
-    }
-}
-
-fn should_auto_start_local_mineru(s: &folio_core::AppSettings) -> bool {
-    s.setup.auto_start_mineru
-        && s.setup.mineru_choice != folio_core::MinerUSetupChoice::Later
-        && s.service_hub.routes.iter().any(|r| {
-            r.capability == folio_core::CapabilityId::Ocr
-                && r.enabled
-                && r.provider_id.as_deref() == Some("mineru_local")
-        })
-}
-
-async fn auto_start_mineru_if_ready(app: &AppHandle) {
+async fn auto_start_mineru_if_ready(app: AppHandle) {
     let state = app.state::<AppState>();
     let Ok(s) = load_app_settings(&state).await else {
         return;
@@ -123,16 +116,17 @@ async fn auto_start_mineru_if_ready(app: &AppHandle) {
     })
     .await
     .unwrap_or(false);
-    if ready {
-        if let Ok(latest) = load_app_settings(&state).await {
-            if should_auto_start_local_mineru(&latest) && !state.mineru.lock().await.is_running() {
-                apply_runtime_settings(&state, &latest).await;
-                if let Err(err) =
-                    start_mineru_and_wait(&state, Duration::from_secs(120), "MinerU 健康检查未通过")
-                        .await
-                {
-                    tracing::warn!(error = %err, "启动时未能自动拉起 MinerU");
-                }
+    if !ready {
+        return;
+    }
+    if let Ok(latest) = load_app_settings(&state).await {
+        if should_auto_start_local_mineru(&latest) && !state.mineru.lock().await.is_running() {
+            apply_runtime_settings(&state, &latest).await;
+            if let Err(err) =
+                start_mineru_and_wait(&state, Duration::from_secs(120), "MinerU 健康检查未通过")
+                    .await
+            {
+                tracing::warn!(error = %err, "启动时未能自动拉起 MinerU");
             }
         }
     }
@@ -148,7 +142,7 @@ pub async fn refresh_library_runtime(app: &AppHandle) {
     }
 }
 
-async fn refresh_library_runtime_with_books(app: &AppHandle, books: Vec<folio_core::BookRecord>) {
+async fn refresh_library_runtime_with_books(app: &AppHandle, books: Vec<BookRecord>) {
     let state = app.state::<AppState>();
     let Ok(db) = state.db_handle().await else {
         return;
@@ -160,14 +154,9 @@ async fn refresh_library_runtime_with_books(app: &AppHandle, books: Vec<folio_co
         .unwrap_or(ParseTier::Standard);
     let ocr = settings
         .as_ref()
-        .and_then(|s| {
-            s.service_hub
-                .routes
-                .iter()
-                .find(|r| r.capability == folio_core::CapabilityId::Ocr)
-                .and_then(|r| r.provider_id.clone())
-        })
-        .unwrap_or_else(|| "mineru_local".into());
+        .and_then(|s| ocr_provider(s, false))
+        .unwrap_or("mineru_local")
+        .to_string();
     let tier = normalize_tier_for_engine(&ocr, raw_tier);
 
     for mut book in books {
@@ -175,7 +164,7 @@ async fn refresh_library_runtime_with_books(app: &AppHandle, books: Vec<folio_co
             let (pdf, id, path) = (
                 Arc::clone(&state.pdf_backend),
                 book.id.clone(),
-                std::path::PathBuf::from(&book.file_path),
+                PathBuf::from(&book.file_path),
             );
             if let Ok(Ok(n)) =
                 tokio::task::spawn_blocking(move || pdf.open_document(&id, &path)).await
@@ -203,7 +192,15 @@ async fn refresh_library_runtime_with_books(app: &AppHandle, books: Vec<folio_co
         let pages = book.page_count.max(1);
         if (0..pages).any(|p| !indexed.contains(&p)) {
             let vis = [book.last_page_idx.min(pages.saturating_sub(1))];
-            enqueue_flash_then_refine(&state.scheduler, &book.id, pages, &vis, tier, &ocr);
+            enqueue_pages_smart(
+                &state.scheduler,
+                &book.id,
+                pages,
+                &vis,
+                tier,
+                &ocr,
+                book.file_format == "pdf",
+            );
         }
     }
 }
@@ -219,13 +216,13 @@ async fn restore_mcp_config(app: &AppHandle) {
     else {
         return;
     };
-    let Ok(cfg) = serde_json::from_str::<folio_core::McpServerConfig>(&raw) else {
+    let Ok(cfg) = serde_json::from_str::<McpServerConfig>(&raw) else {
         return;
     };
     if !folio_core::is_loopback_bind_addr(&cfg.bind_addr) {
         return;
     }
-    let enforced = folio_core::McpServerConfig {
+    let enforced = McpServerConfig {
         read_only: true,
         ..cfg
     };
@@ -237,6 +234,36 @@ async fn restore_mcp_config(app: &AppHandle) {
     *state.mcp_config.lock().unwrap_or_else(|e| e.into_inner()) = enforced;
 }
 
+fn finish_lease(
+    app: &AppHandle,
+    lease: JobLease,
+    book_id: &str,
+    status: &str,
+    error: Option<String>,
+) {
+    let page_idx = Some(lease.snapshot.page_idx.unwrap_or(0));
+    let _ = app.emit(
+        "parse-job-updated",
+        ParseJobEvent {
+            book_id: book_id.into(),
+            page_idx,
+            status: status.into(),
+            error: error.clone(),
+        },
+    );
+    match (status, error) {
+        ("completed", _) => {
+            lease.mark_completed();
+        }
+        ("failed", Some(e)) => {
+            lease.mark_failed(e);
+        }
+        _ => {
+            lease.release();
+        }
+    }
+}
+
 async fn run_parse_worker(app: AppHandle) {
     loop {
         let state = app.state::<AppState>();
@@ -245,19 +272,72 @@ async fn run_parse_worker(app: AppHandle) {
             lease.release();
             continue;
         }
-        let (book_id, page_idx, tier, engine_id) = (
+        let (book_id, page_idx, tier, engine_id, priority) = (
             lease.snapshot.book_id.clone(),
             lease.snapshot.page_idx.unwrap_or(0),
             lease.snapshot.tier.unwrap_or(ParseTier::Flash),
             lease.snapshot.engine_id.clone(),
+            lease.snapshot.priority,
         );
-        let _permit = match engine_id.as_str() {
-            "mineru_local" => state.mineru_sem.acquire().await.ok(),
-            id if folio_core::vlm_ocr_profile(id).is_some() => {
-                state.local_vlm_sem.acquire().await.ok()
-            }
-            _ => None,
+        // MinerU holds `mineru_sem` (1 window) and batches contiguous non-P1 pages;
+        // local VLM takes `local_vlm_sem` strictly around GPU inference inside `parse_via_provider`.
+        let _mineru_permit = if engine_id == "mineru_local" {
+            state.mineru_sem.acquire().await.ok()
+        } else {
+            None
         };
+        if engine_id == "mineru_local" && priority != JobPriority::P1VisiblePage {
+            let extra = state.scheduler.claim_contiguous_pending_pages(
+                &book_id,
+                &engine_id,
+                tier,
+                page_idx + 1,
+                15,
+            );
+            if !extra.is_empty() {
+                let mut leases = Vec::with_capacity(1 + extra.len());
+                leases.push(lease);
+                leases.extend(extra);
+                let pages: Vec<u32> = leases.iter().filter_map(|l| l.snapshot.page_idx).collect();
+                let cancel = leases[0].cancel_token.clone();
+                match reparse_mineru_batch_inner(
+                    &state,
+                    book_id.clone(),
+                    &pages,
+                    tier,
+                    cancel.clone(),
+                )
+                .await
+                {
+                    Ok(done) => {
+                        for l in leases {
+                            if done.contains(&l.snapshot.page_idx.unwrap_or(0)) {
+                                finish_lease(&app, l, &book_id, "completed", None);
+                            } else {
+                                finish_lease(
+                                    &app,
+                                    l,
+                                    &book_id,
+                                    "failed",
+                                    Some("批量解析未返回该页结果。".into()),
+                                );
+                            }
+                        }
+                    }
+                    Err(_) if cancel.is_cancelled() => {
+                        for l in leases {
+                            finish_lease(&app, l, &book_id, "canceled", None);
+                        }
+                    }
+                    Err(err) => {
+                        for l in leases {
+                            finish_lease(&app, l, &book_id, "failed", Some(err.clone()));
+                        }
+                    }
+                }
+                continue;
+            }
+        }
         match reparse_page_inner(
             &state,
             book_id.clone(),
@@ -270,18 +350,11 @@ async fn run_parse_worker(app: AppHandle) {
         )
         .await
         {
-            Ok(_) => {
-                emit_job(&app, book_id, page_idx, "completed", None);
-                lease.mark_completed();
-            }
+            Ok(_) => finish_lease(&app, lease, &book_id, "completed", None),
             Err(_) if lease.cancel_token.is_cancelled() => {
-                emit_job(&app, book_id, page_idx, "canceled", None);
-                lease.release();
+                finish_lease(&app, lease, &book_id, "canceled", None);
             }
-            Err(err) => {
-                emit_job(&app, book_id, page_idx, "failed", Some(err.clone()));
-                lease.mark_failed(err);
-            }
+            Err(err) => finish_lease(&app, lease, &book_id, "failed", Some(err)),
         }
     }
 }

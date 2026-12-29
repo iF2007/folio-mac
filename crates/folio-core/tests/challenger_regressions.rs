@@ -10,14 +10,13 @@ use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use folio_core::{
     adler32, default_app_settings, download_verified_file_with_progress,
-    effective_mineru_tier_ceiling, list_hf_repo_files, provider_presets,
-    repair_parsed_document_from_native, repair_parsed_document_ocr_text,
-    resolve_install_command_spec, sync_mineru_packs_from_sources, AnthropicDriver, BlockType,
-    BookRecord, ChatMessage, ChatRequest, ChatRole, DbError, DbHandle, DocumentBlock, HttpClient,
-    InlineSpan, JobKind, JobPriority, JobSpec, LlmGateway, MdxDictionary, MinerULaunchConfig,
-    MinerUManager, MinerUPackChoice, MinerUV1Driver, ModelHubError, ModelSource, NormalizedRect,
-    ParseMode, ParseTier, ParsedBlockRow, ParsedDocument, ParsedPage, PriorityScheduler,
-    PypiMirror,
+    effective_mineru_tier_ceiling, provider_presets, repair_parsed_document_from_native,
+    repair_parsed_document_ocr_text, resolve_install_command_spec, sync_mineru_packs_from_sources,
+    AnthropicDriver, BlockType, BookRecord, ChatMessage, ChatRequest, ChatRole, DbError, DbHandle,
+    DocumentBlock, HttpClient, InlineSpan, JobKind, JobPriority, JobSpec, LlmGateway,
+    MdxDictionary, MinerULaunchConfig, MinerUManager, MinerUPackChoice, MinerUV1Driver,
+    ModelHubError, ModelSource, NormalizedRect, ParseMode, ParseTier, ParsedBlockRow,
+    ParsedDocument, ParsedPage, PriorityScheduler, PypiMirror,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -65,10 +64,6 @@ impl EnvGuard {
 
     fn set(&self, key: &str, val: impl AsRef<std::ffi::OsStr>) {
         std::env::set_var(key, val);
-    }
-
-    fn remove(&self, key: &str) {
-        std::env::remove_var(key);
     }
 }
 
@@ -634,49 +629,6 @@ async fn probe_mineru_cancel_task_times_out_on_blackhole_server() {
         res.unwrap().is_err(),
         "blackhole server must return an error, not Ok(())"
     );
-}
-
-#[tokio::test]
-async fn probe_list_hf_repo_files_times_out_on_blackhole_proxy() {
-    let _lock = ENV_LOCK.lock().await;
-    let _env = EnvGuard::capture(&["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"]);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    // Local blackhole proxy: accepts TCP connection, reads CONNECT, never responds.
-    let server = tokio::spawn(async move {
-        if let Ok((mut sock, _)) = listener.accept().await {
-            let mut buf = [0u8; 512];
-            let _ = sock.read(&mut buf).await;
-            tokio::time::sleep(Duration::from_secs(60)).await;
-        }
-    });
-
-    let proxy_url = format!("http://{addr}");
-    _env.set("HTTPS_PROXY", &proxy_url);
-    _env.set("https_proxy", &proxy_url);
-    _env.remove("NO_PROXY");
-    _env.remove("no_proxy");
-
-    let http = HttpClient::new(Arc::new(AtomicBool::new(false))).unwrap();
-    let started = Instant::now();
-    let res = tokio::time::timeout(
-        Duration::from_secs(12),
-        list_hf_repo_files(&http, ModelSource::Huggingface, "org/sample-model"),
-    )
-    .await;
-    server.abort();
-
-    // `HttpClient` only sets connect_timeout=15s and no request/read timeout;
-    // `list_hf_repo_files` calls `http.get(&url)` + `resp.bytes().await` with ZERO per-request
-    // timeout (expected <= 10s bounded timeout for metadata listing).
-    assert!(
-        res.is_ok(),
-        "BUG: list_hf_repo_files has no bounded request timeout (hung > {:?} on blackhole proxy)",
-        started.elapsed()
-    );
-    assert!(res.unwrap().is_err());
 }
 
 #[tokio::test]

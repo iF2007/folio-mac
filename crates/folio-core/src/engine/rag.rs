@@ -142,143 +142,104 @@ pub fn validate_citations(text: &str, allowed_ids: &HashSet<u32>) -> CitationVal
     }
 }
 
-fn is_code_index_prefix(bytes: &[u8], bracket_pos: usize) -> bool {
-    if bracket_pos == 0 {
+fn is_code_index_prefix(bytes: &[u8], pos: usize) -> bool {
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    if pos == 0 || !is_ident(bytes[pos - 1]) {
         return false;
     }
-    let prev = bytes[bracket_pos - 1];
-    if !(prev.is_ascii_alphanumeric() || prev == b'_') {
-        return false;
-    }
-    let mut start = bracket_pos - 1;
-    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+    let mut start = pos - 1;
+    while start > 0 && is_ident(bytes[start - 1]) {
         start -= 1;
     }
-    let ident = &bytes[start..bracket_pos];
-    // Preserve lowercase code identifiers (`arr[0]`, `dp[1]`, `vec_a[2]`) and mixed/numeric
-    // names (`myArr[1]`, `v2[0]`), while still stripping TitleCase prose like `Theorem[99]`.
+    let ident = &bytes[start..pos];
+    // Keep lowercase/underscore/mixed/numeric identifiers (`arr[0]`, `myArr[1]`, `v2[0]`).
     ident[0].is_ascii_lowercase()
         || ident[0] == b'_'
         || ident.iter().any(|&b| b == b'_' || b.is_ascii_digit())
 }
 
+fn find_delim_end(text: &str, i: usize, open_len: usize, close: &str) -> Option<usize> {
+    text[i + open_len..]
+        .find(close)
+        .map(|r| i + open_len + r + close.len())
+}
+
 fn compute_protected_ranges(text: &str) -> Vec<(usize, usize)> {
     let bytes = text.as_bytes();
-    let mut ranges = Vec::new();
-    let mut i = 0;
+    let (mut ranges, mut i) = (Vec::new(), 0);
     while i < bytes.len() {
-        // Fenced code blocks: ``` ... ``` (or EOF)
         if bytes[i] == b'`' && text[i..].starts_with("```") {
-            let start = i;
-            let after_open = i + 3;
-            if let Some(rel) = text[after_open..].find("```") {
-                let end = after_open + rel + 3;
-                ranges.push((start, end));
-                i = end;
-                continue;
-            }
-            ranges.push((start, bytes.len()));
-            break;
-        }
-        // Inline code spans: matching run of backticks
-        if bytes[i] == b'`' {
-            let start = i;
-            let mut ticks = 0;
-            while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
-                ticks += 1;
-            }
-            let needle = &text[start..start + ticks];
-            let mut search = start + ticks;
-            let mut matched_end = None;
-            while let Some(rel) = text[search..].find(needle) {
-                let pos = search + rel;
-                let before_ok = pos == 0 || bytes[pos - 1] != b'`';
-                let after_ok = pos + ticks >= bytes.len() || bytes[pos + ticks] != b'`';
-                if before_ok && after_ok {
-                    matched_end = Some(pos + ticks);
-                    break;
-                }
-                search = pos + 1;
-            }
-            if let Some(end) = matched_end {
-                ranges.push((start, end));
-                i = end;
-                continue;
-            }
-            i = start + ticks;
+            let end = find_delim_end(text, i, 3, "```").unwrap_or(bytes.len());
+            ranges.push((i, end));
+            i = end;
             continue;
         }
-        // Escaped delimiters stay literal
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'$' => {
-                    i += 2;
-                    continue;
+        if bytes[i] == b'`' {
+            let ticks = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let needle = &text[i..i + ticks];
+            let mut search = i + ticks;
+            let matched = loop {
+                let Some(rel) = text[search..].find(needle) else {
+                    break None;
+                };
+                let pos = search + rel;
+                if (pos == 0 || bytes[pos - 1] != b'`') && bytes.get(pos + ticks) != Some(&b'`') {
+                    break Some(pos + ticks);
                 }
-                b'[' => {
-                    if let Some(rel) = text[i + 2..].find("\\]") {
-                        let end = i + 2 + rel + 2;
-                        ranges.push((i, end));
-                        i = end;
-                        continue;
-                    }
-                }
-                b'(' => {
-                    if let Some(rel) = text[i + 2..].find("\\)") {
-                        let end = i + 2 + rel + 2;
-                        ranges.push((i, end));
-                        i = end;
-                        continue;
-                    }
-                }
-                _ => {}
-            }
-        }
-        // Display math: $$ ... $$
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'$' {
-            if let Some(rel) = text[i + 2..].find("$$") {
-                let end = i + 2 + rel + 2;
+                search = pos + 1;
+            };
+            if let Some(end) = matched {
                 ranges.push((i, end));
                 i = end;
+            } else {
+                i += ticks;
+            }
+            continue;
+        }
+        let delim = match (bytes[i], bytes.get(i + 1).copied()) {
+            (b'\\', Some(b'$')) => {
+                i += 2;
                 continue;
             }
-        }
-        // Inline math: $ ... $
-        if bytes[i] == b'$' && i + 1 < bytes.len() && !bytes[i + 1].is_ascii_whitespace() {
-            let mut j = i + 1;
-            let mut end_opt = None;
-            while j < bytes.len() && bytes[j] != b'\n' {
-                if bytes[j] == b'\\' {
-                    j += 2;
-                    continue;
-                }
-                if bytes[j] == b'$' {
-                    if j > i + 1 && !bytes[j - 1].is_ascii_whitespace() {
-                        end_opt = Some(j + 1);
+            (b'\\', Some(b'[')) => find_delim_end(text, i, 2, "\\]"),
+            (b'\\', Some(b'(')) => find_delim_end(text, i, 2, "\\)"),
+            (b'$', Some(b'$')) => find_delim_end(text, i, 2, "$$"),
+            (b'$', Some(n)) if !n.is_ascii_whitespace() => {
+                let mut j = i + 1;
+                let mut end = None;
+                while j < bytes.len() && bytes[j] != b'\n' {
+                    if bytes[j] == b'\\' {
+                        j += 2;
+                        continue;
                     }
-                    break;
+                    if bytes[j] == b'$' {
+                        if j > i + 1 && !bytes[j - 1].is_ascii_whitespace() {
+                            end = Some(j + 1);
+                        }
+                        break;
+                    }
+                    j += 1;
                 }
-                j += 1;
+                end
             }
-            if let Some(end) = end_opt {
-                ranges.push((i, end));
-                i = end;
-                continue;
-            }
+            _ => None,
+        };
+        if let Some(end) = delim {
+            ranges.push((i, end));
+            i = end;
+            continue;
         }
-        i += text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
     }
     ranges
 }
 
-/// Encode an `f32` vector into compact little-endian IEEE 754 `f16` bytes + sign-bit binary blob.
+/// Encode an `f32` vector into little-endian IEEE 754 `f16` bytes + sign-bit binary blob.
 pub fn encode_vector_f16_and_binary(vec: &[f32]) -> (Vec<u8>, Vec<u8>) {
     let mut f16_blob = Vec::with_capacity(vec.len() * 2);
-    let bin_len = vec.len().div_ceil(8);
-    let mut bin_blob = vec![0u8; bin_len];
+    let mut bin_blob = vec![0u8; vec.len().div_ceil(8)];
     for (i, &v) in vec.iter().enumerate() {
-        let bits = f32_to_f16_bits(v);
-        f16_blob.extend_from_slice(&bits.to_le_bytes());
+        f16_blob.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
         if v >= 0.0 {
             bin_blob[i / 8] |= 1 << (i % 8);
         }
@@ -286,87 +247,64 @@ pub fn encode_vector_f16_and_binary(vec: &[f32]) -> (Vec<u8>, Vec<u8>) {
     (f16_blob, bin_blob)
 }
 
-/// Encode only the sign-bit binary blob of an `f32` vector (avoids `f16` work for queries).
 #[inline]
 fn encode_binary_sign_bits(vec: &[f32]) -> Vec<u8> {
-    let mut bin_blob = vec![0u8; vec.len().div_ceil(8)];
-    for (byte, chunk) in bin_blob.iter_mut().zip(vec.chunks(8)) {
-        let mut bits = 0u8;
-        for (bit, &v) in chunk.iter().enumerate() {
-            if v >= 0.0 {
-                bits |= 1 << bit;
-            }
-        }
-        *byte = bits;
+    let mut out = vec![0u8; vec.len().div_ceil(8)];
+    for (byte, chunk) in out.iter_mut().zip(vec.chunks(8)) {
+        *byte = chunk
+            .iter()
+            .enumerate()
+            .fold(0u8, |acc, (b, &v)| acc | (u8::from(v >= 0.0) << b));
     }
-    bin_blob
+    out
 }
 
-/// Compute Hamming distance between two equal-length binary sign-bit vectors via 64-bit XOR + POPCNT.
+/// Compute Hamming distance between two sign-bit vectors via 64-bit XOR + POPCNT.
 #[inline]
 pub fn binary_hamming_distance(a: &[u8], b: &[u8]) -> u32 {
     let n = a.len().min(b.len());
-    let (a, b) = (&a[..n], &b[..n]);
-    let mut dist = 0_u32;
-    let mut i = 0;
-    while i + 8 <= n {
-        let xa = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap());
-        let xb = u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
-        dist += (xa ^ xb).count_ones();
-        i += 8;
-    }
-    while i < n {
-        dist += (a[i] ^ b[i]).count_ones();
-        i += 1;
-    }
-    dist
+    let (ac, ar) = a[..n].as_chunks::<8>();
+    let (bc, br) = b[..n].as_chunks::<8>();
+    ac.iter()
+        .zip(bc.iter())
+        .map(|(xa, xb)| (u64::from_ne_bytes(*xa) ^ u64::from_ne_bytes(*xb)).count_ones())
+        .sum::<u32>()
+        + ar.iter()
+            .zip(br.iter())
+            .map(|(xa, xb)| (xa ^ xb).count_ones())
+            .sum::<u32>()
 }
 
-/// Validate and optionally rescale a query vector so `q * q` and `q * d` never overflow
-/// `f32` (e.g. for `[1e20, 1e20, 0, 0]`) while keeping zero allocation on normal embeddings.
-/// Returns `None` if `query` is empty, contains any `NaN`/`Inf`, or has zero norm.
 #[inline]
 fn prepare_query_for_cosine(query: &[f32]) -> Option<(Cow<'_, [f32]>, f64)> {
     if query.is_empty() {
         return None;
     }
-    let mut max_abs = 0.0_f32;
-    let mut norm_q = 0.0_f64;
+    let (mut max_abs, mut norm_q) = (0.0_f32, 0.0_f64);
     for &q in query {
         if !q.is_finite() {
             return None;
         }
-        let a = q.abs();
-        if a > max_abs {
-            max_abs = a;
-        }
-        let q64 = f64::from(q);
-        norm_q += q64 * q64;
+        max_abs = max_abs.max(q.abs());
+        norm_q += f64::from(q) * f64::from(q);
     }
-    if max_abs == 0.0 || !(norm_q.is_finite() && norm_q > 0.0) {
+    if max_abs == 0.0 || !norm_q.is_finite() || norm_q <= 0.0 {
         return None;
     }
-    // Rescale extreme-magnitude finite vectors once (O(dim)) so hot-loop f32 dot products
-    // never overflow or underflow. Normal unit/bounded embeddings stay zero-copy.
-    if !(1e-15_f32..=1e15_f32).contains(&max_abs) {
-        let inv = 1.0_f64 / f64::from(max_abs);
-        let mut scaled = Vec::with_capacity(query.len());
-        let mut scaled_norm = 0.0_f64;
-        for &q in query {
-            let s = (f64::from(q) * inv) as f32;
-            let s64 = f64::from(s);
-            scaled_norm += s64 * s64;
-            scaled.push(s);
-        }
-        if !(scaled_norm.is_finite() && scaled_norm > 1e-16) {
-            return None;
-        }
-        Some((Cow::Owned(scaled), scaled_norm))
-    } else if norm_q > 1e-16 {
-        Some((Cow::Borrowed(query), norm_q))
-    } else {
-        None
+    if (1e-15_f32..=1e15_f32).contains(&max_abs) {
+        return (norm_q > 1e-16).then_some((Cow::Borrowed(query), norm_q));
     }
+    let inv = 1.0_f64 / f64::from(max_abs);
+    let mut scaled_norm = 0.0_f64;
+    let scaled: Vec<f32> = query
+        .iter()
+        .map(|&q| {
+            let s = (f64::from(q) * inv) as f32;
+            scaled_norm += f64::from(s) * f64::from(s);
+            s
+        })
+        .collect();
+    (scaled_norm.is_finite() && scaled_norm > 1e-16).then_some((Cow::Owned(scaled), scaled_norm))
 }
 
 #[inline]
@@ -382,18 +320,10 @@ fn cosine_f32_f16_with_norm_q(
     {
         return 0.0;
     }
-    let mut dot0 = 0.0_f32;
-    let mut dot1 = 0.0_f32;
-    let mut dot2 = 0.0_f32;
-    let mut dot3 = 0.0_f32;
-    let mut nd0 = 0.0_f32;
-    let mut nd1 = 0.0_f32;
-    let mut nd2 = 0.0_f32;
-    let mut nd3 = 0.0_f32;
-
+    let (mut dot0, mut dot1, mut dot2, mut dot3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    let (mut nd0, mut nd1, mut nd2, mut nd3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
     let (q_chunks, q_rem) = query.as_chunks::<4>();
     let (b_chunks, b_rem) = f16_blob.as_chunks::<8>();
-
     for (qc, bc) in q_chunks.iter().zip(b_chunks.iter()) {
         let d0 = lut[u16::from_le_bytes([bc[0], bc[1]]) as usize];
         let d1 = lut[u16::from_le_bytes([bc[2], bc[3]]) as usize];
@@ -408,22 +338,17 @@ fn cosine_f32_f16_with_norm_q(
         nd2 += d2 * d2;
         nd3 += d3 * d3;
     }
-
-    let mut dot = (dot0 + dot1) + (dot2 + dot3);
-    let mut norm_d = (nd0 + nd1) + (nd2 + nd3);
+    let (mut dot, mut norm_d) = ((dot0 + dot1) + (dot2 + dot3), (nd0 + nd1) + (nd2 + nd3));
     for (&q, pair) in q_rem.iter().zip(b_rem.as_chunks::<2>().0) {
         let d = lut[u16::from_le_bytes(*pair) as usize];
         dot += q * d;
         norm_d += d * d;
     }
-
-    let dot64 = f64::from(dot);
-    let nd64 = f64::from(norm_d);
-    let denom = (norm_q * nd64).sqrt();
+    let denom = (norm_q * f64::from(norm_d)).sqrt();
     if !(denom.is_finite() && denom > 1e-8) {
         return 0.0;
     }
-    let score = dot64 / denom;
+    let score = f64::from(dot) / denom;
     if score.is_finite() {
         score as f32
     } else {
@@ -431,12 +356,16 @@ fn cosine_f32_f16_with_norm_q(
     }
 }
 
-/// Exact cosine similarity between a query `f32` vector and a stored little-endian `f16` blob.
 pub fn cosine_f32_f16(query: &[f32], f16_blob: &[u8]) -> f32 {
-    let Some((prepared, norm_q)) = prepare_query_for_cosine(query) else {
-        return 0.0;
-    };
-    cosine_f32_f16_with_norm_q(&prepared, norm_q, f16_blob, f16_lut())
+    prepare_query_for_cosine(query).map_or(0.0, |(p, n)| {
+        cosine_f32_f16_with_norm_q(&p, n, f16_blob, f16_lut())
+    })
+}
+
+fn check_query_dim(len: usize, expected: u32) -> Result<(), RagError> {
+    (len as u32 == expected)
+        .then_some(())
+        .ok_or_else(|| RagError::InvalidDimension(format!("查询向量维度 {len} != 期望 {expected}")))
 }
 
 fn select_coarse_indices(coarse: &mut Vec<(u32, u32)>, keep: usize) {
@@ -447,9 +376,12 @@ fn select_coarse_indices(coarse: &mut Vec<(u32, u32)>, keep: usize) {
     coarse.truncate(keep);
 }
 
-/// Two-stage exact vector search:
-/// 1. Binary XOR+POPCNT coarse filter to `coarse_k` candidates (fused with space validation).
-/// 2. Exact `f16` cosine re-scoring to `top_k` with precomputed `norm_q`.
+fn sort_truncate_hits(hits: &mut Vec<SearchHit>, top_k: usize) {
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score));
+    hits.truncate(top_k);
+}
+
+/// Two-stage exact vector search: binary XOR+POPCNT coarse filter, then exact `f16` cosine.
 pub fn search_vectors_two_stage(
     query: &[f32],
     entries: &[(EmbeddingRecord, String, u32)],
@@ -457,20 +389,10 @@ pub fn search_vectors_two_stage(
     coarse_k: usize,
     top_k: usize,
 ) -> Result<Vec<SearchHit>, RagError> {
-    if query.len() as u32 != expected_space.dim {
-        return Err(RagError::InvalidDimension(format!(
-            "查询向量维度 {} != 期望 {}",
-            query.len(),
-            expected_space.dim
-        )));
-    }
-    if entries.is_empty() {
+    check_query_dim(query.len(), expected_space.dim)?;
+    if entries.is_empty() || query.iter().any(|q| !q.is_finite()) {
         return Ok(Vec::new());
     }
-    if query.iter().any(|q| !q.is_finite()) {
-        return Ok(Vec::new());
-    }
-
     let q_bin = encode_binary_sign_bits(query);
     let mut coarse: Vec<(u32, u32)> = Vec::with_capacity(entries.len());
     for (i, (rec, _, _)) in entries.iter().enumerate() {
@@ -490,8 +412,7 @@ pub fn search_vectors_two_stage(
         coarse.push((binary_hamming_distance(&q_bin, &rec.bin_blob), i as u32));
     }
     select_coarse_indices(&mut coarse, coarse_k.max(top_k));
-
-    let Some((prepared_query, norm_q)) = prepare_query_for_cosine(query) else {
+    let Some((prepared, norm_q)) = prepare_query_for_cosine(query) else {
         return Ok(Vec::new());
     };
     let lut = f16_lut();
@@ -503,23 +424,20 @@ pub fn search_vectors_two_stage(
                 block_id: rec.block_id.clone(),
                 book_id: book_id.clone(),
                 page_idx: *page_idx,
-                score: cosine_f32_f16_with_norm_q(&prepared_query, norm_q, &rec.f16_blob, lut)
-                    as f64,
+                score: cosine_f32_f16_with_norm_q(&prepared, norm_q, &rec.f16_blob, lut) as f64,
             }
         })
         .collect();
-    exact.sort_by(|a, b| b.score.total_cmp(&a.score));
-    exact.truncate(top_k);
+    sort_truncate_hits(&mut exact, top_k);
     Ok(exact)
 }
 
 /// Reciprocal Rank Fusion (`k = 60.0`) merging BM25, trigram, and optional vector hits.
 pub fn reciprocal_rank_fusion(lists: &[Vec<SearchHit>], top_k: usize) -> Vec<SearchHit> {
-    const K: f64 = 60.0;
     let mut scores: HashMap<String, (SearchHit, f64)> = HashMap::new();
     for list in lists {
         for (rank, hit) in list.iter().enumerate() {
-            let contrib = 1.0 / (K + rank as f64 + 1.0);
+            let contrib = 1.0 / (60.0 + rank as f64 + 1.0);
             scores
                 .entry(hit.block_id.clone())
                 .and_modify(|(_, s)| *s += contrib)
@@ -533,13 +451,12 @@ pub fn reciprocal_rank_fusion(lists: &[Vec<SearchHit>], top_k: usize) -> Vec<Sea
             h
         })
         .collect();
-    merged.sort_by(|a, b| b.score.total_cmp(&a.score));
-    merged.truncate(top_k);
+    sort_truncate_hits(&mut merged, top_k);
     merged
 }
 
-/// Execute tri-signal hybrid retrieval (FTS5 jieba + trigram + optional two-stage vector scan)
-/// inside a single DB actor round-trip with cached statements and binary-first vector loading.
+/// Tri-signal hybrid retrieval (FTS5 jieba + trigram + optional two-stage vector scan)
+/// inside a single DB actor round-trip with binary-first vector loading.
 pub async fn hybrid_retrieve(
     db: &DbHandle,
     book_id: Option<String>,
@@ -548,48 +465,34 @@ pub async fn hybrid_retrieve(
     top_k: usize,
 ) -> Result<Vec<CitationCandidate>, RagError> {
     if let Some((q_vec, space)) = query_embedding {
-        if q_vec.len() as u32 != space.dim {
-            return Err(RagError::InvalidDimension(format!(
-                "查询向量维度 {} != 期望 {}",
-                q_vec.len(),
-                space.dim
-            )));
-        }
+        check_query_dim(q_vec.len(), space.dim)?;
     }
-
     let fts_query = sanitize_fts_query(&tokenize_for_fts(query));
     let trimmed = query.trim();
-    let tri_query = if trimmed.chars().count() >= 3 {
-        Some(format!("\"{}\"", trimmed.replace('"', "")))
-    } else {
-        None
-    };
+    let tri_query =
+        (trimmed.chars().count() >= 3).then(|| format!("\"{}\"", trimmed.replace('"', "")));
     let emb_plan = query_embedding.and_then(|(q_vec, space)| {
         let (prepared, norm_q) = prepare_query_for_cosine(q_vec)?;
         let q_bin = encode_binary_sign_bits(&prepared);
         Some((prepared.into_owned(), q_bin, norm_q, space.clone()))
     });
 
-    let out = db
+    Ok(db
         .call(move |conn| {
             let mut lists = Vec::with_capacity(3);
-            if !fts_query.is_empty() {
-                lists.push(query_fts_conn(
-                    conn,
-                    true,
-                    book_id.as_deref(),
-                    &fts_query,
-                    top_k * 3,
-                )?);
-            }
-            if let Some(tri_q) = tri_query {
-                lists.push(query_fts_conn(
-                    conn,
-                    false,
-                    book_id.as_deref(),
-                    &tri_q,
-                    top_k * 3,
-                )?);
+            for (is_fts, q) in [
+                (true, Some(fts_query).filter(|s| !s.is_empty())),
+                (false, tri_query),
+            ] {
+                if let Some(q) = q {
+                    lists.push(query_fts_conn(
+                        conn,
+                        is_fts,
+                        book_id.as_deref(),
+                        &q,
+                        top_k * 3,
+                    )?);
+                }
             }
             if let Some((q_vec, q_bin, norm_q, space)) = emb_plan {
                 let bins = list_embedding_bins_conn(
@@ -604,19 +507,16 @@ pub async fn hybrid_retrieve(
                     let mut coarse: Vec<(u32, u32)> = bins
                         .iter()
                         .enumerate()
-                        .map(|(i, (_, bin_blob, _, _))| {
-                            (binary_hamming_distance(&q_bin, bin_blob), i as u32)
-                        })
+                        .map(|(i, (_, b, _, _))| (binary_hamming_distance(&q_bin, b), i as u32))
                         .collect();
                     select_coarse_indices(&mut coarse, (top_k * 8).max(vec_top_k));
-
-                    let candidate_ids: Vec<&str> = coarse
+                    let ids: Vec<&str> = coarse
                         .iter()
                         .map(|&(_, i)| bins[i as usize].0.as_str())
                         .collect();
                     let f16_map = get_embedding_f16_by_ids_conn(
                         conn,
-                        &candidate_ids,
+                        &ids,
                         &space.model_id,
                         space.dim,
                         space.space_version,
@@ -625,48 +525,44 @@ pub async fn hybrid_retrieve(
                     let mut vec_hits: Vec<SearchHit> = coarse
                         .into_iter()
                         .filter_map(|(_, i)| {
-                            let (ref block_id, _, ref bid, page_idx) = bins[i as usize];
-                            let f16_blob = f16_map.get(block_id)?;
+                            let (ref blk, _, ref bid, page_idx) = bins[i as usize];
+                            let blob = f16_map.get(blk)?;
                             Some(SearchHit {
-                                block_id: block_id.clone(),
+                                block_id: blk.clone(),
                                 book_id: bid.clone(),
                                 page_idx,
-                                score: cosine_f32_f16_with_norm_q(&q_vec, norm_q, f16_blob, lut)
-                                    as f64,
+                                score: cosine_f32_f16_with_norm_q(&q_vec, norm_q, blob, lut) as f64,
                             })
                         })
                         .collect();
-                    vec_hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-                    vec_hits.truncate(vec_top_k);
+                    sort_truncate_hits(&mut vec_hits, vec_top_k);
                     lists.push(vec_hits);
                 }
             }
-
             let fused = reciprocal_rank_fusion(&lists, top_k);
             let ids: Vec<String> = fused.iter().map(|h| h.block_id.clone()).collect();
-            let rows = get_blocks_by_ids_conn(conn, &ids)?;
-            let mut by_id: HashMap<String, _> =
-                rows.into_iter().map(|r| (r.id.clone(), r)).collect();
-
-            let mut out = Vec::with_capacity(fused.len());
-            for (idx, hit) in fused.into_iter().enumerate() {
-                if let Some(row) = by_id.remove(&hit.block_id) {
-                    out.push(CitationCandidate {
+            let mut by_id: HashMap<String, _> = get_blocks_by_ids_conn(conn, &ids)?
+                .into_iter()
+                .map(|r| (r.id.clone(), r))
+                .collect();
+            Ok(fused
+                .into_iter()
+                .enumerate()
+                .filter_map(|(idx, hit)| {
+                    let r = by_id.remove(&hit.block_id)?;
+                    Some(CitationCandidate {
                         ref_id: (idx + 1) as u32,
-                        block_id: row.id,
-                        book_id: row.book_id,
-                        page_idx: row.page_idx,
-                        snippet: row.text.chars().take(400).collect(),
-                        bbox_json: row.bbox_json,
+                        block_id: r.id,
+                        book_id: r.book_id,
+                        page_idx: r.page_idx,
+                        snippet: r.text.chars().take(400).collect(),
+                        bbox_json: r.bbox_json,
                         score: hit.score as f32,
-                    });
-                }
-            }
-            Ok(out)
+                    })
+                })
+                .collect())
         })
-        .await?;
-
-    Ok(out)
+        .await?)
 }
 
 fn sanitize_fts_query(tokenized: &str) -> String {
@@ -678,61 +574,54 @@ fn sanitize_fts_query(tokenized: &str) -> String {
         .join(" OR ")
 }
 
-/// Compact IEEE 754 `f32` -> `f16` bit conversion (zero external deps).
+/// Compact IEEE 754 `f32` -> `f16` bit conversion.
 #[inline]
 pub fn f32_to_f16_bits(val: f32) -> u16 {
     let bits = val.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-    let mant = bits & 0x007f_ffff;
+    let (sign, exp, mant) = (
+        ((bits >> 16) & 0x8000) as u16,
+        ((bits >> 23) & 0xff) as i32 - 127 + 15,
+        bits & 0x007f_ffff,
+    );
     if exp <= 0 {
         if exp < -10 {
             return sign;
         }
-        let m = (mant | 0x0080_0000) >> (1 - exp);
-        sign | ((m + 0x1000) >> 13) as u16
+        sign | ((((mant | 0x0080_0000) >> (1 - exp)) + 0x1000) >> 13) as u16
     } else if exp >= 31 {
-        if exp == 143 && mant != 0 {
-            sign | 0x7e00
+        sign | if exp == 143 && mant != 0 {
+            0x7e00
         } else {
-            sign | 0x7c00
+            0x7c00
         }
     } else {
-        let exp_bits = (exp as u16) << 10;
-        let mant_rounded = ((mant + 0x1000) >> 13) as u16;
-        let combined = exp_bits + mant_rounded;
-        if combined >= 0x7c00 {
-            sign | 0x7c00
-        } else {
-            sign | combined
-        }
+        let combined = ((exp as u16) << 10) + ((mant + 0x1000) >> 13) as u16;
+        sign | combined.min(0x7c00)
     }
 }
 
-/// Compact IEEE 754 `f16` -> `f32` bit conversion (zero external deps).
+/// Compact IEEE 754 `f16` -> `f32` bit conversion.
 #[inline]
 pub fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = ((bits & 0x8000) as u32) << 16;
-    let exp = ((bits >> 10) & 0x1f) as i32;
-    let mant = (bits & 0x03ff) as u32;
+    let (sign, exp, mut mant) = (
+        ((bits & 0x8000) as u32) << 16,
+        ((bits >> 10) & 0x1f) as i32,
+        (bits & 0x03ff) as u32,
+    );
     if exp == 0 {
         if mant == 0 {
             return f32::from_bits(sign);
         }
         let mut e = -1_i32;
-        let mut m = mant;
-        while (m & 0x0400) == 0 {
-            m <<= 1;
+        while (mant & 0x0400) == 0 {
+            mant <<= 1;
             e -= 1;
         }
-        m &= 0x03ff;
-        let f_exp = ((127 - 15 + 1 + e) as u32) << 23;
-        f32::from_bits(sign | f_exp | (m << 13))
+        f32::from_bits(sign | (((127 - 15 + 1 + e) as u32) << 23) | ((mant & 0x03ff) << 13))
     } else if exp == 31 {
         f32::from_bits(sign | 0x7f80_0000 | (mant << 13))
     } else {
-        let f_exp = ((exp - 15 + 127) as u32) << 23;
-        f32::from_bits(sign | f_exp | (mant << 13))
+        f32::from_bits(sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13))
     }
 }
 

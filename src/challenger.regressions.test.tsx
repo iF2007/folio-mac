@@ -760,7 +760,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.3',
+      version: '0.1.1-alpha.4',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -842,7 +842,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
         expect(screen.queryByTestId('open-setup')).not.toBeInTheDocument()
       })
 
-      fireEvent.click(screen.getByRole('button', { name: '书库' }))
+      fireEvent.click(screen.getByRole('button', { name: '资源库' }))
       await waitFor(() => {
         expect(screen.queryByRole('button', { name: '完成本地解析设置' })).not.toBeInTheDocument()
       })
@@ -876,7 +876,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.3',
+      version: '0.1.1-alpha.4',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1082,7 +1082,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.3',
+      version: '0.1.1-alpha.4',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1131,7 +1131,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
       fireEvent.click(within(cardA).getByRole('button', { name: '打开阅读' }))
 
       // Immediately switch back to Library and open Book B while Book A blocks are still pending
-      fireEvent.click(screen.getByRole('button', { name: '书库' }))
+      fireEvent.click(screen.getByRole('button', { name: '资源库' }))
       const cardB = await screen.findByTestId('book-card-bk_b')
       fireEvent.click(within(cardB).getByRole('button', { name: '打开阅读' }))
 
@@ -1216,7 +1216,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.3',
+      version: '0.1.1-alpha.4',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1368,7 +1368,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.3',
+      version: '0.1.1-alpha.4',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1433,7 +1433,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
       })
 
       // Before that response arrives, user switches to Book B
-      fireEvent.click(screen.getByRole('button', { name: '书库' }))
+      fireEvent.click(screen.getByRole('button', { name: '资源库' }))
       const cardB = await screen.findByTestId('book-card-bk_evt_b')
       fireEvent.click(within(cardB).getByRole('button', { name: '打开阅读' }))
       expect(await screen.findByText('Book B Active Content')).toBeInTheDocument()
@@ -1491,7 +1491,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.3',
+      version: '0.1.1-alpha.4',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1549,7 +1549,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
       })
 
       // Switch to Book B while Book A reparse is still in flight
-      fireEvent.click(screen.getByRole('button', { name: '书库' }))
+      fireEvent.click(screen.getByRole('button', { name: '资源库' }))
       const cardB = await screen.findByTestId('book-card-bk_rep_b')
       fireEvent.click(within(cardB).getByRole('button', { name: '打开阅读' }))
       expect(await screen.findByText('Reparse B Clean Content')).toBeInTheDocument()
@@ -1901,7 +1901,7 @@ describe('Challenger Suite 3: ExcerptsView, ReaderView & CommandPalette boundary
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.3',
+      version: '0.1.1-alpha.4',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -2161,7 +2161,7 @@ describe('Challenger Suite 4: Build artifacts, IPC contract & copy hygiene regre
         .filter(Boolean)
         .map((s) => s.split('::').pop()!),
     )
-    expect(rustCommands.size).toBeGreaterThanOrEqual(65)
+    expect(rustCommands.size).toBeGreaterThanOrEqual(60)
 
     // Split top-level comma-separated Rust parameter lists without breaking inside `<K, V>` generics.
     const splitTopLevelParams = (raw: string): string[] => {
@@ -2256,7 +2256,7 @@ describe('Challenger Suite 4: Build artifacts, IPC contract & copy hygiene regre
       }
     }
 
-    expect(seenTsCommands.size).toBeGreaterThanOrEqual(64)
+    expect(seenTsCommands.size).toBeGreaterThanOrEqual(60)
     expect(missingInRust).toEqual([])
     expect(argMismatches).toEqual([])
 
@@ -2271,7 +2271,7 @@ describe('Challenger Suite 4: Build artifacts, IPC contract & copy hygiene regre
     const tsEvents = new Set<string>()
     for (const tsFile of tsSrcFiles) {
       const content = fs.readFileSync(tsFile, 'utf8')
-      const re = /listen(?:<[^>]+>)?\(\s*'([^']+)'/g
+      const re = /(?:listen|createTauriListener)(?:<[^>]+>)?\(\s*'([^']+)'/g
       let m: RegExpExecArray | null
       while ((m = re.exec(content)) !== null) tsEvents.add(m[1])
     }

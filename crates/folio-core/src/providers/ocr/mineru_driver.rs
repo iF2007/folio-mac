@@ -26,49 +26,6 @@ use crate::providers::ocr::{
 
 const MINERU_CANCEL_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// Exponential polling backoff (`initial -> 2x -> ... -> cap`, e.g. `15ms -> 30ms -> 60ms -> 100ms`)
-/// so fast local MinerU pages complete with minimal polling latency while long jobs stay quiet.
-async fn poll_with_backoff_until_ready<T, F, Fut, OnCancel, CancelFut>(
-    initial_interval: Duration,
-    max_interval: Duration,
-    deadline: tokio::time::Instant,
-    label: &str,
-    cancel: &CancellationToken,
-    mut step: F,
-    mut on_cancel: OnCancel,
-) -> Result<T, OcrError>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<PollOutcome<T>, OcrError>>,
-    OnCancel: FnMut() -> CancelFut,
-    CancelFut: std::future::Future<Output = ()>,
-{
-    let cap = max_interval.max(initial_interval);
-    let mut wait = initial_interval;
-    loop {
-        if cancel.is_cancelled() {
-            on_cancel().await;
-            return Err(OcrError::Canceled);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(OcrError::Timeout(label.into()));
-        }
-        match step().await? {
-            PollOutcome::Ready(val) => return Ok(val),
-            PollOutcome::Pending => {
-                tokio::select! {
-                    _ = cancel.cancelled() => {
-                        on_cancel().await;
-                        return Err(OcrError::Canceled);
-                    }
-                    _ = tokio::time::sleep(wait) => {}
-                }
-                wait = wait.saturating_mul(2).min(cap);
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct ExtractedMinerUZip {
     pub middle_json: Vec<u8>,
@@ -179,6 +136,29 @@ pub fn extract_mineru_zip(zip_bytes: &[u8]) -> Result<ExtractedMinerUZip, OcrErr
 }
 
 // Zero-buffering SIMD `sonic-rs` visitors preserving exact speed and OcrError::Bbox contracts.
+macro_rules! ignore_scalars {
+    ($ret:expr) => {
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok($ret)
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok($ret)
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok($ret)
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok($ret)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok($ret)
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok($ret)
+        }
+    };
+}
+
 struct NumCell(Option<f64>);
 impl<'de> Deserialize<'de> for NumCell {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -307,24 +287,7 @@ impl<'de> Deserialize<'de> for RawContent {
                 }
                 Ok(RawContent::Array(items))
             }
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(RawContent::Other)
-            }
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(RawContent::Other)
-            }
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(RawContent::Other)
-            }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(RawContent::Other)
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(RawContent::Other)
-            }
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(RawContent::Other)
-            }
+            ignore_scalars!(RawContent::Other);
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
                 mut map: A,
@@ -937,7 +900,7 @@ impl MinerUV1Driver {
         send_and_read_ok_until(put, MAX_HTTP_JSON_BYTES, cancel, dl, &task_id).await?;
 
         let poll_url = format!("{}/tasks/{task_id}", self.base_url);
-        let result_url = poll_with_backoff_until_ready(
+        let result_url = poll_until_ready(
             self.poll_interval,
             Duration::from_millis(100),
             dl,
@@ -1050,6 +1013,7 @@ impl MinerUV1Driver {
 
         let poll_url = format!("{}/extract-results/batch/{batch_id}", self.base_url);
         let zip_url = poll_until_ready(
+            self.poll_interval,
             self.poll_interval,
             dl,
             &batch_id,

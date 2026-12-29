@@ -1,352 +1,625 @@
-#[cfg(target_os = "macos")]
-use std::collections::HashMap;
-#[cfg(target_os = "macos")]
-use std::ffi::{c_char, c_void, CString};
-#[cfg(target_os = "macos")]
-use std::path::Path;
-#[cfg(target_os = "macos")]
-use std::sync::{Arc, Mutex};
-
 use folio_core::{
     NativeLineRect, NativePdfBackend, PdfNativeError, PdfPageInfo, PdfTocEntry, RenderedImage,
     TileRequest, TileResult,
 };
 
-#[cfg(target_os = "macos")]
-extern "C" {
-    fn folio_pdf_open(path_utf8: *const c_char) -> *mut c_void;
-    fn folio_pdf_close(handle: *mut c_void);
-    fn folio_pdf_page_count(handle: *mut c_void) -> i32;
-    fn folio_pdf_page_info(
-        handle: *mut c_void,
-        page_idx: i32,
-        out_w: *mut f32,
-        out_h: *mut f32,
-        out_rot: *mut i32,
-    ) -> i32;
-    fn folio_pdf_render_tile(
-        handle: *mut c_void,
-        page_idx: i32,
-        nx: f32,
-        ny: f32,
-        nw: f32,
-        nh: f32,
-        scale: f32,
-        out_w: *mut i32,
-        out_h: *mut i32,
-        out_len: *mut i32,
-    ) -> *mut u8;
-    fn folio_pdf_render_page_jpeg(
-        handle: *mut c_void,
-        page_idx: i32,
-        dpi: f32,
-        max_edge_px: i32,
-        quality: f32,
-        out_w: *mut i32,
-        out_h: *mut i32,
-        out_len: *mut i32,
-    ) -> *mut u8;
-    fn folio_pdf_extract_line_rects_json(
-        handle: *mut c_void,
-        page_idx: i32,
-        out_len: *mut i32,
-    ) -> *mut u8;
-    fn folio_pdf_extract_toc_json(handle: *mut c_void, out_len: *mut i32) -> *mut u8;
-    fn folio_pdf_free_buffer(ptr: *mut c_void, len: i32);
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CroppedJpegRender {
+    pub jpeg: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub crop_rect: [f32; 4],
+    pub was_cropped: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct InspectedLine {
+    pub text: String,
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub font_size: f32,
+    pub is_bold: bool,
+    pub has_math_font: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct InspectedPdfPage {
+    pub lines: Vec<InspectedLine>,
+    pub image_rects: Vec<[f32; 4]>,
+    pub vector_rule_rects: Vec<[f32; 4]>,
+    pub vector_curve_count: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VisionOcrBlock {
+    pub kind: String,
+    pub text: String,
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub conf: f32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VisionOcrPage {
+    pub used_documents_api: bool,
+    pub tables_count: u32,
+    pub avg_conf: f32,
+    pub min_conf: f32,
+    pub blocks: Vec<VisionOcrBlock>,
 }
 
 #[cfg(target_os = "macos")]
-struct SendHandle(*mut c_void);
-#[cfg(target_os = "macos")]
-unsafe impl Send for SendHandle {}
-#[cfg(target_os = "macos")]
-unsafe impl Sync for SendHandle {}
+pub use native::MacOsPdfBridge;
+#[cfg(all(test, target_os = "macos"))]
+use native::MAX_HANDLES_PER_DOC;
 
 #[cfg(target_os = "macos")]
-impl Drop for SendHandle {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { folio_pdf_close(self.0) };
-            self.0 = std::ptr::null_mut();
+mod native {
+    use super::*;
+    use std::{
+        collections::HashMap,
+        ffi::{c_char, c_void, CString},
+        path::{Path, PathBuf},
+        sync::{Arc, Condvar, Mutex},
+    };
+
+    pub(super) const MAX_HANDLES_PER_DOC: usize = 4;
+
+    extern "C" {
+        fn folio_pdf_open(path_utf8: *const c_char) -> *mut c_void;
+        fn folio_pdf_close(h: *mut c_void);
+        fn folio_pdf_page_count(h: *mut c_void) -> i32;
+        fn folio_pdf_page_info(
+            h: *mut c_void,
+            p: i32,
+            w: *mut f32,
+            ht: *mut f32,
+            r: *mut i32,
+        ) -> i32;
+        fn folio_pdf_render_tile(
+            h: *mut c_void,
+            p: i32,
+            nx: f32,
+            ny: f32,
+            nw: f32,
+            nh: f32,
+            scale: f32,
+            ow: *mut i32,
+            oh: *mut i32,
+            ol: *mut i32,
+        ) -> *mut u8;
+        fn folio_pdf_render_page_cropped_jpeg(
+            h: *mut c_void,
+            p: i32,
+            dpi: f32,
+            max_edge: i32,
+            quality: f32,
+            auto_crop: i32,
+            ow: *mut i32,
+            oh: *mut i32,
+            cx0: *mut f32,
+            cy0: *mut f32,
+            cx1: *mut f32,
+            cy1: *mut f32,
+            ol: *mut i32,
+        ) -> *mut u8;
+        fn folio_pdf_render_region_jpeg(
+            h: *mut c_void,
+            p: i32,
+            nx: f32,
+            ny: f32,
+            nw: f32,
+            nh: f32,
+            dpi: f32,
+            max_edge: i32,
+            quality: f32,
+            ow: *mut i32,
+            oh: *mut i32,
+            ol: *mut i32,
+        ) -> *mut u8;
+        fn folio_pdf_inspect_page_json(h: *mut c_void, p: i32, ol: *mut i32) -> *mut u8;
+        fn folio_vision_ocr_image_json(bytes: *const u8, len: i32, ol: *mut i32) -> *mut u8;
+        fn folio_pdf_vision_ocr_json(
+            h: *mut c_void,
+            p: i32,
+            d: f32,
+            m: i32,
+            l: *mut i32,
+        ) -> *mut u8;
+        fn folio_pdf_extract_line_rects_json(h: *mut c_void, p: i32, ol: *mut i32) -> *mut u8;
+        fn folio_pdf_extract_toc_json(h: *mut c_void, ol: *mut i32) -> *mut u8;
+        fn folio_pdf_free_buffer(ptr: *mut c_void, len: i32);
+    }
+
+    pub(super) struct SendHandle(*mut c_void);
+    unsafe impl Send for SendHandle {}
+    unsafe impl Sync for SendHandle {}
+
+    impl Drop for SendHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { folio_pdf_close(self.0) };
+                self.0 = std::ptr::null_mut();
+            }
         }
     }
-}
 
-#[cfg(target_os = "macos")]
-pub struct MacOsPdfBridge {
-    /// Short-held map lock -> per-document `Arc<Mutex<SendHandle>>`.
-    /// Prevents concurrent `close_document` UAF while preserving per-document
-    /// PDFKit thread safety and enabling cross-document parallelism + lock-free PNG encoding.
-    handles: Mutex<HashMap<String, Arc<Mutex<SendHandle>>>>,
-}
+    pub(super) struct PoolState {
+        pub(super) idle: Vec<SendHandle>,
+        pub(super) total: usize,
+    }
 
-#[cfg(target_os = "macos")]
-impl Default for MacOsPdfBridge {
-    fn default() -> Self {
-        Self {
-            handles: Mutex::new(HashMap::new()),
+    pub(super) struct DocHandlePool {
+        path: PathBuf,
+        pub(super) state: Mutex<PoolState>,
+        available: Condvar,
+    }
+
+    impl DocHandlePool {
+        fn new(path: PathBuf, initial: SendHandle) -> Self {
+            Self {
+                path,
+                state: Mutex::new(PoolState {
+                    idle: vec![initial],
+                    total: 1,
+                }),
+                available: Condvar::new(),
+            }
+        }
+
+        fn open_raw(path: &Path) -> Result<SendHandle, PdfNativeError> {
+            let s = path
+                .to_str()
+                .ok_or_else(|| PdfNativeError::RenderFailed("文件路径不是有效 UTF-8".into()))?;
+            let c_path = CString::new(s)
+                .map_err(|_| PdfNativeError::RenderFailed("文件路径包含空字节".into()))?;
+            let ptr = unsafe { folio_pdf_open(c_path.as_ptr()) };
+            if ptr.is_null() {
+                return Err(PdfNativeError::RenderFailed(format!(
+                    "无法通过 PDFKit 打开文档: {s}"
+                )));
+            }
+            Ok(SendHandle(ptr))
+        }
+
+        fn acquire(self: &Arc<Self>) -> Result<PooledHandle, PdfNativeError> {
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| PdfNativeError::RenderFailed("PDF 文档池锁异常".into()))?;
+            loop {
+                if let Some(h) = st.idle.pop() {
+                    return Ok(PooledHandle {
+                        pool: Arc::clone(self),
+                        handle: Some(h),
+                    });
+                }
+                if st.total < MAX_HANDLES_PER_DOC {
+                    st.total += 1;
+                    drop(st);
+                    return Self::open_raw(&self.path)
+                        .map(|h| PooledHandle {
+                            pool: Arc::clone(self),
+                            handle: Some(h),
+                        })
+                        .inspect_err(|_| {
+                            if let Ok(mut s) = self.state.lock() {
+                                s.total = s.total.saturating_sub(1);
+                                self.available.notify_one();
+                            }
+                        });
+                }
+                st = self
+                    .available
+                    .wait(st)
+                    .map_err(|_| PdfNativeError::RenderFailed("PDF 文档池等待异常".into()))?;
+            }
         }
     }
-}
 
-#[cfg(target_os = "macos")]
-impl MacOsPdfBridge {
-    fn read_owned_bytes(ptr: *mut u8, len: i32) -> Vec<u8> {
-        if ptr.is_null() || len <= 0 {
-            return Vec::new();
+    struct PooledHandle {
+        pool: Arc<DocHandlePool>,
+        handle: Option<SendHandle>,
+    }
+
+    impl Drop for PooledHandle {
+        fn drop(&mut self) {
+            if let (Some(h), Ok(mut st)) = (self.handle.take(), self.pool.state.lock()) {
+                st.idle.push(h);
+                self.pool.available.notify_one();
+            }
         }
-        let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
-        let copy = slice.to_vec();
+    }
+
+    fn clamp_render_params(dpi: u32, max_edge_px: u32) -> (f32, i32) {
+        (
+            dpi.clamp(72, 300) as f32,
+            max_edge_px.clamp(64, folio_core::MAX_TILE_EDGE_PX) as i32,
+        )
+    }
+
+    fn take_owned_bytes(ptr: *mut u8, len: i32) -> Vec<u8> {
+        let copy = unsafe { std::slice::from_raw_parts(ptr, len as usize) }.to_vec();
         unsafe { folio_pdf_free_buffer(ptr as *mut c_void, len) };
         copy
     }
 
-    fn get_doc_handle(&self, doc_id: &str) -> Result<Arc<Mutex<SendHandle>>, PdfNativeError> {
-        let map = self
-            .handles
-            .lock()
-            .map_err(|_| PdfNativeError::RenderFailed("PDF 句柄锁异常".into()))?;
-        map.get(doc_id)
-            .cloned()
-            .ok_or_else(|| PdfNativeError::DocumentNotOpen(doc_id.to_string()))
+    fn call_bytes_ffi(
+        err_msg: &str,
+        f: impl FnOnce(&mut i32, &mut i32, &mut i32) -> *mut u8,
+    ) -> Result<(u32, u32, Vec<u8>), PdfNativeError> {
+        let (mut w, mut h, mut len) = (0_i32, 0_i32, 0_i32);
+        let ptr = f(&mut w, &mut h, &mut len);
+        if ptr.is_null() || w <= 0 || h <= 0 || len <= 0 {
+            return Err(PdfNativeError::RenderFailed(err_msg.into()));
+        }
+        Ok((w as u32, h as u32, take_owned_bytes(ptr, len)))
     }
 
-    fn render_tile_rgba(&self, req: &TileRequest) -> Result<(u32, u32, Vec<u8>), PdfNativeError> {
-        req.validate()?;
-        let doc = self.get_doc_handle(&req.doc_id)?;
-        let handle = doc
-            .lock()
-            .map_err(|_| PdfNativeError::RenderFailed("PDF 文档锁异常".into()))?;
-        let mut out_w = 0_i32;
-        let mut out_h = 0_i32;
-        let mut out_len = 0_i32;
-        let ptr = unsafe {
-            folio_pdf_render_tile(
-                handle.0,
-                req.page_idx as i32,
-                req.x,
-                req.y,
-                req.width,
-                req.height,
-                req.scale,
-                &mut out_w,
-                &mut out_h,
-                &mut out_len,
-            )
-        };
-        if ptr.is_null() || out_w <= 0 || out_h <= 0 || out_len <= 0 {
-            return Err(PdfNativeError::RenderFailed(
-                "CoreGraphics 瓦片渲染失败".into(),
-            ));
+    pub(super) fn call_json_ffi<T: serde::de::DeserializeOwned>(
+        err_ctx: &str,
+        f: impl FnOnce(&mut i32) -> *mut u8,
+    ) -> Result<Option<T>, String> {
+        let mut len = 0_i32;
+        let ptr = f(&mut len);
+        if ptr.is_null() || len <= 0 {
+            return Ok(None);
         }
-        let rgba = Self::read_owned_bytes(ptr, out_len);
-        // Document lock (`handle`) and `doc` Arc drop here before PNG encoding.
-        Ok((out_w as u32, out_h as u32, rgba))
+        serde_json::from_slice(&take_owned_bytes(ptr, len))
+            .map(Some)
+            .map_err(|e| format!("{err_ctx}: {e}"))
+    }
+
+    pub(super) fn ocr_image_bytes(bytes: &[u8]) -> Result<VisionOcrPage, String> {
+        if bytes.is_empty() {
+            return Err("图像字节为空".into());
+        }
+        let len = i32::try_from(bytes.len()).map_err(|_| "图像字节过大".to_string())?;
+        call_json_ffi("Apple Vision 图像 OCR 失败", |ol| unsafe {
+            folio_vision_ocr_image_json(bytes.as_ptr(), len, ol)
+        })?
+        .ok_or_else(|| "Apple Vision 图像 OCR 失败: 原生返回空结果".into())
+    }
+
+    /// Per-document lazy read-handle pool (cap 4) for lock-free concurrent PDFKit rendering.
+    #[derive(Default)]
+    pub struct MacOsPdfBridge {
+        handles: Mutex<HashMap<String, Arc<DocHandlePool>>>,
+    }
+
+    impl MacOsPdfBridge {
+        fn lock_handles(
+            &self,
+        ) -> Result<std::sync::MutexGuard<'_, HashMap<String, Arc<DocHandlePool>>>, PdfNativeError>
+        {
+            self.handles
+                .lock()
+                .map_err(|_| PdfNativeError::RenderFailed("PDF 句柄锁异常".into()))
+        }
+
+        pub(super) fn get_doc_pool(
+            &self,
+            doc_id: &str,
+        ) -> Result<Arc<DocHandlePool>, PdfNativeError> {
+            self.lock_handles()?
+                .get(doc_id)
+                .cloned()
+                .ok_or_else(|| PdfNativeError::DocumentNotOpen(doc_id.to_string()))
+        }
+
+        fn with_handle<T>(
+            &self,
+            doc_id: &str,
+            f: impl FnOnce(*mut c_void) -> Result<T, PdfNativeError>,
+        ) -> Result<T, PdfNativeError> {
+            let handle = self.get_doc_pool(doc_id)?.acquire()?;
+            f(handle.handle.as_ref().map_or(std::ptr::null_mut(), |h| h.0))
+        }
+
+        fn with_json<T: serde::de::DeserializeOwned>(
+            &self,
+            doc_id: &str,
+            err_ctx: &str,
+            required: bool,
+            f: impl FnOnce(*mut c_void, &mut i32) -> *mut u8,
+        ) -> Result<Option<T>, PdfNativeError> {
+            let out = self.with_handle(doc_id, |h| {
+                call_json_ffi(err_ctx, |ol| f(h, ol)).map_err(PdfNativeError::RenderFailed)
+            })?;
+            if required && out.is_none() {
+                return Err(PdfNativeError::RenderFailed(format!(
+                    "{err_ctx}: 原生返回空结果"
+                )));
+            }
+            Ok(out)
+        }
+
+        pub(super) fn render_tile_rgba(
+            &self,
+            req: &TileRequest,
+        ) -> Result<(u32, u32, Vec<u8>), PdfNativeError> {
+            req.validate()?;
+            self.with_handle(&req.doc_id, |h| {
+                call_bytes_ffi("CoreGraphics 瓦片渲染失败", |ow, oh, ol| unsafe {
+                    folio_pdf_render_tile(
+                        h,
+                        req.page_idx as i32,
+                        req.x,
+                        req.y,
+                        req.width,
+                        req.height,
+                        req.scale,
+                        ow,
+                        oh,
+                        ol,
+                    )
+                })
+            })
+        }
+
+        pub fn render_page_cropped_jpeg(
+            &self,
+            doc_id: &str,
+            page_idx: u32,
+            dpi: u32,
+            max_edge_px: u32,
+            quality: f32,
+            auto_crop: bool,
+        ) -> Result<CroppedJpegRender, PdfNativeError> {
+            let (dpi_f, max_edge) = clamp_render_params(dpi, max_edge_px);
+            let (mut cx0, mut cy0, mut cx1, mut cy1) = (0_f32, 0_f32, 1_f32, 1_f32);
+            let (width, height, jpeg) = self.with_handle(doc_id, |h| {
+                call_bytes_ffi(
+                    "CoreGraphics 裁剪 JPEG 页面渲染失败",
+                    |ow, oh, ol| unsafe {
+                        folio_pdf_render_page_cropped_jpeg(
+                            h,
+                            page_idx as i32,
+                            dpi_f,
+                            max_edge,
+                            quality.clamp(0.1, 1.0),
+                            i32::from(auto_crop),
+                            ow,
+                            oh,
+                            &mut cx0,
+                            &mut cy0,
+                            &mut cx1,
+                            &mut cy1,
+                            ol,
+                        )
+                    },
+                )
+            })?;
+            let was_cropped = cx0 > 0.0 || cy0 > 0.0 || cx1 < 1.0 || cy1 < 1.0;
+            Ok(CroppedJpegRender {
+                jpeg,
+                width,
+                height,
+                crop_rect: [cx0, cy0, cx1, cy1],
+                was_cropped,
+            })
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn render_region_jpeg(
+            &self,
+            doc_id: &str,
+            page_idx: u32,
+            nx: f32,
+            ny: f32,
+            nw: f32,
+            nh: f32,
+            dpi: u32,
+            max_edge_px: u32,
+            quality: f32,
+        ) -> Result<RenderedImage, PdfNativeError> {
+            let (dpi_f, max_edge) = clamp_render_params(dpi, max_edge_px);
+            let (width, height, bytes) = self.with_handle(doc_id, |h| {
+                call_bytes_ffi(
+                    "CoreGraphics 局部区域 JPEG 渲染失败",
+                    |ow, oh, ol| unsafe {
+                        folio_pdf_render_region_jpeg(
+                            h,
+                            page_idx as i32,
+                            nx,
+                            ny,
+                            nw,
+                            nh,
+                            dpi_f,
+                            max_edge,
+                            quality.clamp(0.1, 1.0),
+                            ow,
+                            oh,
+                            ol,
+                        )
+                    },
+                )
+            })?;
+            Ok(RenderedImage {
+                width,
+                height,
+                mime_type: "image/jpeg".into(),
+                bytes,
+            })
+        }
+
+        pub fn inspect_page(
+            &self,
+            doc_id: &str,
+            page_idx: u32,
+        ) -> Result<InspectedPdfPage, PdfNativeError> {
+            self.with_json(
+                doc_id,
+                "解析原生 PDF 页面结构失败",
+                true,
+                |h, ol| unsafe { folio_pdf_inspect_page_json(h, page_idx as i32, ol) },
+            )
+            .map(Option::unwrap)
+        }
+
+        pub fn vision_ocr_pdf_page(
+            &self,
+            doc_id: &str,
+            page_idx: u32,
+            dpi: u32,
+            max_edge_px: u32,
+        ) -> Result<VisionOcrPage, PdfNativeError> {
+            let (dpi_f, max_edge) = clamp_render_params(dpi, max_edge_px);
+            self.with_json(doc_id, "Apple Vision PDF OCR 失败", true, |h, ol| unsafe {
+                folio_pdf_vision_ocr_json(h, page_idx as i32, dpi_f, max_edge, ol)
+            })
+            .map(Option::unwrap)
+        }
+
+        pub fn vision_ocr_image_bytes(&self, bytes: &[u8]) -> Result<VisionOcrPage, String> {
+            ocr_image_bytes(bytes)
+        }
+    }
+
+    impl NativePdfBackend for MacOsPdfBridge {
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn open_document(&self, doc_id: &str, file_path: &Path) -> Result<u32, PdfNativeError> {
+            let initial = DocHandlePool::open_raw(file_path)?;
+            let count = unsafe { folio_pdf_page_count(initial.0) };
+            if count < 0 {
+                return Err(PdfNativeError::RenderFailed("读取 PDF 页数失败".into()));
+            }
+            let pool = Arc::new(DocHandlePool::new(file_path.to_path_buf(), initial));
+            let prev = self.lock_handles()?.insert(doc_id.to_string(), pool);
+            drop(prev);
+            Ok(count as u32)
+        }
+
+        fn close_document(&self, doc_id: &str) {
+            drop(self.handles.lock().ok().and_then(|mut m| m.remove(doc_id)));
+        }
+
+        fn close_all_documents(&self) -> Result<(), String> {
+            let removed: Vec<_> = self
+                .lock_handles()
+                .map_err(|e| e.to_string())?
+                .drain()
+                .map(|(_, v)| v)
+                .collect();
+            drop(removed);
+            Ok(())
+        }
+
+        fn page_count(&self, doc_id: &str) -> Result<u32, PdfNativeError> {
+            self.with_handle(doc_id, |h| {
+                let c = unsafe { folio_pdf_page_count(h) };
+                (c >= 0)
+                    .then_some(c as u32)
+                    .ok_or_else(|| PdfNativeError::RenderFailed("读取 PDF 页数失败".into()))
+            })
+        }
+
+        fn page_info(&self, doc_id: &str, page_idx: u32) -> Result<PdfPageInfo, PdfNativeError> {
+            self.with_handle(doc_id, |h| {
+                let (mut w, mut ht, mut rot) = (0_f32, 0_f32, 0_i32);
+                if unsafe { folio_pdf_page_info(h, page_idx as i32, &mut w, &mut ht, &mut rot) }
+                    != 0
+                {
+                    let page_count = unsafe { folio_pdf_page_count(h) }.max(0) as u32;
+                    return Err(PdfNativeError::PageOutOfRange {
+                        page_idx,
+                        page_count,
+                    });
+                }
+                Ok(PdfPageInfo {
+                    page_idx,
+                    width_pt: w,
+                    height_pt: ht,
+                    rotation_deg: rot,
+                })
+            })
+        }
+
+        fn render_tile(&self, req: &TileRequest) -> Result<TileResult, PdfNativeError> {
+            let (width, height, mut rgba) = self.render_tile_rgba(req)?;
+            if req.dark_mode_preserve_images {
+                folio_core::dark_filter_preserve_images(&mut rgba, width as usize, height as usize);
+            }
+            let png_bytes = folio_core::encode_png_rgba(&rgba, width, height)?;
+            Ok(TileResult {
+                width,
+                height,
+                png_bytes,
+                from_cache: false,
+            })
+        }
+
+        fn render_page_jpeg(
+            &self,
+            doc_id: &str,
+            page_idx: u32,
+            dpi: u32,
+            max_edge_px: u32,
+        ) -> Result<RenderedImage, PdfNativeError> {
+            let r =
+                self.render_page_cropped_jpeg(doc_id, page_idx, dpi, max_edge_px, 0.85, false)?;
+            Ok(RenderedImage {
+                width: r.width,
+                height: r.height,
+                mime_type: "image/jpeg".into(),
+                bytes: r.jpeg,
+            })
+        }
+
+        fn extract_line_rects(
+            &self,
+            doc_id: &str,
+            page_idx: u32,
+        ) -> Result<Vec<NativeLineRect>, PdfNativeError> {
+            #[derive(serde::Deserialize)]
+            struct RawLine {
+                text: String,
+                x0: f32,
+                y0: f32,
+                x1: f32,
+                y1: f32,
+            }
+            let raw: Option<Vec<RawLine>> =
+                self.with_json(doc_id, "解析原生字符矩形失败", false, |h, ol| unsafe {
+                    folio_pdf_extract_line_rects_json(h, page_idx as i32, ol)
+                })?;
+            Ok(raw
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|r| {
+                    folio_core::NormalizedRect::clamped(r.x0, r.y0, r.x1, r.y1)
+                        .ok()
+                        .map(|bbox| NativeLineRect { text: r.text, bbox })
+                })
+                .collect())
+        }
+
+        fn extract_toc(&self, doc_id: &str) -> Result<Vec<PdfTocEntry>, PdfNativeError> {
+            Ok(self
+                .with_json(doc_id, "解析 PDF 目录失败", false, |h, ol| unsafe {
+                    folio_pdf_extract_toc_json(h, ol)
+                })?
+                .unwrap_or_default())
+        }
     }
 }
 
-#[cfg(target_os = "macos")]
-impl NativePdfBackend for MacOsPdfBridge {
-    fn is_available(&self) -> bool {
-        true
+pub fn vision_ocr_image_bytes(bytes: &[u8]) -> Result<VisionOcrPage, String> {
+    #[cfg(target_os = "macos")]
+    {
+        native::ocr_image_bytes(bytes)
     }
-
-    fn open_document(&self, doc_id: &str, file_path: &Path) -> Result<u32, PdfNativeError> {
-        let path_str = file_path
-            .to_str()
-            .ok_or_else(|| PdfNativeError::RenderFailed("文件路径不是有效 UTF-8".into()))?;
-        let c_path = CString::new(path_str)
-            .map_err(|_| PdfNativeError::RenderFailed("文件路径包含空字节".into()))?;
-        let ptr = unsafe { folio_pdf_open(c_path.as_ptr()) };
-        if ptr.is_null() {
-            return Err(PdfNativeError::RenderFailed(format!(
-                "无法通过 PDFKit 打开文档: {path_str}"
-            )));
-        }
-        let count = unsafe { folio_pdf_page_count(ptr) };
-        if count < 0 {
-            unsafe { folio_pdf_close(ptr) };
-            return Err(PdfNativeError::RenderFailed("读取 PDF 页数失败".into()));
-        }
-        let prev = {
-            let mut map = self
-                .handles
-                .lock()
-                .map_err(|_| PdfNativeError::RenderFailed("PDF 句柄锁异常".into()))?;
-            map.insert(doc_id.to_string(), Arc::new(Mutex::new(SendHandle(ptr))))
-        };
-        drop(prev);
-        Ok(count as u32)
-    }
-
-    fn close_document(&self, doc_id: &str) {
-        let removed = self
-            .handles
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(doc_id));
-        drop(removed);
-    }
-
-    fn close_all_documents(&self) -> Result<(), String> {
-        let removed: Vec<Arc<Mutex<SendHandle>>> = {
-            let mut map = self
-                .handles
-                .lock()
-                .map_err(|_| "PDF 句柄锁异常".to_string())?;
-            map.drain().map(|(_, v)| v).collect()
-        };
-        drop(removed);
-        Ok(())
-    }
-
-    fn page_count(&self, doc_id: &str) -> Result<u32, PdfNativeError> {
-        let doc = self.get_doc_handle(doc_id)?;
-        let handle = doc
-            .lock()
-            .map_err(|_| PdfNativeError::RenderFailed("PDF 文档锁异常".into()))?;
-        let c = unsafe { folio_pdf_page_count(handle.0) };
-        if c < 0 {
-            return Err(PdfNativeError::RenderFailed("读取 PDF 页数失败".into()));
-        }
-        Ok(c as u32)
-    }
-
-    fn page_info(&self, doc_id: &str, page_idx: u32) -> Result<PdfPageInfo, PdfNativeError> {
-        let doc = self.get_doc_handle(doc_id)?;
-        let handle = doc
-            .lock()
-            .map_err(|_| PdfNativeError::RenderFailed("PDF 文档锁异常".into()))?;
-        let mut w = 0_f32;
-        let mut ht = 0_f32;
-        let mut rot = 0_i32;
-        let rc =
-            unsafe { folio_pdf_page_info(handle.0, page_idx as i32, &mut w, &mut ht, &mut rot) };
-        if rc != 0 {
-            let total = unsafe { folio_pdf_page_count(handle.0) }.max(0) as u32;
-            return Err(PdfNativeError::PageOutOfRange {
-                page_idx,
-                page_count: total,
-            });
-        }
-        Ok(PdfPageInfo {
-            page_idx,
-            width_pt: w,
-            height_pt: ht,
-            rotation_deg: rot,
-        })
-    }
-
-    fn render_tile(&self, req: &TileRequest) -> Result<TileResult, PdfNativeError> {
-        let (width, height, mut rgba) = self.render_tile_rgba(req)?;
-        // Dark-mode filtering and PNG encoding both run lock-free after releasing the document lock.
-        if req.dark_mode_preserve_images {
-            folio_core::dark_filter_preserve_images(&mut rgba, width as usize, height as usize);
-        }
-        let png_bytes = folio_core::encode_png_rgba(&rgba, width, height)?;
-        Ok(TileResult {
-            width,
-            height,
-            png_bytes,
-            from_cache: false,
-        })
-    }
-
-    fn render_page_jpeg(
-        &self,
-        doc_id: &str,
-        page_idx: u32,
-        dpi: u32,
-        max_edge_px: u32,
-    ) -> Result<RenderedImage, PdfNativeError> {
-        let doc = self.get_doc_handle(doc_id)?;
-        let handle = doc
-            .lock()
-            .map_err(|_| PdfNativeError::RenderFailed("PDF 文档锁异常".into()))?;
-        let mut out_w = 0_i32;
-        let mut out_h = 0_i32;
-        let mut out_len = 0_i32;
-        let ptr = unsafe {
-            folio_pdf_render_page_jpeg(
-                handle.0,
-                page_idx as i32,
-                dpi.clamp(72, 300) as f32,
-                max_edge_px.clamp(64, folio_core::MAX_TILE_EDGE_PX) as i32,
-                0.85,
-                &mut out_w,
-                &mut out_h,
-                &mut out_len,
-            )
-        };
-        if ptr.is_null() || out_w <= 0 || out_h <= 0 || out_len <= 0 {
-            return Err(PdfNativeError::RenderFailed(
-                "CoreGraphics JPEG 页面渲染失败".into(),
-            ));
-        }
-        let bytes = Self::read_owned_bytes(ptr, out_len);
-        Ok(RenderedImage {
-            width: out_w as u32,
-            height: out_h as u32,
-            mime_type: "image/jpeg".to_string(),
-            bytes,
-        })
-    }
-
-    fn extract_line_rects(
-        &self,
-        doc_id: &str,
-        page_idx: u32,
-    ) -> Result<Vec<NativeLineRect>, PdfNativeError> {
-        let bytes = {
-            let doc = self.get_doc_handle(doc_id)?;
-            let handle = doc
-                .lock()
-                .map_err(|_| PdfNativeError::RenderFailed("PDF 文档锁异常".into()))?;
-            let mut out_len = 0_i32;
-            let ptr = unsafe {
-                folio_pdf_extract_line_rects_json(handle.0, page_idx as i32, &mut out_len)
-            };
-            if ptr.is_null() || out_len <= 0 {
-                return Ok(Vec::new());
-            }
-            Self::read_owned_bytes(ptr, out_len)
-        };
-        #[derive(serde::Deserialize)]
-        struct RawSwiftLineRect {
-            text: String,
-            x0: f32,
-            y0: f32,
-            x1: f32,
-            y1: f32,
-        }
-        let raw: Vec<RawSwiftLineRect> = serde_json::from_slice(&bytes)
-            .map_err(|e| PdfNativeError::RenderFailed(format!("解析原生字符矩形失败: {e}")))?;
-        let out = raw
-            .into_iter()
-            .filter_map(|r| {
-                folio_core::NormalizedRect::clamped(r.x0, r.y0, r.x1, r.y1)
-                    .ok()
-                    .map(|bbox| NativeLineRect { text: r.text, bbox })
-            })
-            .collect();
-        Ok(out)
-    }
-
-    fn extract_toc(&self, doc_id: &str) -> Result<Vec<PdfTocEntry>, PdfNativeError> {
-        let bytes = {
-            let doc = self.get_doc_handle(doc_id)?;
-            let handle = doc
-                .lock()
-                .map_err(|_| PdfNativeError::RenderFailed("PDF 文档锁异常".into()))?;
-            let mut out_len = 0_i32;
-            let ptr = unsafe { folio_pdf_extract_toc_json(handle.0, &mut out_len) };
-            if ptr.is_null() || out_len <= 0 {
-                return Ok(Vec::new());
-            }
-            Self::read_owned_bytes(ptr, out_len)
-        };
-        serde_json::from_slice(&bytes)
-            .map_err(|e| PdfNativeError::RenderFailed(format!("解析 PDF 目录失败: {e}")))
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = bytes;
+        Err("Apple Vision OCR 仅在 macOS 上可用".into())
     }
 }
 
@@ -365,50 +638,38 @@ pub fn create_platform_pdf_backend() -> Box<dyn NativePdfBackend> {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::path::PathBuf;
+    use std::sync::Arc;
 
-    /// Build a minimal valid single-page PDF with 4 colored quadrants in unrotated page space
-    /// (`mediaBox = [ox, oy, ox + w, oy + h]`):
-    /// - Top-Left (in unrotated visual coords, i.e. x in [ox, ox+w/2], y in [oy+h/2, oy+h]): RED (255, 0, 0)
-    /// - Top-Right (x in [ox+w/2, ox+w], y in [oy+h/2, oy+h]): GREEN (0, 255, 0)
-    /// - Bottom-Left (x in [ox, ox+w/2], y in [oy, oy+h/2]): BLUE (0, 0, 255)
-    /// - Bottom-Right (x in [ox+w/2, ox+w], y in [oy, oy+h/2]): YELLOW (255, 255, 0)
-    fn build_quadrant_pdf(ox: i32, oy: i32, w: i32, h: i32, rotate_deg: i32) -> Vec<u8> {
-        let hw = w / 2;
-        let hh = h / 2;
-        let stream = format!(
-            "1 0 0 rg {ox} {} {hw} {hh} re f\n\
-             0 1 0 rg {} {} {hw} {hh} re f\n\
-             0 0 1 rg {ox} {oy} {hw} {hh} re f\n\
-             1 1 0 rg {} {oy} {hw} {hh} re f\n",
-            oy + hh,
-            ox + hw,
-            oy + hh,
-            ox + hw,
-        );
-        let objects = [
+    fn build_pdf_with_page(
+        media_box: &str,
+        rotate_deg: Option<i32>,
+        stream: Option<&str>,
+    ) -> Vec<u8> {
+        let rot = rotate_deg.map_or(String::new(), |d| format!(" /Rotate {d}"));
+        let contents = stream.map_or(String::new(), |_| " /Contents 4 0 R".to_string());
+        let mut objects = vec![
             "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
             "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
             format!(
-                "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [{ox} {oy} {} {}] /Rotate {rotate_deg} /Contents 4 0 R >>\nendobj\n",
-                ox + w,
-                oy + h
-            ),
-            format!(
-                "4 0 obj\n<< /Length {} >>\nstream\n{stream}endstream\nendobj\n",
-                stream.len()
+                "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [{media_box}]{rot}{contents} >>\nendobj\n"
             ),
         ];
-        let mut out = Vec::new();
-        out.extend_from_slice(b"%PDF-1.4\n");
+        if let Some(s) = stream {
+            objects.push(format!(
+                "4 0 obj\n<< /Length {} >>\nstream\n{s}endstream\nendobj\n",
+                s.len()
+            ));
+        }
+        let mut out = b"%PDF-1.4\n".to_vec();
         let mut offsets = vec![0usize];
         for obj in &objects {
             offsets.push(out.len());
             out.extend_from_slice(obj.as_bytes());
         }
         let xref_pos = out.len();
-        writeln!(out, "xref\n0 {}", objects.len() + 1).unwrap();
-        writeln!(out, "0000000000 65535 f ").unwrap();
-        for off in offsets.iter().skip(1) {
+        writeln!(out, "xref\n0 {}\n0000000000 65535 f ", objects.len() + 1).unwrap();
+        for off in &offsets[1..] {
             writeln!(out, "{off:010} 00000 n ").unwrap();
         }
         writeln!(
@@ -418,6 +679,50 @@ mod tests {
         )
         .unwrap();
         out
+    }
+
+    /// 4 colored quadrants in unrotated space: TL=Red, TR=Green, BL=Blue, BR=Yellow.
+    fn build_quadrant_pdf(ox: i32, oy: i32, w: i32, h: i32, rotate_deg: i32) -> Vec<u8> {
+        let (hw, hh) = (w / 2, h / 2);
+        let stream = format!(
+            "1 0 0 rg {ox} {} {hw} {hh} re f\n0 1 0 rg {} {} {hw} {hh} re f\n\
+             0 0 1 rg {ox} {oy} {hw} {hh} re f\n1 1 0 rg {} {oy} {hw} {hh} re f\n",
+            oy + hh,
+            ox + hw,
+            oy + hh,
+            ox + hw,
+        );
+        let mb = format!("{ox} {oy} {} {}", ox + w, oy + h);
+        build_pdf_with_page(&mb, Some(rotate_deg), Some(&stream))
+    }
+
+    fn temp_test_dir(prefix: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("{prefix}_{}", folio_core::new_uuid()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn assert_valid_jpeg(bytes: &[u8], label: &str) {
+        assert!(
+            bytes.len() > 32 && bytes.starts_with(&[0xFF, 0xD8]) && bytes.ends_with(&[0xFF, 0xD9]),
+            "invalid JPEG markers for {label}"
+        );
+    }
+
+    fn ocr_fixture_path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../tests/ocr_cases/inputs")
+            .join(name)
+    }
+
+    fn assert_unit_bbox(b: [f32; 4], label: &str) {
+        let [x0, y0, x1, y1] = b;
+        assert!(
+            x0 >= 0.0 && y0 >= 0.0 && x1 <= 1.0 && y1 <= 1.0 && x1 > x0 && y1 > y0,
+            "invalid bbox {b:?} for {label}"
+        );
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -431,32 +736,28 @@ mod tests {
 
     fn classify_pixel(rgba: &[u8], width: u32, x: u32, y: u32) -> Color {
         let idx = ((y * width + x) * 4) as usize;
-        let (r, g, b) = (rgba[idx], rgba[idx + 1], rgba[idx + 2]);
-        if r > 220 && g < 35 && b < 35 {
-            Color::Red
-        } else if r < 35 && g > 220 && b < 35 {
-            Color::Green
-        } else if r < 35 && g < 35 && b > 220 {
-            Color::Blue
-        } else if r > 220 && g > 220 && b < 35 {
-            Color::Yellow
-        } else {
-            Color::Other(r, g, b)
+        match (rgba[idx], rgba[idx + 1], rgba[idx + 2]) {
+            (r, g, b) if r > 220 && g < 35 && b < 35 => Color::Red,
+            (r, g, b) if r < 35 && g > 220 && b < 35 => Color::Green,
+            (r, g, b) if r < 35 && g < 35 && b > 220 => Color::Blue,
+            (r, g, b) if r > 220 && g > 220 && b < 35 => Color::Yellow,
+            (r, g, b) => Color::Other(r, g, b),
         }
     }
 
+    const EXTREME_MEDIABOXES: [(&str, &str); 2] = [
+        ("mb_1e20", "0 0 100000000000000000000 100000000000000000000"),
+        (
+            "mb_1e30",
+            "0 0 1000000000000000000000000000000.0 1000000000000000000000000000000.0",
+        ),
+    ];
+
     #[test]
     fn rotated_and_nonzero_origin_pdfs_render_and_crop_accurately() {
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/test_tmp")
-            .join(format!("pdf_rot_{}", folio_core::new_uuid()));
-        std::fs::create_dir_all(&dir).unwrap();
-
+        let dir = temp_test_dir("pdf_rot");
         let bridge = MacOsPdfBridge::default();
-
-        // Unrotated visual quadrants: TL=Red, TR=Green, BL=Blue, BR=Yellow.
-        // Clockwise rotation expectations for (TL, TR, BL, BR):
-        let cases: [(i32, Color, Color, Color, Color); 4] = [
+        let cases = [
             (0, Color::Red, Color::Green, Color::Blue, Color::Yellow),
             (90, Color::Blue, Color::Red, Color::Yellow, Color::Green),
             (180, Color::Yellow, Color::Blue, Color::Green, Color::Red),
@@ -464,13 +765,11 @@ mod tests {
         ];
 
         for (ox, oy) in [(0, 0), (50, 80)] {
-            for (rot, exp_tl, exp_tr, exp_bl, exp_br) in cases {
+            for (rot, tl, tr, bl, br) in cases {
                 let doc_id = format!("rot_{rot}_o_{ox}_{oy}");
                 let pdf_path = dir.join(format!("{doc_id}.pdf"));
                 std::fs::write(&pdf_path, build_quadrant_pdf(ox, oy, 200, 100, rot)).unwrap();
-
-                let count = bridge.open_document(&doc_id, &pdf_path).unwrap();
-                assert_eq!(count, 1);
+                assert_eq!(bridge.open_document(&doc_id, &pdf_path).unwrap(), 1);
 
                 let info = bridge.page_info(&doc_id, 0).unwrap();
                 let (exp_w, exp_h) = if rot == 90 || rot == 270 {
@@ -478,63 +777,48 @@ mod tests {
                 } else {
                     (200.0, 100.0)
                 };
-                assert_eq!(info.width_pt, exp_w, "rot={rot} origin=({ox},{oy})");
-                assert_eq!(info.height_pt, exp_h, "rot={rot} origin=({ox},{oy})");
-                assert_eq!(info.rotation_deg, rot);
+                assert_eq!(
+                    (info.width_pt, info.height_pt, info.rotation_deg),
+                    (exp_w, exp_h, rot)
+                );
 
-                // 1) Full-page render pixel check + PNG roundtrip match
                 let full_req = TileRequest::full_page(&doc_id, 0, 1.0, false);
                 let (fw, fh, rgba) = bridge.render_tile_rgba(&full_req).unwrap();
                 assert_eq!((fw, fh), (exp_w as u32, exp_h as u32));
+                for (px, py, exp, lbl) in [
+                    (fw / 4, fh / 4, tl, "TL"),
+                    (3 * fw / 4, fh / 4, tr, "TR"),
+                    (fw / 4, 3 * fh / 4, bl, "BL"),
+                    (3 * fw / 4, 3 * fh / 4, br, "BR"),
+                ] {
+                    assert_eq!(
+                        classify_pixel(&rgba, fw, px, py),
+                        exp,
+                        "full {lbl} rot={rot} o=({ox},{oy})"
+                    );
+                }
                 assert_eq!(
-                    classify_pixel(&rgba, fw, fw / 4, fh / 4),
-                    exp_tl,
-                    "full TL rot={rot} origin=({ox},{oy})"
-                );
-                assert_eq!(
-                    classify_pixel(&rgba, fw, 3 * fw / 4, fh / 4),
-                    exp_tr,
-                    "full TR rot={rot} origin=({ox},{oy})"
-                );
-                assert_eq!(
-                    classify_pixel(&rgba, fw, fw / 4, 3 * fh / 4),
-                    exp_bl,
-                    "full BL rot={rot} origin=({ox},{oy})"
-                );
-                assert_eq!(
-                    classify_pixel(&rgba, fw, 3 * fw / 4, 3 * fh / 4),
-                    exp_br,
-                    "full BR rot={rot} origin=({ox},{oy})"
-                );
-                let tile = bridge.render_tile(&full_req).unwrap();
-                assert_eq!(
-                    tile.png_bytes,
+                    bridge.render_tile(&full_req).unwrap().png_bytes,
                     folio_core::encode_png_rgba(&rgba, fw, fh).unwrap()
                 );
 
-                // Dark mode runs Rust fixed-point filter lock-free and preserves saturated quadrants.
-                let dark_req = TileRequest::full_page(&doc_id, 0, 1.0, true);
-                let dark_tile = bridge.render_tile(&dark_req).unwrap();
-                let mut expected_dark = rgba.clone();
-                folio_core::dark_filter_preserve_images(
-                    &mut expected_dark,
-                    fw as usize,
-                    fh as usize,
-                );
+                let dark_tile = bridge
+                    .render_tile(&TileRequest::full_page(&doc_id, 0, 1.0, true))
+                    .unwrap();
+                let mut exp_dark = rgba.clone();
+                folio_core::dark_filter_preserve_images(&mut exp_dark, fw as usize, fh as usize);
                 assert_eq!(
                     dark_tile.png_bytes,
-                    folio_core::encode_png_rgba(&expected_dark, fw, fh).unwrap()
+                    folio_core::encode_png_rgba(&exp_dark, fw, fh).unwrap()
                 );
 
-                // 2) Cropped quadrant tile renders (normalized top-left coords)
-                let crops = [
-                    (0.0, 0.0, exp_tl, "crop TL"),
-                    (0.5, 0.0, exp_tr, "crop TR"),
-                    (0.0, 0.5, exp_bl, "crop BL"),
-                    (0.5, 0.5, exp_br, "crop BR"),
-                ];
-                for (nx, ny, expected_color, label) in crops {
-                    let crop_req = TileRequest {
+                for (nx, ny, exp, lbl) in [
+                    (0.0, 0.0, tl, "crop TL"),
+                    (0.5, 0.0, tr, "crop TR"),
+                    (0.0, 0.5, bl, "crop BL"),
+                    (0.5, 0.5, br, "crop BR"),
+                ] {
+                    let req = TileRequest {
                         doc_id: doc_id.clone(),
                         page_idx: 0,
                         x: nx,
@@ -544,11 +828,11 @@ mod tests {
                         scale: 1.0,
                         dark_mode_preserve_images: false,
                     };
-                    let (cw, ch, c_rgba) = bridge.render_tile_rgba(&crop_req).unwrap();
+                    let (cw, ch, c_rgba) = bridge.render_tile_rgba(&req).unwrap();
                     assert_eq!(
                         classify_pixel(&c_rgba, cw, cw / 2, ch / 2),
-                        expected_color,
-                        "{label} rot={rot} origin=({ox},{oy})"
+                        exp,
+                        "{lbl} rot={rot} o=({ox},{oy})"
                     );
                 }
             }
@@ -559,16 +843,12 @@ mod tests {
             bridge.page_count("rot_0_o_0_0"),
             Err(PdfNativeError::DocumentNotOpen(_))
         ));
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn concurrent_render_and_close_document_is_memory_safe() {
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/test_tmp")
-            .join(format!("pdf_conc_{}", folio_core::new_uuid()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_test_dir("pdf_conc");
         let pdf_path = dir.join("doc.pdf");
         std::fs::write(&pdf_path, build_quadrant_pdf(0, 0, 200, 100, 0)).unwrap();
 
@@ -580,8 +860,7 @@ mod tests {
             let b = Arc::clone(&bridge);
             threads.push(std::thread::spawn(move || {
                 for _ in 0..8 {
-                    let req = TileRequest::full_page("conc_doc", 0, 1.0, i % 2 == 1);
-                    let _ = b.render_tile(&req);
+                    let _ = b.render_tile(&TileRequest::full_page("conc_doc", 0, 1.0, i % 2 == 1));
                 }
             }));
         }
@@ -598,49 +877,21 @@ mod tests {
             bridge.page_count("conc_doc"),
             Err(PdfNativeError::DocumentNotOpen(_))
         ));
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn blank_pdf_page_renders_pure_opaque_white_without_double_fill() {
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/test_tmp")
-            .join(format!("pdf_white_{}", folio_core::new_uuid()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_test_dir("pdf_white");
         let pdf_path = dir.join("blank.pdf");
-        let objects = [
-            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 64 64] >>\nendobj\n",
-        ];
-        let mut out = Vec::new();
-        out.extend_from_slice(b"%PDF-1.4\n");
-        let mut offsets = vec![0usize];
-        for obj in &objects {
-            offsets.push(out.len());
-            out.extend_from_slice(obj.as_bytes());
-        }
-        let xref_pos = out.len();
-        writeln!(out, "xref\n0 {}", objects.len() + 1).unwrap();
-        writeln!(out, "0000000000 65535 f ").unwrap();
-        for off in offsets.iter().skip(1) {
-            writeln!(out, "{off:010} 00000 n ").unwrap();
-        }
-        writeln!(
-            out,
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF",
-            objects.len() + 1
-        )
-        .unwrap();
-        std::fs::write(&pdf_path, out).unwrap();
+        std::fs::write(&pdf_path, build_pdf_with_page("0 0 64 64", None, None)).unwrap();
 
         let bridge = MacOsPdfBridge::default();
         bridge.open_document("blank_doc", &pdf_path).unwrap();
-        let req = TileRequest::full_page("blank_doc", 0, 1.0, false);
-        let (w, h, rgba) = bridge.render_tile_rgba(&req).unwrap();
-        assert_eq!((w, h), (64, 64));
-        assert_eq!(rgba.len(), 64 * 64 * 4);
+        let (w, h, rgba) = bridge
+            .render_tile_rgba(&TileRequest::full_page("blank_doc", 0, 1.0, false))
+            .unwrap();
+        assert_eq!((w, h, rgba.len()), (64, 64, 64 * 64 * 4));
         assert!(
             rgba.iter().all(|&b| b == 255),
             "expected pure opaque white RGBA"
@@ -650,58 +901,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn build_single_page_pdf_with_mediabox(media_box: &str) -> Vec<u8> {
-        let objects = [
-            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n".to_string(),
-            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n".to_string(),
-            format!("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [{media_box}] >>\nendobj\n"),
-        ];
-        let mut out = Vec::new();
-        out.extend_from_slice(b"%PDF-1.4\n");
-        let mut offsets = vec![0usize];
-        for obj in &objects {
-            offsets.push(out.len());
-            out.extend_from_slice(obj.as_bytes());
-        }
-        let xref_pos = out.len();
-        writeln!(out, "xref\n0 {}", objects.len() + 1).unwrap();
-        writeln!(out, "0000000000 65535 f ").unwrap();
-        for off in offsets.iter().skip(1) {
-            writeln!(out, "{off:010} 00000 n ").unwrap();
-        }
-        writeln!(
-            out,
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF",
-            objects.len() + 1
-        )
-        .unwrap();
-        out
-    }
-
     #[test]
     fn extreme_mediabox_pdfs_return_error_without_sigtrap_crash() {
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/test_tmp")
-            .join(format!("pdf_extreme_mb_{}", folio_core::new_uuid()));
-        std::fs::create_dir_all(&dir).unwrap();
-
+        let dir = temp_test_dir("pdf_extreme_mb");
         let bridge = MacOsPdfBridge::default();
-        let overflow_cases = [
-            ("mb_1e20", "0 0 100000000000000000000 100000000000000000000"),
-            (
-                "mb_1e30",
-                "0 0 1000000000000000000000000000000.0 1000000000000000000000000000000.0",
-            ),
-        ];
 
-        for (doc_id, box_spec) in overflow_cases {
+        for (doc_id, box_spec) in EXTREME_MEDIABOXES {
             let pdf_path = dir.join(format!("{doc_id}.pdf"));
-            std::fs::write(&pdf_path, build_single_page_pdf_with_mediabox(box_spec)).unwrap();
+            std::fs::write(&pdf_path, build_pdf_with_page(box_spec, None, None)).unwrap();
             if bridge.open_document(doc_id, &pdf_path).is_ok() {
-                let req = TileRequest::full_page(doc_id, 0, 1.0, false);
                 assert!(
                     matches!(
-                        bridge.render_tile(&req),
+                        bridge.render_tile(&TileRequest::full_page(doc_id, 0, 1.0, false)),
                         Err(PdfNativeError::RenderFailed(_))
                     ),
                     "extreme MediaBox {doc_id} must cleanly return RenderFailed without SIGTRAP"
@@ -712,21 +923,15 @@ mod tests {
             }
         }
 
-        // Empty `/MediaBox [0 0 0 0]`: macOS 27 preserves 0x0 and returns `RenderFailed`,
-        // whereas macOS 15 Sequoia PDFKit defaults empty rects to US Letter (612x792).
-        // Both outcomes are safe as long as rendering never traps and produces valid RGBA/PNG.
+        // Empty `/MediaBox [0 0 0 0]`: macOS 27 returns RenderFailed; macOS 15 defaults to US Letter.
         let zero_path = dir.join("mb_zero.pdf");
-        std::fs::write(&zero_path, build_single_page_pdf_with_mediabox("0 0 0 0")).unwrap();
+        std::fs::write(&zero_path, build_pdf_with_page("0 0 0 0", None, None)).unwrap();
         if bridge.open_document("mb_zero", &zero_path).is_ok() {
             let req = TileRequest::full_page("mb_zero", 0, 1.0, false);
             match bridge.render_tile_rgba(&req) {
                 Err(PdfNativeError::RenderFailed(_)) => {}
                 Ok((w, h, rgba)) => {
-                    assert!(
-                        w > 0 && h > 0,
-                        "fallback tile must have positive dimensions"
-                    );
-                    assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+                    assert!(w > 0 && h > 0 && rgba.len() == (w as usize) * (h as usize) * 4);
                     let tile = bridge.render_tile(&req).unwrap();
                     assert_eq!((tile.width, tile.height), (w, h));
                     assert!(!tile.png_bytes.is_empty());
@@ -737,16 +942,12 @@ mod tests {
             let _ = bridge.extract_toc("mb_zero");
             bridge.close_document("mb_zero");
         }
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn repeated_worker_thread_renders_complete_cleanly_under_autoreleasepool() {
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/test_tmp")
-            .join(format!("pdf_arp_{}", folio_core::new_uuid()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = temp_test_dir("pdf_arp");
         let pdf_path = dir.join("loop.pdf");
         std::fs::write(&pdf_path, build_quadrant_pdf(0, 0, 200, 100, 0)).unwrap();
 
@@ -754,12 +955,11 @@ mod tests {
         bridge.open_document("arp_doc", &pdf_path).unwrap();
 
         let b = Arc::clone(&bridge);
-        // Plain OS thread has no Cocoa RunLoop, matching Tokio `spawn_blocking` threads (C11).
+        // Plain OS thread has no Cocoa RunLoop, matching Tokio `spawn_blocking` threads.
         std::thread::spawn(move || {
             let req = TileRequest::full_page("arp_doc", 0, 1.0, false);
             for _ in 0..200 {
-                let tile = b.render_tile(&req).unwrap();
-                assert!(!tile.png_bytes.is_empty());
+                assert!(!b.render_tile(&req).unwrap().png_bytes.is_empty());
                 let _ = b.extract_line_rects("arp_doc", 0).unwrap();
             }
         })
@@ -772,14 +972,9 @@ mod tests {
 
     #[test]
     fn render_page_jpeg_emits_valid_jpeg_handles_rotation_clamping_and_extreme_mediabox() {
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/test_tmp")
-            .join(format!("pdf_jpeg_{}", folio_core::new_uuid()));
-        std::fs::create_dir_all(&dir).unwrap();
-
+        let dir = temp_test_dir("pdf_jpeg");
         let bridge = MacOsPdfBridge::default();
 
-        // 1) Rotations 0/90/180/270 + valid JPEG SOI (FF D8) and EOI (FF D9) markers.
         for rot in [0, 90, 180, 270] {
             let doc_id = format!("jpeg_rot_{rot}");
             let pdf_path = dir.join(format!("{doc_id}.pdf"));
@@ -788,76 +983,246 @@ mod tests {
 
             let img = bridge.render_page_jpeg(&doc_id, 0, 144, 2048).unwrap();
             assert_eq!(img.mime_type, "image/jpeg");
-            assert!(
-                img.bytes.len() > 32 && img.bytes.starts_with(&[0xFF, 0xD8]),
-                "missing JPEG SOI for rot={rot}"
+            assert_valid_jpeg(&img.bytes, &doc_id);
+            let swaps = rot == 90 || rot == 270;
+            assert_eq!(
+                (img.width, img.height),
+                if swaps { (300, 600) } else { (600, 300) },
+                "rot={rot}"
             );
-            assert!(
-                img.bytes.ends_with(&[0xFF, 0xD9]),
-                "missing JPEG EOI for rot={rot}"
-            );
-            if rot == 90 || rot == 270 {
-                assert_eq!((img.width, img.height), (300, 600), "rot={rot}");
-            } else {
-                assert_eq!((img.width, img.height), (600, 300), "rot={rot}");
-            }
 
-            // 2) Aspect-preserving max_edge_px clamping (300x150 at 300 DPI would be 1250x625 -> clamp to 400).
             let clamped = bridge.render_page_jpeg(&doc_id, 0, 300, 400).unwrap();
             assert_eq!(clamped.mime_type, "image/jpeg");
-            assert!(clamped.width.max(clamped.height) <= 400);
-            if rot == 90 || rot == 270 {
-                assert_eq!((clamped.width, clamped.height), (200, 400));
-            } else {
-                assert_eq!((clamped.width, clamped.height), (400, 200));
-            }
+            assert_eq!(
+                (clamped.width, clamped.height),
+                if swaps { (200, 400) } else { (400, 200) }
+            );
             bridge.close_document(&doc_id);
         }
 
-        // 3) IEEE-754 +1 px overshoot regression: 546x400 pt at 300 DPI clamped to max_edge_px = 1536
-        //    must never yield 1537 > 1536.
-        {
-            let doc_id = "jpeg_ieee754_546";
-            let pdf_path = dir.join(format!("{doc_id}.pdf"));
-            std::fs::write(&pdf_path, build_quadrant_pdf(0, 0, 546, 400, 0)).unwrap();
-            bridge.open_document(doc_id, &pdf_path).unwrap();
-            let img = bridge.render_page_jpeg(doc_id, 0, 300, 1536).unwrap();
-            assert_eq!(img.mime_type, "image/jpeg");
-            assert!(
-                img.width <= 1536 && img.height <= 1536,
-                "IEEE-754 overshoot: got {}x{}, expected <= 1536",
-                img.width,
-                img.height
-            );
-            assert!(img.bytes.starts_with(&[0xFF, 0xD8]) && img.bytes.ends_with(&[0xFF, 0xD9]));
-            bridge.close_document(doc_id);
-        }
+        // IEEE-754 +1 px overshoot regression: 546x400 pt @ 300 DPI clamped to 1536 must stay <= 1536.
+        let pdf_path = dir.join("jpeg_ieee754_546.pdf");
+        std::fs::write(&pdf_path, build_quadrant_pdf(0, 0, 546, 400, 0)).unwrap();
+        bridge.open_document("jpeg_ieee754_546", &pdf_path).unwrap();
+        let img = bridge
+            .render_page_jpeg("jpeg_ieee754_546", 0, 300, 1536)
+            .unwrap();
+        assert_eq!(img.mime_type, "image/jpeg");
+        assert!(
+            img.width <= 1536 && img.height <= 1536,
+            "overshoot: {}x{}",
+            img.width,
+            img.height
+        );
+        assert_valid_jpeg(&img.bytes, "jpeg_ieee754_546");
+        bridge.close_document("jpeg_ieee754_546");
 
-        // 4) Extreme MediaBox returns RenderFailed cleanly without SIGTRAP.
-        for (doc_id, box_spec) in [
-            (
-                "j_mb_1e20",
-                "0 0 100000000000000000000 100000000000000000000",
-            ),
-            (
-                "j_mb_1e30",
-                "0 0 1000000000000000000000000000000.0 1000000000000000000000000000000.0",
-            ),
-        ] {
+        for (raw_id, box_spec) in EXTREME_MEDIABOXES {
+            let doc_id = format!("j_{raw_id}");
             let pdf_path = dir.join(format!("{doc_id}.pdf"));
-            std::fs::write(&pdf_path, build_single_page_pdf_with_mediabox(box_spec)).unwrap();
-            if bridge.open_document(doc_id, &pdf_path).is_ok() {
+            std::fs::write(&pdf_path, build_pdf_with_page(box_spec, None, None)).unwrap();
+            if bridge.open_document(&doc_id, &pdf_path).is_ok() {
                 assert!(
                     matches!(
-                        bridge.render_page_jpeg(doc_id, 0, 120, 2048),
+                        bridge.render_page_jpeg(&doc_id, 0, 120, 2048),
                         Err(PdfNativeError::RenderFailed(_))
                     ),
                     "extreme MediaBox {doc_id} must return RenderFailed without SIGTRAP"
                 );
-                bridge.close_document(doc_id);
+                bridge.close_document(&doc_id);
             }
         }
-
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_page_cropped_jpeg_crops_margins_and_region_jpeg_renders_subregion() {
+        let bridge = MacOsPdfBridge::default();
+        bridge
+            .open_document("crop_01", &ocr_fixture_path("01_en_two_col_academic.pdf"))
+            .unwrap();
+
+        let uncropped = bridge
+            .render_page_cropped_jpeg("crop_01", 0, 144, 1536, 0.85, false)
+            .unwrap();
+        assert!(!uncropped.was_cropped);
+        assert_eq!(uncropped.crop_rect, [0.0, 0.0, 1.0, 1.0]);
+        assert_valid_jpeg(&uncropped.jpeg, "uncropped 01");
+
+        let cropped = bridge
+            .render_page_cropped_jpeg("crop_01", 0, 144, 1536, 0.85, true)
+            .unwrap();
+        assert_valid_jpeg(&cropped.jpeg, "cropped 01");
+        assert_unit_bbox(cropped.crop_rect, "cropped 01");
+        assert!(
+            cropped.was_cropped,
+            "expected margin crop, got {:?}",
+            cropped.crop_rect
+        );
+        assert!(cropped.width * cropped.height < uncropped.width * uncropped.height);
+
+        let region = bridge
+            .render_region_jpeg("crop_01", 0, 0.05, 0.05, 0.5, 0.4, 150, 1024, 0.85)
+            .unwrap();
+        assert_eq!(region.mime_type, "image/jpeg");
+        assert_valid_jpeg(&region.bytes, "region 01");
+        assert!(region.width > 0 && region.height > 0 && region.width.max(region.height) <= 1024);
+
+        bridge.close_document("crop_01");
+    }
+
+    #[test]
+    fn inspect_page_detects_rules_images_and_lines_quickly() {
+        let bridge = MacOsPdfBridge::default();
+        for (id, file) in [
+            ("ins_01", "01_en_two_col_academic.pdf"),
+            ("ins_02", "02_zh_en_bilingual.pdf"),
+            ("ins_03", "03_scanned_en_zh_raster.pdf"),
+            ("ins_04", "04_multipage_reading_order.pdf"),
+        ] {
+            bridge.open_document(id, &ocr_fixture_path(file)).unwrap();
+        }
+
+        let p01 = bridge.inspect_page("ins_01", 0).unwrap();
+        let t02_cold = std::time::Instant::now();
+        let p02 = bridge.inspect_page("ins_02", 0).unwrap();
+        let d02_cold = t02_cold.elapsed();
+        let t02_warm = std::time::Instant::now();
+        let _ = bridge.inspect_page("ins_02", 0).unwrap();
+        let d02_warm = t02_warm.elapsed();
+        let p03 = bridge.inspect_page("ins_03", 0).unwrap();
+        let t04_0 = std::time::Instant::now();
+        let p04_0 = bridge.inspect_page("ins_04", 0).unwrap();
+        let d04_0 = t04_0.elapsed();
+        let p04_1 = bridge.inspect_page("ins_04", 1).unwrap();
+
+        eprintln!(
+            "inspect_page stats: 01(lines={},rules={},imgs={},curves={}) \
+             02(lines={},cold={d02_cold:?},warm={d02_warm:?}) 03(imgs={},lines={}) \
+             04p0(lines={},dt={d04_0:?}) 04p1(lines={},rules={},imgs={},curves={})",
+            p01.lines.len(),
+            p01.vector_rule_rects.len(),
+            p01.image_rects.len(),
+            p01.vector_curve_count,
+            p02.lines.len(),
+            p03.image_rects.len(),
+            p03.lines.len(),
+            p04_0.lines.len(),
+            p04_1.lines.len(),
+            p04_1.vector_rule_rects.len(),
+            p04_1.image_rects.len(),
+            p04_1.vector_curve_count,
+        );
+
+        assert!(!p01.vector_rule_rects.is_empty() || !p04_1.vector_rule_rects.is_empty());
+        for &r in &p01.vector_rule_rects {
+            assert_unit_bbox(r, "01 rule");
+        }
+        for &r in &p04_1.vector_rule_rects {
+            assert_unit_bbox(r, "04 p1 rule");
+        }
+        assert!(!p03.image_rects.is_empty(), "expected image_rects on 03");
+        for &r in &p03.image_rects {
+            assert_unit_bbox(r, "03 img");
+        }
+        assert!(!p02.lines.is_empty() && !p04_0.lines.is_empty());
+        assert!(d02_warm.as_millis() < 30 && d04_0.as_millis() < 30);
+        for line in p02.lines.iter().chain(p04_0.lines.iter()) {
+            assert_unit_bbox([line.x0, line.y0, line.x1, line.y1], "inspected line");
+        }
+        bridge.close_all_documents().unwrap();
+    }
+
+    #[test]
+    fn vision_ocr_image_bytes_recognizes_clean_rotated_and_low_contrast_images() {
+        for (name, terms) in [
+            (
+                "05_img_clean_printed.png",
+                &["16,384", "mineru_onnx_cpu"][..],
+            ),
+            (
+                "09_img_rotated_90.png",
+                &["Orientation", "ROTATE-90-CHECK"][..],
+            ),
+            ("10_img_low_contrast_small.jpg", &["LOW-CONTRAST-75"][..]),
+        ] {
+            let bytes = std::fs::read(ocr_fixture_path(name)).unwrap();
+            let res = vision_ocr_image_bytes(&bytes).unwrap();
+            let joined = res
+                .blocks
+                .iter()
+                .map(|b| b.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            eprintln!(
+                "vision_ocr {name}: docs_api={} tables={} avg_conf={:.3} min_conf={:.3} blocks={}\n---\n{joined}\n---",
+                res.used_documents_api, res.tables_count, res.avg_conf, res.min_conf, res.blocks.len()
+            );
+            assert!(!res.blocks.is_empty(), "no OCR blocks for {name}");
+            for b in &res.blocks {
+                assert_unit_bbox([b.x0, b.y0, b.x1, b.y1], name);
+                assert!(
+                    (0.0..=1.0).contains(&b.conf),
+                    "bad conf {} for {name}",
+                    b.conf
+                );
+            }
+            for term in terms {
+                assert!(
+                    joined.contains(term),
+                    "missing '{term}' in OCR output for {name}: {joined}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn doc_handle_pool_renders_multipage_concurrently_without_deadlock() {
+        let bridge = Arc::new(MacOsPdfBridge::default());
+        let count = bridge
+            .open_document(
+                "pool_04",
+                &ocr_fixture_path("04_multipage_reading_order.pdf"),
+            )
+            .unwrap();
+        assert!(count >= 2);
+
+        let threads: Vec<_> = (0..3_u32)
+            .map(|t| {
+                let b = Arc::clone(&bridge);
+                std::thread::spawn(move || {
+                    for iter in 0..4_u32 {
+                        let page_idx = (t + iter) % count;
+                        let rendered = b
+                            .render_page_cropped_jpeg("pool_04", page_idx, 120, 1024, 0.85, true)
+                            .unwrap();
+                        assert_valid_jpeg(&rendered.jpeg, "pool_04");
+                        let ins = b.inspect_page("pool_04", page_idx).unwrap();
+                        assert!(
+                            !ins.lines.is_empty()
+                                || !ins.image_rects.is_empty()
+                                || !ins.vector_rule_rects.is_empty()
+                        );
+                    }
+                })
+            })
+            .collect();
+        for th in threads {
+            th.join().unwrap();
+        }
+        let total = bridge
+            .get_doc_pool("pool_04")
+            .unwrap()
+            .state
+            .lock()
+            .unwrap()
+            .total;
+        eprintln!("doc_handle_pool opened {total} handles for 3 concurrent threads (cap {MAX_HANDLES_PER_DOC})");
+        assert!((1..=MAX_HANDLES_PER_DOC).contains(&total));
+        bridge.close_document("pool_04");
+        assert!(matches!(
+            bridge.page_count("pool_04"),
+            Err(PdfNativeError::DocumentNotOpen(_))
+        ));
     }
 }

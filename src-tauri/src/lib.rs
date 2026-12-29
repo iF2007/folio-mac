@@ -108,11 +108,24 @@ pub fn run() {
             let mut local_vlm_mgr = LocalVlmRuntimeManager::new();
             local_vlm_mgr.set_network_policy(initial_offline, http.subprocess_proxy_env());
             let local_vlm_port = local_vlm_mgr.active_port_handle();
+            #[cfg(target_os = "macos")]
+            let (pdf_backend, macos_pdf): (
+                Arc<dyn folio_core::NativePdfBackend>,
+                Option<Arc<pdf_bridge::MacOsPdfBridge>>,
+            ) = {
+                let bridge = Arc::new(pdf_bridge::MacOsPdfBridge::default());
+                (
+                    Arc::clone(&bridge) as Arc<dyn folio_core::NativePdfBackend>,
+                    Some(bridge),
+                )
+            };
+            #[cfg(not(target_os = "macos"))]
             let pdf_backend: Arc<dyn folio_core::NativePdfBackend> =
                 Arc::from(pdf_bridge::create_platform_pdf_backend());
-            let local_vlm_parallel = folio_core::providers::ocr::vlm::OVIS_OCR3_PROFILE
-                .default_parallel
-                .max(2) as usize;
+
+            let host_mb =
+                commands::host_memory_mb().unwrap_or(folio_core::DEFAULT_TOTAL_UNIFIED_MEMORY_MB);
+            let local_vlm_parallel = folio_core::recommended_vlm_parallel(host_mb).max(2) as usize;
 
             app.manage(AppState {
                 db: Arc::new(tokio::sync::RwLock::new(Some(db))),
@@ -122,7 +135,7 @@ pub fn run() {
                 asset_root,
                 mineru_models_root: folio_core::mineru_models_dir(),
                 memory_guard: Arc::new(Mutex::new(detect_memory_guard())),
-                scheduler: PriorityScheduler::new(local_vlm_parallel),
+                scheduler: PriorityScheduler::new(local_vlm_parallel + 2),
                 mineru: Arc::new(tokio::sync::Mutex::new(MinerUManager::new(mineru_cfg))),
                 local_vlm: Arc::new(tokio::sync::Mutex::new(local_vlm_mgr)),
                 local_vlm_port,
@@ -136,6 +149,8 @@ pub fn run() {
                 mineru_install_state: Arc::new(Mutex::new(None)),
                 shutdown_once: Arc::new(tokio::sync::OnceCell::new()),
                 pdf_backend,
+                #[cfg(target_os = "macos")]
+                macos_pdf,
                 tile_cache: Arc::new(TileCache::default()),
                 dict_cache: Arc::new(Mutex::new(HashMap::new())),
                 mcp_config: Arc::new(Mutex::new(folio_core::McpServerConfig::default())),
@@ -145,6 +160,8 @@ pub fn run() {
                 pack_sync: Arc::new(Mutex::new(())),
                 book_paths: Arc::new(Mutex::new(HashMap::new())),
                 source_bytes: Mutex::new(None),
+                settings_cache: Arc::new(tokio::sync::RwLock::new(None)),
+                mineru_tiers_cache: Arc::new(Mutex::new(None)),
             });
             #[cfg(unix)]
             {
@@ -199,6 +216,9 @@ pub fn run() {
             commands::set_secret,
             commands::delete_secret,
             commands::get_app_info,
+            commands::check_app_update,
+            commands::install_app_update,
+            commands::open_release_page,
             commands::get_memory_budget,
             commands::list_model_catalog,
             commands::set_model_source,
@@ -209,8 +229,6 @@ pub fn run() {
             commands::cancel_mineru_install,
             commands::download_model,
             commands::delete_model,
-            commands::preview_hf_model_variant,
-            commands::download_hf_model_file,
             commands::cancel_model_download,
             commands::list_parse_jobs,
             commands::cancel_parse_job,
@@ -228,23 +246,19 @@ pub fn run() {
             commands::workspace::list_page_snapshots,
             commands::workspace::get_snapshot_payload,
             commands::workspace::reparse_page,
-            commands::workspace::get_pdf_page_info,
             commands::workspace::get_book_native_blocks,
             commands::workspace::get_book_toc,
             commands::workspace::get_epub_chapter,
-            commands::workspace::index_page_blocks,
             commands::workspace::test_provider_connection,
             commands::workspace::check_chat_readiness,
             commands::workspace::list_conversations,
             commands::workspace::list_messages,
             commands::workspace::delete_conversation,
-            commands::workspace::list_embedding_spaces,
             commands::workspace::ask_companion,
             commands::workspace::translate_blocks,
             commands::workspace::list_excerpts,
             commands::workspace::save_excerpt,
             commands::workspace::delete_excerpt,
-            commands::workspace::export_excerpts_markdown,
             commands::workspace::export_excerpts_to_file,
             commands::workspace::list_dictionaries,
             commands::workspace::add_dictionary,
@@ -256,7 +270,6 @@ pub fn run() {
             commands::workspace::restore_backup,
             commands::workspace::get_mcp_config,
             commands::workspace::set_mcp_config,
-            commands::workspace::mcp_handle_request,
         ])
         .build(tauri::generate_context!())
         .expect("Folio 启动失败")

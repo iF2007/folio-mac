@@ -128,7 +128,6 @@ struct JobEntry {
 struct SchedulerInner {
     next_seq: u64,
     max_concurrent: usize,
-    paused: bool,
     preload_radius: u32,
     active_book_id: Option<String>,
     visible_pages: HashSet<u32>,
@@ -188,7 +187,6 @@ impl PriorityScheduler {
             inner: Arc::new(Mutex::new(SchedulerInner {
                 next_seq: 1,
                 max_concurrent: max_concurrent.max(1),
-                paused: false,
                 preload_radius: 2,
                 active_book_id: None,
                 visible_pages: HashSet::new(),
@@ -217,30 +215,44 @@ impl PriorityScheduler {
         self.lock_inner().preload_radius = radius;
     }
 
-    pub fn pause(&self) {
-        self.lock_inner().paused = true;
-    }
-
-    pub fn resume(&self) {
-        self.lock_inner().paused = false;
-        self.notify.notify_waiters();
-    }
-
-    pub fn is_paused(&self) -> bool {
-        self.lock_inner().paused
-    }
-
     /// Number of active worker concurrency slots (including canceled jobs still winding down).
     pub fn running_count(&self) -> usize {
         self.lock_inner().in_flight.len()
     }
 
+    /// Enqueue a job, deduplicating any queued non-canceled job with the same
+    /// `(book_id, page_idx, tier, engine_id)` (and matching `kind` for book-wide jobs)
+    /// and upgrading its priority if `spec.priority` is higher.
     pub fn submit(&self, spec: JobSpec) -> JobHandle {
         let mut inner = self.lock_inner();
+        let now = unix_now_ms();
+        if let Some(existing) = inner.jobs.values_mut().find(|e| {
+            e.snapshot.status == JobStatus::Queued
+                && !e.cancel_token.is_cancelled()
+                && e.snapshot.book_id == spec.book_id
+                && e.snapshot.page_idx == spec.page_idx
+                && e.snapshot.tier == spec.tier
+                && e.snapshot.engine_id == spec.engine_id
+                && (spec.page_idx.is_some() || e.snapshot.kind == spec.kind)
+        }) {
+            let upgraded = spec.priority < existing.snapshot.priority;
+            if upgraded {
+                existing.snapshot.priority = spec.priority;
+                existing.snapshot.updated_at_ms = now;
+            }
+            let handle = JobHandle {
+                id: existing.snapshot.id.clone(),
+                cancel_token: existing.cancel_token.clone(),
+            };
+            drop(inner);
+            if upgraded {
+                self.notify.notify_waiters();
+            }
+            return handle;
+        }
         let seq = inner.next_seq;
         inner.next_seq += 1;
         let id = format!("job-{seq}");
-        let now = unix_now_ms();
         let cancel_token = CancellationToken::new();
 
         let entry = JobEntry {
@@ -324,15 +336,12 @@ impl PriorityScheduler {
         self.notify.notify_waiters();
     }
 
-    /// Pop the highest-priority queued job if under `max_concurrent` and not paused.
+    /// Pop the highest-priority queued job if under `max_concurrent`.
     ///
     /// Tie-breaking: lower `JobPriority` first, then `FlashPreIndex` before refine
     /// jobs on the same priority, then FIFO (`seq`).
     pub fn try_claim_next(&self) -> Option<(JobSnapshot, CancellationToken)> {
         let mut inner = self.lock_inner();
-        if inner.paused {
-            return None;
-        }
         if inner.in_flight.len() >= inner.max_concurrent {
             return None;
         }
@@ -373,30 +382,77 @@ impl PriorityScheduler {
         })
     }
 
-    /// Wait until a job becomes claimable or a cancellation wakes the scheduler.
+    /// Atomically claim up to `max_pages` strictly contiguous queued pages starting at
+    /// `start_page` for the same `(book_id, engine_id, tier)` so `mineru_local` can fold
+    /// them into a single window task while holding the active worker slot.
+    #[allow(dead_code)]
+    pub fn claim_contiguous_pending_pages(
+        &self,
+        book_id: &str,
+        engine_id: &str,
+        tier: ParseTier,
+        start_page: u32,
+        max_pages: usize,
+    ) -> Vec<JobLease> {
+        if max_pages == 0 {
+            return Vec::new();
+        }
+        let mut inner = self.lock_inner();
+        let mut cands: Vec<(u32, JobPriority, u64, String)> = inner
+            .jobs
+            .values()
+            .filter_map(|e| {
+                let s = &e.snapshot;
+                let p = s.page_idx?;
+                (s.status == JobStatus::Queued
+                    && !e.cancel_token.is_cancelled()
+                    && s.book_id == book_id
+                    && s.engine_id == engine_id
+                    && s.tier == Some(tier)
+                    && p >= start_page)
+                    .then(|| (p, s.priority, s.seq, s.id.clone()))
+            })
+            .collect();
+        cands.sort_unstable();
+        let now = unix_now_ms();
+        let mut expected = start_page;
+        let mut leases = Vec::new();
+        for (page, _, _, id) in cands {
+            if leases.len() >= max_pages || page > expected {
+                break;
+            }
+            if page < expected {
+                continue;
+            }
+            inner.in_flight.insert(id.clone());
+            if let Some(entry) = inner.jobs.get_mut(&id) {
+                entry.snapshot.status = JobStatus::Running;
+                entry.snapshot.updated_at_ms = now;
+                leases.push(JobLease {
+                    scheduler: self.clone(),
+                    snapshot: entry.snapshot.clone(),
+                    cancel_token: entry.cancel_token.clone(),
+                    released: false,
+                });
+            }
+            expected = page.saturating_add(1);
+        }
+        leases
+    }
+
+    /// Wait until a job becomes claimable and return it wrapped in a [`JobLease`].
     ///
-    /// Pins and enables `notify.notified()` before calling `try_claim_next()` so
+    /// Pins and enables `notify.notified()` before calling `try_claim_next_leased()` so
     /// concurrent `notify_waiters()` calls cannot be lost between unlock and await.
-    pub async fn claim_next(&self) -> (JobSnapshot, CancellationToken) {
+    pub async fn claim_next_leased(&self) -> JobLease {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(job) = self.try_claim_next() {
-                return job;
+            if let Some(lease) = self.try_claim_next_leased() {
+                return lease;
             }
             notified.await;
-        }
-    }
-
-    /// Wait until a job becomes claimable and return it wrapped in a [`JobLease`].
-    pub async fn claim_next_leased(&self) -> JobLease {
-        let (snapshot, cancel_token) = self.claim_next().await;
-        JobLease {
-            scheduler: self.clone(),
-            snapshot,
-            cancel_token,
-            released: false,
         }
     }
 
@@ -419,73 +475,41 @@ impl PriorityScheduler {
         removed
     }
 
-    pub fn mark_completed(&self, job_id: &str) -> bool {
+    fn finish_job(&self, job_id: &str, error: Option<String>) -> bool {
         let mut inner = self.lock_inner();
         let released = inner.in_flight.remove(job_id);
-        let is_canceled = match inner.jobs.get_mut(job_id) {
-            Some(entry) if entry.snapshot.status == JobStatus::Canceled => true,
+        let completed_ok = match inner.jobs.get_mut(job_id) {
+            Some(entry) if entry.snapshot.status == JobStatus::Canceled => false,
             Some(entry) => {
-                entry.snapshot.status = JobStatus::Completed;
-                entry.snapshot.updated_at_ms = unix_now_ms();
-                false
-            }
-            None => {
-                drop(inner);
-                if released {
-                    self.notify.notify_waiters();
+                entry.snapshot.status = if error.is_some() {
+                    JobStatus::Failed
+                } else {
+                    JobStatus::Completed
+                };
+                if error.is_some() {
+                    entry.snapshot.error = error;
                 }
-                return false;
+                entry.snapshot.updated_at_ms = unix_now_ms();
+                true
             }
+            None => false,
         };
-        if is_canceled {
-            if released {
-                inner.record_finished(job_id.to_string());
-            }
-            drop(inner);
-            if released {
-                self.notify.notify_waiters();
-            }
-            return false;
+        if completed_ok || released {
+            inner.record_finished(job_id.to_string());
         }
-        inner.record_finished(job_id.to_string());
         drop(inner);
-        self.notify.notify_waiters();
-        true
+        if completed_ok || released {
+            self.notify.notify_waiters();
+        }
+        completed_ok
+    }
+
+    pub fn mark_completed(&self, job_id: &str) -> bool {
+        self.finish_job(job_id, None)
     }
 
     pub fn mark_failed(&self, job_id: &str, error: impl Into<String>) -> bool {
-        let mut inner = self.lock_inner();
-        let released = inner.in_flight.remove(job_id);
-        let is_canceled = match inner.jobs.get_mut(job_id) {
-            Some(entry) if entry.snapshot.status == JobStatus::Canceled => true,
-            Some(entry) => {
-                entry.snapshot.status = JobStatus::Failed;
-                entry.snapshot.error = Some(error.into());
-                entry.snapshot.updated_at_ms = unix_now_ms();
-                false
-            }
-            None => {
-                drop(inner);
-                if released {
-                    self.notify.notify_waiters();
-                }
-                return false;
-            }
-        };
-        if is_canceled {
-            if released {
-                inner.record_finished(job_id.to_string());
-            }
-            drop(inner);
-            if released {
-                self.notify.notify_waiters();
-            }
-            return false;
-        }
-        inner.record_finished(job_id.to_string());
-        drop(inner);
-        self.notify.notify_waiters();
-        true
+        self.finish_job(job_id, Some(error.into()))
     }
 
     pub fn cancel(&self, job_id: &str) -> bool {
@@ -508,7 +532,7 @@ impl PriorityScheduler {
         true
     }
 
-    pub fn cancel_book(&self, book_id: &str) -> usize {
+    fn cancel_matching(&self, pred: impl Fn(&JobSnapshot) -> bool) -> usize {
         let mut inner = self.lock_inner();
         let now = unix_now_ms();
         let mut newly_finished = Vec::new();
@@ -517,7 +541,7 @@ impl PriorityScheduler {
             jobs, in_flight, ..
         } = &mut *inner;
         for entry in jobs.values_mut() {
-            if entry.snapshot.book_id == book_id
+            if pred(&entry.snapshot)
                 && matches!(
                     entry.snapshot.status,
                     JobStatus::Queued | JobStatus::Running
@@ -535,12 +559,22 @@ impl PriorityScheduler {
         for id in newly_finished {
             inner.record_finished(id);
         }
-        // Keep any `in_flight` slots occupied until winding-down workers finish.
         drop(inner);
         if count > 0 {
             self.notify.notify_waiters();
         }
         count
+    }
+
+    pub fn cancel_book(&self, book_id: &str) -> usize {
+        self.cancel_matching(|s| s.book_id == book_id)
+    }
+
+    /// Preempt queued or running background jobs for a specific page (e.g. before a manual
+    /// `P0Interactive` reparse).
+    #[allow(dead_code)]
+    pub fn cancel_page_jobs(&self, book_id: &str, page_idx: u32) -> usize {
+        self.cancel_matching(|s| s.book_id == book_id && s.page_idx == Some(page_idx))
     }
 
     pub fn get_job(&self, job_id: &str) -> Option<JobSnapshot> {
@@ -579,6 +613,21 @@ impl PriorityScheduler {
     }
 }
 
+fn page_priority_for(
+    page: u32,
+    vis_set: &HashSet<u32>,
+    vis_empty: bool,
+    radius: u32,
+) -> JobPriority {
+    if vis_set.contains(&page) || (vis_empty && page == 0) {
+        JobPriority::P1VisiblePage
+    } else if vis_set.iter().any(|&vp| vp.abs_diff(page) <= radius) {
+        JobPriority::P2AdjacentPreload
+    } else {
+        JobPriority::P3BackgroundIndex
+    }
+}
+
 /// Orchestrate Flash-then-Refine import scheduling:
 /// 1. Enqueues `FlashPreIndex` for every page so background pages stay searchable
 ///    even when a higher MinerU tier is unavailable.
@@ -595,23 +644,13 @@ pub fn enqueue_flash_then_refine(
     let mut handles = Vec::new();
     let vis_set: HashSet<u32> = visible_pages.iter().copied().collect();
     let radius = scheduler.lock_inner().preload_radius;
+    let vis_empty = visible_pages.is_empty();
 
-    let page_priority = |page: u32| {
-        if vis_set.contains(&page) || (visible_pages.is_empty() && page == 0) {
-            JobPriority::P1VisiblePage
-        } else if vis_set.iter().any(|&vp| vp.abs_diff(page) <= radius) {
-            JobPriority::P2AdjacentPreload
-        } else {
-            JobPriority::P3BackgroundIndex
-        }
-    };
-
-    // Step 1: Fast Flash pre-index for every page.
     for page in 0..page_count {
         handles.push(scheduler.submit(JobSpec {
             book_id: book_id.to_string(),
             page_idx: Some(page),
-            priority: page_priority(page),
+            priority: page_priority_for(page, &vis_set, vis_empty, radius),
             kind: JobKind::FlashPreIndex,
             tier: Some(ParseTier::Flash),
             engine_id: engine_id.to_string(),
@@ -623,17 +662,16 @@ pub fn enqueue_flash_then_refine(
         return handles;
     }
 
-    // Step 2: Refine jobs preempted by visible viewport.
     let refine_kind = match refine_tier {
         ParseTier::Advanced => JobKind::AdvancedRefine,
         _ => JobKind::StandardRefine,
     };
+    let tier_label = refine_tier.as_str();
     for page in 0..page_count {
-        let tier_label = refine_tier.as_str();
         handles.push(scheduler.submit(JobSpec {
             book_id: book_id.to_string(),
             page_idx: Some(page),
-            priority: page_priority(page),
+            priority: page_priority_for(page, &vis_set, vis_empty, radius),
             kind: refine_kind,
             tier: Some(refine_tier),
             engine_id: engine_id.to_string(),
@@ -641,6 +679,58 @@ pub fn enqueue_flash_then_refine(
         }));
     }
 
+    handles
+}
+
+/// Smart single-pass scheduling: keeps Flash+Refine only for `mineru_local` PDFs where
+/// `target_tier != Flash`, and submits a single `target_tier` pass for `ovis_ocr3`, cloud
+/// OCR, Apple Vision, and non-PDF images to eliminate duplicate VLM parses.
+#[allow(dead_code)]
+pub fn enqueue_pages_smart(
+    scheduler: &PriorityScheduler,
+    book_id: &str,
+    page_count: u32,
+    visible_pages: &[u32],
+    target_tier: ParseTier,
+    engine_id: &str,
+    is_pdf: bool,
+) -> Vec<JobHandle> {
+    if is_pdf && engine_id == "mineru_local" && target_tier != ParseTier::Flash {
+        return enqueue_flash_then_refine(
+            scheduler,
+            book_id,
+            page_count,
+            visible_pages,
+            target_tier,
+            engine_id,
+        );
+    }
+    let mut handles = Vec::with_capacity(page_count as usize);
+    let vis_set: HashSet<u32> = visible_pages.iter().copied().collect();
+    let radius = scheduler.lock_inner().preload_radius;
+    let vis_empty = visible_pages.is_empty();
+    let kind = match target_tier {
+        ParseTier::Flash => JobKind::FlashPreIndex,
+        ParseTier::Advanced => JobKind::AdvancedRefine,
+        _ => JobKind::StandardRefine,
+    };
+    let tier_label = target_tier.as_str();
+    for page in 0..page_count {
+        let label = if target_tier == ParseTier::Flash {
+            format!("第 {} 页预索引（预览·待精排）", page + 1)
+        } else {
+            format!("第 {} 页解析（{tier_label}）", page + 1)
+        };
+        handles.push(scheduler.submit(JobSpec {
+            book_id: book_id.to_string(),
+            page_idx: Some(page),
+            priority: page_priority_for(page, &vis_set, vis_empty, radius),
+            kind,
+            tier: Some(target_tier),
+            engine_id: engine_id.to_string(),
+            label,
+        }));
+    }
     handles
 }
 
@@ -1257,5 +1347,117 @@ mod tests {
             .find(|j| j.kind == JobKind::StandardRefine && j.page_idx == Some(0))
             .unwrap();
         assert_eq!(p0_refine.priority, JobPriority::P1VisiblePage);
+    }
+
+    #[test]
+    fn smart_enqueue_dedup_cancel_page_and_contiguous_batching() {
+        let s_ovis = PriorityScheduler::new(1);
+        let h_ovis = enqueue_pages_smart(
+            &s_ovis,
+            "b-o",
+            3,
+            &[0],
+            ParseTier::Standard,
+            "ovis_ocr3",
+            true,
+        );
+        assert_eq!(h_ovis.len(), 3, "ovis_ocr3 PDF must enqueue single pass");
+        let h_img = enqueue_pages_smart(
+            &s_ovis,
+            "b-i",
+            1,
+            &[0],
+            ParseTier::Standard,
+            "mineru_local",
+            false,
+        );
+        assert_eq!(h_img.len(), 1, "non-PDF image must enqueue single pass");
+        let h_mineru = enqueue_pages_smart(
+            &s_ovis,
+            "b-m",
+            2,
+            &[0],
+            ParseTier::Standard,
+            "mineru_local",
+            true,
+        );
+        assert_eq!(h_mineru.len(), 4, "mineru_local PDF keeps Flash+Refine");
+
+        // Deduplication upgrades priority without creating a duplicate job.
+        let low = s_ovis.submit(JobSpec {
+            book_id: "dup".into(),
+            page_idx: Some(2),
+            priority: JobPriority::P3BackgroundIndex,
+            kind: JobKind::StandardRefine,
+            tier: Some(ParseTier::Standard),
+            engine_id: "ovis_ocr3".into(),
+            label: "low".into(),
+        });
+        let high = s_ovis.submit(JobSpec {
+            book_id: "dup".into(),
+            page_idx: Some(2),
+            priority: JobPriority::P0Interactive,
+            kind: JobKind::StandardRefine,
+            tier: Some(ParseTier::Standard),
+            engine_id: "ovis_ocr3".into(),
+            label: "high".into(),
+        });
+        assert_eq!(low.id, high.id);
+        assert_eq!(
+            s_ovis.get_job(&low.id).unwrap().priority,
+            JobPriority::P0Interactive
+        );
+
+        // cancel_page_jobs cancels only the targeted page (queued or running).
+        let s_pg = PriorityScheduler::new(1);
+        for p in 0..3 {
+            s_pg.submit(JobSpec {
+                book_id: "bp".into(),
+                page_idx: Some(p),
+                priority: JobPriority::P1VisiblePage,
+                kind: JobKind::StandardRefine,
+                tier: Some(ParseTier::Standard),
+                engine_id: "ovis_ocr3".into(),
+                label: format!("p{p}"),
+            });
+        }
+        let running = s_pg.try_claim_next_leased().unwrap();
+        assert_eq!(running.snapshot.page_idx, Some(0));
+        assert_eq!(s_pg.cancel_page_jobs("bp", 0), 1);
+        assert!(running.cancel_token.is_cancelled());
+        assert_eq!(s_pg.cancel_page_jobs("bp", 2), 1);
+        drop(running);
+        let rem = s_pg.try_claim_next_leased().unwrap();
+        assert_eq!(rem.snapshot.page_idx, Some(1));
+        assert!(rem.mark_completed());
+
+        // claim_contiguous_pending_pages stops at gaps and respects max_pages even while 1 slot is held.
+        let s_batch = PriorityScheduler::new(1);
+        for p in [0, 1, 2, 3, 5, 6] {
+            s_batch.submit(JobSpec {
+                book_id: "bm".into(),
+                page_idx: Some(p),
+                priority: JobPriority::P1VisiblePage,
+                kind: JobKind::StandardRefine,
+                tier: Some(ParseTier::Standard),
+                engine_id: "mineru_local".into(),
+                label: format!("p{p}"),
+            });
+        }
+        let first = s_batch.try_claim_next_leased().unwrap();
+        assert_eq!(first.snapshot.page_idx, Some(0));
+        let extra =
+            s_batch.claim_contiguous_pending_pages("bm", "mineru_local", ParseTier::Standard, 1, 2);
+        let pages: Vec<u32> = extra.iter().filter_map(|l| l.snapshot.page_idx).collect();
+        assert_eq!(pages, vec![1, 2]);
+        let next =
+            s_batch.claim_contiguous_pending_pages("bm", "mineru_local", ParseTier::Standard, 3, 8);
+        let next_pages: Vec<u32> = next.iter().filter_map(|l| l.snapshot.page_idx).collect();
+        assert_eq!(next_pages, vec![3], "must stop at gap (missing page 4)");
+        assert!(first.mark_completed());
+        for l in extra.into_iter().chain(next) {
+            assert!(l.mark_completed());
+        }
+        assert_eq!(s_batch.running_count(), 0);
     }
 }

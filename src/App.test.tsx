@@ -30,12 +30,12 @@ function assertCleanCopy(text: string, label: string) {
 }
 
 describe('Quiet Atelier Shell', () => {
-  it('renders exactly the four rail navigation items (书库 / 阅读 / 摘录 / 设置)', () => {
+  it('renders exactly the four rail navigation items (资源库 / 阅读 / 摘录 / 设置)', () => {
     render(<App />)
     const nav = screen.getByRole('navigation', { name: '主导航' })
     const buttons = within(nav).getAllByRole('button')
     expect(buttons.map((b) => b.getAttribute('aria-label'))).toEqual([
-      '书库',
+      '资源库',
       '阅读',
       '摘录',
       '设置',
@@ -141,7 +141,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.3',
+      version: '0.1.1-alpha.4',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -261,7 +261,7 @@ describe('Quiet Atelier Shell', () => {
       expect(spyHealth).toHaveBeenCalledTimes(0)
 
       // Switch back to library -> timer still NOT recreated and next 15s tick polls once
-      fireEvent.click(screen.getByRole('button', { name: '书库' }))
+      fireEvent.click(screen.getByRole('button', { name: '资源库' }))
       expect(spySetInterval.mock.calls.filter(([, ms]) => ms === 15_000)).toHaveLength(1)
       await act(async () => {
         vi.advanceTimersByTime(15_000)
@@ -317,7 +317,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.3',
+      version: '0.1.1-alpha.4',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -413,7 +413,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.3',
+      version: '0.1.1-alpha.4',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -670,7 +670,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.3',
+      version: '0.1.1-alpha.4',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -787,7 +787,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.3',
+      version: '0.1.1-alpha.4',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -951,7 +951,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.3',
+      version: '0.1.1-alpha.4',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1125,7 +1125,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.3',
+      version: '0.1.1-alpha.4',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1242,7 +1242,7 @@ describe('Quiet Atelier Shell', () => {
       expect(await screen.findByTestId('provider-editor-ovis_ocr3')).toBeInTheDocument()
 
       // Switch back to Library, then test QuickRoutingPopover switching MinerU -> OvisOCR 3.0 auto-selects OvisOCR3-Q4_K_M
-      fireEvent.click(screen.getByRole('button', { name: '书库' }))
+      fireEvent.click(screen.getByRole('button', { name: '资源库' }))
       fireEvent.click(screen.getByTestId('quick-routing-trigger'))
       await selectOption('quick-route-provider-ocr', 'MinerU 4.5.6（本地 ONNX）')
       await waitFor(() => {
@@ -1390,7 +1390,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.3',
+      version: '0.1.1-alpha.4',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1608,7 +1608,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.3',
+      version: '0.1.1-alpha.4',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1843,7 +1843,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.3',
+      version: '0.1.1-alpha.4',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -2167,7 +2167,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.3',
+      version: '0.1.1-alpha.4',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -2272,7 +2272,7 @@ describe('Quiet Atelier Shell', () => {
       expect(await screen.findByTestId('companion-unconfigured-banner')).toBeInTheDocument()
 
       // F-H2: Go back to Library -> click MinerU readiness pill -> opens Settings -> providers -> mineru_local
-      fireEvent.click(screen.getByRole('button', { name: '书库' }))
+      fireEvent.click(screen.getByRole('button', { name: '资源库' }))
       const pill = await screen.findByTestId('ocr-readiness-pill')
       expect(pill).toHaveTextContent(/MinerU/)
       fireEvent.click(pill)

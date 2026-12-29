@@ -2,7 +2,7 @@
 
 Target: Apple Silicon macOS (`aarch64-apple-darwin`, macOS 14.0+, 16 GB M1 Pro baseline). Default UI language is Simplified Chinese.
 
-Workspace version: `0.1.1-alpha.1` (synchronized across all version manifests when tagging).
+Workspace version: `0.1.1-alpha.4` (synchronized across all version manifests when tagging).
 
 ## Layout
 
@@ -38,7 +38,7 @@ Workspace version: `0.1.1-alpha.1` (synchronized across all version manifests wh
 
 ## Build profile and pins
 
-- Workspace version `0.1.1-alpha.1`, `rust-version = "1.94"`, CI toolchain `1.100.0` (`aarch64-apple-darwin`, components `rustfmt, clippy`)
+- Workspace version `0.1.1-alpha.4`, `rust-version = "1.94"`, CI toolchain `1.100.0` (`aarch64-apple-darwin`, components `rustfmt, clippy`)
 - `[profile.release]`: `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "unwind"`
 - Rust: `tauri 2.13.1`, `reqwest 0.13.5` (with `system-proxy` + `socks`), `rusqlite 0.44.0`, `zip 9.10.1`
 - Frontend: `react 19.3.1`, `vite 8.4.6`, `katex 0.16.47`

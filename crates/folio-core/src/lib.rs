@@ -50,7 +50,12 @@ pub use core::types::{
     ParseMode, ParseTier, ParsedDocument, ParsedPage, PresetId, ProviderKind, ProviderOverride,
     ProviderProfile, ProviderProtocol, ProviderRegion, ProxyConfig, ProxyMode, PypiMirror,
     ReaderTypography, RectError, RouteTargetKind, ServiceHubConfig, SetupPreferences, ThemeMode,
-    ViewMode, PROXY_PASSWORD_SECRET_ID,
+    UpdatePreferences, ViewMode, PROXY_PASSWORD_SECRET_ID,
+};
+pub use core::updater::{
+    check_latest_github_release, download_github_release_asset, fetch_github_release_text,
+    parse_sha256sums, validate_github_release_url, SemVer, UpdateCheckResult, UpdateProgressEvent,
+    DEFAULT_GITHUB_REPO,
 };
 pub use engine::backup::{
     export_library_backup, restore_library_backup, restore_library_backup_staged,
@@ -89,9 +94,9 @@ pub use engine::rag::{
     EmbeddingSpace, RagError,
 };
 pub use engine::scheduler::{
-    enqueue_flash_then_refine, persist_parsed_document, JobHandle, JobKind, JobLease, JobPriority,
-    JobSnapshot, JobSpec, JobStatus, PriorityScheduler, DEFAULT_MAX_CONCURRENT_JOBS,
-    DOC_SNAPSHOT_PAGE_IDX,
+    enqueue_flash_then_refine, enqueue_pages_smart, persist_parsed_document, JobHandle, JobKind,
+    JobLease, JobPriority, JobSnapshot, JobSpec, JobStatus, PriorityScheduler,
+    DEFAULT_MAX_CONCURRENT_JOBS, DOC_SNAPSHOT_PAGE_IDX,
 };
 pub use engine::translate::{
     chunk_text_for_google_query, detect_language_hint, encoded_query_value_len,
@@ -103,19 +108,19 @@ pub use engine::translate::{
     SUPPORTED_TRANSLATION_TARGET_LANGS,
 };
 pub use providers::llm::{
-    build_llm_gateway, build_llm_gateway_with_override, build_openai_chat_payload,
-    build_openai_responses_payload, is_glm_rejecting_thinking_disabled, merge_extra_body,
-    normalize_openai_base_url, parse_openai_chat_response, parse_openai_responses_response,
-    parse_rerank_response, validate_custom_headers, AnthropicDriver, ChatMessage, ChatRequest,
-    ChatResponse, ChatRole, ContentPart, LlmError, LlmGateway, OpenAiCompatDriver,
-    OverrideLlmGateway, RerankItem, StreamEvent, ThinkingMode, VisionLlmOcrDriver,
+    build_llm_gateway_with_override, build_openai_chat_payload, build_openai_responses_payload,
+    is_glm_rejecting_thinking_disabled, merge_extra_body, normalize_openai_base_url,
+    parse_openai_chat_response, parse_openai_responses_response, parse_rerank_response,
+    validate_custom_headers, AnthropicDriver, ChatMessage, ChatRequest, ChatResponse, ChatRole,
+    ContentPart, LlmError, LlmGateway, OpenAiCompatDriver, OverrideLlmGateway, RerankItem,
+    StreamEvent, ThinkingMode, VisionLlmOcrDriver,
 };
 pub use providers::local_server::{
     build_llama_server_args, check_llama_server_health, ensure_local_vlm_ready,
-    probe_llama_server_capabilities, reclaim_listener, resolve_llama_server_binary,
-    resolve_local_vlm_weights, wait_vlm_ready_unlocked, LlamaServerCapabilities,
-    LoadedVlmSignature, LocalServerError, LocalVlmRuntimeManager, ManagedLocalServer,
-    ResolvedVlmWeights, VlmInFlightGuard,
+    probe_llama_server_capabilities, reclaim_listener, recommended_vlm_ctx,
+    recommended_vlm_parallel, resolve_llama_server_binary, resolve_local_vlm_weights,
+    wait_vlm_ready_unlocked, LlamaServerCapabilities, LoadedVlmSignature, LocalServerError,
+    LocalVlmRuntimeManager, ManagedLocalServer, ResolvedVlmWeights, VlmInFlightGuard,
 };
 pub use providers::mineru::{
     build_mineru_api_args, build_mineru_env, check_mineru_health_endpoint,
@@ -127,31 +132,31 @@ pub use providers::mineru::{
 pub use providers::model_hub::{
     clear_mineru_deleted_marker, default_folio_model_dir, delete_installed_model,
     download_verified_file, download_verified_file_with_progress, ensure_mineru_complete_manifests,
-    existing_download_outcome, existing_download_outcome_checked, expand_user_path,
-    find_model_entry, has_mineru_deleted_marker, is_mineru_manifest_pack, is_mineru_pack,
-    is_model_file_ready, is_model_installed, is_safe_gguf_quant, legacy_folio_model_dir,
-    list_hf_repo_files, list_model_catalog_status, list_model_catalog_status_with_mineru,
-    loose_series_match, mineru_deleted_marker_path, mineru_home_dir, mineru_models_dir,
-    mirror_env_vars, model_capability_meta, model_registry, normalize_hf_repo,
-    resolve_download_url, resolve_hf_repo_file_url, resolve_installed_model_dir,
-    resolve_model_target_path, safe_model_dir_name, sync_mineru_packs,
-    sync_mineru_packs_from_sources, validate_model_filename, write_mineru_deleted_marker,
-    DeleteModelOutcome, DownloadOutcome, HfModelPreview, HfRepoFile, LocalInferenceSupport,
-    ModelCatalogStatus, ModelEntry, ModelFileSpec, ModelHubError, MINERU_COMPLETE_MARKER,
+    existing_download_outcome_checked, expand_user_path, find_model_entry,
+    has_mineru_deleted_marker, is_mineru_manifest_pack, is_mineru_pack, is_model_file_ready,
+    is_model_installed, is_safe_gguf_quant, legacy_folio_model_dir,
+    list_model_catalog_status_with_mineru, mineru_deleted_marker_path, mineru_home_dir,
+    mineru_models_dir, mirror_env_vars, model_capability_meta, model_registry,
+    resolve_download_url, resolve_installed_model_dir, resolve_model_target_path,
+    safe_model_dir_name, sync_mineru_packs, sync_mineru_packs_from_sources,
+    validate_model_filename, write_mineru_deleted_marker, DeleteModelOutcome, DownloadOutcome,
+    LocalInferenceSupport, ModelCatalogStatus, ModelEntry, ModelFileSpec, ModelHubError,
+    MINERU_COMPLETE_MARKER,
 };
 pub use providers::ocr::{
     apply_source_transform_bbox, clean_truncated_repeats, extract_mineru_zip,
-    interpolate_unaligned_bboxes, normalize_azure_v4, normalize_llamaparse_bbox,
-    normalize_llamaparse_v2, normalize_mistral_ocr_4_1, normalize_paddleocr_vl,
-    normalize_reducto_parse, normalize_textin_xparse, parse_docvortex_middle_json,
-    parse_ovis_markdown_blocks, parse_ovis_structured_blocks, repair_inline_math_from_native,
-    repair_ocr_recognition_text, repair_parsed_document_from_native,
-    repair_parsed_document_ocr_text, validate_llamaparse_tier_version, validate_mineru_filename,
-    validate_mistral_ocr_model, validate_textin_dpi, vlm_ocr_profile, BboxAligner, DocumentParser,
-    ExtractedMinerUZip, MinerUV1Driver, NativeLineRect, OcrError, OcrRequest,
-    StructuredDocApiDriver, StructuredOcrKind, VlmOcrDriver, VlmOcrProfile, VlmOutputFormat,
-    GENERIC_VISION_PROFILE, GLM_OCR_PROFILE, OVIS_OCR3_DOCUMENT_MARKDOWN_PROMPT,
-    OVIS_OCR3_DOCUMENT_STRUCTURED_PROMPT, OVIS_OCR3_PROFILE,
+    has_visual_table_grid, interpolate_unaligned_bboxes, is_placeholder_rect, normalize_azure_v4,
+    normalize_llamaparse_bbox, normalize_llamaparse_v2, normalize_mistral_ocr_4_1,
+    normalize_paddleocr_vl, normalize_reducto_parse, normalize_textin_xparse,
+    parse_docvortex_middle_json, parse_ovis_markdown_blocks, parse_ovis_structured_blocks,
+    repair_inline_math_from_native, repair_ocr_recognition_text,
+    repair_parsed_document_from_native, repair_parsed_document_ocr_text,
+    validate_llamaparse_tier_version, validate_mineru_filename, validate_mistral_ocr_model,
+    validate_textin_dpi, vlm_ocr_profile, BboxAligner, DocumentParser, ExtractedMinerUZip,
+    MinerUV1Driver, NativeLineRect, OcrError, OcrRequest, StructuredDocApiDriver,
+    StructuredOcrKind, VlmOcrDriver, VlmOcrProfile, VlmOutputFormat, GENERIC_VISION_PROFILE,
+    GLM_OCR_PROFILE, OVIS_OCR3_DOCUMENT_MARKDOWN_PROMPT, OVIS_OCR3_DOCUMENT_STRUCTURED_PROMPT,
+    OVIS_OCR3_PROFILE,
 };
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

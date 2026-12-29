@@ -12,11 +12,8 @@ export type CapabilityId =
   | 'reranker'
   | 'dictionary'
   | 'postprocess'
-
 export type PurposeGroup = 'ocr' | 'llm' | 'semantic' | 'dictionary'
-
 export type ReasoningLevel = 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
-
 export const REASONING_LEVELS: readonly ReasoningLevel[] = [
   'off',
   'low',
@@ -27,10 +24,8 @@ export const REASONING_LEVELS: readonly ReasoningLevel[] = [
 ]
 
 export const CUSTOM_CLOUD_ID_PREFIX = 'custom_cloud_'
-
-export function isCustomCloudGatewayId(providerId: string | null | undefined): boolean {
-  return Boolean(providerId && providerId.startsWith(CUSTOM_CLOUD_ID_PREFIX))
-}
+export const isCustomCloudGatewayId = (providerId: string | null | undefined): boolean =>
+  Boolean(providerId && providerId.startsWith(CUSTOM_CLOUD_ID_PREFIX))
 
 export type PresetId = 'local_offline' | 'hybrid_fast' | 'cloud_lite' | 'custom'
 export type ModelSource = 'huggingface' | 'hf_mirror' | 'modelscope' | 'local'
@@ -59,8 +54,8 @@ export interface ProxyConfig {
   port: number
   username?: string | null
 }
+
 export type ParseTier = 'flash' | 'basic' | 'standard' | 'advanced'
-export const PARSE_TIERS: readonly ParseTier[] = ['flash', 'basic', 'standard', 'advanced']
 
 /** Normalize current or legacy (`medium`/`high`/`xhigh`) parse tier names to the canonical 4-tier set. */
 export function normalizeParseTier(raw: string | null | undefined): ParseTier {
@@ -89,8 +84,7 @@ const LEGACY_MINERU_MODEL_IDS: Record<string, string> = {
 
 /** Migrate legacy MinerU 4.5 model IDs (`high`/`medium`/`xhigh`) to canonical names. */
 export function migrateLegacyModelId(modelId: string): string {
-  const mapped = LEGACY_MINERU_MODEL_IDS[modelId.trim().toLowerCase()]
-  return mapped ?? modelId
+  return LEGACY_MINERU_MODEL_IDS[modelId.trim().toLowerCase()] ?? modelId
 }
 
 const MINERU_MODEL_IDS = new Set([
@@ -99,22 +93,18 @@ const MINERU_MODEL_IDS = new Set([
   'MinerU2.5-Pro-2605-1.2B-GGUF',
   'MinerU2.5-Pro-2605-1.2B',
 ])
-
-export function isMineruModelId(modelId: string): boolean {
-  return MINERU_MODEL_IDS.has(modelId) || modelId.startsWith('MinerU')
-}
+export const isMineruModelId = (modelId: string): boolean =>
+  MINERU_MODEL_IDS.has(modelId) || modelId.startsWith('MinerU')
 
 export const OVIS_OCR3_PROVIDER_ID = 'ovis_ocr3'
 export const OVIS_OCR3_MODEL_HUB_ID = 'OvisOCR3-GGUF'
-
 const OVIS_OCR3_MODEL_RE = /^(?:moomkzm9(?:$|[-_.])|ovisocr3?(?:$|[-_.]))/i
-
-export function isOvisOcrModelId(modelId: string): boolean {
-  return OVIS_OCR3_MODEL_RE.test(modelId.trim())
-}
+export const isOvisOcrModelId = (modelId: string): boolean =>
+  OVIS_OCR3_MODEL_RE.test(modelId.trim())
 
 export const OCR_ONLY_MODEL_RE =
   /(?:^|[-_/])ocr(?:$|[-_/])|mineru-4\.5|paddleocr|prebuilt-layout|moomkzm9|ovisocr|^(?:vlm|pipeline|auto|scan|parse|agentic|r-1|r-1-mini)$/i
+
 export type ParseMode = 'auto' | 'txt' | 'ocr'
 export type FallbackPolicy = 'never_escalate_to_cloud' | 'ask_before_cloud'
 export type RouteTargetKind = 'local' | 'cloud' | 'follow_chat' | 'disabled'
@@ -219,82 +209,54 @@ export function applyPresetToConfig(
   }
 }
 
-export function compareProviderNames(a: { name: string }, b: { name: string }): number {
-  return a.name.localeCompare(b.name, 'en', { sensitivity: 'base' })
-}
+export const compareProviderNames = (a: { name: string }, b: { name: string }): number =>
+  a.name.localeCompare(b.name, 'en', { sensitivity: 'base' })
 
-export function effectiveCustomCloudSecretKeyId(gw: CustomCloudGateway): string {
-  const explicit = gw.secret_key_id?.trim()
-  return explicit || `${gw.id}_api_key`
-}
+export const effectiveCustomCloudSecretKeyId = (gw: CustomCloudGateway): string =>
+  gw.secret_key_id?.trim() || `${gw.id}_api_key`
 
-export function customCloudGatewayToProvider(gw: CustomCloudGateway): ProviderProfile {
-  return {
-    id: gw.id,
-    name: gw.name,
-    kind: 'cloud',
-    region: 'custom',
-    protocol: gw.protocol || 'openai_compat',
-    base_url: gw.base_url,
-    rerank_url: null,
-    capabilities: [...gw.capabilities],
-    default_models: [...gw.default_models],
-    secret_key_id: effectiveCustomCloudSecretKeyId(gw),
-    requires_api_key: true,
-    estimated_memory_mb: 0,
-    supports_clear_thinking: false,
-    rejects_thinking_disabled: false,
-    supports_provider_pin: false,
-    notes: gw.notes,
-  }
-}
-
-/**
- * Merge built-in providers with user-configured `custom_cloud_gateways`, deduplicating by ID
- * so edits/additions/deletions reflect immediately in UI state.
- */
+/** Merge built-in providers with user-configured `custom_cloud_gateways`, deduplicating by ID. */
 export function resolveProvidersWithCustomGateways(
   baseProviders: ReadonlyArray<ProviderProfile>,
   customGateways?: ReadonlyArray<CustomCloudGateway>,
 ): ProviderProfile[] {
   const builtIn = baseProviders.filter((p) => !isCustomCloudGatewayId(p.id))
   const custom = (customGateways ?? [])
-    .map(customCloudGatewayToProvider)
+    .map(
+      (gw): ProviderProfile => ({
+        id: gw.id,
+        name: gw.name,
+        kind: 'cloud',
+        region: 'custom',
+        protocol: gw.protocol || 'openai_compat',
+        base_url: gw.base_url,
+        rerank_url: null,
+        capabilities: [...gw.capabilities],
+        default_models: [...gw.default_models],
+        secret_key_id: effectiveCustomCloudSecretKeyId(gw),
+        requires_api_key: true,
+        estimated_memory_mb: 0,
+        supports_clear_thinking: false,
+        rejects_thinking_disabled: false,
+        supports_provider_pin: false,
+        notes: gw.notes,
+      }),
+    )
     .sort(compareProviderNames)
   return [...builtIn, ...custom]
 }
 
-/** Return true when OCR is enabled and routed to local MinerU. */
-export function hasLocalMineruOcrRoute(hub: ServiceHubConfig): boolean {
-  return hub.routes.some(
-    (r) =>
-      r.capability === 'ocr' &&
-      r.enabled &&
-      r.target === 'local' &&
-      r.provider_id === 'mineru_local',
+const hasLocalOcrProvider = (hub: ServiceHubConfig, providerId: string): boolean =>
+  hub.routes.some(
+    (r) => r.capability === 'ocr' && r.enabled && r.target === 'local' && r.provider_id === providerId,
   )
-}
 
-/** Return true when OCR is enabled and routed to local OvisOCR 3.0 (`ovis_ocr3`). */
-export function hasLocalOvisOcrRoute(hub: ServiceHubConfig): boolean {
-  return hub.routes.some(
-    (r) =>
-      r.capability === 'ocr' &&
-      r.enabled &&
-      r.target === 'local' &&
-      r.provider_id === OVIS_OCR3_PROVIDER_ID,
-  )
-}
+export const hasLocalMineruOcrRoute = (hub: ServiceHubConfig): boolean =>
+  hasLocalOcrProvider(hub, 'mineru_local')
+export const hasLocalOvisOcrRoute = (hub: ServiceHubConfig): boolean =>
+  hasLocalOcrProvider(hub, OVIS_OCR3_PROVIDER_ID)
 
-/** Return true when OCR is enabled and routed to a Folio-managed local OCR engine (MinerU or OvisOCR 3.0). */
-export function hasLocalManagedOcrRoute(hub: ServiceHubConfig): boolean {
-  return hasLocalMineruOcrRoute(hub) || hasLocalOvisOcrRoute(hub)
-}
-
-/**
- * Update `default_parse_tier` and keep local MinerU OCR route's `model_id` synchronized
- * (`MinerU-4.5-<tier>`) so routing matrix and backend launch config never drift.
- */
+/** Update `default_parse_tier` and keep local MinerU OCR route's `model_id` synchronized. */
 export function withSyncedParseTier(hub: ServiceHubConfig, tier: ParseTier): ServiceHubConfig {
   const canonicalTier = normalizeParseTier(tier)
   return {
@@ -333,12 +295,9 @@ export function computeActiveCloudCount(config: ServiceHubConfig): number {
   const chatIsCloud = config.routes.some(
     (r) => r.capability === 'chat' && r.enabled && r.target === 'cloud',
   )
-  return config.routes.filter((r) => {
-    if (!r.enabled) return false
-    if (r.target === 'cloud') return true
-    if (r.target === 'follow_chat') return chatIsCloud
-    return false
-  }).length
+  return config.routes.filter(
+    (r) => r.enabled && (r.target === 'cloud' || (r.target === 'follow_chat' && chatIsCloud)),
+  ).length
 }
 
 /** Trim non-alphanumeric/CJK edge punctuation from a lookup phrase (optionally capped to maxWords). */
@@ -362,6 +321,44 @@ export interface SetupPreferences {
   pack_choice: MinerUPackChoice
 }
 
+export interface UpdatePreferences {
+  auto_check: boolean
+  auto_update: boolean
+}
+
+export interface UpdateCheckResult {
+  current_version: string
+  latest_version: string
+  latest_tag: string
+  is_prerelease: boolean
+  has_update: boolean
+  release_name?: string | null
+  release_notes?: string | null
+  release_url: string
+  published_at?: string | null
+  tarball_url?: string | null
+  tarball_name?: string | null
+  tarball_size?: number | null
+  dmg_url?: string | null
+  checksums_url?: string | null
+}
+
+export type UpdateProgressStage =
+  | 'downloading'
+  | 'verifying'
+  | 'extracting'
+  | 'installing'
+  | 'restarting'
+  | 'completed'
+  | 'failed'
+
+export interface UpdateProgressEvent {
+  stage: UpdateProgressStage
+  downloaded_bytes: number
+  total_bytes?: number | null
+  message?: string | null
+}
+
 export interface AppSettings {
   theme: ThemeMode
   locale: string
@@ -369,6 +366,7 @@ export interface AppSettings {
   service_hub: ServiceHubConfig
   setup?: SetupPreferences
   proxy?: ProxyConfig
+  updates?: UpdatePreferences
 }
 
 export interface SetupDownloadItem {
@@ -522,17 +520,6 @@ export interface DownloadOutcome {
   sha256: string
 }
 
-export interface HfRepoFile {
-  filename: string
-  size_bytes?: number | null
-}
-
-export interface HfModelPreview {
-  repo: string
-  series_match: boolean
-  files: HfRepoFile[]
-}
-
 export interface JobSnapshot {
   id: string
   book_id: string
@@ -585,248 +572,11 @@ export interface CompanionStreamEvent {
   finish_reason?: string | null
 }
 
-export function isTauriRuntime(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    '__TAURI_INTERNALS__' in window &&
-    Boolean((window as Record<string, unknown>).__TAURI_INTERNALS__)
-  )
-}
-
-function invokeTauri<T>(command: string, args?: Record<string, unknown>): Promise<T> {
-  if (!isTauriRuntime()) {
-    return Promise.reject(new Error('当前在浏览器预览模式运行，桌面安全库未连接。'))
-  }
-  return invoke<T>(command, args)
-}
-
-export function ipcErrorMessage(err: unknown, fallback: string): string {
-  if (err instanceof Error && err.message.trim()) return err.message
-  if (typeof err === 'string' && err.trim()) return err
-  return fallback
-}
-
-export const ipc = {
-  getAppInfo: () => invokeTauri<AppInfo>('get_app_info'),
-  getSettings: () => invokeTauri<AppSettings>('get_settings'),
-  saveSettings: (settings: AppSettings) => invokeTauri<AppSettings>('save_settings', { settings }),
-  setOfflineLock: (locked: boolean) => invokeTauri<boolean>('set_offline_lock', { locked }),
-  getPresets: () => invokeTauri<PresetBundle>('get_presets'),
-  listProviders: () => invokeTauri<ProviderProfile[]>('list_providers'),
-  getSecretStatus: (keyIds: string[]) => invokeTauri<KeyStatus[]>('get_secret_status', { keyIds }),
-  setSecret: (keyId: string, value: string) => invokeTauri<KeyStatus>('set_secret', { keyId, value }),
-  deleteSecret: (keyId: string) => invokeTauri<boolean>('delete_secret', { keyId }),
-  getMemoryBudget: () => invokeTauri<MemoryBudgetReport>('get_memory_budget'),
-  listModelCatalog: () => invokeTauri<ModelCatalogStatus[]>('list_model_catalog'),
-  listOcrEngineDescriptors: (): Promise<OcrEngineDescriptor[]> =>
-    isTauriRuntime()
-      ? invokeTauri<OcrEngineDescriptor[]>('list_ocr_engine_descriptors')
-      : Promise.resolve([...FALLBACK_OCR_ENGINE_DESCRIPTORS]),
-  setModelSource: (source: ModelSource) => invokeTauri<ServiceHubConfig>('set_model_source', { source }),
-  setPypiMirror: (mirror: PypiMirror) => invokeTauri<ServiceHubConfig>('set_pypi_mirror', { mirror }),
-  openModelDir: () => invokeTauri<string>('open_model_dir'),
-  revealModelInFinder: (modelId: string) =>
-    invokeTauri<string>('reveal_model_in_finder', { modelId }),
-  installMineru: () => invokeTauri<SetupStatus>('install_mineru'),
-  cancelMineruInstall: () => invokeTauri<boolean>('cancel_mineru_install'),
-  downloadModel: (modelId: string, filename: string, force?: boolean) =>
-    force
-      ? invokeTauri<DownloadOutcome>('download_model', { modelId, filename, force: true })
-      : invokeTauri<DownloadOutcome>('download_model', { modelId, filename }),
-  deleteModel: (modelId: string): Promise<DeleteModelOutcome> =>
-    isTauriRuntime()
-      ? invokeTauri<DeleteModelOutcome>('delete_model', { modelId })
-      : Promise.resolve({
-          model_id: modelId,
-          removed_paths: [],
-          freed_bytes: 0,
-          external_copy_present: false,
-        }),
-  previewHfModelVariant: (catalogModelId: string, repo: string) =>
-    invokeTauri<HfModelPreview>('preview_hf_model_variant', { catalogModelId, repo }),
-  downloadHfModelFile: (catalogModelId: string, repo: string, filename: string, confirmed: boolean) =>
-    invokeTauri<DownloadOutcome>('download_hf_model_file', {
-      catalogModelId,
-      repo,
-      filename,
-      confirmed,
-    }),
-  cancelModelDownload: (modelId: string, filename: string) =>
-    invokeTauri<boolean>('cancel_model_download', { modelId, filename }),
-  listParseJobs: () => invokeTauri<JobSnapshot[]>('list_parse_jobs'),
-  cancelParseJob: (jobId: string) => invokeTauri<boolean>('cancel_parse_job', { jobId }),
-  updateViewportPriority: (bookId: string, visiblePages: number[]) =>
-    invokeTauri<void>('update_viewport_priority', { bookId, visiblePages }),
-  getSetupStatus: (packChoice?: MinerUPackChoice) =>
-    invokeTauri<SetupStatus>(
-      'get_setup_status',
-      packChoice ? { packChoice } : undefined,
-    ),
-  checkMineruHealth: () => invokeTauri<MinerUHealthStatus>('check_mineru_health'),
-  startMineru: () => invokeTauri<MinerUHealthStatus>('start_mineru'),
-  stopMineru: () => invokeTauri<void>('stop_mineru'),
-  getNativePdfAvailable: () => invokeTauri<boolean>('get_native_pdf_available'),
-  listBooks: () => invokeTauri<BookRecord[]>('list_books'),
-  importBook: (filePath: string) => invokeTauri<BookRecord>('import_book', { filePath }),
-  deleteBook: (bookId: string) => invokeTauri<boolean>('delete_book', { bookId }),
-  updateBookProgress: (bookId: string, lastPageIdx: number) =>
-    invokeTauri<void>('update_book_progress', { bookId, lastPageIdx }),
-  getBookNativeBlocks: (bookId: string) =>
-    invokeTauri<ParsedBlockRow[]>('get_book_native_blocks', { bookId }),
-  getBookBlocks: (bookId: string, pageIdx?: number | null) =>
-    invokeTauri<ParsedBlockRow[]>('get_book_blocks', { bookId, pageIdx: pageIdx ?? null }),
-  listPageSnapshots: (bookId: string, pageIdx: number) =>
-    invokeTauri<SnapshotMeta[]>('list_page_snapshots', { bookId, pageIdx }),
-  getSnapshotPayload: (bookId: string, pageIdx: number, tier: string, engineId: string) =>
-    invokeTauri<string | null>('get_snapshot_payload', { bookId, pageIdx, tier, engineId }),
-  getPdfPageInfo: (bookId: string, pageIdx: number) =>
-    invokeTauri<PdfPageInfo>('get_pdf_page_info', { bookId, pageIdx }),
-  getBookToc: (bookId: string) => invokeTauri<PdfTocEntry[]>('get_book_toc', { bookId }),
-  getEpubChapter: (bookId: string, pageIdx: number) =>
-    invokeTauri<EpubChapterPayload>('get_epub_chapter', { bookId, pageIdx }),
-  indexPageBlocks: (bookId: string, pageIdx: number, blocks: ParsedBlockRow[]) =>
-    invokeTauri<number>('index_page_blocks', { bookId, pageIdx, blocks }),
-  testProviderConnection: (
-    providerId: string,
-    baseUrl?: string | null,
-    options?: {
-      apiProtocol?: CustomGatewayProtocol | null
-      customHeaders?: Record<string, string> | null
-      extraBody?: Record<string, unknown> | null
-    },
-  ) =>
-    invokeTauri<string[]>('test_provider_connection', {
-      providerId,
-      baseUrl: baseUrl ?? null,
-      apiProtocol: options?.apiProtocol ?? null,
-      customHeaders: options?.customHeaders ?? null,
-      extraBody: options?.extraBody ?? null,
-    }),
-  checkChatReadiness: () => invokeTauri<ChatReadinessStatus>('check_chat_readiness'),
-  listConversations: (bookId?: string | null) =>
-    invokeTauri<ConversationRecord[]>('list_conversations', { bookId: bookId ?? null }),
-  listMessages: (conversationId: string) =>
-    invokeTauri<MessageRecord[]>('list_messages', { conversationId }),
-  deleteConversation: (conversationId: string) =>
-    invokeTauri<boolean>('delete_conversation', { conversationId }),
-  listEmbeddingSpaces: () => invokeTauri<EmbeddingSpaceSummary[]>('list_embedding_spaces'),
-  askCompanion: (args: AskCompanionArgs) => invokeTauri<CompanionReply>('ask_companion', { args }),
-  translateBlocks: (
-    bookId: string | null,
-    blocks: TranslateBlockInput[],
-    sourceLang: string,
-    targetLang: string,
-    glossaryHash?: string | null,
-  ) =>
-    invokeTauri<TranslateBlockResult[]>('translate_blocks', {
-      bookId,
-      blocks,
-      sourceLang,
-      targetLang,
-      glossaryHash: glossaryHash ?? null,
-    }),
-  listExcerpts: (bookId?: string | null) =>
-    invokeTauri<ExcerptRecord[]>('list_excerpts', { bookId: bookId ?? null }),
-  saveExcerpt: (excerpt: ExcerptRecord) => invokeTauri<ExcerptRecord>('save_excerpt', { excerpt }),
-  deleteExcerpt: (excerptId: string) => invokeTauri<boolean>('delete_excerpt', { excerptId }),
-  exportExcerptsMarkdown: (bookId?: string | null) =>
-    invokeTauri<string>('export_excerpts_markdown', { bookId: bookId ?? null }),
-  exportExcerptsToFile: (bookId: string | null, outputPath: string) =>
-    invokeTauri<number>('export_excerpts_to_file', { bookId, outputPath }),
-  listDictionaries: () => invokeTauri<DictionaryRecord[]>('list_dictionaries'),
-  addDictionary: (filePath: string) => invokeTauri<DictionaryRecord>('add_dictionary', { filePath }),
-  removeDictionary: (dictId: string) => invokeTauri<boolean>('remove_dictionary', { dictId }),
-  lookupWord: (word: string) => invokeTauri<DictLookupHit | null>('lookup_word', { word }),
-  reparsePage: (
-    bookId: string,
-    pageIdx: number,
-    tier: ParseTier,
-    parseMode?: ParseMode | null,
-    providerId?: string | null,
-  ) =>
-    invokeTauri<ReparsePageResult>('reparse_page', {
-      bookId,
-      pageIdx,
-      tier,
-      parseMode: parseMode ?? null,
-      providerId: providerId ?? null,
-    }),
-  parseBenchmarkLog: (rawLog: string) => invokeTauri<StageTiming[]>('parse_benchmark_log', { rawLog }),
-  compareBenchmarkReports: (reports: BackendBenchmarkReport[], safeLimitMb?: number | null) =>
-    invokeTauri<BenchmarkComparison>('compare_benchmark_reports', {
-      reports,
-      safeLimitMb: safeLimitMb ?? null,
-    }),
-  exportBackup: (outputPath: string) => invokeTauri<BackupManifest>('export_backup', { outputPath }),
-  restoreBackup: (zipPath: string) => invokeTauri<BackupManifest>('restore_backup', { zipPath }),
-  getMcpConfig: () => invokeTauri<McpServerConfig>('get_mcp_config'),
-  setMcpConfig: (config: McpServerConfig) => invokeTauri<McpServerConfig>('set_mcp_config', { config }),
-}
-
-/**
- * Restart local `mineru-api` once if it is currently reachable, reusing existing health/stop/start IPCs.
- * Returns the latest health status, or `null` outside the Tauri desktop runtime.
- */
-export async function restartMineruIfRunning(): Promise<MinerUHealthStatus | null> {
-  if (!isTauriRuntime()) return null
-  const health = await ipc.checkMineruHealth()
-  if (!health.reachable) return health
-  await ipc.stopMineru()
-  return ipc.startMineru()
-}
-
-function hasTauriEventBridge(): boolean {
-  if (!isTauriRuntime()) return false
-  const internals = (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
-  return (
-    typeof internals === 'object' &&
-    internals !== null &&
-    typeof (internals as Record<string, unknown>).transformCallback === 'function'
-  )
-}
-
-/** Subscribe to `"companion-stream"` events emitted by Tauri `ask_companion`. */
-export async function listenCompanionStream(
-  handler: (event: CompanionStreamEvent) => void,
-): Promise<() => void> {
-  if (!hasTauriEventBridge()) return () => {}
-  return listen<CompanionStreamEvent>('companion-stream', (evt) => {
-    handler(evt.payload)
-  })
-}
-
 export interface ParseJobUpdatedEvent {
   book_id: string
   page_idx?: number | null
   status: string
   error?: string | null
-}
-
-export async function listenParseJobUpdated(
-  handler: (event: ParseJobUpdatedEvent) => void,
-): Promise<() => void> {
-  if (!hasTauriEventBridge()) return () => {}
-  return listen<ParseJobUpdatedEvent>('parse-job-updated', (evt) => {
-    handler(evt.payload)
-  })
-}
-
-export async function listenMineruInstallProgress(
-  handler: (event: MineruInstallProgressEvent) => void,
-): Promise<() => void> {
-  if (!hasTauriEventBridge()) return () => {}
-  return listen<MineruInstallProgressEvent>('mineru-install-progress', (evt) => {
-    handler(evt.payload)
-  })
-}
-
-export async function listenModelDownloadProgress(
-  handler: (event: ModelDownloadProgressEvent) => void,
-): Promise<() => void> {
-  if (!hasTauriEventBridge()) return () => {}
-  return listen<ModelDownloadProgressEvent>('model-download-progress', (evt) => {
-    handler(evt.payload)
-  })
 }
 
 export interface NormalizedRect {
@@ -875,13 +625,6 @@ export interface SnapshotMeta {
   engine_id: string
   schema_version: string
   updated_at: number
-}
-
-export interface PdfPageInfo {
-  page_idx: number
-  width_pt: number
-  height_pt: number
-  rotation_deg: number
 }
 
 export interface PdfTocEntry {
@@ -999,13 +742,6 @@ export interface DictLookupHit {
   html: string
 }
 
-export interface EmbeddingSpaceSummary {
-  model_id: string
-  dim: number
-  space_version: number
-  count: number
-}
-
 export interface ChatReadinessStatus {
   configured: boolean
   provider_id?: string | null
@@ -1057,3 +793,200 @@ export interface McpServerConfig {
   bind_addr: string
   read_only: boolean
 }
+
+export function isTauriRuntime(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    '__TAURI_INTERNALS__' in window &&
+    Boolean((window as Record<string, unknown>).__TAURI_INTERNALS__)
+  )
+}
+
+function invokeTauri<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(new Error('当前在浏览器预览模式运行，桌面安全库未连接。'))
+  }
+  return invoke<T>(command, args)
+}
+
+export function ipcErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim()) return err.message
+  if (typeof err === 'string' && err.trim()) return err
+  return fallback
+}
+
+export const ipc = {
+  getAppInfo: () => invokeTauri<AppInfo>('get_app_info'),
+  getSettings: () => invokeTauri<AppSettings>('get_settings'),
+  saveSettings: (settings: AppSettings) => invokeTauri<AppSettings>('save_settings', { settings }),
+  setOfflineLock: (locked: boolean) => invokeTauri<boolean>('set_offline_lock', { locked }),
+  checkAppUpdate: () => invokeTauri<UpdateCheckResult>('check_app_update'),
+  installAppUpdate: (tag?: string) =>
+    invokeTauri<string>('install_app_update', tag ? { tag } : undefined),
+  openReleasePage: (url: string) => invokeTauri<void>('open_release_page', { url }),
+  getPresets: () => invokeTauri<PresetBundle>('get_presets'),
+  listProviders: () => invokeTauri<ProviderProfile[]>('list_providers'),
+  getSecretStatus: (keyIds: string[]) => invokeTauri<KeyStatus[]>('get_secret_status', { keyIds }),
+  setSecret: (keyId: string, value: string) => invokeTauri<KeyStatus>('set_secret', { keyId, value }),
+  deleteSecret: (keyId: string) => invokeTauri<boolean>('delete_secret', { keyId }),
+  getMemoryBudget: () => invokeTauri<MemoryBudgetReport>('get_memory_budget'),
+  listModelCatalog: () => invokeTauri<ModelCatalogStatus[]>('list_model_catalog'),
+  listOcrEngineDescriptors: (): Promise<OcrEngineDescriptor[]> =>
+    isTauriRuntime()
+      ? invokeTauri<OcrEngineDescriptor[]>('list_ocr_engine_descriptors')
+      : Promise.resolve([...FALLBACK_OCR_ENGINE_DESCRIPTORS]),
+  setModelSource: (source: ModelSource) => invokeTauri<ServiceHubConfig>('set_model_source', { source }),
+  setPypiMirror: (mirror: PypiMirror) => invokeTauri<ServiceHubConfig>('set_pypi_mirror', { mirror }),
+  openModelDir: () => invokeTauri<string>('open_model_dir'),
+  revealModelInFinder: (modelId: string) => invokeTauri<string>('reveal_model_in_finder', { modelId }),
+  installMineru: () => invokeTauri<SetupStatus>('install_mineru'),
+  cancelMineruInstall: () => invokeTauri<boolean>('cancel_mineru_install'),
+  downloadModel: (modelId: string, filename: string, force?: boolean) =>
+    force
+      ? invokeTauri<DownloadOutcome>('download_model', { modelId, filename, force: true })
+      : invokeTauri<DownloadOutcome>('download_model', { modelId, filename }),
+  deleteModel: (modelId: string): Promise<DeleteModelOutcome> =>
+    isTauriRuntime()
+      ? invokeTauri<DeleteModelOutcome>('delete_model', { modelId })
+      : Promise.resolve({
+          model_id: modelId,
+          removed_paths: [],
+          freed_bytes: 0,
+          external_copy_present: false,
+        }),
+  cancelModelDownload: (modelId: string, filename: string) =>
+    invokeTauri<boolean>('cancel_model_download', { modelId, filename }),
+  listParseJobs: () => invokeTauri<JobSnapshot[]>('list_parse_jobs'),
+  cancelParseJob: (jobId: string) => invokeTauri<boolean>('cancel_parse_job', { jobId }),
+  updateViewportPriority: (bookId: string, visiblePages: number[]) =>
+    invokeTauri<void>('update_viewport_priority', { bookId, visiblePages }),
+  getSetupStatus: (packChoice?: MinerUPackChoice) =>
+    invokeTauri<SetupStatus>('get_setup_status', packChoice ? { packChoice } : undefined),
+  checkMineruHealth: () => invokeTauri<MinerUHealthStatus>('check_mineru_health'),
+  startMineru: () => invokeTauri<MinerUHealthStatus>('start_mineru'),
+  stopMineru: () => invokeTauri<void>('stop_mineru'),
+  getNativePdfAvailable: () => invokeTauri<boolean>('get_native_pdf_available'),
+  listBooks: () => invokeTauri<BookRecord[]>('list_books'),
+  importBook: (filePath: string) => invokeTauri<BookRecord>('import_book', { filePath }),
+  deleteBook: (bookId: string) => invokeTauri<boolean>('delete_book', { bookId }),
+  updateBookProgress: (bookId: string, lastPageIdx: number) =>
+    invokeTauri<void>('update_book_progress', { bookId, lastPageIdx }),
+  getBookNativeBlocks: (bookId: string, pageIdx?: number) =>
+    invokeTauri<ParsedBlockRow[]>('get_book_native_blocks', { bookId, pageIdx: pageIdx ?? null }),
+  getBookBlocks: (bookId: string, pageIdx?: number | null) =>
+    invokeTauri<ParsedBlockRow[]>('get_book_blocks', { bookId, pageIdx: pageIdx ?? null }),
+  listPageSnapshots: (bookId: string, pageIdx: number) =>
+    invokeTauri<SnapshotMeta[]>('list_page_snapshots', { bookId, pageIdx }),
+  getSnapshotPayload: (bookId: string, pageIdx: number, tier: string, engineId: string) =>
+    invokeTauri<string | null>('get_snapshot_payload', { bookId, pageIdx, tier, engineId }),
+  getBookToc: (bookId: string) => invokeTauri<PdfTocEntry[]>('get_book_toc', { bookId }),
+  getEpubChapter: (bookId: string, pageIdx: number) =>
+    invokeTauri<EpubChapterPayload>('get_epub_chapter', { bookId, pageIdx }),
+  testProviderConnection: (
+    providerId: string,
+    baseUrl?: string | null,
+    options?: {
+      apiProtocol?: CustomGatewayProtocol | null
+      customHeaders?: Record<string, string> | null
+      extraBody?: Record<string, unknown> | null
+    },
+  ) =>
+    invokeTauri<string[]>('test_provider_connection', {
+      providerId,
+      baseUrl: baseUrl ?? null,
+      apiProtocol: options?.apiProtocol ?? null,
+      customHeaders: options?.customHeaders ?? null,
+      extraBody: options?.extraBody ?? null,
+    }),
+  checkChatReadiness: () => invokeTauri<ChatReadinessStatus>('check_chat_readiness'),
+  listConversations: (bookId?: string | null) =>
+    invokeTauri<ConversationRecord[]>('list_conversations', { bookId: bookId ?? null }),
+  listMessages: (conversationId: string) =>
+    invokeTauri<MessageRecord[]>('list_messages', { conversationId }),
+  deleteConversation: (conversationId: string) =>
+    invokeTauri<boolean>('delete_conversation', { conversationId }),
+  askCompanion: (args: AskCompanionArgs) => invokeTauri<CompanionReply>('ask_companion', { args }),
+  translateBlocks: (
+    bookId: string | null,
+    blocks: TranslateBlockInput[],
+    sourceLang: string,
+    targetLang: string,
+    glossaryHash?: string | null,
+  ) =>
+    invokeTauri<TranslateBlockResult[]>('translate_blocks', {
+      bookId,
+      blocks,
+      sourceLang,
+      targetLang,
+      glossaryHash: glossaryHash ?? null,
+    }),
+  listExcerpts: (bookId?: string | null) =>
+    invokeTauri<ExcerptRecord[]>('list_excerpts', { bookId: bookId ?? null }),
+  saveExcerpt: (excerpt: ExcerptRecord) => invokeTauri<ExcerptRecord>('save_excerpt', { excerpt }),
+  deleteExcerpt: (excerptId: string) => invokeTauri<boolean>('delete_excerpt', { excerptId }),
+  exportExcerptsToFile: (bookId: string | null, outputPath: string) =>
+    invokeTauri<number>('export_excerpts_to_file', { bookId, outputPath }),
+  listDictionaries: () => invokeTauri<DictionaryRecord[]>('list_dictionaries'),
+  addDictionary: (filePath: string) => invokeTauri<DictionaryRecord>('add_dictionary', { filePath }),
+  removeDictionary: (dictId: string) => invokeTauri<boolean>('remove_dictionary', { dictId }),
+  lookupWord: (word: string) => invokeTauri<DictLookupHit | null>('lookup_word', { word }),
+  reparsePage: (
+    bookId: string,
+    pageIdx: number,
+    tier: ParseTier,
+    parseMode?: ParseMode | null,
+    providerId?: string | null,
+  ) =>
+    invokeTauri<ReparsePageResult>('reparse_page', {
+      bookId,
+      pageIdx,
+      tier,
+      parseMode: parseMode ?? null,
+      providerId: providerId ?? null,
+    }),
+  parseBenchmarkLog: (rawLog: string) => invokeTauri<StageTiming[]>('parse_benchmark_log', { rawLog }),
+  compareBenchmarkReports: (reports: BackendBenchmarkReport[], safeLimitMb?: number | null) =>
+    invokeTauri<BenchmarkComparison>('compare_benchmark_reports', {
+      reports,
+      safeLimitMb: safeLimitMb ?? null,
+    }),
+  exportBackup: (outputPath: string) => invokeTauri<BackupManifest>('export_backup', { outputPath }),
+  restoreBackup: (zipPath: string) => invokeTauri<BackupManifest>('restore_backup', { zipPath }),
+  getMcpConfig: () => invokeTauri<McpServerConfig>('get_mcp_config'),
+  setMcpConfig: (config: McpServerConfig) => invokeTauri<McpServerConfig>('set_mcp_config', { config }),
+}
+
+/** Restart local `mineru-api` once if currently reachable; returns `null` outside Tauri runtime. */
+export async function restartMineruIfRunning(): Promise<MinerUHealthStatus | null> {
+  if (!isTauriRuntime()) return null
+  const health = await ipc.checkMineruHealth()
+  if (!health.reachable) return health
+  await ipc.stopMineru()
+  return ipc.startMineru()
+}
+
+function hasTauriEventBridge(): boolean {
+  if (!isTauriRuntime()) return false
+  const internals = (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+  return (
+    typeof internals === 'object' &&
+    internals !== null &&
+    typeof (internals as Record<string, unknown>).transformCallback === 'function'
+  )
+}
+
+function createTauriListener<T>(eventName: string) {
+  return async (handler: (event: T) => void): Promise<() => void> => {
+    if (!hasTauriEventBridge()) return () => {}
+    return listen<T>(eventName, (evt) => handler(evt.payload))
+  }
+}
+
+export const listenCompanionStream = createTauriListener<CompanionStreamEvent>('companion-stream')
+export const listenParseJobUpdated = createTauriListener<ParseJobUpdatedEvent>('parse-job-updated')
+export const listenMineruInstallProgress =
+  createTauriListener<MineruInstallProgressEvent>('mineru-install-progress')
+export const listenModelDownloadProgress =
+  createTauriListener<ModelDownloadProgressEvent>('model-download-progress')
+export const listenAppUpdateProgress =
+  createTauriListener<UpdateProgressEvent>('app-update-progress')

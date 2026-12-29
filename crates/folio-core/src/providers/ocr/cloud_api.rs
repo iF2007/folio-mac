@@ -695,6 +695,7 @@ impl DocumentParser for StructuredDocApiDriver {
                 );
                 let bytes = poll_until_ready(
                     self.poll_interval,
+                    self.poll_interval,
                     dl,
                     &job_id,
                     &cancel,
@@ -792,8 +793,10 @@ impl DocumentParser for StructuredDocApiDriver {
                             .into(),
                     });
                 }
+                let az_interval = self.poll_interval.max(Duration::from_secs(1));
                 let bytes = poll_until_ready(
-                    self.poll_interval.max(Duration::from_secs(1)),
+                    az_interval,
+                    az_interval,
                     dl,
                     &op_loc,
                     &cancel,

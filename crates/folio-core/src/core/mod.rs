@@ -9,6 +9,7 @@ pub mod protocol_util;
 pub mod secrets;
 pub mod setup;
 pub mod types;
+pub mod updater;
 
 /// Parse leading ASCII decimal digits from a version component (e.g. `"14rc1"` -> `Some(14)`).
 pub(crate) fn parse_leading_u32(part: &str) -> Option<u32> {

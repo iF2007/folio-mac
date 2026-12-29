@@ -83,7 +83,7 @@ export function CommandPalette({
           <div className="border-b border-hairline px-3 py-2.5">
             <Command.Input
               autoFocus
-              placeholder="输入命令或书名…"
+              placeholder="输入命令或文档名称…"
               className="w-full bg-transparent text-sm text-ink placeholder:text-ink-muted focus:outline-none"
             />
           </div>
@@ -95,7 +95,7 @@ export function CommandPalette({
             <Command.Group heading="导航" className="px-2 py-1 text-[10px] text-ink-muted">
               {(
                 [
-                  { id: 'library', label: '打开书库', Icon: Library },
+                  { id: 'library', label: '打开资源库', Icon: Library },
                   { id: 'reader', label: '打开阅读', Icon: BookOpen },
                   { id: 'excerpts', label: '打开摘录', Icon: Highlighter },
                   { id: 'settings', label: '打开服务与模型设置', Icon: Settings, shortcut: 'Cmd+,' },
@@ -198,7 +198,7 @@ export function CommandPalette({
             </Command.Group>
 
             {books.length > 0 && (
-              <Command.Group heading="书库" className="mt-1 px-2 py-1 text-[10px] text-ink-muted">
+              <Command.Group heading="资源库" className="mt-1 px-2 py-1 text-[10px] text-ink-muted">
                 {books.slice(0, 8).map((book) => (
                   <Command.Item
                     key={book.id}

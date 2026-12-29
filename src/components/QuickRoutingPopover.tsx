@@ -6,21 +6,25 @@ import { InfoHint } from '@/components/ui/info-hint'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Select } from '@/components/ui/select'
 import { Tooltip } from '@/components/ui/tooltip'
-import { FALLBACK_PROVIDERS } from '@/features/settings/defaults'
+import {
+  buildRouteTargetOptions,
+  FALLBACK_PROVIDERS,
+  pickModelForCapability,
+} from '@/features/settings/defaults'
 import { CAPABILITY_META, PURPOSE_GROUP_META, SERVICE_HUB_COPY } from '@/lib/copy'
 import {
   compareProviderNames,
-  OCR_ONLY_MODEL_RE,
   type CapabilityId,
   type CapabilityRoute,
   type OcrEngineDescriptor,
-  type ProviderOverride,
   type ProviderProfile,
   type RouteTargetKind,
   type ServiceHubConfig,
 } from '@/lib/ipc'
 import { FALLBACK_OCR_ENGINE_DESCRIPTORS, withSyncedOcrRoute } from '@/lib/ocrEngines'
 import { cn } from '@/lib/utils'
+
+export { pickModelForCapability }
 
 interface PopoverPurposeGroup {
   id: string
@@ -29,68 +33,11 @@ interface PopoverPurposeGroup {
 }
 
 const POPOVER_GROUPS: ReadonlyArray<PopoverPurposeGroup> = [
-  {
-    id: 'ocr',
-    label: PURPOSE_GROUP_META[0].shortLabel, // 文档解析
-    capabilities: ['ocr'],
-  },
-  {
-    id: 'llm',
-    label: PURPOSE_GROUP_META[1].shortLabel, // 问答与翻译
-    capabilities: ['chat', 'vision_qa', 'translation'],
-  },
-  {
-    id: 'semantic',
-    label: PURPOSE_GROUP_META[2].shortLabel, // 向量与重排
-    capabilities: ['embedding', 'reranker'],
-  },
-  {
-    id: 'dict_post',
-    label: '词典与后处理',
-    capabilities: ['dictionary', 'postprocess'],
-  },
+  { id: 'ocr', label: PURPOSE_GROUP_META[0].shortLabel, capabilities: ['ocr'] },
+  { id: 'llm', label: PURPOSE_GROUP_META[1].shortLabel, capabilities: ['chat', 'vision_qa', 'translation'] },
+  { id: 'semantic', label: PURPOSE_GROUP_META[2].shortLabel, capabilities: ['embedding', 'reranker'] },
+  { id: 'dict_post', label: '词典与后处理', capabilities: ['dictionary', 'postprocess'] },
 ]
-
-const RERANK_MODEL_RE = /rerank/i
-const EMBEDDING_MODEL_RE = /embed|bge-m3/i
-
-export function pickModelForCapability(
-  provider: ProviderProfile | undefined,
-  capability: CapabilityId,
-  override?: ProviderOverride,
-): string | null {
-  const overrideModel = override?.default_model?.trim()
-  if (overrideModel) return overrideModel
-  if (!provider || provider.default_models.length === 0) return null
-  if (capability === 'dictionary') return null
-  if (capability === 'reranker') {
-    return provider.default_models.find((m) => RERANK_MODEL_RE.test(m)) ?? null
-  }
-  if (capability === 'embedding') {
-    return (
-      provider.default_models.find(
-        (m) => EMBEDDING_MODEL_RE.test(m) && !RERANK_MODEL_RE.test(m),
-      ) ?? null
-    )
-  }
-  if (capability === 'ocr') {
-    return (
-      provider.default_models.find((m) => OCR_ONLY_MODEL_RE.test(m)) ??
-      provider.default_models.find(
-        (m) => !EMBEDDING_MODEL_RE.test(m) && !RERANK_MODEL_RE.test(m),
-      ) ??
-      null
-    )
-  }
-  return (
-    provider.default_models.find(
-      (m) =>
-        !EMBEDDING_MODEL_RE.test(m) &&
-        !RERANK_MODEL_RE.test(m) &&
-        !OCR_ONLY_MODEL_RE.test(m),
-    ) ?? null
-  )
-}
 
 function defaultRouteFor(capability: CapabilityId): CapabilityRoute {
   return {
@@ -331,31 +278,13 @@ export function QuickRoutingPopover({
                 {group.capabilities.map((cap) => {
                   const route = routesByCap.get(cap) ?? defaultRouteFor(cap)
                   const meta = CAPABILITY_META[cap]
-                  const hasLocal = providers.some(
-                    (p) => p.kind === 'local' && p.capabilities.includes(cap),
+                  const { cloudDisabled, options: targetOptions } = buildRouteTargetOptions(
+                    providers,
+                    cap,
+                    route.target,
+                    offlineLock,
+                    { followChat: SERVICE_HUB_COPY.followChat, disabled: '关闭' },
                   )
-                  const hasCloud = providers.some(
-                    (p) => p.kind === 'cloud' && p.capabilities.includes(cap),
-                  )
-                  const canFollowChat = cap !== 'ocr' && cap !== 'chat' && cap !== 'dictionary'
-                  const cloudDisabled = hasCloud && offlineLock && route.target !== 'cloud'
-                  const targetOptions: Array<{
-                    value: RouteTargetKind
-                    label: string
-                    disabled?: boolean
-                  }> = []
-                  if (hasLocal) targetOptions.push({ value: 'local', label: '本地' })
-                  if (hasCloud) {
-                    targetOptions.push({
-                      value: 'cloud',
-                      label: '云端',
-                      disabled: cloudDisabled,
-                    })
-                  }
-                  if (canFollowChat) {
-                    targetOptions.push({ value: 'follow_chat', label: SERVICE_HUB_COPY.followChat })
-                  }
-                  targetOptions.push({ value: 'disabled', label: '关闭' })
 
                   const currentTarget: RouteTargetKind = route.enabled ? route.target : 'disabled'
                   const effectiveKind: 'local' | 'cloud' | 'neutral' =

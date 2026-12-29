@@ -119,7 +119,7 @@
 | 6 | P1 | `960×640` 最小窗口下 `SetupDialog` 高 `697 px`，上下裁剪溢出 `57 px` 且不可滚动 | `DialogContent` 增加 `max-h-[88vh] overflow-y-auto folio-scroll`，并在安装/下载进行中拦截 `Esc` 与遮罩关闭 | `960×640` 下完整可见、可滚动，安装途中按 `Esc` 弹窗保持开启（`still_open_after_esc=True`） |
 | 7 | P1 | 摘录页导出 Markdown 忽略 `bookFilter` 且依赖 WKWebView 脆弱的 `blob:` 下载链接 | `ExcerptsView` 传递 `bookFilter` 并按筛选后条数控制按钮禁用态；桌面端弹原生保存框调用 `export_excerpts_to_file` 原子落盘 | 单元测试与筛选边界回归确认导出范围精准、空筛选禁用、写入原子无损 |
 | 8 | P1 | 默认 `~/` 模型目录点击「打开」被前端直接报错拦截 | 后端新增 `open_model_dir` 在 `spawn_blocking` 中展开 `~/`、做安全/软链/可执行包校验并建目录后显式通过 Finder 打开 | 回归单测覆盖软链与 13 类 macOS 可执行包拦截，正常路径直接由 Finder 打开 |
-| 9 | P1 | `SetupDialog` 启动 MinerU 后未刷新父状态，书库仍残留 `未启动` 与设置入口 | `handleStart`/`handleDownload` 在 `startMineru()` 后二次 `refresh()`；`App.tsx` 改传 `syncSettingsSummary` 并实时判定 `hasLocalMineruOcrRoute` | 启动关闭弹窗后书库立即变为 `MinerU：运行中`，设置提示消失；切 `cloud_lite` 同样即时清除 |
+| 9 | P1 | `SetupDialog` 启动 MinerU 后未刷新父状态，资源库仍残留 `未启动` 与设置入口 | `handleStart`/`handleDownload` 在 `startMineru()` 后二次 `refresh()`；`App.tsx` 改传 `syncSettingsSummary` 并实时判定 `hasLocalMineruOcrRoute` | 启动关闭弹窗后资源库立即变为 `MinerU：运行中`，设置提示消失；切 `cloud_lite` 同样即时清除 |
 | 10 | P2 | `ProviderEditor` 误用未定义类 `text-accent-red`，错误提示与正文同色 | 替换为已定义令牌 `text-danger` | 双分辨率 DOM 核验错误色为 `--folio-danger` |
 | 11 | P2 | `Select` 触发器缺单行截断，960 px 下长选项两行折行并垂直裁切 | Trigger 增加 `min-w-0 max-w-full overflow-hidden`，Value 增加 `min-w-0 truncate text-left whitespace-nowrap` | `960×640` 下路由矩阵全部 Select 单行截断、0 折行 |
 | 12 | P2 | `SetupDialog` 安装命令块使用 `break-all`，将 `~/mineru-venv` 拆断为两行 | 改为 `overflow-x-auto whitespace-pre-wrap break-words`，命令变化时重置复制态 | `960×640` 与实机截屏确认路径完整、0 `break-all` |
@@ -243,7 +243,7 @@
 
 ## 5. UI/UX 双分辨率实机核验结果
 
-在最小窗口 `960×640` 与常规桌面 `1440×900` 下，覆盖深色与浅色主题、空/满书库、PDF 分屏/抽屉+伴读/溢出菜单、EPUB 与命令面板、摘录页、设置中心 5 个分页与展开调参、`SetupDialog` 共 **24 组界面状态**，DOM 视觉与交互缺陷计数为 **0**。
+在最小窗口 `960×640` 与常规桌面 `1440×900` 下，覆盖深色与浅色主题、空/满资源库、PDF 分屏/抽屉+伴读/溢出菜单、EPUB 与命令面板、摘录页、设置中心 5 个分页与展开调参、`SetupDialog` 共 **24 组界面状态**，DOM 视觉与交互缺陷计数为 **0**。
 
 | 核验项 | `960×640` 实测 | `1440×900` 实测 | 结果 |
 | :--- | :--- | :--- | :---: |
@@ -251,7 +251,7 @@
 | `ServiceHub` Tab 2 路由矩阵 8 行列对齐 | `rowCount = 8`，5 列左对齐最大偏差 `[0, 0, 0, 0, 0] px`（列起点 `97/316/438/639/831`）；Select 单行截断 0 折行 | `rowCount = 8`，5 列左对齐最大偏差 `[0, 0, 0, 0, 0] px`（列起点 `249/531/653/912/1159`） | 通过 |
 | `ServiceHub` Tab 3 供应商侧栏与文件行 | 侧栏 `220 px` + 编辑器 `612 px` 并排无挤压；文件行 3 行全部 0 换行（`wrappedFileRows = []`）；错误色 `text-danger` | 侧栏 `248 px` + 编辑器 `760 px` 并排；文件行 3 行全部 0 换行（`wrappedFileRows = []`） | 通过 |
 | EPUB 工具栏与命令面板防护 | 隐藏 4 视图与双语按钮；命令面板 `has_split = False`、`has_bilingual = False` | 同左 | 通过 |
-| 其余 20 组界面状态（书库/PDF/伴读/摘录/概览/排版/高级/浅色主题） | 0 横向滚动、0 按钮裁切、0 Select 折行、0 过宽状态胶囊 | 同左 | 通过 |
+| 其余 20 组界面状态（资源库/PDF/伴读/摘录/概览/排版/高级/浅色主题） | 0 横向滚动、0 按钮裁切、0 Select 折行、0 过宽状态胶囊 | 同左 | 通过 |
 
 ## 6. 全仓代码审查与边界/并发回归收敛摘要
 

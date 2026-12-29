@@ -55,7 +55,7 @@ pub fn mcp_tools_list() -> Vec<Value> {
     vec![
         json!({
             "name": "list_books",
-            "description": "列出书库中的文档元数据（只读）",
+            "description": "列出资源库中的文档元数据（只读）",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -64,7 +64,7 @@ pub fn mcp_tools_list() -> Vec<Value> {
         }),
         json!({
             "name": "search_blocks",
-            "description": "使用 FTS5/trigram 混合检索书库段落（只读）",
+            "description": "使用 FTS5/trigram 混合检索资源库段落（只读）",
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -100,6 +100,7 @@ describe('SetupDialog', () => {
     ).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '复制命令' })).toBeInTheDocument()
     expect(screen.getByText('推荐：ONNX 小模型 + GGUF 视觉模型')).toBeInTheDocument()
+    expect(screen.getByTestId('setup-pack-variant-hint')).toBeInTheDocument()
     expect(screen.getByText('先安装 MinerU，再下载模型。')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '下载所选模型' })).toBeDisabled()
   })

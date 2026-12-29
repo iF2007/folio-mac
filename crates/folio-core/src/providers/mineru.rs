@@ -531,28 +531,10 @@ impl MinerUManager {
         Ok(())
     }
 
-    pub async fn list_tiers(&self, http: &HttpClient) -> Vec<String> {
-        list_mineru_tiers_endpoint(http, &self.config.base_url()).await
-    }
-
-    pub async fn check_health(&self, http: &HttpClient) -> MinerUHealthStatus {
-        check_mineru_health_endpoint(http, &self.config.base_url()).await
-    }
-
     pub async fn wait_ready(
         &mut self,
         http: &HttpClient,
         timeout: Duration,
-    ) -> Result<MinerUHealthStatus, MinerUError> {
-        self.wait_ready_cancellable(http, timeout, CancellationToken::new())
-            .await
-    }
-
-    pub async fn wait_ready_cancellable(
-        &mut self,
-        http: &HttpClient,
-        timeout: Duration,
-        cancel: CancellationToken,
     ) -> Result<MinerUHealthStatus, MinerUError> {
         let (base_url, http_probe, server) = (
             self.config.base_url(),
@@ -570,7 +552,7 @@ impl MinerUManager {
             || Box::pin(std::future::ready(server.borrow_mut().check_exited())),
             || Box::pin(std::future::ready(server.borrow().last_stderr_tail())),
             timeout,
-            cancel,
+            CancellationToken::new(),
             format_health_timeout,
         )
         .await

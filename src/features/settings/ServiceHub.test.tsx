@@ -2051,4 +2051,75 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       spyHealth.mockRestore()
     }
   })
+
+  it('renders post-download prep InfoHints, multi-version model InfoHints, and full-height provider list classes', async () => {
+    const { FALLBACK_MODELS } = await import('./defaults')
+    const { LOCAL_MODEL_PREP_HINTS, MODEL_VARIANT_HINTS } = await import('@/lib/copy')
+    const { ProviderEditor } = await import('./ProviderEditor')
+
+    render(<Harness />)
+    fireEvent.click(screen.getByTestId('settings-tab-providers'))
+
+    // Left provider list uses full available height (no md:max-h-[500px] / lg:max-h-[580px] cap)
+    const providerList = screen.getByRole('tablist', { name: SERVICE_HUB_COPY.poolTitle })
+    expect(providerList.className).toContain('flex-1')
+    expect(providerList.className).toContain('min-h-0')
+    expect(providerList.className).toContain('md:max-h-none')
+    expect(providerList.className).not.toContain('md:max-h-[500px]')
+    expect(providerList.className).not.toContain('lg:max-h-[580px]')
+
+    // MinerU prep hint + small model & pack variant hints exist in default mineru_local editor
+    expect(screen.getByTestId('local-model-prep-hint-mineru_local')).toBeInTheDocument()
+    expect(screen.getByTestId('model-variant-hint-MinerU-4.5_models_onnx')).toBeInTheDocument()
+    expect(screen.getByTestId('model-variant-hint-MinerU-4.5_models_torch')).toBeInTheDocument()
+    expect(screen.getByTestId('model-variant-hint-MinerU2.5-Pro-2605-1.2B-GGUF')).toBeInTheDocument()
+
+    // Switch to OvisOCR 3.0 -> prep hint + quant hint
+    fireEvent.click(screen.getByTestId('provider-tab-ovis_ocr3'))
+    expect(screen.getByTestId('local-model-prep-hint-ovis_ocr3')).toBeInTheDocument()
+    expect(screen.getByTestId('model-variant-hint-OvisOCR3-GGUF')).toBeInTheDocument()
+
+    // Switch to llama.cpp -> prep hint + Hy-MT3 hint
+    fireEvent.click(screen.getByTestId('provider-tab-llama_cpp'))
+    expect(screen.getByTestId('local-model-prep-hint-llama_cpp')).toBeInTheDocument()
+    expect(screen.getByTestId('model-variant-hint-tencent/Hy-MT3-1.8B-GGUF')).toBeInTheDocument()
+
+    // Verify routing matrix shows OvisOCR quantization InfoHint when ovis_ocr3 is routed
+    fireEvent.click(screen.getByTestId('settings-tab-routing'))
+    fireEvent.click(screen.getByLabelText('OCR / 文档解析供应商'))
+    const ovisOpt = await screen.findByRole('option', { name: 'OvisOCR 3.0（本地 Metal）' })
+    clickSelectOption(ovisOpt)
+    expect(await screen.findByTestId('route-ovis-quant-hint')).toBeInTheDocument()
+
+    // Spot-check hint copy stays accurate and concise
+    expect(LOCAL_MODEL_PREP_HINTS.ovis_ocr3).toContain('5–10 秒')
+    expect(LOCAL_MODEL_PREP_HINTS.mineru_local).toContain('10–15 秒')
+    expect(LOCAL_MODEL_PREP_HINTS.llama_cpp).toContain('2–5 秒')
+    expect(MODEL_VARIANT_HINTS.mineruSmall).toContain('ONNX')
+    expect(MODEL_VARIANT_HINTS.ovisQuant).toContain('Q4_K_M')
+    expect(MODEL_VARIANT_HINTS.hyMt3).toContain('Q8_0')
+
+    // Standalone ProviderEditor sanity check for OvisOCR3-GGUF hint
+    const ovisProvider = FALLBACK_PROVIDERS.find((p) => p.id === 'ovis_ocr3')!
+    const ovisModel = FALLBACK_MODELS.find((m) => m.entry.id === 'OvisOCR3-GGUF')!
+    render(
+      <TooltipProvider>
+        <ProviderEditor
+          provider={ovisProvider}
+          keyConfigured={false}
+          modelDir={DEFAULT_MODEL_DIR}
+          modelSource="huggingface"
+          models={[ovisModel]}
+          offlineLock={false}
+          onModelSourceChange={vi.fn()}
+          onSaveKey={vi.fn()}
+          onDeleteKey={vi.fn()}
+          onSaveConfig={vi.fn()}
+          onDownloadModel={vi.fn()}
+          onTestConnection={vi.fn()}
+        />
+      </TooltipProvider>,
+    )
+    expect(screen.getAllByTestId('model-variant-hint-OvisOCR3-GGUF').length).toBeGreaterThanOrEqual(1)
+  })
 })

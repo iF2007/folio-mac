@@ -218,9 +218,9 @@ export function LibraryView({
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="space-y-1">
-          <h1 className="text-lg font-semibold tracking-tight text-ink">书库</h1>
+          <h1 className="text-lg font-semibold tracking-tight text-ink">资源库</h1>
           <p className="text-xs text-ink-secondary tabular-nums">
-            共 {books.length} 本 · 支持拖入 PDF / EPUB / 图片，导入后先用预览档建索引。
+            共 {books.length} 项 · 支持拖入 PDF / EPUB / 图片，导入后先用预览档建索引。
           </p>
         </div>
 
@@ -234,8 +234,8 @@ export function LibraryView({
               type="search"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索书名或格式"
-              aria-label="搜索书库"
+              placeholder="搜索名称或格式"
+              aria-label="搜索资源库"
               className="h-8 w-48 rounded-md border border-hairline bg-surface pl-8 pr-2.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
             />
           </div>
@@ -394,7 +394,7 @@ export function LibraryView({
             value={sortOrder}
             options={[
               { value: 'updated', label: '最近更新' },
-              { value: 'title', label: '按书名' },
+              { value: 'title', label: '按名称' },
             ]}
             onValueChange={setSortOrder}
           />
@@ -535,7 +535,7 @@ export function LibraryView({
         title="确认移除文档？"
         description={
           pendingDeleteBook
-            ? `将从书库移除「${pendingDeleteBook.title}」及其关联解析块与摘录，磁盘原件拷贝也会清理。`
+            ? `将从资源库移除「${pendingDeleteBook.title}」及其关联解析块与摘录，磁盘原件拷贝也会清理。`
             : ''
         }
         confirmLabel="移除文档"

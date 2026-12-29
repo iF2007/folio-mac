@@ -55,20 +55,13 @@ impl TryFrom<RawNormalizedRect> for NormalizedRect {
 }
 
 impl NormalizedRect {
-    /// Validate coordinates strictly without clamping.
-    pub fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Result<Self, RectError> {
+    fn from_checked(x0: f32, y0: f32, x1: f32, y1: f32, clamp: bool) -> Result<Self, RectError> {
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
             return Err(RectError::NonFinite { x0, y0, x1, y1 });
         }
-        let x0 = normalize_zero(x0);
-        let y0 = normalize_zero(y0);
-        let x1 = normalize_zero(x1);
-        let y1 = normalize_zero(y1);
-        if !(0.0..=1.0).contains(&x0)
-            || !(0.0..=1.0).contains(&y0)
-            || !(0.0..=1.0).contains(&x1)
-            || !(0.0..=1.0).contains(&y1)
-        {
+        let norm = |v: f32| normalize_zero(if clamp { v.clamp(0.0, 1.0) } else { v });
+        let (x0, y0, x1, y1) = (norm(x0), norm(y0), norm(x1), norm(y1));
+        if !clamp && [x0, y0, x1, y1].iter().any(|v| !(0.0..=1.0).contains(v)) {
             return Err(RectError::OutOfRange { x0, y0, x1, y1 });
         }
         if !(x1 > x0 && y1 > y0) {
@@ -77,29 +70,14 @@ impl NormalizedRect {
         Ok(Self { x0, y0, x1, y1 })
     }
 
+    /// Validate coordinates strictly without clamping.
+    pub fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Result<Self, RectError> {
+        Self::from_checked(x0, y0, x1, y1, false)
+    }
+
     /// Clamp finite coordinates into `[0.0, 1.0]` and verify positive width/height.
     pub fn clamped(x0: f32, y0: f32, x1: f32, y1: f32) -> Result<Self, RectError> {
-        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
-            return Err(RectError::NonFinite { x0, y0, x1, y1 });
-        }
-        let cx0 = normalize_zero(x0.clamp(0.0, 1.0));
-        let cy0 = normalize_zero(y0.clamp(0.0, 1.0));
-        let cx1 = normalize_zero(x1.clamp(0.0, 1.0));
-        let cy1 = normalize_zero(y1.clamp(0.0, 1.0));
-        if !(cx1 > cx0 && cy1 > cy0) {
-            return Err(RectError::Degenerate {
-                x0: cx0,
-                y0: cy0,
-                x1: cx1,
-                y1: cy1,
-            });
-        }
-        Ok(Self {
-            x0: cx0,
-            y0: cy0,
-            x1: cx1,
-            y1: cy1,
-        })
+        Self::from_checked(x0, y0, x1, y1, true)
     }
 
     #[inline]
@@ -834,6 +812,23 @@ impl Default for SetupPreferences {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatePreferences {
+    #[serde(default = "default_true")]
+    pub auto_check: bool,
+    #[serde(default)]
+    pub auto_update: bool,
+}
+
+impl Default for UpdatePreferences {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            auto_update: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme: ThemeMode,
@@ -844,6 +839,8 @@ pub struct AppSettings {
     pub setup: SetupPreferences,
     #[serde(default)]
     pub proxy: ProxyConfig,
+    #[serde(default)]
+    pub updates: UpdatePreferences,
 }
 
 #[cfg(test)]
@@ -902,6 +899,13 @@ mod tests {
         assert_eq!(settings.proxy.protocol, CustomProxyProtocol::Http);
         assert_eq!(settings.proxy.port, 7890);
         assert_eq!(settings.proxy.username, None);
+        assert_eq!(
+            settings.updates,
+            UpdatePreferences {
+                auto_check: true,
+                auto_update: false
+            }
+        );
     }
 
     #[test]

@@ -47,141 +47,35 @@ pub fn default_memory_budget_m1_pro_16gb() -> MemoryBudget {
 pub fn scene_preset_config(preset: PresetId) -> ServiceHubConfig {
     let mut cfg = default_service_hub_config();
     cfg.preset = preset;
-
+    cfg.fallback_policy = FallbackPolicy::NeverEscalateToCloud;
+    use RouteTargetKind::{Cloud, Local};
     match preset {
         PresetId::LocalOffline => {
             cfg.offline_lock = true;
-            cfg.fallback_policy = FallbackPolicy::NeverEscalateToCloud;
-            cfg.routes = vec![
-                route(
-                    CapabilityId::Ocr,
-                    true,
-                    RouteTargetKind::Local,
-                    Some("mineru_local"),
-                    Some("MinerU-4.5-standard"),
-                ),
-                route(
-                    CapabilityId::Chat,
-                    true,
-                    RouteTargetKind::Local,
-                    Some("omlx"),
-                    None,
-                ),
-                route(
-                    CapabilityId::VisionQa,
-                    true,
-                    RouteTargetKind::FollowChat,
-                    None,
-                    None,
-                ),
-                route(
-                    CapabilityId::Translation,
-                    true,
-                    RouteTargetKind::Local,
-                    Some("llama_cpp"),
-                    Some("Hy-MT3-1.8B-Q8_0"),
-                ),
-                route(
-                    CapabilityId::Embedding,
-                    true,
-                    RouteTargetKind::Local,
-                    Some("omlx"),
-                    Some("embeddinggemma-2"),
-                ),
-                route(
-                    CapabilityId::Reranker,
-                    false,
-                    RouteTargetKind::Disabled,
-                    None,
-                    None,
-                ),
-                route(
-                    CapabilityId::Dictionary,
-                    true,
-                    RouteTargetKind::Local,
-                    Some("mdx_local"),
-                    None,
-                ),
-                route(
-                    CapabilityId::Postprocess,
-                    false,
-                    RouteTargetKind::Disabled,
-                    None,
-                    None,
-                ),
-            ];
+            cfg.routes = build_preset_routes(
+                (Local, Some("mineru_local"), Some("MinerU-4.5-standard")),
+                (Local, Some("omlx"), None),
+                (Local, Some("llama_cpp"), Some("Hy-MT3-1.8B-Q8_0")),
+                (Local, Some("omlx"), Some("embeddinggemma-2")),
+            );
             cfg.memory_budget.estimated_active_mb = 6_080;
         }
         PresetId::HybridFast => {
-            cfg.offline_lock = false;
-            cfg.fallback_policy = FallbackPolicy::NeverEscalateToCloud;
             // Default out-of-the-box config (plan §1.4): no cloud API key pre-configured,
             // local MinerU + EmbeddingGemma 2 + local .mdx; chat/vision/translation wait for
             // user to add a cloud provider or connect local oMLX.
+            cfg.offline_lock = false;
             cfg.routes = hybrid_fast_routes();
             cfg.memory_budget.estimated_active_mb = 4_180;
         }
         PresetId::CloudLite => {
             cfg.offline_lock = false;
-            cfg.fallback_policy = FallbackPolicy::NeverEscalateToCloud;
-            cfg.routes = vec![
-                route(
-                    CapabilityId::Ocr,
-                    true,
-                    RouteTargetKind::Cloud,
-                    Some("mineru_cloud"),
-                    Some("vlm"),
-                ),
-                route(
-                    CapabilityId::Chat,
-                    true,
-                    RouteTargetKind::Cloud,
-                    Some("deepseek"),
-                    Some("deepseek-v4-pro"),
-                ),
-                route(
-                    CapabilityId::VisionQa,
-                    true,
-                    RouteTargetKind::FollowChat,
-                    None,
-                    None,
-                ),
-                route(
-                    CapabilityId::Translation,
-                    true,
-                    RouteTargetKind::Cloud,
-                    Some("deepseek"),
-                    Some("deepseek-flash"),
-                ),
-                route(
-                    CapabilityId::Embedding,
-                    true,
-                    RouteTargetKind::Cloud,
-                    Some("openai"),
-                    Some("text-embedding-3-small"),
-                ),
-                route(
-                    CapabilityId::Reranker,
-                    false,
-                    RouteTargetKind::Disabled,
-                    None,
-                    None,
-                ),
-                route(
-                    CapabilityId::Dictionary,
-                    true,
-                    RouteTargetKind::Local,
-                    Some("mdx_local"),
-                    None,
-                ),
-                route(
-                    CapabilityId::Postprocess,
-                    false,
-                    RouteTargetKind::Disabled,
-                    None,
-                    None,
-                ),
-            ];
+            cfg.routes = build_preset_routes(
+                (Cloud, Some("mineru_cloud"), Some("vlm")),
+                (Cloud, Some("deepseek"), Some("deepseek-v4-pro")),
+                (Cloud, Some("deepseek"), Some("deepseek-flash")),
+                (Cloud, Some("openai"), Some("text-embedding-3-small")),
+            );
             cfg.memory_budget.estimated_active_mb = 24;
         }
         PresetId::Custom => {}
@@ -189,65 +83,42 @@ pub fn scene_preset_config(preset: PresetId) -> ServiceHubConfig {
     cfg
 }
 
-fn hybrid_fast_routes() -> Vec<CapabilityRoute> {
+type RouteSpec = (RouteTargetKind, Option<&'static str>, Option<&'static str>);
+
+fn build_preset_routes(
+    ocr: RouteSpec,
+    chat: RouteSpec,
+    translation: RouteSpec,
+    embedding: RouteSpec,
+) -> Vec<CapabilityRoute> {
+    use CapabilityId::*;
+    use RouteTargetKind::{Disabled, FollowChat, Local};
     vec![
+        route(Ocr, true, ocr.0, ocr.1, ocr.2),
+        route(Chat, true, chat.0, chat.1, chat.2),
+        route(VisionQa, true, FollowChat, None, None),
         route(
-            CapabilityId::Ocr,
+            Translation,
             true,
-            RouteTargetKind::Local,
-            Some("mineru_local"),
-            Some("MinerU-4.5-standard"),
+            translation.0,
+            translation.1,
+            translation.2,
         ),
-        route(
-            CapabilityId::Chat,
-            true,
-            RouteTargetKind::Local,
-            Some("omlx"),
-            None,
-        ),
-        route(
-            CapabilityId::VisionQa,
-            true,
-            RouteTargetKind::FollowChat,
-            None,
-            None,
-        ),
-        route(
-            CapabilityId::Translation,
-            true,
-            RouteTargetKind::FollowChat,
-            None,
-            None,
-        ),
-        route(
-            CapabilityId::Embedding,
-            true,
-            RouteTargetKind::Local,
-            Some("omlx"),
-            Some("embeddinggemma-2"),
-        ),
-        route(
-            CapabilityId::Reranker,
-            false,
-            RouteTargetKind::Disabled,
-            None,
-            None,
-        ),
-        route(
-            CapabilityId::Dictionary,
-            true,
-            RouteTargetKind::Local,
-            Some("mdx_local"),
-            None,
-        ),
-        route(
-            CapabilityId::Postprocess,
-            false,
-            RouteTargetKind::Disabled,
-            None,
-            None,
-        ),
+        route(Embedding, true, embedding.0, embedding.1, embedding.2),
+        route(Reranker, false, Disabled, None, None),
+        route(Dictionary, true, Local, Some("mdx_local"), None),
+        route(Postprocess, false, Disabled, None, None),
     ]
+}
+
+fn hybrid_fast_routes() -> Vec<CapabilityRoute> {
+    use RouteTargetKind::{FollowChat, Local};
+    build_preset_routes(
+        (Local, Some("mineru_local"), Some("MinerU-4.5-standard")),
+        (Local, Some("omlx"), None),
+        (FollowChat, None, None),
+        (Local, Some("omlx"), Some("embeddinggemma-2")),
+    )
 }
 
 fn route(
@@ -306,6 +177,7 @@ pub fn default_app_settings() -> AppSettings {
         service_hub: default_service_hub_config(),
         setup: crate::core::types::SetupPreferences::default(),
         proxy: ProxyConfig::default(),
+        updates: crate::core::types::UpdatePreferences::default(),
     }
 }
 
@@ -318,213 +190,67 @@ fn sort_providers_alphabetically(list: &mut [ProviderProfile]) {
     });
 }
 
-/// Apple Silicon local runtime presets, including a user-configured OpenAI-compatible gateway.
-pub fn local_runtime_presets() -> Vec<ProviderProfile> {
-    let mut locals = vec![
-        ProviderProfile {
-            id: "mineru_local".into(),
-            name: "MinerU 4.5.6（本地 ONNX）".into(),
-            kind: ProviderKind::Local,
-            region: ProviderRegion::Local,
-            protocol: ProviderProtocol::MineruLocalV1,
-            base_url: "http://127.0.0.1:8000/v1".into(),
-            rerank_url: None,
-            capabilities: vec![CapabilityId::Ocr],
-            default_models: vec![
-                "MinerU-4.5-standard".into(),
-                "MinerU-4.5-basic".into(),
-                "MinerU-4.5-flash".into(),
-                "MinerU-4.5-advanced".into(),
-            ],
-            secret_key_id: Some("mineru_local_api_key".into()),
-            requires_api_key: false,
-            estimated_memory_mb: 3_900,
-            supports_clear_thinking: false,
-            rejects_thinking_disabled: false,
-            supports_provider_pin: false,
-            notes: "Folio 托管本地 ONNX 小模型 + 可选 VLM，专注复杂 PDF 版面、表格与公式 OCR。".into(),
-        },
-        ProviderProfile {
-            id: "ovis_ocr3".into(),
-            name: "OvisOCR 3.0（本地 Metal）".into(),
-            kind: ProviderKind::Local,
-            region: ProviderRegion::Local,
-            protocol: ProviderProtocol::LocalVlmOcr,
-            base_url: "http://127.0.0.1:18090/v1".into(),
-            rerank_url: None,
-            capabilities: vec![CapabilityId::Ocr],
-            default_models: vec!["OvisOCR3-Q4_K_M".into(), "OvisOCR3-Q8_0".into()],
-            secret_key_id: None,
-            requires_api_key: false,
-            estimated_memory_mb: 1_260,
-            supports_clear_thinking: false,
-            rejects_thinking_disabled: false,
-            supports_provider_pin: false,
-            notes: "Folio 托管本地 Metal llama-server 0.8B 视觉 OCR，低内存快速离线解析。".into(),
-        },
-        ProviderProfile {
-            id: "omlx".into(),
-            name: "oMLX（本地连续批处理）".into(),
-            kind: ProviderKind::Local,
-            region: ProviderRegion::Local,
-            protocol: ProviderProtocol::OpenaiCompat,
-            base_url: "http://127.0.0.1:8088/v1".into(),
-            rerank_url: None,
-            capabilities: vec![
-                CapabilityId::Chat,
-                CapabilityId::VisionQa,
-                CapabilityId::Translation,
-                CapabilityId::Embedding,
-                CapabilityId::Postprocess,
-            ],
-            default_models: vec![
-                "embeddinggemma-2".into(),
-                "Qwen3-Embedding-0.6B".into(),
-            ],
-            secret_key_id: None,
-            requires_api_key: false,
-            estimated_memory_mb: 256,
-            supports_clear_thinking: false,
-            rejects_thinking_disabled: false,
-            supports_provider_pin: false,
-            notes: "Apple Silicon MLX 连续批处理服务（127.0.0.1:8088/v1），支持 SSD KV 缓存，同时承载 MLX 对话/视觉/翻译与 MLX 向量模型（如 embeddinggemma-2、Qwen3-Embedding-0.6B；无原生 /rerank）。".into(),
-        },
-        ProviderProfile {
-            id: "llama_cpp".into(),
-            name: "llama.cpp（Metal）".into(),
-            kind: ProviderKind::Local,
-            region: ProviderRegion::Local,
-            protocol: ProviderProtocol::OpenaiCompat,
-            base_url: "http://127.0.0.1:30000/v1".into(),
-            rerank_url: None,
-            capabilities: vec![
-                CapabilityId::Chat,
-                CapabilityId::VisionQa,
-                CapabilityId::Translation,
-                CapabilityId::Embedding,
-                CapabilityId::Reranker,
-            ],
-            default_models: vec![
-                "Hy-MT3-1.8B-Q8_0".into(),
-                "Qwen3-Embedding-0.6B-Q8_0".into(),
-                "Qwen3-Reranker-0.6B-Q8_0".into(),
-            ],
-            secret_key_id: None,
-            requires_api_key: false,
-            estimated_memory_mb: 1_900,
-            supports_clear_thinking: false,
-            rejects_thinking_disabled: false,
-            supports_provider_pin: false,
-            notes: "通用 GGUF Metal 推理服务（127.0.0.1:30000/v1），适合 GGUF 翻译（Hy-MT3-1.8B-Q8_0）、GGUF 向量（Qwen3-Embedding-0.6B-Q8_0）与重排（Qwen3-Reranker-0.6B-Q8_0）。".into(),
-        },
-        ProviderProfile {
-            id: "mlx_lm".into(),
-            name: "mlx-lm".into(),
-            kind: ProviderKind::Local,
-            region: ProviderRegion::Local,
-            protocol: ProviderProtocol::OpenaiCompat,
-            base_url: "http://127.0.0.1:8081/v1".into(),
-            rerank_url: None,
-            capabilities: vec![
-                CapabilityId::Chat,
-                CapabilityId::Translation,
-                CapabilityId::Postprocess,
-            ],
-            default_models: vec!["Hy-MT3-1.8B-8bit".into()],
-            secret_key_id: None,
-            requires_api_key: false,
-            estimated_memory_mb: 1_900,
-            supports_clear_thinking: false,
-            rejects_thinking_disabled: false,
-            supports_provider_pin: false,
-            notes: "轻量 MLX 纯文本服务（127.0.0.1:8081/v1），适合纯文本对话与 MLX 8-bit 翻译（Hy-MT3-1.8B-8bit）。".into(),
-        },
-        ProviderProfile {
-            id: "mlx_vlm".into(),
-            name: "mlx-vlm".into(),
-            kind: ProviderKind::Local,
-            region: ProviderRegion::Local,
-            protocol: ProviderProtocol::OpenaiCompat,
-            base_url: "http://127.0.0.1:8080/v1".into(),
-            rerank_url: None,
-            capabilities: vec![CapabilityId::Ocr, CapabilityId::VisionQa],
-            default_models: vec!["MinerU2.5-Pro-2605-1.2B-8bit".into()],
-            secret_key_id: None,
-            requires_api_key: false,
-            estimated_memory_mb: 1_800,
-            supports_clear_thinking: false,
-            rejects_thinking_disabled: false,
-            supports_provider_pin: false,
-            notes: "独立 MLX 视觉服务（127.0.0.1:8080/v1），专用于 MLX 8-bit 视觉 OCR 与框选视觉问答。".into(),
-        },
-        ProviderProfile {
-            id: "ollama".into(),
-            name: "Ollama".into(),
-            kind: ProviderKind::Local,
-            region: ProviderRegion::Local,
-            protocol: ProviderProtocol::Ollama,
-            base_url: "http://127.0.0.1:11434/v1".into(),
-            rerank_url: None,
-            capabilities: vec![
-                CapabilityId::Chat,
-                CapabilityId::VisionQa,
-                CapabilityId::Translation,
-                CapabilityId::Embedding,
-            ],
-            default_models: vec![],
-            secret_key_id: None,
-            requires_api_key: false,
-            estimated_memory_mb: 0,
-            supports_clear_thinking: false,
-            rejects_thinking_disabled: false,
-            supports_provider_pin: false,
-            notes: "本机 Ollama 服务（127.0.0.1:11434/v1），复用已拉取的本地对话/视觉/向量模型（无原生 /rerank）。".into(),
-        },
-        ProviderProfile {
-            id: "custom_local".into(),
-            name: "自定义本地网关".into(),
-            kind: ProviderKind::Local,
-            region: ProviderRegion::Local,
-            protocol: ProviderProtocol::OpenaiCompat,
-            base_url: "http://127.0.0.1:1234/v1".into(),
-            rerank_url: None,
-            capabilities: vec![
-                CapabilityId::Chat,
-                CapabilityId::VisionQa,
-                CapabilityId::Translation,
-                CapabilityId::Embedding,
-                CapabilityId::Postprocess,
-            ],
-            default_models: vec![],
-            secret_key_id: Some("custom_local_api_key".into()),
-            requires_api_key: false,
-            estimated_memory_mb: 0,
-            supports_clear_thinking: false,
-            rejects_thinking_disabled: false,
-            supports_provider_pin: false,
-            notes: "自定义本地 OpenAI 兼容网关（支持 Chat Completions / Responses、Reasoning Level、自定义请求头与额外请求体）。".into(),
-        },
-        ProviderProfile {
-            id: "mdx_local".into(),
-            name: "本地 .mdx 词典".into(),
-            kind: ProviderKind::Local,
-            region: ProviderRegion::Local,
-            protocol: ProviderProtocol::LocalMdx,
-            base_url: "file://local-mdx".into(),
-            rerank_url: None,
-            capabilities: vec![CapabilityId::Dictionary],
-            default_models: vec![],
-            secret_key_id: None,
-            requires_api_key: false,
-            estimated_memory_mb: 24,
-            supports_clear_thinking: false,
-            rejects_thinking_disabled: false,
-            supports_provider_pin: false,
-            notes: "本地只读 .mdx 词典映射（memmap2），支持 MDict v1.2 / v2.0 词库。".into(),
-        },
-    ];
-    sort_providers_alphabetically(&mut locals);
-    locals
+#[allow(clippy::too_many_arguments)]
+fn make_profile(
+    id: &str,
+    name: &str,
+    kind: ProviderKind,
+    region: ProviderRegion,
+    protocol: ProviderProtocol,
+    base_url: &str,
+    capabilities: &[CapabilityId],
+    default_models: &[&str],
+    secret_key_id: Option<&str>,
+    requires_api_key: bool,
+    estimated_memory_mb: u32,
+    notes: &str,
+) -> ProviderProfile {
+    ProviderProfile {
+        id: id.into(),
+        name: name.into(),
+        kind,
+        region,
+        protocol,
+        base_url: base_url.into(),
+        rerank_url: None,
+        capabilities: capabilities.to_vec(),
+        default_models: default_models.iter().map(|s| (*s).to_string()).collect(),
+        secret_key_id: secret_key_id.map(str::to_string),
+        requires_api_key,
+        estimated_memory_mb,
+        supports_clear_thinking: false,
+        rejects_thinking_disabled: false,
+        supports_provider_pin: false,
+        notes: notes.into(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn local_profile(
+    id: &str,
+    name: &str,
+    protocol: ProviderProtocol,
+    base_url: &str,
+    capabilities: &[CapabilityId],
+    default_models: &[&str],
+    secret_key_id: Option<&str>,
+    estimated_memory_mb: u32,
+    notes: &str,
+) -> ProviderProfile {
+    make_profile(
+        id,
+        name,
+        ProviderKind::Local,
+        ProviderRegion::Local,
+        protocol,
+        base_url,
+        capabilities,
+        default_models,
+        secret_key_id,
+        false,
+        estimated_memory_mb,
+        notes,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -538,24 +264,39 @@ fn cloud_profile(
     default_models: &[&str],
     notes: &str,
 ) -> ProviderProfile {
-    ProviderProfile {
-        id: id.into(),
-        name: name.into(),
-        kind: ProviderKind::Cloud,
+    make_profile(
+        id,
+        name,
+        ProviderKind::Cloud,
         region,
         protocol,
-        base_url: base_url.into(),
-        rerank_url: None,
-        capabilities: capabilities.to_vec(),
-        default_models: default_models.iter().map(|s| (*s).to_string()).collect(),
-        secret_key_id: Some(id.into()),
-        requires_api_key: true,
-        estimated_memory_mb: 0,
-        supports_clear_thinking: false,
-        rejects_thinking_disabled: false,
-        supports_provider_pin: false,
-        notes: notes.into(),
-    }
+        base_url,
+        capabilities,
+        default_models,
+        Some(id),
+        true,
+        0,
+        notes,
+    )
+}
+
+/// Apple Silicon local runtime presets, including a user-configured OpenAI-compatible gateway.
+pub fn local_runtime_presets() -> Vec<ProviderProfile> {
+    use CapabilityId::*;
+    use ProviderProtocol::*;
+    let mut locals = vec![
+        local_profile("mineru_local", "MinerU 4.5.6（本地 ONNX）", MineruLocalV1, "http://127.0.0.1:8000/v1", &[Ocr], &["MinerU-4.5-standard", "MinerU-4.5-basic", "MinerU-4.5-flash", "MinerU-4.5-advanced"], Some("mineru_local_api_key"), 3_900, "Folio 托管本地 ONNX 小模型 + 可选 VLM，专注复杂 PDF 版面、表格与公式 OCR。"),
+        local_profile("ovis_ocr3", "OvisOCR 3.0（本地 Metal）", LocalVlmOcr, "http://127.0.0.1:18090/v1", &[Ocr], &["OvisOCR3-Q4_K_M", "OvisOCR3-Q8_0"], None, 1_260, "Folio 托管本地 Metal llama-server 0.8B 视觉 OCR，低内存快速离线解析。"),
+        local_profile("omlx", "oMLX（本地连续批处理）", OpenaiCompat, "http://127.0.0.1:8088/v1", &[Chat, VisionQa, Translation, Embedding, Postprocess], &["embeddinggemma-2", "Qwen3-Embedding-0.6B"], None, 256, "Apple Silicon MLX 连续批处理服务（127.0.0.1:8088/v1），支持 SSD KV 缓存，同时承载 MLX 对话/视觉/翻译与 MLX 向量模型（如 embeddinggemma-2、Qwen3-Embedding-0.6B；无原生 /rerank）。"),
+        local_profile("llama_cpp", "llama.cpp（Metal）", OpenaiCompat, "http://127.0.0.1:30000/v1", &[Chat, VisionQa, Translation, Embedding, Reranker], &["Hy-MT3-1.8B-Q8_0", "Qwen3-Embedding-0.6B-Q8_0", "Qwen3-Reranker-0.6B-Q8_0"], None, 1_900, "通用 GGUF Metal 推理服务（127.0.0.1:30000/v1），适合 GGUF 翻译（Hy-MT3-1.8B-Q8_0）、GGUF 向量（Qwen3-Embedding-0.6B-Q8_0）与重排（Qwen3-Reranker-0.6B-Q8_0）。"),
+        local_profile("mlx_lm", "mlx-lm", OpenaiCompat, "http://127.0.0.1:8081/v1", &[Chat, Translation, Postprocess], &["Hy-MT3-1.8B-8bit"], None, 1_900, "轻量 MLX 纯文本服务（127.0.0.1:8081/v1），适合纯文本对话与 MLX 8-bit 翻译（Hy-MT3-1.8B-8bit）。"),
+        local_profile("mlx_vlm", "mlx-vlm", OpenaiCompat, "http://127.0.0.1:8080/v1", &[Ocr, VisionQa], &["MinerU2.5-Pro-2605-1.2B-8bit"], None, 1_800, "独立 MLX 视觉服务（127.0.0.1:8080/v1），专用于 MLX 8-bit 视觉 OCR 与框选视觉问答。"),
+        local_profile("ollama", "Ollama", Ollama, "http://127.0.0.1:11434/v1", &[Chat, VisionQa, Translation, Embedding], &[], None, 0, "本机 Ollama 服务（127.0.0.1:11434/v1），复用已拉取的本地对话/视觉/向量模型（无原生 /rerank）。"),
+        local_profile("custom_local", "自定义本地网关", OpenaiCompat, "http://127.0.0.1:1234/v1", &[Chat, VisionQa, Translation, Embedding, Postprocess], &[], Some("custom_local_api_key"), 0, "自定义本地 OpenAI 兼容网关（支持 Chat Completions / Responses、Reasoning Level、自定义请求头与额外请求体）。"),
+        local_profile("mdx_local", "本地 .mdx 词典", LocalMdx, "file://local-mdx", &[Dictionary], &[], None, 24, "本地只读 .mdx 词典映射（memmap2），支持 MDict v1.2 / v2.0 词库。"),
+    ];
+    sort_providers_alphabetically(&mut locals);
+    locals
 }
 
 /// Complete curated provider registry:
@@ -570,7 +311,6 @@ pub fn provider_presets() -> Vec<ProviderProfile> {
     use ProviderRegion::{Cn, Us};
 
     let mut providers = local_runtime_presets();
-
     let mut dashscope = cloud_profile(
         "dashscope",
         "Alibaba DashScope（阿里云百炼 / Qwen）",
@@ -648,7 +388,6 @@ pub fn provider_presets() -> Vec<ProviderProfile> {
     google_translate.secret_key_id = None;
     google_translate.requires_api_key = false;
 
-    // 6 curated domestic CN cloud LLM providers (sorted A→Z)
     let mut cn_llm = vec![
         dashscope,
         cloud_profile(
@@ -700,7 +439,6 @@ pub fn provider_presets() -> Vec<ProviderProfile> {
     ];
     sort_providers_alphabetically(&mut cn_llm);
 
-    // 6 curated overseas US cloud LLM providers (Fireworks & Together removed; sorted A→Z)
     let mut us_llm = vec![
         cloud_profile(
             "anthropic",
@@ -756,7 +494,6 @@ pub fn provider_presets() -> Vec<ProviderProfile> {
     ];
     sort_providers_alphabetically(&mut us_llm);
 
-    // 6 dedicated structured OCR cloud presets (sorted A→Z)
     let mut dedicated_ocr = vec![
         cloud_profile(
             "azure_doc_intel",
@@ -816,7 +553,6 @@ pub fn provider_presets() -> Vec<ProviderProfile> {
     providers.extend(us_llm);
     providers.push(google_translate);
     providers.extend(dedicated_ocr);
-
     providers
 }
 
@@ -987,47 +723,44 @@ pub fn validate_custom_cloud_gateways(gateways: &[CustomCloudGateway]) -> Result
 
 fn legacy_removed_provider_template(legacy_id: &str) -> Option<CustomCloudGateway> {
     use CapabilityId::*;
-    match legacy_id {
-        "fireworks" => Some(CustomCloudGateway {
-            id: "custom_cloud_fireworks".into(),
-            name: "Fireworks AI（已迁移）".into(),
-            protocol: ProviderProtocol::OpenaiCompat,
-            base_url: "https://api.fireworks.ai/inference/v1".into(),
-            capabilities: vec![Chat, VisionQa, Translation, Postprocess],
-            default_models: vec![],
-            notes: "由旧版内置供应商 Fireworks AI 自动迁移，保留原有加密密钥。".into(),
-            secret_key_id: Some("fireworks".into()),
-        }),
-        "together" => Some(CustomCloudGateway {
-            id: "custom_cloud_together".into(),
-            name: "Together AI（已迁移）".into(),
-            protocol: ProviderProtocol::OpenaiCompat,
-            base_url: "https://api.together.xyz/v1".into(),
-            capabilities: vec![Chat, VisionQa, Translation, Embedding, Postprocess],
-            default_models: vec![],
-            notes: "由旧版内置供应商 Together AI 自动迁移，保留原有加密密钥。".into(),
-            secret_key_id: Some("together".into()),
-        }),
-        "minimax" => Some(CustomCloudGateway {
-            id: "custom_cloud_minimax".into(),
-            name: "MiniMax（已迁移）".into(),
-            protocol: ProviderProtocol::OpenaiCompat,
-            base_url: "https://api.minimaxi.com/v1".into(),
-            capabilities: vec![Chat, VisionQa, Translation, Postprocess],
-            default_models: vec![
-                "MiniMax-M4".into(),
-                "MiniMax-M4-Highspeed".into(),
-                "MiniMax-M3.1-Flash".into(),
-            ],
-            notes: "由旧版内置供应商 MiniMax 自动迁移，保留原有加密密钥。".into(),
-            secret_key_id: Some("minimax".into()),
-        }),
-        "siliconflow" => Some(CustomCloudGateway {
-            id: "custom_cloud_siliconflow".into(),
-            name: "SiliconFlow（已迁移）".into(),
-            protocol: ProviderProtocol::OpenaiCompat,
-            base_url: "https://api.siliconflow.cn/v1".into(),
-            capabilities: vec![
+    type LegacyTemplate = (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static [CapabilityId],
+        &'static [&'static str],
+        &'static str,
+    );
+    const TEMPLATES: &[LegacyTemplate] = &[
+        (
+            "fireworks",
+            "Fireworks AI（已迁移）",
+            "https://api.fireworks.ai/inference/v1",
+            &[Chat, VisionQa, Translation, Postprocess],
+            &[],
+            "由旧版内置供应商 Fireworks AI 自动迁移，保留原有加密密钥。",
+        ),
+        (
+            "together",
+            "Together AI（已迁移）",
+            "https://api.together.xyz/v1",
+            &[Chat, VisionQa, Translation, Embedding, Postprocess],
+            &[],
+            "由旧版内置供应商 Together AI 自动迁移，保留原有加密密钥。",
+        ),
+        (
+            "minimax",
+            "MiniMax（已迁移）",
+            "https://api.minimaxi.com/v1",
+            &[Chat, VisionQa, Translation, Postprocess],
+            &["MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash"],
+            "由旧版内置供应商 MiniMax 自动迁移，保留原有加密密钥。",
+        ),
+        (
+            "siliconflow",
+            "SiliconFlow（已迁移）",
+            "https://api.siliconflow.cn/v1",
+            &[
                 Chat,
                 VisionQa,
                 Translation,
@@ -1035,15 +768,22 @@ fn legacy_removed_provider_template(legacy_id: &str) -> Option<CustomCloudGatewa
                 Reranker,
                 Postprocess,
             ],
-            default_models: vec![
-                "Qwen/Qwen3-Reranker-0.6B".into(),
-                "BAAI/bge-reranker-v2-m3".into(),
-            ],
-            notes: "由旧版内置供应商 SiliconFlow 自动迁移，保留原有加密密钥。".into(),
-            secret_key_id: Some("siliconflow".into()),
-        }),
-        _ => None,
-    }
+            &["Qwen/Qwen3-Reranker-0.6B", "BAAI/bge-reranker-v2-m3"],
+            "由旧版内置供应商 SiliconFlow 自动迁移，保留原有加密密钥。",
+        ),
+    ];
+    TEMPLATES.iter().find(|row| row.0 == legacy_id).map(
+        |&(id, name, base_url, caps, models, notes)| CustomCloudGateway {
+            id: format!("custom_cloud_{id}"),
+            name: name.into(),
+            protocol: ProviderProtocol::OpenaiCompat,
+            base_url: base_url.into(),
+            capabilities: caps.to_vec(),
+            default_models: models.iter().map(|s| (*s).to_string()).collect(),
+            notes: notes.into(),
+            secret_key_id: Some(id.into()),
+        },
+    )
 }
 
 /// Losslessly migrate saved routes, overrides, or standalone SecretVault keys referencing

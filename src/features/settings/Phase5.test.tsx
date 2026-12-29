@@ -83,4 +83,57 @@ describe('Phase 5 CommandPalette and SystemToolsSection', () => {
       screen.getByPlaceholderText(/MinerU stage: name=layout, elapsed_s=0\.420500, pid=12345/),
     ).toBeInTheDocument()
   })
+
+  it('SystemToolsSection renders GitHub update card with check/install/release controls, progress, and toggles', () => {
+    const onCheckUpdate = vi.fn()
+    const onInstallUpdate = vi.fn()
+    const onOpenReleasePage = vi.fn()
+    const onUpdatePrefsChange = vi.fn()
+
+    render(
+      <SystemToolsSection
+        onNotice={vi.fn()}
+        appVersion="0.1.1-alpha.4"
+        updates={{ auto_check: true, auto_update: false }}
+        updateInfo={{
+          current_version: '0.1.1-alpha.4',
+          latest_version: '0.1.2-alpha.1',
+          latest_tag: 'v0.1.2-alpha.1',
+          release_url: 'https://github.com/example/folio-mac/releases/tag/v0.1.2-alpha.1',
+          is_prerelease: true,
+          has_update: true,
+        }}
+        updateProgress={{
+          stage: 'downloading',
+          downloaded_bytes: 5_000_000,
+          total_bytes: 10_000_000,
+        }}
+        onCheckUpdate={onCheckUpdate}
+        onInstallUpdate={onInstallUpdate}
+        onOpenReleasePage={onOpenReleasePage}
+        onUpdatePrefsChange={onUpdatePrefsChange}
+      />,
+    )
+
+    expect(screen.getByTestId('app-update-card')).toBeInTheDocument()
+    expect(screen.getByTestId('app-version-badge')).toHaveTextContent('v0.1.1-alpha.4')
+    expect(screen.getByTestId('app-update-status-badge')).toHaveTextContent('发现新版本 v0.1.2-alpha.1')
+    expect(screen.getByTestId('app-update-progress')).toHaveTextContent('正在下载更新包')
+    expect(screen.getByTestId('app-update-progress')).toHaveTextContent('50%')
+
+    fireEvent.click(screen.getByTestId('open-release-page-btn'))
+    expect(onOpenReleasePage).toHaveBeenCalledWith(
+      'https://github.com/example/folio-mac/releases/tag/v0.1.2-alpha.1',
+    )
+
+    const autoCheck = screen.getByTestId('update-auto-check-switch')
+    const autoUpdate = screen.getByTestId('update-auto-update-switch')
+    expect(autoCheck).toHaveAttribute('aria-checked', 'true')
+    expect(autoUpdate).toHaveAttribute('aria-checked', 'false')
+    fireEvent.click(autoCheck)
+    expect(onUpdatePrefsChange).toHaveBeenCalledWith({ auto_check: false })
+    fireEvent.click(autoUpdate)
+    expect(onUpdatePrefsChange).toHaveBeenCalledWith({ auto_update: true })
+    expect(screen.getByTestId('update-auto-update-hint')).toBeInTheDocument()
+  })
 })

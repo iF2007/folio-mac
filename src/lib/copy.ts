@@ -25,7 +25,7 @@ export type ServiceHubTab = 'overview' | 'routing' | 'providers' | 'typography' 
 export const APP_TITLE = 'Folio'
 
 export const NAV_ITEMS: ReadonlyArray<{ id: NavSection; label: string }> = [
-  { id: 'library', label: '书库' },
+  { id: 'library', label: '资源库' },
   { id: 'reader', label: '阅读' },
   { id: 'excerpts', label: '摘录' },
   { id: 'settings', label: '设置' },
@@ -87,7 +87,7 @@ export const SECTION_EMPTY_STATES: Record<
   { heading: string; description: string; actionLabel: string; details: string[] }
 > = {
   library: {
-    heading: '书库',
+    heading: '资源库',
     description: '尚未导入文档。拖入 PDF / EPUB / 图片或点击导入；导入后先以预览档建索引，再精排当前页。',
     actionLabel: '导入文档',
     details: [
@@ -98,8 +98,8 @@ export const SECTION_EMPTY_STATES: Record<
   },
   reader: {
     heading: '阅读',
-    description: '当前无打开文档。从书库选择文档后启用原版与重排分屏、双向高亮及画中画核对。',
-    actionLabel: '打开书库',
+    description: '当前无打开文档。从资源库选择文档后启用原版与重排分屏、双向高亮及画中画核对。',
+    actionLabel: '打开资源库',
     details: [
       '默认排版：无衬线 · 16 px · 行高 1.75 · 栏宽 68 ch',
       '预载策略：前后 2 页，原版暗色反相默认关闭',
@@ -379,7 +379,7 @@ export const SETUP_COPY = {
   smallOnly: '仅小模型：ONNX',
   smallOnlyNote: '约 433 MB。适合 flash 和 basic。之后仍可再下载视觉模型。',
   later: '稍后配置',
-  laterNote: '先用书库。需要本地解析时再从提示条继续。',
+  laterNote: '先用资源库。需要本地解析时再从提示条继续。',
   download: '下载所选模型',
   start: '启动 MinerU',
   continue: '开始使用',
@@ -389,6 +389,26 @@ export const SETUP_COPY = {
     size ? `待下载 ${count} 个文件，合计 ${size}` : `待下载 ${count} 个文件`,
   offline: '离线锁已开启，无法下载模型。',
   stillMissing: '下载结束，但仍有模型未就绪。请重新检查后再试。',
+} as const
+
+export const LOCAL_MODEL_PREP_HINTS: Record<string, string> = {
+  ovis_ocr3:
+    '下载校验落盘后不会常驻后台。首次解析时会自动拉起本地引擎，完成首次 Metal 着色器编译并载入约 703 MB 权重，首次约 5–10 秒，后续热启约 1–2 秒；空闲 90 秒后自动卸载释放内存。',
+  mineru_local:
+    '下载校验并写入清单后，首次解析前需启动本地 MinerU 服务并预加载模型到内存。仅小模型约 10–15 秒，含 1.2B 视觉模型约 20–30 秒。',
+  llama_cpp:
+    '下载校验落盘后不会自动运行，需自行用外部 llama-server 加载权重文件（载入约 2–5 秒）。',
+}
+
+export const MODEL_VARIANT_HINTS = {
+  mineruSmall:
+    '默认只需下载 ONNX 版（体积约 433 MB，内存更省、启动更快）。PyTorch MPS 版仅在手动修改 folio.yaml 为 small_backend: torch 时生效，无需同时下载。',
+  mineruPack:
+    '日常含公式、扫描件或复杂表格推荐 ONNX + 1.2B 视觉模型（开启标准/高级档）；仅需轻快纯文本或磁盘紧张时先只下 ONNX 小模型（仅快速/基础档）。',
+  ovisQuant:
+    '默认选 Q4_K_M（约 703 MB，更快且文字精度与原版 BF16 持平）。仅在密集公式追求极限细节且内存充裕时可选 Q8_0（约 1.02 GB，慢约 25–75%，内存多占约 300 MB）；勿用 1.25Bit/2Bit 过度量化版。',
+  hyMt3:
+    '默认 1.8B Q8_0（约 1.91 GB）兼顾 16 GB 内存与翻译质量；内存紧张可改用 Q4_K_M，内存 ≥24 GB 可尝试更大参数量（勿选 1.25Bit/2Bit 极低量化）。',
 } as const
 
 export const BANNED_COPY_WORDS = [

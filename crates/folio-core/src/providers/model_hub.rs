@@ -17,8 +17,6 @@ const DOWNLOAD_WRITE_BUFFER_BYTES: usize = 256 * 1024;
 const DOWNLOAD_IO_TIMEOUT: Duration = Duration::from_secs(60);
 const DOWNLOAD_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const MAX_DOWNLOAD_RETRIES: usize = 2;
-const HF_LIST_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_HF_LIST_BYTES: usize = 2_000_000;
 const UNPINNED_MIN_BYTES: u64 = 1024;
 pub const MINERU_COMPLETE_MARKER: &str = ".mineru_complete";
 const MINERU_MANIFEST_VERSION: u32 = 1;
@@ -51,14 +49,6 @@ pub enum ModelHubError {
     ChecksumMismatch { expected: String, actual: String },
     #[error("下载被取消")]
     Canceled,
-    #[error("请填写 Hugging Face 仓库名，例如 tencent/Hy-MT3-1.8B-GGUF。")]
-    InvalidHfRepo(String),
-    #[error("其他版本请使用 Hugging Face 或 HF-Mirror 下载。")]
-    CustomDownloadNeedsHf,
-    #[error("仓库名和当前模型对不上。确认它是同一系列、并且当前运行时能用之后再下载。")]
-    SeriesNeedsConfirm,
-    #[error("读取 Hugging Face 文件列表失败: {0}")]
-    HfList(String),
     #[error("HTTP 状态异常: {status} ({url})")]
     HttpStatus { status: u16, url: String },
     #[error("下载超时（{seconds} 秒无数据响应）: {url}")]
@@ -137,19 +127,6 @@ pub struct DownloadOutcome {
     pub target_path: PathBuf,
     pub bytes_written: u64,
     pub sha256: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HfRepoFile {
-    pub filename: String,
-    pub size_bytes: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HfModelPreview {
-    pub repo: String,
-    pub series_match: bool,
-    pub files: Vec<HfRepoFile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,58 +240,44 @@ pub fn find_model_entry(model_id: &str) -> Option<ModelEntry> {
 pub fn model_capability_meta(
     model_id: &str,
 ) -> (bool, LocalInferenceSupport, Option<String>, Vec<String>) {
-    match model_id {
-        "MinerU-4.5_models_onnx"
-        | "MinerU-4.5_models_torch"
-        | "MinerU2.5-Pro-2605-1.2B-GGUF" => (
-            true,
-            LocalInferenceSupport::ManagedLocal,
-            None,
-            vec!["mineru_local".into()],
-        ),
-        "OvisOCR3-GGUF" => (
-            true,
-            LocalInferenceSupport::ManagedLocal,
-            None,
-            vec!["ovis_ocr3".into()],
-        ),
-        "tencent/Hy-MT3-1.8B-GGUF" => (
-            true,
-            LocalInferenceSupport::ExternalRuntime,
-            Some("Folio 可下载并校验该 GGUF 权重，但不托管通用 llama-server 进程；下载后请在外部启动 llama-server 并通过本机接口地址连接。".into()),
-            vec!["llama_cpp".into()],
-        ),
-        "ggml-org/GLM-OCR-GGUF" => (
-            false,
-            LocalInferenceSupport::Unsupported,
-            Some("当前后端尚未接入 GLM-OCR 自动托管推理（MinerU 仅支持 MinerU2.5-Pro 视觉权重），暂不开放应用内一键下载。".into()),
-            vec!["llama_cpp".into()],
-        ),
-        "MinerU2.5-Pro-2605-1.2B" => (
-            false,
-            LocalInferenceSupport::Unsupported,
-            Some("完整 safetensors 仓库无固定预置文件清单，且 Folio 不托管 mlx-vlm 进程；请在终端运行 mlx-vlm 服务后通过上方接口地址连接。".into()),
-            vec!["mlx_vlm".into()],
-        ),
-        "google/embeddinggemma-2" | "Qwen/Qwen3-Embedding-0.6B" => (
-            false,
-            LocalInferenceSupport::Unsupported,
-            Some("Folio 不托管 oMLX 向量服务进程且 MLX/Safetensors 权重无固定单文件清单；请在 oMLX 中加载该模型后连接本机端点（GGUF 向量请通过 llama.cpp 加载 Q8_0 权重）。".into()),
-            vec!["omlx".into()],
-        ),
-        "Qwen/Qwen3-Reranker-0.6B" => (
-            false,
-            LocalInferenceSupport::Unsupported,
-            Some("Folio 不托管外部 llama-server 重排进程（oMLX 无原生 /rerank 接口）；请在 llama.cpp 中加载 GGUF 重排权重后连接本机端点。".into()),
-            vec!["llama_cpp".into()],
-        ),
-        _ => (
-            false,
-            LocalInferenceSupport::Unsupported,
-            Some("当前后端暂不支持该模型的应用内下载与本地托管推理。".into()),
-            vec![],
-        ),
-    }
+    use LocalInferenceSupport::*;
+    type CapMetaRow = (
+        &'static str,
+        bool,
+        LocalInferenceSupport,
+        Option<&'static str>,
+        &'static [&'static str],
+    );
+    const TABLE: &[CapMetaRow] = &[
+        ("MinerU-4.5_models_onnx", true, ManagedLocal, None, &["mineru_local"]),
+        ("MinerU-4.5_models_torch", true, ManagedLocal, None, &["mineru_local"]),
+        ("MinerU2.5-Pro-2605-1.2B-GGUF", true, ManagedLocal, None, &["mineru_local"]),
+        ("OvisOCR3-GGUF", true, ManagedLocal, None, &["ovis_ocr3"]),
+        ("tencent/Hy-MT3-1.8B-GGUF", true, ExternalRuntime, Some("Folio 可下载并校验该 GGUF 权重，但不托管通用 llama-server 进程；下载后请在外部启动 llama-server 并通过本机接口地址连接。"), &["llama_cpp"]),
+        ("ggml-org/GLM-OCR-GGUF", false, Unsupported, Some("当前后端尚未接入 GLM-OCR 自动托管推理（MinerU 仅支持 MinerU2.5-Pro 视觉权重），暂不开放应用内一键下载。"), &["llama_cpp"]),
+        ("MinerU2.5-Pro-2605-1.2B", false, Unsupported, Some("完整 safetensors 仓库无固定预置文件清单，且 Folio 不托管 mlx-vlm 进程；请在终端运行 mlx-vlm 服务后通过上方接口地址连接。"), &["mlx_vlm"]),
+        ("google/embeddinggemma-2", false, Unsupported, Some("Folio 不托管 oMLX 向量服务进程且 MLX/Safetensors 权重无固定单文件清单；请在 oMLX 中加载该模型后连接本机端点（GGUF 向量请通过 llama.cpp 加载 Q8_0 权重）。"), &["omlx"]),
+        ("Qwen/Qwen3-Embedding-0.6B", false, Unsupported, Some("Folio 不托管 oMLX 向量服务进程且 MLX/Safetensors 权重无固定单文件清单；请在 oMLX 中加载该模型后连接本机端点（GGUF 向量请通过 llama.cpp 加载 Q8_0 权重）。"), &["omlx"]),
+        ("Qwen/Qwen3-Reranker-0.6B", false, Unsupported, Some("Folio 不托管外部 llama-server 重排进程（oMLX 无原生 /rerank 接口）；请在 llama.cpp 中加载 GGUF 重排权重后连接本机端点。"), &["llama_cpp"]),
+    ];
+    TABLE.iter().find(|r| r.0 == model_id).map_or_else(
+        || {
+            (
+                false,
+                Unsupported,
+                Some("当前后端暂不支持该模型的应用内下载与本地托管推理。".into()),
+                vec![],
+            )
+        },
+        |&(_, dl, sup, reason, pids)| {
+            (
+                dl,
+                sup,
+                reason.map(str::to_string),
+                pids.iter().map(|s| (*s).into()).collect(),
+            )
+        },
+    )
 }
 
 pub fn mineru_deleted_marker_path(
@@ -405,6 +368,66 @@ pub fn mineru_home_dir() -> PathBuf {
         .unwrap_or_else(|| expand_user_path("~/.mineru"))
 }
 
+fn size_ok(len: u64, expected: Option<u64>) -> bool {
+    expected.map_or(len >= UNPINNED_MIN_BYTES, |e| len == e)
+}
+
+fn rel_posix(p: &Path) -> String {
+    p.components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn canon_sub_dir(cand: &Path, canon_root: &Path, strict_ne: bool) -> Option<PathBuf> {
+    if !is_real_dir(cand) {
+        return None;
+    }
+    let canon = std::fs::canonicalize(cand).ok()?;
+    (canon.starts_with(canon_root) && (!strict_ne || canon != canon_root)).then_some(canon)
+}
+
+fn entry_candidate_dirs(root: &Path, entry: &ModelEntry) -> Vec<PathBuf> {
+    let dir_name = entry.id.replace('/', "--");
+    let extra = is_local_vlm_gguf_purpose(&entry.purpose).then_some(entry.hf_repo.as_str());
+    candidate_entry_dirs(root, &entry.id, &dir_name, extra)
+}
+
+fn walk_total_bytes(walk: WalkSummary) -> u64 {
+    walk.files
+        .into_iter()
+        .fold(0_u64, |acc, (_, _, len)| acc.saturating_add(len))
+}
+
+fn read_json_object(path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+    match serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path).ok()?).ok()? {
+        serde_json::Value::Object(m) => Some(m),
+        _ => None,
+    }
+}
+
+fn atomic_write_with<T>(
+    tmp: &Path,
+    dest: &Path,
+    write_fn: impl FnOnce() -> std::io::Result<T>,
+    commit_if_exists: bool,
+) -> std::io::Result<T> {
+    let res = write_fn().and_then(|v| {
+        if !commit_if_exists {
+            match std::fs::symlink_metadata(dest) {
+                Ok(_) => return Ok(v),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        std::fs::rename(tmp, dest)?;
+        Ok(v)
+    });
+    if res.is_err() || (!commit_if_exists && std::fs::symlink_metadata(tmp).is_ok()) {
+        let _ = std::fs::remove_file(tmp);
+    }
+    res
+}
 fn is_real_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
 }
@@ -443,52 +466,76 @@ struct WalkSummary {
     escaped: bool,
 }
 
-fn walk_safe_tree(root: &Path, skip_hidden_dirs: bool) -> std::io::Result<WalkSummary> {
-    let mut out = WalkSummary::default();
-    if !is_real_dir(root) {
-        return Ok(out);
-    }
-    let canon_root = std::fs::canonicalize(root)?;
-    let mut stack = vec![root.to_path_buf()];
+fn walk_dir_safe(
+    root: &Path,
+    boundary: &Path,
+    skip_hidden: bool,
+    skip_tmp: bool,
+    strict: bool,
+) -> Result<WalkSummary, ModelHubError> {
+    let (mut out, mut stack) = (WalkSummary::default(), vec![root.to_path_buf()]);
+    let esc = |p: &Path| ModelHubError::PathEscape(p.display().to_string());
+    let in_bounds = |p: &Path| -> Result<bool, ModelHubError> {
+        let c = std::fs::canonicalize(p)?;
+        Ok(c.starts_with(boundary) && (!strict || c != boundary))
+    };
     while let Some(dir) = stack.pop() {
         for ent in std::fs::read_dir(&dir)? {
             let ent = ent?;
             let (path, name) = (ent.path(), ent.file_name().to_string_lossy().into_owned());
             let meta = std::fs::symlink_metadata(&path)?;
             if meta.file_type().is_symlink() {
+                if strict {
+                    return Err(esc(&path));
+                }
                 out.saw_symlink = true;
-                continue;
-            }
-            if meta.is_dir() {
-                if matches!(name.as_str(), ".cache" | "._____temp")
-                    || (skip_hidden_dirs && name.starts_with('.'))
+            } else if meta.is_dir() {
+                if (skip_tmp && matches!(name.as_str(), ".cache" | "._____temp"))
+                    || (skip_hidden && name.starts_with('.'))
                 {
                     continue;
                 }
-                if std::fs::canonicalize(&path)?.starts_with(&canon_root) {
+                if in_bounds(&path)? {
                     stack.push(path);
+                } else if strict {
+                    return Err(esc(&path));
                 } else {
                     out.escaped = true;
                 }
-            } else if name.ends_with(".part") {
-                out.has_part = true;
-            } else if meta.is_file() {
-                if !std::fs::canonicalize(&path)?.starts_with(&canon_root) {
-                    out.escaped = true;
-                    continue;
-                }
-                if let Ok(rel_p) = path.strip_prefix(root) {
-                    let rel = rel_p
-                        .components()
-                        .filter_map(|c| c.as_os_str().to_str())
-                        .collect::<Vec<_>>()
-                        .join("/");
+            } else {
+                let is_part = name.ends_with(".part");
+                out.has_part |= is_part;
+                if meta.is_file() && (!is_part || !skip_tmp) {
+                    if !in_bounds(&path)? {
+                        if strict {
+                            return Err(esc(&path));
+                        }
+                        out.escaped = true;
+                        continue;
+                    }
+                    let rel = path
+                        .strip_prefix(root)
+                        .ok()
+                        .map(rel_posix)
+                        .unwrap_or_default();
                     out.files.push((rel, path, meta.len()));
                 }
             }
         }
     }
     Ok(out)
+}
+
+fn walk_safe_tree(root: &Path, skip_hidden_dirs: bool) -> std::io::Result<WalkSummary> {
+    if !is_real_dir(root) {
+        return Ok(WalkSummary::default());
+    }
+    let canon_root = std::fs::canonicalize(root)?;
+    match walk_dir_safe(root, &canon_root, skip_hidden_dirs, true, false) {
+        Ok(s) => Ok(s),
+        Err(ModelHubError::Io(e)) => Err(e),
+        Err(e) => Err(std::io::Error::other(e.to_string())),
+    }
 }
 
 fn ensure_safe_dest_subdir(
@@ -516,25 +563,20 @@ fn ensure_safe_dest_subdir(
 
 fn copy_file_atomic(src: &Path, dest: &Path) -> std::io::Result<()> {
     let tmp = unique_part_path(dest);
-    let res = (|| -> std::io::Result<()> {
-        let mut r = std::fs::File::open(src)?;
-        let mut w = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        std::io::copy(&mut r, &mut w)?;
-        w.sync_all()?;
-        drop(w);
-        match std::fs::symlink_metadata(dest) {
-            Ok(_) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::rename(&tmp, dest),
-            Err(e) => Err(e),
-        }
-    })();
-    if res.is_err() || std::fs::symlink_metadata(&tmp).is_ok() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
+    atomic_write_with(
+        &tmp,
+        dest,
+        || {
+            let mut r = std::fs::File::open(src)?;
+            let mut w = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            std::io::copy(&mut r, &mut w)?;
+            w.sync_all()
+        },
+        false,
+    )
 }
 
 pub fn sync_mineru_packs_from_sources(sources: &[&Path], dest_root: &Path) -> std::io::Result<()> {
@@ -554,25 +596,18 @@ pub fn sync_mineru_packs_from_sources(sources: &[&Path], dest_root: &Path) -> st
         std::fs::create_dir_all(dest_root)?;
         let canon_dest_root = std::fs::canonicalize(dest_root)?;
         for entry in &packs {
-            if has_mineru_deleted_marker(dest_root, &entry.id) {
+            if has_mineru_deleted_marker(dest_root, &entry.id)
+                || !is_real_dir(&src_root.join(&entry.id))
+            {
                 continue;
             }
-            let (src_dir, dest_dir) = (src_root.join(&entry.id), dest_root.join(&entry.id));
-            if !is_real_dir(&src_dir) {
+            let src_dir = src_root.join(&entry.id);
+            let Some(dest_dir) =
+                ensure_safe_dest_subdir(dest_root, &canon_dest_root, Path::new(&entry.id))?
+            else {
                 continue;
-            }
-            match std::fs::symlink_metadata(&dest_dir) {
-                Ok(m) if m.file_type().is_symlink() || !m.is_dir() => continue,
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    std::fs::create_dir(&dest_dir)?
-                }
-                Err(e) => return Err(e),
-            }
+            };
             let canon_dest = std::fs::canonicalize(&dest_dir)?;
-            if !canon_dest.starts_with(&canon_dest_root) {
-                continue;
-            }
             for (rel_str, src, _) in walk_safe_tree(&src_dir, false)?.files {
                 let rel = Path::new(&rel_str);
                 let Some(parent) = ensure_safe_dest_subdir(
@@ -587,12 +622,9 @@ pub fn sync_mineru_packs_from_sources(sources: &[&Path], dest_root: &Path) -> st
                     continue;
                 };
                 let dest = parent.join(leaf);
-                match std::fs::symlink_metadata(&dest) {
-                    Ok(_) => continue,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
-                if std::fs::hard_link(&src, &dest).is_err() {
+                if matches!(std::fs::symlink_metadata(&dest), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                    && std::fs::hard_link(&src, &dest).is_err()
+                {
                     copy_file_atomic(&src, &dest)?;
                 }
             }
@@ -671,16 +703,17 @@ fn ensure_mineru_complete_manifest_for_entry(
     let mut json =
         serde_json::to_string(&manifest).map_err(|e| std::io::Error::other(e.to_string()))?;
     json.push('\n');
-    let res = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(json.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &marker)
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res.map(|()| true)
+    atomic_write_with(
+        &tmp,
+        &marker,
+        || {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()
+        },
+        true,
+    )
+    .map(|()| true)
 }
 
 fn read_valid_mineru_manifest(pack_dir: &Path, marker: &Path) -> Option<MinerUCompleteManifest> {
@@ -727,22 +760,16 @@ fn verified_pinned_files(
     pack_dir: &Path,
     specs: &[ModelFileSpec],
 ) -> Option<BTreeMap<String, u64>> {
-    if !is_real_dir(pack_dir) {
-        return None;
-    }
-    let cp = std::fs::canonicalize(pack_dir).ok()?;
-    let mut out = BTreeMap::new();
-    for s in specs {
-        let len = safe_regular_file_in_root(pack_dir, &cp, &s.filename)?;
-        if !s
-            .size_bytes
-            .map_or(len >= UNPINNED_MIN_BYTES, |exp| len == exp)
-        {
-            return None;
-        }
-        out.insert(s.filename.clone(), len);
-    }
-    Some(out)
+    let cp = is_real_dir(pack_dir)
+        .then(|| std::fs::canonicalize(pack_dir).ok())
+        .flatten()?;
+    specs
+        .iter()
+        .map(|s| {
+            let len = safe_regular_file_in_root(pack_dir, &cp, &s.filename)?;
+            size_ok(len, s.size_bytes).then_some((s.filename.clone(), len))
+        })
+        .collect()
 }
 
 fn verified_full_repo_files(pack_dir: &Path) -> std::io::Result<Option<BTreeMap<String, u64>>> {
@@ -780,12 +807,7 @@ fn verified_full_repo_files(pack_dir: &Path) -> std::io::Result<Option<BTreeMap<
             has_weight = true;
         }
         if rel == "config.json" {
-            let ok = len > 0
-                && std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                    .is_some_and(|v| v.is_object());
-            if !ok {
+            if len == 0 || read_json_object(&path).is_none() {
                 return Ok(None);
             }
             has_cfg = true;
@@ -799,10 +821,8 @@ fn verified_full_repo_files(pack_dir: &Path) -> std::io::Result<Option<BTreeMap<
         return Ok(None);
     }
     for idx in indexes {
-        let Some(wm) = std::fs::read_to_string(&idx)
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|v| v.get("weight_map")?.as_object().cloned())
+        let Some(wm) = read_json_object(&idx)
+            .and_then(|o| o.get("weight_map")?.as_object().cloned())
             .filter(|m| !m.is_empty())
         else {
             return Ok(None);
@@ -811,14 +831,12 @@ fn verified_full_repo_files(pack_dir: &Path) -> std::io::Result<Option<BTreeMap<
         if !std::fs::canonicalize(idx_dir)?.starts_with(&cp) {
             return Ok(None);
         }
-        for v in wm.values() {
-            if !v
-                .as_str()
+        if wm.values().any(|v| {
+            !v.as_str()
                 .and_then(|s| safe_regular_file_in_root(idx_dir, &cp, s))
                 .is_some_and(|l| l > 0)
-            {
-                return Ok(None);
-            }
+        }) {
+            return Ok(None);
         }
     }
     Ok(Some(files))
@@ -852,21 +870,6 @@ pub fn existing_download_outcome_checked(
     })
 }
 
-pub fn existing_download_outcome(
-    target_path: &Path,
-    expected_size: Option<u64>,
-) -> Option<DownloadOutcome> {
-    let len = is_real_file(target_path)?;
-    if expected_size.map_or(len == 0, |e| len != e) {
-        return None;
-    }
-    Some(DownloadOutcome {
-        target_path: target_path.to_path_buf(),
-        bytes_written: len,
-        sha256: crate::sha256_file_hex(target_path).ok()?,
-    })
-}
-
 pub fn is_model_file_ready(
     model_dir: &Path,
     mineru_models: &Path,
@@ -880,11 +883,7 @@ pub fn is_model_file_ready(
     ) else {
         return false;
     };
-    let clean = rel
-        .components()
-        .filter_map(|c| c.as_os_str().to_str())
-        .collect::<Vec<_>>()
-        .join("/");
+    let clean = rel_posix(&rel);
     let roots = if is_mineru_pack(model_id) && mineru_models != model_dir {
         vec![model_dir, mineru_models]
     } else {
@@ -898,7 +897,7 @@ pub fn is_model_file_ready(
                 && std::fs::canonicalize(&d)
                     .ok()
                     .and_then(|c| safe_regular_file_in_root(&d, &c, &clean))
-                    .is_some_and(|len| size_bytes.map_or(len >= UNPINNED_MIN_BYTES, |e| len == e))
+                    .is_some_and(|len| size_ok(len, size_bytes))
         })
 }
 
@@ -1053,191 +1052,11 @@ pub fn resolve_model_target_path(
     Ok(cand)
 }
 
-pub fn normalize_hf_repo(raw: &str) -> Result<String, ModelHubError> {
-    let mut s = raw.trim().trim_end_matches('/');
-    for p in [
-        "https://huggingface.co/",
-        "http://huggingface.co/",
-        "https://hf-mirror.com/",
-        "http://hf-mirror.com/",
-    ] {
-        if let Some(r) = s.strip_prefix(p) {
-            s = r;
-            break;
-        }
-    }
-    for cut in ["/tree/", "/resolve/"] {
-        if let Some((h, _)) = s.split_once(cut) {
-            s = h;
-        }
-    }
-    let repo = s.trim_matches('/').to_string();
-    if repo.split('/').count() != 2 {
-        return Err(ModelHubError::InvalidHfRepo(raw.into()));
-    }
-    safe_model_dir_name(&repo)?;
-    Ok(repo)
-}
-
-fn series_key(text: &str) -> Option<&'static str> {
-    let low = text.to_ascii_lowercase();
-    [
-        "hy-mt3",
-        "hy-mt2",
-        "mineru2.5",
-        "mineru-4.5",
-        "ovisocr3",
-        "ovisocr",
-        "embeddinggemma",
-        "qwen3-embedding",
-        "qwen3-reranker",
-        "glm-ocr",
-    ]
-    .into_iter()
-    .find(|k| low.contains(k))
-}
-
-pub fn loose_series_match(catalog_model_id: &str, repo: &str) -> bool {
-    if let Some(e) = find_model_entry(catalog_model_id) {
-        let norm = normalize_hf_repo(repo).unwrap_or_else(|_| repo.trim().into());
-        if norm.eq_ignore_ascii_case(&e.hf_repo)
-            || e.modelscope_repo
-                .as_deref()
-                .is_some_and(|m| norm.eq_ignore_ascii_case(m))
-        {
-            return true;
-        }
-    }
-    match (series_key(catalog_model_id), series_key(repo)) {
-        (Some(l), Some(r)) => l == r || l.contains(r) || r.contains(l),
-        _ => {
-            let l = catalog_model_id
-                .rsplit('/')
-                .next()
-                .unwrap_or(catalog_model_id)
-                .to_ascii_lowercase();
-            let r = repo.rsplit('/').next().unwrap_or(repo).to_ascii_lowercase();
-            l.len() >= 4 && (r.contains(&l) || l.contains(&r))
-        }
-    }
-}
-
-fn hf_host(source: ModelSource) -> Result<&'static str, ModelHubError> {
-    match source {
-        ModelSource::Huggingface => Ok("https://huggingface.co"),
-        ModelSource::HfMirror => Ok("https://hf-mirror.com"),
-        _ => Err(ModelHubError::CustomDownloadNeedsHf),
-    }
-}
-
-pub async fn list_hf_repo_files(
-    http: &HttpClient,
-    source: ModelSource,
-    repo: &str,
-) -> Result<Vec<HfRepoFile>, ModelHubError> {
-    let url = format!(
-        "{}/api/models/{}/tree/main?recursive=true",
-        hf_host(source)?,
-        normalize_hf_repo(repo)?
-    );
-    let fetch = async {
-        let resp = http
-            .request(reqwest::Method::GET, &url)?
-            .timeout(HF_LIST_TIMEOUT)
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(ModelHubError::HfList(format!(
-                "HTTP {} ({url})",
-                resp.status().as_u16()
-            )));
-        }
-        if resp
-            .content_length()
-            .is_some_and(|cl| cl > MAX_HF_LIST_BYTES as u64)
-        {
-            return Err(ModelHubError::HfList("文件列表过大".into()));
-        }
-        let (mut stream, mut bytes) = (resp.bytes_stream(), Vec::new());
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| ModelHubError::HfList(e.to_string()))?;
-            if bytes.len().saturating_add(chunk.len()) > MAX_HF_LIST_BYTES {
-                return Err(ModelHubError::HfList("文件列表过大".into()));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok::<Vec<u8>, ModelHubError>(bytes)
-    };
-    let bytes = tokio::time::timeout(HF_LIST_TIMEOUT, fetch)
-        .await
-        .map_err(|_| ModelHubError::Timeout {
-            url: url.clone(),
-            seconds: HF_LIST_TIMEOUT.as_secs(),
-        })??;
-    let rows: Vec<serde_json::Value> =
-        serde_json::from_slice(&bytes).map_err(|e| ModelHubError::HfList(e.to_string()))?;
-    let mut files: Vec<HfRepoFile> = rows
-        .into_iter()
-        .filter_map(|row| {
-            if row["type"].as_str()? != "file" {
-                return None;
-            }
-            let path = row["path"].as_str()?;
-            let low = path.to_ascii_lowercase();
-            let ok_ext = !low.starts_with('.')
-                && !low.contains("/.")
-                && [
-                    ".gguf",
-                    ".safetensors",
-                    ".onnx",
-                    ".bin",
-                    ".json",
-                    ".yml",
-                    ".yaml",
-                    ".model",
-                    ".npz",
-                    ".data",
-                    ".zip",
-                    ".npy",
-                ]
-                .iter()
-                .any(|e| low.ends_with(e));
-            if !ok_ext || validate_model_filename(path).is_err() || !is_safe_gguf_quant(path) {
-                return None;
-            }
-            let size_bytes = row["lfs"]["size"].as_u64().or_else(|| row["size"].as_u64());
-            Some(HfRepoFile {
-                filename: path.into(),
-                size_bytes,
-            })
-        })
-        .collect();
-    files.sort_by(|a, b| a.filename.cmp(&b.filename));
-    Ok(files)
-}
-
 fn clean_safe_filename(filename: &str) -> Result<String, ModelHubError> {
-    let clean = validate_model_filename(filename)?
-        .components()
-        .filter_map(|c| c.as_os_str().to_str())
-        .collect::<Vec<_>>()
-        .join("/");
+    let clean = rel_posix(&validate_model_filename(filename)?);
     is_safe_gguf_quant(&clean)
         .then_some(clean.clone())
         .ok_or(ModelHubError::UnsafeQuantization(clean))
-}
-
-pub fn resolve_hf_repo_file_url(
-    source: ModelSource,
-    repo: &str,
-    filename: &str,
-) -> Result<String, ModelHubError> {
-    Ok(format!(
-        "{}/{}/resolve/main/{}",
-        hf_host(source)?,
-        normalize_hf_repo(repo)?,
-        clean_safe_filename(filename)?
-    ))
 }
 
 pub fn resolve_download_url(
@@ -1330,12 +1149,10 @@ fn has_gguf_magic(path: &Path) -> bool {
     f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
 }
 
-fn vlm_gguf_pair_flags(dirs: &[PathBuf], entry: &ModelEntry, canon_model_dir: &Path) -> bool {
+fn vlm_gguf_pair_flags(dirs: &[PathBuf], entry: &ModelEntry, canon_root: &Path) -> bool {
     let (mut has_main, mut has_mmproj) = (false, false);
     for d in dirs {
-        if !is_real_dir(d)
-            || !std::fs::canonicalize(d).is_ok_and(|c| c.starts_with(canon_model_dir))
-        {
+        if canon_sub_dir(d, canon_root, false).is_none() {
             continue;
         }
         let Ok(walk) = walk_safe_tree(d, false) else {
@@ -1345,12 +1162,12 @@ fn vlm_gguf_pair_flags(dirs: &[PathBuf], entry: &ModelEntry, canon_model_dir: &P
             continue;
         }
         for (rel, path, len) in walk.files {
-            let file_name = rel.rsplit('/').next().unwrap_or(&rel);
-            let low = file_name.to_ascii_lowercase();
-            if !low.ends_with(".gguf") || !is_safe_gguf_quant(file_name) {
-                continue;
-            }
-            if !std::fs::canonicalize(&path).is_ok_and(|c| c.starts_with(canon_model_dir)) {
+            let name = rel.rsplit('/').next().unwrap_or(&rel);
+            let low = name.to_ascii_lowercase();
+            if !low.ends_with(".gguf")
+                || !is_safe_gguf_quant(name)
+                || !std::fs::canonicalize(&path).is_ok_and(|c| c.starts_with(canon_root))
+            {
                 continue;
             }
             let pinned = entry.default_files.iter().find(|s| {
@@ -1358,19 +1175,15 @@ fn vlm_gguf_pair_flags(dirs: &[PathBuf], entry: &ModelEntry, canon_model_dir: &P
                     || s.filename
                         .rsplit('/')
                         .next()
-                        .is_some_and(|n| n.eq_ignore_ascii_case(file_name))
+                        .is_some_and(|n| n.eq_ignore_ascii_case(name))
             });
-            let valid_file = match pinned.and_then(|s| s.size_bytes) {
-                Some(expected) => len == expected,
+            let ok = match pinned.and_then(|s| s.size_bytes) {
+                Some(exp) => len == exp,
                 None => len >= UNPINNED_MIN_BYTES && has_gguf_magic(&path),
             };
-            if !valid_file {
-                continue;
-            }
-            if low.contains("mmproj") {
-                has_mmproj = true;
-            } else {
-                has_main = true;
+            if ok {
+                has_mmproj |= low.contains("mmproj");
+                has_main |= !low.contains("mmproj");
             }
         }
     }
@@ -1378,40 +1191,34 @@ fn vlm_gguf_pair_flags(dirs: &[PathBuf], entry: &ModelEntry, canon_model_dir: &P
 }
 
 fn dir_matches_installed_entry(dir: &Path, entry: &ModelEntry, canon_root: &Path) -> bool {
-    if !is_real_dir(dir) || !std::fs::canonicalize(dir).is_ok_and(|c| c.starts_with(canon_root)) {
+    let Some(cp) = canon_sub_dir(dir, canon_root, false) else {
         return false;
-    }
+    };
     if !entry.default_files.is_empty() {
-        if walk_safe_tree(dir, false).map_or(true, |w| w.has_part) {
-            return false;
-        }
-        return verified_pinned_files(dir, &entry.default_files).is_some()
-            || (is_local_vlm_gguf_purpose(&entry.purpose)
-                && vlm_gguf_pair_flags(&[dir.to_path_buf()], entry, canon_root));
+        return walk_safe_tree(dir, false).is_ok_and(|w| !w.has_part)
+            && (verified_pinned_files(dir, &entry.default_files).is_some()
+                || (is_local_vlm_gguf_purpose(&entry.purpose)
+                    && vlm_gguf_pair_flags(&[dir.to_path_buf()], entry, canon_root)));
     }
     if is_mineru_manifest_pack(&entry.id) {
-        let manifest_ok = read_valid_mineru_manifest(dir, &dir.join(MINERU_COMPLETE_MARKER))
-            .is_some_and(|m| {
-                std::fs::canonicalize(dir).ok().is_some_and(|cp| {
-                    m.files
-                        .iter()
-                        .all(|(rel, &exp)| safe_regular_file_in_root(dir, &cp, rel) == Some(exp))
-                })
+        let ok =
+            read_valid_mineru_manifest(dir, &dir.join(MINERU_COMPLETE_MARKER)).is_some_and(|m| {
+                m.files
+                    .iter()
+                    .all(|(rel, &exp)| safe_regular_file_in_root(dir, &cp, rel) == Some(exp))
             });
-        return walk_safe_tree(dir, false).is_ok_and(|w| !w.has_part)
-            && manifest_ok
+        return ok
+            && walk_safe_tree(dir, false).is_ok_and(|w| !w.has_part)
             && verified_full_repo_files(dir).ok().flatten().is_some();
     }
-    let (mut files, mut bytes) = (0_u32, 0_u64);
-    for (rel, _, len) in walk_safe_tree(dir, false)
+    let (files, bytes) = walk_safe_tree(dir, false)
         .map(|w| w.files)
         .unwrap_or_default()
-    {
-        if !rel.rsplit('/').next().unwrap_or(&rel).starts_with('.') && len > 0 {
-            files = files.saturating_add(1);
-            bytes = bytes.saturating_add(len);
-        }
-    }
+        .into_iter()
+        .filter(|(rel, _, len)| !rel.rsplit('/').next().unwrap_or(rel).starts_with('.') && *len > 0)
+        .fold((0_u32, 0_u64), |(c, b), (_, _, l)| {
+            (c.saturating_add(1), b.saturating_add(l))
+        });
     entry.file_count.map_or(files >= 1, |c| files >= c)
         && entry
             .total_size_bytes
@@ -1423,7 +1230,7 @@ pub fn resolve_installed_model_dir(
     mineru_models: &Path,
     model_id: &str,
 ) -> Result<PathBuf, ModelHubError> {
-    let dir_name = safe_model_dir_name(model_id)?;
+    safe_model_dir_name(model_id)?;
     let entry =
         find_model_entry(model_id).ok_or_else(|| ModelHubError::UnknownModel(model_id.into()))?;
     let roots = if is_mineru_pack(&entry.id) && mineru_models != model_dir {
@@ -1432,17 +1239,16 @@ pub fn resolve_installed_model_dir(
         vec![model_dir]
     };
     let mut saw_symlink = false;
+    let is_vlm_gguf = is_local_vlm_gguf_purpose(&entry.purpose);
     for root in roots {
-        if !is_real_dir(root) {
-            continue;
-        }
-        let Ok(canon_root) = std::fs::canonicalize(root) else {
+        let Some(canon_root) = is_real_dir(root)
+            .then(|| std::fs::canonicalize(root).ok())
+            .flatten()
+        else {
             continue;
         };
-        let is_vlm_gguf = is_local_vlm_gguf_purpose(&entry.purpose);
-        let extra = is_vlm_gguf.then_some(entry.hf_repo.as_str());
-        let mut valid_canon_dirs: Vec<PathBuf> = Vec::new();
-        for cand in candidate_entry_dirs(root, &entry.id, &dir_name, extra) {
+        let mut valid_dirs = Vec::new();
+        for cand in entry_candidate_dirs(root, &entry) {
             let Ok(meta) = std::fs::symlink_metadata(&cand) else {
                 continue;
             };
@@ -1463,14 +1269,13 @@ pub fn resolve_installed_model_dir(
             if dir_matches_installed_entry(&cand, &entry, &canon_root) {
                 return Ok(canon);
             }
-            valid_canon_dirs.push(canon);
+            valid_dirs.push(canon);
         }
         if is_vlm_gguf
-            && !valid_canon_dirs.is_empty()
-            && vlm_gguf_pair_flags(&valid_canon_dirs, &entry, &canon_root)
+            && !valid_dirs.is_empty()
+            && vlm_gguf_pair_flags(&valid_dirs, &entry, &canon_root)
         {
-            // Prefer the directory holding a valid main quant GGUF; fall back to the first safe dir.
-            let preferred = valid_canon_dirs.iter().find(|d| {
+            let pref = valid_dirs.iter().find(|d| {
                 walk_safe_tree(d, false).is_ok_and(|w| {
                     !w.has_part
                         && !w.saw_symlink
@@ -1484,145 +1289,100 @@ pub fn resolve_installed_model_dir(
                         })
                 })
             });
-            return Ok(preferred.unwrap_or(&valid_canon_dirs[0]).clone());
+            return Ok(pref.unwrap_or(&valid_dirs[0]).clone());
         }
     }
-    if saw_symlink {
-        Err(ModelHubError::PathEscape(model_id.into()))
+    Err(if saw_symlink {
+        ModelHubError::PathEscape(model_id.into())
     } else {
-        Err(ModelHubError::NotInstalled(entry.id))
-    }
+        ModelHubError::NotInstalled(entry.id)
+    })
 }
 
 pub fn is_model_installed(model_dir: &Path, entry: &ModelEntry) -> bool {
-    if !is_real_dir(model_dir) {
-        return false;
-    }
-    let Ok(canon_root) = std::fs::canonicalize(model_dir) else {
+    let Some(canon_root) = is_real_dir(model_dir)
+        .then(|| std::fs::canonicalize(model_dir).ok())
+        .flatten()
+    else {
         return false;
     };
-    let is_vlm_gguf = is_local_vlm_gguf_purpose(&entry.purpose);
-    let extra = is_vlm_gguf.then_some(entry.hf_repo.as_str());
-    let dirs = candidate_entry_dirs(model_dir, &entry.id, &entry.id.replace('/', "--"), extra);
+    let dirs = entry_candidate_dirs(model_dir, entry);
     dirs.iter()
         .any(|d| dir_matches_installed_entry(d, entry, &canon_root))
-        || (is_vlm_gguf && vlm_gguf_pair_flags(&dirs, entry, &canon_root))
+        || (is_local_vlm_gguf_purpose(&entry.purpose)
+            && vlm_gguf_pair_flags(&dirs, entry, &canon_root))
 }
 
-fn existing_local_model_dirs(
-    model_dir: &Path,
-    entry: &ModelEntry,
-) -> Result<Vec<(PathBuf, u64)>, ModelHubError> {
-    let dir_name = safe_model_dir_name(&entry.id)?;
+fn canonical_real_model_root(model_dir: &Path) -> Result<Option<PathBuf>, ModelHubError> {
     let meta = match std::fs::symlink_metadata(model_dir) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(ModelHubError::PathEscape(model_dir.display().to_string()));
     }
-    let canon_root = std::fs::canonicalize(model_dir)?;
-    let extra = is_local_vlm_gguf_purpose(&entry.purpose).then_some(entry.hf_repo.as_str());
+    Ok(Some(std::fs::canonicalize(model_dir)?))
+}
+
+fn existing_local_model_dirs(
+    model_dir: &Path,
+    canon_root: &Path,
+    entry: &ModelEntry,
+) -> Result<Vec<(PathBuf, u64)>, ModelHubError> {
+    safe_model_dir_name(&entry.id)?;
     let mut found = Vec::new();
-    for cand in candidate_entry_dirs(model_dir, &entry.id, &dir_name, extra) {
+    for cand in entry_candidate_dirs(model_dir, entry) {
         let cmeta = match std::fs::symlink_metadata(&cand) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),
         };
-        if cmeta.file_type().is_symlink() {
-            return Err(ModelHubError::PathEscape(cand.display().to_string()));
-        }
-        if !cmeta.is_dir() {
+        if cmeta.file_type().is_symlink() || !cmeta.is_dir() {
             return Err(ModelHubError::PathEscape(cand.display().to_string()));
         }
         let canon = std::fs::canonicalize(&cand)?;
-        if !canon.starts_with(&canon_root) || canon == canon_root {
+        if !canon.starts_with(canon_root) || canon == canon_root {
             return Err(ModelHubError::PathEscape(cand.display().to_string()));
         }
-        let bytes = scan_dir_safe_for_delete(&cand, &canon_root)?;
-        found.push((canon, bytes));
+        found.push((
+            canon,
+            walk_total_bytes(walk_dir_safe(&cand, canon_root, false, false, true)?),
+        ));
     }
     Ok(found)
 }
 
-fn scan_dir_safe_for_delete(dir: &Path, canon_root: &Path) -> Result<u64, ModelHubError> {
-    let mut total_bytes: u64 = 0;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(cur) = stack.pop() {
-        for ent in std::fs::read_dir(&cur)? {
-            let ent = ent?;
-            let path = ent.path();
-            let meta = std::fs::symlink_metadata(&path)?;
-            if meta.file_type().is_symlink() {
-                return Err(ModelHubError::PathEscape(path.display().to_string()));
-            }
-            let canon = std::fs::canonicalize(&path)?;
-            if !canon.starts_with(canon_root) || canon == canon_root {
-                return Err(ModelHubError::PathEscape(path.display().to_string()));
-            }
-            if meta.is_dir() {
-                stack.push(path);
-            } else if meta.is_file() {
-                total_bytes = total_bytes.saturating_add(meta.len());
-            }
-        }
-    }
-    Ok(total_bytes)
-}
-
 fn compute_dir_size_in_root(model_dir: &Path, entry: &ModelEntry) -> Option<u64> {
-    if !is_real_dir(model_dir) {
-        return None;
-    }
-    let canon_root = std::fs::canonicalize(model_dir).ok()?;
-    let dir_name = safe_model_dir_name(&entry.id).ok()?;
-    let extra = is_local_vlm_gguf_purpose(&entry.purpose).then_some(entry.hf_repo.as_str());
-    let mut found_any = false;
-    let mut total = 0_u64;
-    for cand in candidate_entry_dirs(model_dir, &entry.id, &dir_name, extra) {
-        if !is_real_dir(&cand) {
+    let canon_root = is_real_dir(model_dir)
+        .then(|| std::fs::canonicalize(model_dir).ok())
+        .flatten()?;
+    safe_model_dir_name(&entry.id).ok()?;
+    let (mut found, mut total) = (false, 0_u64);
+    for cand in entry_candidate_dirs(model_dir, entry) {
+        if canon_sub_dir(&cand, &canon_root, true).is_none() {
             continue;
         }
-        let Ok(canon) = std::fs::canonicalize(&cand) else {
-            continue;
-        };
-        if !canon.starts_with(&canon_root) || canon == canon_root {
-            continue;
-        }
-        let Ok(walk) = walk_safe_tree(&cand, false) else {
-            continue;
-        };
+        let walk = walk_safe_tree(&cand, false).ok()?;
         if walk.saw_symlink || walk.escaped {
             continue;
         }
-        found_any = true;
-        for (_, _, len) in walk.files {
-            total = total.saturating_add(len);
-        }
+        found = true;
+        total = total.saturating_add(walk_total_bytes(walk));
     }
-    found_any.then_some(total)
+    found.then_some(total)
 }
 
 fn is_forbidden_delete_root(canon_root: &Path) -> bool {
-    let hf_hub = expand_user_path("~/.cache/huggingface/hub");
-    if let Ok(canon_hf) = std::fs::canonicalize(&hf_hub) {
-        if canon_root == canon_hf || canon_root.starts_with(&canon_hf) {
-            return true;
-        }
-    } else if canon_root == hf_hub || canon_root.starts_with(&hf_hub) {
-        return true;
-    }
-    let mineru_models = mineru_models_dir();
-    if let Ok(canon_mineru) = std::fs::canonicalize(&mineru_models) {
-        if canon_root == canon_mineru || canon_root.starts_with(&canon_mineru) {
-            return true;
-        }
-    } else if canon_root == mineru_models || canon_root.starts_with(&mineru_models) {
-        return true;
-    }
-    false
+    [
+        expand_user_path("~/.cache/huggingface/hub"),
+        mineru_models_dir(),
+    ]
+    .into_iter()
+    .any(|p| {
+        let effective = std::fs::canonicalize(&p).unwrap_or(p);
+        canon_root == effective || canon_root.starts_with(&effective)
+    })
 }
 
 /// Strictly sandboxed deletion of a locally installed model inside `model_dir`.
@@ -1637,21 +1397,13 @@ pub fn delete_installed_model(
     let _dir_name = safe_model_dir_name(model_id)?;
     let entry =
         find_model_entry(model_id).ok_or_else(|| ModelHubError::UnknownModel(model_id.into()))?;
-    let root_meta = match std::fs::symlink_metadata(model_dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(ModelHubError::NotInstalled(entry.id));
-        }
-        Err(e) => return Err(e.into()),
+    let Some(canon_root) = canonical_real_model_root(model_dir)? else {
+        return Err(ModelHubError::NotInstalled(entry.id));
     };
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return Err(ModelHubError::PathEscape(model_dir.display().to_string()));
-    }
-    let canon_root = std::fs::canonicalize(model_dir)?;
     if is_forbidden_delete_root(&canon_root) {
         return Err(ModelHubError::PathEscape(canon_root.display().to_string()));
     }
-    let targets = existing_local_model_dirs(model_dir, &entry)?;
+    let targets = existing_local_model_dirs(model_dir, &canon_root, &entry)?;
     if targets.is_empty() {
         return Err(ModelHubError::NotInstalled(entry.id));
     }
@@ -1677,10 +1429,6 @@ pub fn delete_installed_model(
         freed_bytes,
         external_copy_present: false,
     })
-}
-
-pub fn list_model_catalog_status(model_dir: &Path, source: ModelSource) -> Vec<ModelCatalogStatus> {
-    list_model_catalog_status_with_mineru(model_dir, &mineru_models_dir(), source)
 }
 
 pub fn list_model_catalog_status_with_mineru(
@@ -1745,7 +1493,7 @@ pub async fn download_verified_file(
     expected_sha256: Option<&str>,
     cancel: CancellationToken,
 ) -> Result<DownloadOutcome, ModelHubError> {
-    download_verified_file_inner(
+    download_verified_file_with_progress(
         http,
         source,
         url,
@@ -1753,8 +1501,6 @@ pub async fn download_verified_file(
         expected_size,
         expected_sha256,
         cancel,
-        DOWNLOAD_IO_TIMEOUT,
-        DOWNLOAD_RETRY_BASE_DELAY,
         |_, _| {},
     )
     .await
@@ -1824,24 +1570,23 @@ async fn download_verified_file_inner<F: FnMut(u64, Option<u64>)>(
         tokio::fs::create_dir_all(parent).await?;
     }
 
+    let spec = DlSpec {
+        http,
+        url,
+        target: target_path,
+        label: &target_label,
+        expected_size,
+        expected_sha256,
+        cancel: &cancel,
+        io_timeout,
+    };
     let mut attempt = 0_usize;
     loop {
         if cancel.is_cancelled() {
             return Err(ModelHubError::Canceled);
         }
         http.parse_and_check(url)?;
-        let res = download_once(
-            http,
-            url,
-            target_path,
-            &target_label,
-            expected_size,
-            expected_sha256,
-            &cancel,
-            io_timeout,
-            &mut on_progress,
-        )
-        .await;
+        let res = download_once(&spec, &mut on_progress).await;
         let transient = |e: &ModelHubError| {
             matches!(
                 e,
@@ -1865,41 +1610,43 @@ async fn download_verified_file_inner<F: FnMut(u64, Option<u64>)>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn download_once<F: FnMut(u64, Option<u64>)>(
-    http: &HttpClient,
-    url: &str,
-    target_path: &Path,
-    target_label: &str,
+struct DlSpec<'a> {
+    http: &'a HttpClient,
+    url: &'a str,
+    target: &'a Path,
+    label: &'a str,
     expected_size: Option<u64>,
-    expected_sha256: Option<&str>,
-    cancel: &CancellationToken,
+    expected_sha256: Option<&'a str>,
+    cancel: &'a CancellationToken,
     io_timeout: Duration,
+}
+
+async fn download_once<F: FnMut(u64, Option<u64>)>(
+    spec: &DlSpec<'_>,
     on_progress: &mut F,
 ) -> Result<DownloadOutcome, ModelHubError> {
     let to_err = || ModelHubError::Timeout {
-        url: url.into(),
-        seconds: io_timeout.as_secs().max(1),
+        url: spec.url.into(),
+        seconds: spec.io_timeout.as_secs().max(1),
     };
     let resp = tokio::select! {
-        _ = cancel.cancelled() => return Err(ModelHubError::Canceled),
-        r = tokio::time::timeout(io_timeout, http.get(url)) => r.map_err(|_| to_err())??,
+        _ = spec.cancel.cancelled() => return Err(ModelHubError::Canceled),
+        r = tokio::time::timeout(spec.io_timeout, spec.http.get(spec.url)) => r.map_err(|_| to_err())??,
     };
     if !resp.status().is_success() {
         return Err(ModelHubError::HttpStatus {
             status: resp.status().as_u16(),
-            url: url.into(),
+            url: spec.url.into(),
         });
     }
-    let part = unique_part_path(target_path);
+    let part = unique_part_path(spec.target);
     let file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&part)
         .await?;
-
     let stream_res = async {
-        let hint = expected_size.or_else(|| resp.content_length());
+        let hint = spec.expected_size.or_else(|| resp.content_length());
         let (mut writer, mut hasher, mut total, mut stream) = (
             BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_BYTES, file),
             Sha256::new(),
@@ -1909,8 +1656,8 @@ async fn download_once<F: FnMut(u64, Option<u64>)>(
         on_progress(0, hint);
         loop {
             tokio::select! {
-                _ = cancel.cancelled() => return Err(ModelHubError::Canceled),
-                next = tokio::time::timeout(io_timeout, stream.next()) => match next {
+                _ = spec.cancel.cancelled() => return Err(ModelHubError::Canceled),
+                next = tokio::time::timeout(spec.io_timeout, stream.next()) => match next {
                     Ok(Some(Ok(chunk))) => {
                         writer.write_all(&chunk).await?;
                         hasher.update(&chunk);
@@ -1924,17 +1671,16 @@ async fn download_once<F: FnMut(u64, Option<u64>)>(
             }
         }
         writer.flush().await?;
-        let f = writer.into_inner();
-        f.sync_all().await?;
-        drop(f);
-        if let Some(exp) = expected_size.filter(|&e| total != e) {
+        writer.into_inner().sync_all().await?;
+        if let Some(exp) = spec.expected_size.filter(|&e| total != e) {
             return Err(ModelHubError::SizeMismatch {
                 expected: exp,
                 actual: total,
             });
         }
         let digest = hex::encode(hasher.finalize());
-        if let Some(exp) = expected_sha256
+        if let Some(exp) = spec
+            .expected_sha256
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|e| *e != digest)
         {
@@ -1946,17 +1692,16 @@ async fn download_once<F: FnMut(u64, Option<u64>)>(
         Ok((total, digest))
     }
     .await;
-
     match stream_res {
         Ok((bytes_written, sha256)) => {
-            if let Err(e) = reject_if_symlink(target_path, target_label)
-                .and_then(|()| Ok(std::fs::rename(&part, target_path)?))
+            if let Err(e) = reject_if_symlink(spec.target, spec.label)
+                .and_then(|()| Ok(std::fs::rename(&part, spec.target)?))
             {
                 let _ = tokio::fs::remove_file(&part).await;
                 return Err(e);
             }
             Ok(DownloadOutcome {
-                target_path: target_path.to_path_buf(),
+                target_path: spec.target.to_path_buf(),
                 bytes_written,
                 sha256,
             })
@@ -2035,10 +1780,6 @@ mod tests {
         assert_eq!(resolve_download_url(&ovis, "OvisOCR3.Q4_K_M.gguf", ModelSource::Huggingface).unwrap(), "https://huggingface.co/prithivMLmods/ATH-MaaS-OvisOCR3-GGUF/resolve/main/OvisOCR3.Q4_K_M.gguf");
         assert_eq!(resolve_download_url(&ovis, "OvisOCR3.Q4_K_M.gguf", ModelSource::HfMirror).unwrap(), "https://hf-mirror.com/prithivMLmods/ATH-MaaS-OvisOCR3-GGUF/resolve/main/OvisOCR3.Q4_K_M.gguf");
         assert_eq!(resolve_download_url(&ovis, "OvisOCR3.Q4_K_M.gguf", ModelSource::Modelscope).unwrap(), "https://modelscope.cn/models/prithivMLmods/ATH-MaaS-OvisOCR3-GGUF/resolve/master/OvisOCR3.Q4_K_M.gguf");
-        assert!(loose_series_match(
-            "OvisOCR3-GGUF",
-            "prithivMLmods/ATH-MaaS-OvisOCR3-GGUF"
-        ));
 
         let gemma = find_model_entry("google/embeddinggemma-2").unwrap();
         assert!(gemma.modelscope_repo.is_none());
@@ -2060,39 +1801,6 @@ mod tests {
             resolve_download_url(&hymt, "Hy-MT3-1.8B-Q8_0.gguf", ModelSource::Huggingface).is_ok()
         );
         assert_eq!(resolve_download_url(&hymt, "Hy-MT3-1.8B-Q8_0.gguf", ModelSource::Modelscope).unwrap(), "https://modelscope.cn/models/Tencent-Hunyuan/Hy-MT3-1.8B-GGUF/resolve/master/Hy-MT3-1.8B-Q8_0.gguf");
-    }
-
-    #[test]
-    fn loose_series_match_accepts_same_family_and_hf_urls() {
-        assert!(loose_series_match(
-            "tencent/Hy-MT3-1.8B-GGUF",
-            "tencent/Hy-MT3-7B-GGUF"
-        ));
-        assert!(loose_series_match(
-            "tencent/Hy-MT3-1.8B-GGUF",
-            "Xylolabs/Hy-MT3-1.8B-GGUF"
-        ));
-        assert!(loose_series_match(
-            "OvisOCR3-GGUF",
-            "prithivMLmods/ATH-MaaS-OvisOCR3-GGUF"
-        ));
-        assert!(!loose_series_match(
-            "tencent/Hy-MT3-1.8B-GGUF",
-            "Qwen/Qwen3-Embedding-0.6B"
-        ));
-        assert_eq!(
-            normalize_hf_repo("https://hf-mirror.com/tencent/Hy-MT3-1.8B-GGUF/tree/main").unwrap(),
-            "tencent/Hy-MT3-1.8B-GGUF"
-        );
-        assert_eq!(
-            resolve_hf_repo_file_url(
-                ModelSource::HfMirror,
-                "tencent/Hy-MT3-1.8B-GGUF",
-                "Hy-MT3-1.8B-Q4_K_M.gguf"
-            )
-            .unwrap(),
-            "https://hf-mirror.com/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q4_K_M.gguf"
-        );
     }
 
     #[test]

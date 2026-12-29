@@ -1247,23 +1247,26 @@ def _call_ovis_llama_server(
     prompt: str,
     model_id: str,
     max_tokens: int = 4096,
+    text_first: bool = False,
+    cache_prompt: bool = False,
 ) -> dict[str, Any]:
     b64 = base64.b64encode(img_bytes).decode("ascii")
-    payload = {
+    image_part = {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
+    text_part = {"type": "text", "text": prompt}
+    payload: dict[str, Any] = {
         "model": model_id,
         "messages": [
             {
                 "role": "user",
-                "content": [
-                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
-                    {"type": "text", "text": prompt},
-                ],
+                "content": [text_part, image_part] if text_first else [image_part, text_part],
             }
         ],
         "temperature": 0.0,
         "max_tokens": max_tokens,
         "chat_template_kwargs": {"enable_thinking": False},
     }
+    if cache_prompt:
+        payload["cache_prompt"] = True
     data = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}/v1/chat/completions",
@@ -1334,8 +1337,11 @@ def run_ovis_ocr3_benchmark(args: argparse.Namespace) -> int:
     optional_flags = _probe_llama_optional_flags(llama_bin)
     port = _pick_free_loopback_port(18940)
     parallel = max(1, int(args.parallel))
+    ctx_size = int(args.ctx_size) if getattr(args, "ctx_size", None) else max(8192, parallel * 2048)
     dpi = max(72, int(args.dpi))
     image_max_tokens = max(256, int(args.image_max_tokens))
+    text_first = bool(getattr(args, "text_first", False))
+    cache_prompt = bool(getattr(args, "cache_prompt", False))
 
     cmd = [
         str(llama_bin),
@@ -1343,7 +1349,7 @@ def run_ovis_ocr3_benchmark(args: argparse.Namespace) -> int:
         "--mmproj", str(mmproj_path),
         "--host", "127.0.0.1",
         "--port", str(port),
-        "--ctx-size", "8192",
+        "--ctx-size", str(ctx_size),
         "--parallel", str(parallel),
         "-ngl", "99",
         "--flash-attn", "on",
@@ -1447,6 +1453,8 @@ def run_ovis_ocr3_benchmark(args: argparse.Namespace) -> int:
                                             prompt,
                                             model_id,
                                             max_tokens=mode_max_tok,
+                                            text_first=text_first,
+                                            cache_prompt=cache_prompt,
                                         ),
                                         rendered,
                                     )
@@ -1454,7 +1462,14 @@ def run_ovis_ocr3_benchmark(args: argparse.Namespace) -> int:
                         else:
                             resps = [
                                 _call_ovis_llama_server(
-                                    port, b, mime, prompt, model_id, max_tokens=mode_max_tok
+                                    port,
+                                    b,
+                                    mime,
+                                    prompt,
+                                    model_id,
+                                    max_tokens=mode_max_tok,
+                                    text_first=text_first,
+                                    cache_prompt=cache_prompt,
                                 )
                                 for b, mime, _ in rendered
                             ]
@@ -1581,7 +1596,14 @@ def run_ovis_ocr3_benchmark(args: argparse.Namespace) -> int:
                     batch_resps = list(
                         pool.map(
                             lambda item: _call_ovis_llama_server(
-                                port, item[2], item[3], prompt, model_id, max_tokens=mode_max_tok
+                                port,
+                                item[2],
+                                item[3],
+                                prompt,
+                                model_id,
+                                max_tokens=mode_max_tok,
+                                text_first=text_first,
+                                cache_prompt=cache_prompt,
                             ),
                             all_rendered,
                         )
@@ -2170,6 +2192,22 @@ def main() -> int:
         "--auto-crop",
         action="store_true",
         help="Enable whitespace margin auto-crop (>= 15%% area saved) for --engine ovis_ocr3.",
+    )
+    parser.add_argument(
+        "--ctx-size",
+        type=int,
+        default=None,
+        help="Optional context size passed to --ctx-size for --engine ovis_ocr3 (default: max(8192, parallel*2048)).",
+    )
+    parser.add_argument(
+        "--text-first",
+        action="store_true",
+        help="Place text prompt before image_url for KV prefix caching in --engine ovis_ocr3.",
+    )
+    parser.add_argument(
+        "--cache-prompt",
+        action="store_true",
+        help="Send cache_prompt=true to llama-server in --engine ovis_ocr3.",
     )
     parser.add_argument(
         "--small-backend",
