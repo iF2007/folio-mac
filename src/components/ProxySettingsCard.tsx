@@ -2,6 +2,7 @@ import { Check, Globe, KeyRound, Trash2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { SegmentedControl } from '@/components/ui/segmented-control'
 import {
   PROXY_PASSWORD_SECRET_ID,
   type CustomProxyProtocol,
@@ -197,67 +198,48 @@ export function ProxySettingsCard({
           <p className="text-[11px] text-ink-muted">{activeHint}</p>
         </div>
 
-        <div
-          className="inline-flex flex-wrap items-center gap-1 rounded-md border border-hairline bg-canvas/70 p-0.5"
-          role="group"
-          aria-label="代理模式"
-        >
-          {PROXY_MODE_OPTIONS.map((option) => {
-            const active = mode === option.id
-            return (
-              <Button
-                key={option.id}
-                type="button"
-                size="sm"
-                variant={active ? 'default' : 'ghost'}
-                aria-pressed={active}
-                disabled={saving}
-                data-testid={`proxy-mode-${option.id}`}
-                onClick={() => handleSelectMode(option.id)}
-              >
-                {option.label}
-              </Button>
-            )
-          })}
-        </div>
+        <SegmentedControl
+          value={mode}
+          onValueChange={handleSelectMode}
+          options={PROXY_MODE_OPTIONS.map((option) => ({
+            value: option.id,
+            label: option.label,
+          }))}
+          ariaLabel="代理模式"
+          size="sm"
+          disabled={saving}
+          testIdPrefix="proxy-mode"
+        />
       </div>
 
       {mode === 'custom' && (
         <div className="space-y-3 rounded-md border border-hairline bg-surface-elevated p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-medium text-ink">代理协议与地址</span>
-            <div
-              className="inline-flex items-center gap-1 rounded-md border border-hairline bg-canvas/70 p-0.5"
-              role="group"
-              aria-label="自定义代理协议"
-            >
-              {PROXY_PROTOCOL_OPTIONS.map((opt) => {
-                const active = protocol === opt.id
-                return (
-                  <Button
-                    key={opt.id}
-                    type="button"
-                    size="sm"
-                    variant={active ? 'default' : 'ghost'}
-                    aria-pressed={active}
-                    disabled={saving}
-                    data-testid={`proxy-protocol-${opt.id}`}
-                    onClick={() => {
-                      setProtocol(opt.id)
-                      setValidationError(null)
-                    }}
-                  >
-                    {opt.label}
-                  </Button>
-                )
-              })}
-            </div>
+            <SegmentedControl
+              value={protocol}
+              onValueChange={(nextProtocol) => {
+                setProtocol(nextProtocol)
+                setValidationError(null)
+              }}
+              options={PROXY_PROTOCOL_OPTIONS.map((opt) => ({
+                value: opt.id,
+                label: opt.label,
+              }))}
+              ariaLabel="自定义代理协议"
+              size="sm"
+              disabled={saving}
+              testIdPrefix="proxy-protocol"
+            />
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_120px]">
-            <label className="space-y-1 text-xs">
-              <span className="text-ink-secondary">代理主机</span>
+          <div className="grid items-start gap-3 sm:grid-cols-[minmax(0,1fr)_120px]">
+            <div className="space-y-1.5 text-xs">
+              <label htmlFor="proxy-host-input" className="flex h-5 items-center text-ink-secondary">
+                代理主机
+              </label>
               <input
+                id="proxy-host-input"
                 type="text"
                 value={host}
                 onChange={(e) => {
@@ -266,13 +248,16 @@ export function ProxySettingsCard({
                 }}
                 placeholder="127.0.0.1 或 proxy.example.com"
                 data-testid="proxy-host-input"
-                className="w-full rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                className="h-8 w-full rounded-md border border-hairline bg-surface px-2.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
               />
-            </label>
+            </div>
 
-            <label className="space-y-1 text-xs">
-              <span className="text-ink-secondary">端口</span>
+            <div className="space-y-1.5 text-xs">
+              <label htmlFor="proxy-port-input" className="flex h-5 items-center text-ink-secondary">
+                端口
+              </label>
               <input
+                id="proxy-port-input"
                 type="text"
                 inputMode="numeric"
                 value={portText}
@@ -282,26 +267,32 @@ export function ProxySettingsCard({
                 }}
                 placeholder="7890"
                 data-testid="proxy-port-input"
-                className="w-full rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink tabular-nums placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                className="h-8 w-full rounded-md border border-hairline bg-surface px-2.5 font-mono text-xs text-ink tabular-nums placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
               />
-            </label>
+            </div>
           </div>
 
-          <div className="grid gap-3 md:grid-cols-2">
-            <label className="space-y-1 text-xs">
-              <span className="text-ink-secondary">用户名（可选）</span>
+          <div className="grid items-start gap-3 md:grid-cols-2">
+            <div className="space-y-1.5 text-xs">
+              <label
+                htmlFor="proxy-username-input"
+                className="flex h-5 items-center justify-between gap-2 text-ink-secondary"
+              >
+                <span>用户名（可选）</span>
+              </label>
               <input
+                id="proxy-username-input"
                 type="text"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 placeholder="无鉴权可留空"
                 data-testid="proxy-username-input"
-                className="w-full rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                className="h-8 w-full rounded-md border border-hairline bg-surface px-2.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
               />
-            </label>
+            </div>
 
-            <div className="space-y-1 text-xs">
-              <div className="flex items-center justify-between gap-2">
+            <div className="space-y-1.5 text-xs">
+              <div className="flex h-5 items-center justify-between gap-2">
                 <label htmlFor={`secret-${PROXY_PASSWORD_SECRET_ID}`} className="text-ink-secondary">
                   密码（可选，加密存储）
                 </label>
@@ -328,11 +319,11 @@ export function ProxySettingsCard({
                   }}
                   placeholder="写入本地安全库，不以明文保存在设置文件"
                   data-testid="proxy-password-input"
-                  className="min-w-0 flex-1 rounded-md border border-hairline bg-surface px-2.5 py-1.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+                  className="h-8 min-w-0 flex-1 rounded-md border border-hairline bg-surface px-2.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
                 />
                 <Button
                   type="button"
-                  size="sm"
+                  size="md"
                   variant="secondary"
                   disabled={!passwordDraft.trim() || saving || savingPassword}
                   data-testid="proxy-password-save"
@@ -344,7 +335,7 @@ export function ProxySettingsCard({
                 {passwordConfigured && (
                   <Button
                     type="button"
-                    size="sm"
+                    size="icon"
                     variant="ghost"
                     disabled={saving}
                     data-testid="proxy-password-delete"

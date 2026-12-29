@@ -180,7 +180,7 @@ export function CompanionPanel({
             ariaLabel="思考深度"
             size="sm"
             value={thinkingMode}
-            className="h-6 max-w-[88px] shrink-0 px-1.5 text-[10px]"
+            className="max-w-[92px] shrink-0 px-2 text-[11px]"
             options={[
               { value: 'default', label: '思考：中' },
               { value: 'enabled', label: '思考：高' },

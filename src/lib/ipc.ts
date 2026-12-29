@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { FALLBACK_OCR_ENGINE_DESCRIPTORS } from './ocrEngines'
 import type { ThemeMode } from './theme'
 
 export type CapabilityId =
@@ -390,12 +391,51 @@ export interface ModelEntry {
   notes: string
 }
 
+export type LocalInferenceSupport = 'managed_local' | 'external_runtime' | 'unsupported'
+
+export interface DeleteModelOutcome {
+  model_id: string
+  removed_paths: string[]
+  freed_bytes: number
+  external_copy_present: boolean
+}
+
+export interface OcrParseProfileOption {
+  tier: ParseTier
+  id: string
+  short_label: string
+  label: string
+  description: string
+}
+
+export interface OcrEngineDescriptor {
+  provider_id: string
+  display_name: string
+  supports_parse_tier: boolean
+  parse_profiles: OcrParseProfileOption[]
+  default_tier: ParseTier
+  supports_parse_mode: boolean
+  supported_parse_modes: ParseMode[]
+  supports_image_analysis: boolean
+  supports_pdf_dpi: boolean
+  allowed_dpi_values: number[]
+  supports_mineru_window_tuning: boolean
+  manages_local_process: boolean
+  runtime_summary: string
+}
+
 export interface ModelCatalogStatus {
   entry: ModelEntry
   installed: boolean
   local_path: string
   resolved_sample_url?: string | null
   mirror_env: [string, string][]
+  downloadable?: boolean
+  local_inference_support?: LocalInferenceSupport
+  unsupported_reason?: string | null
+  provider_ids?: string[]
+  deletable?: boolean
+  installed_size_bytes?: number | null
 }
 
 export interface DownloadOutcome {
@@ -500,6 +540,10 @@ export const ipc = {
   deleteSecret: (keyId: string) => invokeTauri<boolean>('delete_secret', { keyId }),
   getMemoryBudget: () => invokeTauri<MemoryBudgetReport>('get_memory_budget'),
   listModelCatalog: () => invokeTauri<ModelCatalogStatus[]>('list_model_catalog'),
+  listOcrEngineDescriptors: (): Promise<OcrEngineDescriptor[]> =>
+    isTauriRuntime()
+      ? invokeTauri<OcrEngineDescriptor[]>('list_ocr_engine_descriptors')
+      : Promise.resolve([...FALLBACK_OCR_ENGINE_DESCRIPTORS]),
   setModelSource: (source: ModelSource) => invokeTauri<ServiceHubConfig>('set_model_source', { source }),
   setPypiMirror: (mirror: PypiMirror) => invokeTauri<ServiceHubConfig>('set_pypi_mirror', { mirror }),
   openModelDir: () => invokeTauri<string>('open_model_dir'),
@@ -507,8 +551,19 @@ export const ipc = {
     invokeTauri<string>('reveal_model_in_finder', { modelId }),
   installMineru: () => invokeTauri<SetupStatus>('install_mineru'),
   cancelMineruInstall: () => invokeTauri<boolean>('cancel_mineru_install'),
-  downloadModel: (modelId: string, filename: string) =>
-    invokeTauri<DownloadOutcome>('download_model', { modelId, filename }),
+  downloadModel: (modelId: string, filename: string, force?: boolean) =>
+    force
+      ? invokeTauri<DownloadOutcome>('download_model', { modelId, filename, force: true })
+      : invokeTauri<DownloadOutcome>('download_model', { modelId, filename }),
+  deleteModel: (modelId: string): Promise<DeleteModelOutcome> =>
+    isTauriRuntime()
+      ? invokeTauri<DeleteModelOutcome>('delete_model', { modelId })
+      : Promise.resolve({
+          model_id: modelId,
+          removed_paths: [],
+          freed_bytes: 0,
+          external_copy_present: false,
+        }),
   previewHfModelVariant: (catalogModelId: string, repo: string) =>
     invokeTauri<HfModelPreview>('preview_hf_model_variant', { catalogModelId, repo }),
   downloadHfModelFile: (catalogModelId: string, repo: string, filename: string, confirmed: boolean) =>

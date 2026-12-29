@@ -230,14 +230,16 @@ export function SystemToolsSection({
                     v{d.format_version} · {d.entry_count} 条
                   </span>
                 </div>
-                <button
+                <Button
                   type="button"
+                  size="icon"
+                  variant="ghost"
+                  className="h-7 w-7 shrink-0 text-ink-muted hover:text-ink"
                   onClick={() => void handleRemoveDict(d.id)}
                   aria-label={`移除词典 ${d.name}`}
-                  className="text-ink-muted hover:text-ink cursor-pointer"
                 >
                   <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
+                </Button>
               </li>
             ))}
           </ul>

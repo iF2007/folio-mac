@@ -17,6 +17,7 @@ import {
 import { ReflowPane, resolveBlockImageUrl } from '@/features/reader/ReflowPane'
 import { BANNED_COPY_WORDS, EXCLUDED_SCOPE_TERMS } from '@/lib/copy'
 import type { BookRecord, ExcerptRecord, ReaderTypography } from '@/lib/ipc'
+import { getOcrEngineDescriptor } from '@/lib/ocrEngines'
 
 const sampleBook: BookRecord = {
   id: 'bk_1',
@@ -1279,5 +1280,164 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     fireEvent.pointerMove(window, { clientX: 600 })
     expect(sidebar.style.width).toBe(`${DEFAULT_COMPANION_WIDTH}px`)
     expect(document.body.style.userSelect).not.toBe('none')
+  })
+
+  it('adapts ReaderView reparse tier options across mineru_local (4), ovis_ocr3 (2), and paddleocr_vl (0)', async () => {
+    const onReparse = vi.fn()
+    const baseProps = {
+      book: { ...sampleBook, parse_tier: 'advanced' },
+      pageIdx: 0,
+      blocks: [],
+      toc: [],
+      excerpts: [],
+      snapshots: [],
+      nativePdfAvailable: false,
+      fileUrl: null,
+      translations: {},
+      bilingualEnabled: false,
+      typography: { ...defaultTypography, view_mode: 'reflow' as const },
+      companionOpen: false,
+      activeBlockId: null,
+      dictState: { open: false, query: '', loading: false, result: null, error: null },
+      onChangePage: vi.fn(),
+      onSelectBlock: vi.fn(),
+      onToggleBilingual: vi.fn(),
+      onTypographyChange: vi.fn(),
+      onToggleCompanion: vi.fn(),
+      onReparsePage: onReparse,
+      onRequestTranslateVisible: vi.fn(),
+      onAskSelection: vi.fn(),
+      onSaveExcerptSelection: vi.fn(),
+      onLookupWord: vi.fn(),
+      onCloseDict: vi.fn(),
+      onExplainWordWithCompanion: vi.fn(),
+      onJumpToExcerpt: vi.fn(),
+      onBackToLibrary: vi.fn(),
+    }
+
+    const { rerender } = render(
+      <ReaderView {...baseProps} ocrDescriptor={getOcrEngineDescriptor('mineru_local')} />,
+    )
+    fireEvent.click(screen.getByTestId('reader-more-trigger'))
+    expect(await screen.findByTestId('reader-active-ocr-badge')).toHaveTextContent(
+      'MinerU 4.5.6（本地 ONNX）',
+    )
+    fireEvent.click(screen.getByTestId('reader-reparse-tier-select'))
+    expect(await screen.findAllByRole('option')).toHaveLength(4)
+    // Close Select popup before rerendering with OvisOCR 3.0
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
+    await waitFor(() => {
+      expect(screen.queryByRole('option')).not.toBeInTheDocument()
+    })
+
+    // Switch to OvisOCR 3.0 -> strictly 2 profiles, and advanced normalizes to standard
+    rerender(<ReaderView {...baseProps} ocrDescriptor={getOcrEngineDescriptor('ovis_ocr3')} />)
+    expect(screen.getByTestId('reader-active-ocr-badge')).toHaveTextContent('OvisOCR 3.0（本地 Metal）')
+    fireEvent.click(screen.getByTestId('reader-reparse-tier-select'))
+    const ovisOptions = await screen.findAllByRole('option')
+    expect(ovisOptions).toHaveLength(2)
+    expect(ovisOptions.map((o) => o.textContent)).toEqual([
+      '快速 · Markdown 对齐',
+      '标准 · 结构化识别',
+    ])
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
+    fireEvent.click(screen.getByRole('button', { name: '重排当前页' }))
+    expect(onReparse).toHaveBeenLastCalledWith('standard')
+
+    // Switch to cloud structured OCR (paddleocr_vl) -> tier selector hidden, single action button shown
+    rerender(<ReaderView {...baseProps} ocrDescriptor={getOcrEngineDescriptor('paddleocr_vl')} />)
+    expect(screen.getByTestId('reader-active-ocr-badge')).toHaveTextContent('PaddleOCR-VL 1.8')
+    expect(screen.queryByTestId('reader-reparse-tier-select')).not.toBeInTheDocument()
+    const cloudReparseBtn = screen.getByRole('button', { name: '使用当前引擎重排当前页' })
+    fireEvent.click(cloudReparseBtn)
+    expect(onReparse).toHaveBeenLastCalledWith('standard')
+  })
+
+  it('ReflowPane empty-page copy reflects active OCR engine instead of hardcoding MinerU', () => {
+    const { rerender } = render(
+      <ReflowPane
+        bookId="bk_1"
+        blocks={[]}
+        activeBlockId={null}
+        bilingualEnabled={false}
+        translations={{}}
+        activeOcrEngineName="OvisOCR 3.0（本地 Metal）"
+        activeOcrProviderId="ovis_ocr3"
+        fontFamily="sans"
+        fontSizePx={16}
+        lineHeight={1.75}
+        measureCh={68}
+        onSelectBlock={vi.fn()}
+        onUpgradeAdvanced={vi.fn()}
+      />,
+    )
+    const empty = screen.getByTestId('reflow-empty-page')
+    expect(empty).toHaveTextContent('确认当前解析引擎（OvisOCR 3.0（本地 Metal））状态')
+    expect(empty.textContent).not.toContain('MinerU 4.5.6')
+
+    rerender(
+      <ReflowPane
+        bookId="bk_1"
+        blocks={[]}
+        activeBlockId={null}
+        bilingualEnabled={false}
+        translations={{}}
+        activeOcrEngineName="PaddleOCR-VL 1.8"
+        activeOcrProviderId="paddleocr_vl"
+        fontFamily="sans"
+        fontSizePx={16}
+        lineHeight={1.75}
+        measureCh={68}
+        onSelectBlock={vi.fn()}
+        onUpgradeAdvanced={vi.fn()}
+      />,
+    )
+    expect(screen.getByTestId('reflow-empty-page')).toHaveTextContent(
+      '确认当前解析引擎（PaddleOCR-VL 1.8）状态',
+    )
+    expect(screen.getByTestId('reflow-empty-page').textContent).not.toContain('MinerU 4.5.6')
+  })
+
+  it('resolveFormulaUpgradeTier handles ovis_ocr3 and single-tier cloud OCR while preserving mineru_local backwards compatibility', () => {
+    expect(resolveFormulaUpgradeTier('basic', 'recommended', 'ovis_ocr3')).toBe('standard')
+    expect(resolveFormulaUpgradeTier('flash', 'small_only', 'ovis_ocr3')).toBe('standard')
+    expect(resolveFormulaUpgradeTier('standard', 'recommended', 'ovis_ocr3')).toBeNull()
+    expect(resolveFormulaUpgradeTier('basic', 'recommended', 'paddleocr_vl')).toBeNull()
+    expect(resolveFormulaUpgradeTier('standard', 'recommended', 'textin')).toBeNull()
+    expect(resolveFormulaUpgradeTier('basic')).toBe('standard')
+  })
+
+  it('ExcerptsView disabled export button explains empty scope via tooltip and CompanionPanel Select keeps standard h-7 height', async () => {
+    render(
+      <ExcerptsView
+        excerpts={[]}
+        books={[sampleBook]}
+        onJumpToExcerpt={vi.fn()}
+        onDeleteExcerpt={vi.fn()}
+        onExportMarkdown={vi.fn()}
+        onOpenReader={vi.fn()}
+      />,
+    )
+    const exportBtn = screen.getByTestId('export-excerpts-btn')
+    expect(exportBtn).toBeDisabled()
+    fireEvent.focus(exportBtn)
+    expect(await screen.findByText('当前范围暂无可导出的摘录')).toBeInTheDocument()
+
+    render(
+      <CompanionPanel
+        bookTitle={sampleBook.title}
+        messages={[]}
+        loading={false}
+        error={null}
+        attachedSelection={null}
+        attachedRegionLabel={null}
+        onClearSelection={vi.fn()}
+        onSend={vi.fn()}
+        onJumpToCitation={vi.fn()}
+      />,
+    )
+    const thinkingSelect = screen.getByRole('combobox', { name: '思考深度' })
+    expect(thinkingSelect.className).toContain('h-7')
+    expect(thinkingSelect.className).not.toContain('h-6')
   })
 })

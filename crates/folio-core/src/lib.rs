@@ -21,6 +21,10 @@ pub use core::http::{
     redact_proxy_credentials, validate_proxy_config, HttpClient, HttpError, HttpRequest,
     SubprocessProxyEnv, LOOPBACK_NO_PROXY, PROXY_ENV_VARS, SUBPROCESS_NO_PROXY,
 };
+pub use core::ocr_engine::{
+    normalize_dpi_for_engine, normalize_tier_for_engine, ocr_engine_descriptor,
+    ocr_engine_descriptors, OcrEngineDescriptor, OcrParseProfileOption,
+};
 pub use core::presets::{
     active_cloud_count, default_app_settings, default_service_hub_config, local_runtime_presets,
     migrate_legacy_model_id, provider_presets, scene_preset_config,
@@ -121,17 +125,19 @@ pub use providers::mineru::{
     MinerULaunchConfig, MinerUManager,
 };
 pub use providers::model_hub::{
-    default_folio_model_dir, download_verified_file, download_verified_file_with_progress,
-    ensure_mineru_complete_manifests, existing_download_outcome, existing_download_outcome_checked,
-    expand_user_path, find_model_entry, is_mineru_manifest_pack, is_mineru_pack,
+    clear_mineru_deleted_marker, default_folio_model_dir, delete_installed_model,
+    download_verified_file, download_verified_file_with_progress, ensure_mineru_complete_manifests,
+    existing_download_outcome, existing_download_outcome_checked, expand_user_path,
+    find_model_entry, has_mineru_deleted_marker, is_mineru_manifest_pack, is_mineru_pack,
     is_model_file_ready, is_model_installed, is_safe_gguf_quant, legacy_folio_model_dir,
     list_hf_repo_files, list_model_catalog_status, list_model_catalog_status_with_mineru,
-    loose_series_match, mineru_home_dir, mineru_models_dir, mirror_env_vars, model_registry,
-    normalize_hf_repo, resolve_download_url, resolve_hf_repo_file_url, resolve_installed_model_dir,
+    loose_series_match, mineru_deleted_marker_path, mineru_home_dir, mineru_models_dir,
+    mirror_env_vars, model_capability_meta, model_registry, normalize_hf_repo,
+    resolve_download_url, resolve_hf_repo_file_url, resolve_installed_model_dir,
     resolve_model_target_path, safe_model_dir_name, sync_mineru_packs,
-    sync_mineru_packs_from_sources, validate_model_filename, DownloadOutcome, HfModelPreview,
-    HfRepoFile, ModelCatalogStatus, ModelEntry, ModelFileSpec, ModelHubError,
-    MINERU_COMPLETE_MARKER,
+    sync_mineru_packs_from_sources, validate_model_filename, write_mineru_deleted_marker,
+    DeleteModelOutcome, DownloadOutcome, HfModelPreview, HfRepoFile, LocalInferenceSupport,
+    ModelCatalogStatus, ModelEntry, ModelFileSpec, ModelHubError, MINERU_COMPLETE_MARKER,
 };
 pub use providers::ocr::{
     apply_source_transform_bbox, clean_truncated_repeats, extract_mineru_zip,

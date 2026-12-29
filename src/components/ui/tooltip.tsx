@@ -1,5 +1,6 @@
 import { Tooltip as BaseTooltip } from '@base-ui/react/tooltip'
 import type { ComponentProps, ReactNode } from 'react'
+import { cn } from '@/lib/utils'
 
 export const TOOLTIP_DELAY_MS = 100
 export const TOOLTIP_CLOSE_DELAY_MS = 0
@@ -24,11 +25,13 @@ export function Tooltip({
   content,
   side = 'right',
   delay = TOOLTIP_DELAY_MS,
+  popupClassName,
   children,
 }: {
-  content: string
+  content: ReactNode
   side?: ComponentProps<typeof BaseTooltip.Positioner>['side']
   delay?: number
+  popupClassName?: string
   children: ReactNode
 }) {
   return (
@@ -39,8 +42,13 @@ export function Tooltip({
         render={<span className="inline-flex">{children}</span>}
       />
       <BaseTooltip.Portal>
-        <BaseTooltip.Positioner side={side} sideOffset={8} className="z-50">
-          <BaseTooltip.Popup className="rounded-md border border-hairline bg-surface-elevated px-2 py-1 text-[11px] font-medium text-ink shadow-md">
+        <BaseTooltip.Positioner side={side} sideOffset={8} className="z-[60]">
+          <BaseTooltip.Popup
+            className={cn(
+              'max-w-xs whitespace-normal break-words rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5 text-[11px] font-medium leading-relaxed text-ink shadow-md',
+              popupClassName,
+            )}
+          >
             {content}
           </BaseTooltip.Popup>
         </BaseTooltip.Positioner>

@@ -476,4 +476,57 @@ describe('SetupDialog', () => {
       spyCancel.mockRestore()
     }
   })
+
+  it('renders InfoHint explanations next to disabled install and download buttons', () => {
+    const { rerender } = render(
+      <SetupDialog
+        open
+        status={{
+          ...missingStatus,
+          runtime: { ...missingStatus.runtime, python_ok: false },
+        }}
+        settings={settings}
+        offlineLock={false}
+        onOpenChange={vi.fn()}
+        onStatusChange={vi.fn()}
+        onSettingsChange={vi.fn()}
+      />,
+    )
+    expect(screen.getByTestId('setup-install-mineru')).toBeDisabled()
+    expect(screen.getByTestId('setup-install-disabled-hint')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: SETUP_COPY.download })).toBeDisabled()
+    expect(screen.getByTestId('setup-download-disabled-hint')).toBeInTheDocument()
+
+    // Offline lock disables both install & download with InfoHint
+    rerender(
+      <SetupDialog
+        open
+        status={missingStatus}
+        settings={settings}
+        offlineLock={true}
+        onOpenChange={vi.fn()}
+        onStatusChange={vi.fn()}
+        onSettingsChange={vi.fn()}
+      />,
+    )
+    expect(screen.getByTestId('setup-install-mineru')).toBeDisabled()
+    expect(screen.getByTestId('setup-install-disabled-hint')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: SETUP_COPY.download })).toBeDisabled()
+    expect(screen.getByTestId('setup-download-disabled-hint')).toBeInTheDocument()
+
+    // Ready MinerU 4.5.6 online -> no disabled hints
+    rerender(
+      <SetupDialog
+        open
+        status={makeStatusWithVersion('4.5.6', true)}
+        settings={settings}
+        offlineLock={false}
+        onOpenChange={vi.fn()}
+        onStatusChange={vi.fn()}
+        onSettingsChange={vi.fn()}
+      />,
+    )
+    expect(screen.queryByTestId('setup-install-disabled-hint')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('setup-download-disabled-hint')).not.toBeInTheDocument()
+  })
 })

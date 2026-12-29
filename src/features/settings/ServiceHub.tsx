@@ -16,6 +16,9 @@ import { ModelSourceSelector, PypiMirrorSelector } from '@/components/NetworkSou
 import { ProxySettingsCard } from '@/components/ProxySettingsCard'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { ModelCombobox } from '@/components/ui/combobox'
+import { InfoHint } from '@/components/ui/info-hint'
+import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs'
@@ -29,11 +32,11 @@ import {
   SERVICE_HUB_COPY,
   SERVICE_HUB_TABS,
   STATUS_COPY,
-  TIER_META,
   TRANSLATION_TARGET_LANGS,
   VIEW_MODE_LABELS,
   type ServiceHubTab,
 } from '@/lib/copy'
+import { formatModelBytes } from '@/lib/format'
 import {
   applyPresetToConfig,
   DEFAULT_TYPOGRAPHY,
@@ -45,7 +48,8 @@ import {
   migrateLegacyModelId,
   normalizeParseTier,
   OCR_ONLY_MODEL_RE,
-  PARSE_TIERS,
+  OVIS_OCR3_MODEL_HUB_ID,
+  OVIS_OCR3_PROVIDER_ID,
   PROXY_PASSWORD_SECRET_ID,
   restartMineruIfRunning,
   withSyncedParseTier,
@@ -57,6 +61,7 @@ import {
   type MinerUHealthStatus,
   type ModelCatalogStatus,
   type ModelSource,
+  type OcrEngineDescriptor,
   type ParseMode,
   type PresetBundle,
   type PresetId,
@@ -69,6 +74,13 @@ import {
   type ServiceHubConfig,
   type ViewMode,
 } from '@/lib/ipc'
+import {
+  FALLBACK_OCR_ENGINE_DESCRIPTORS,
+  getOcrEngineDescriptor,
+  normalizeDpiForEngine,
+  normalizeTierForEngine,
+  withSyncedOcrRoute,
+} from '@/lib/ocrEngines'
 import { mapPool, SETUP_DOWNLOAD_CONCURRENCY } from '@/lib/downloadPool'
 import { cn } from '@/lib/utils'
 import {
@@ -100,11 +112,18 @@ const DEDICATED_OCR_IDS = new Set([
   'azure_doc_intel',
 ])
 
+const FIXED_MODEL_PROVIDER_IDS = new Set([
+  'mineru_local',
+  OVIS_OCR3_PROVIDER_ID,
+  'google_translate',
+])
+
 export interface ServiceHubProps {
   offlineLock: boolean
   initialTab?: ServiceHubTab
   initialProviderId?: string
   typography?: ReaderTypography
+  ocrDescriptors?: ReadonlyArray<OcrEngineDescriptor>
   onOfflineLockChange: (locked: boolean) => void | Promise<void>
   /** Pure React state sync setter (does NOT invoke IPC write). */
   onOfflineLockSync?: (locked: boolean) => void
@@ -194,18 +213,23 @@ type BudgetNumericKey =
   | 'pdf_render_dpi'
   | 'vlm_idle_unload_secs'
 
-const ADVANCED_TUNING_FIELDS: ReadonlyArray<{
+interface BudgetFieldSpec {
   key: BudgetNumericKey
   label: string
   min: number
   max: number
   fallback: number
-}> = [
-  { key: 'processing_window_size', label: '滑动窗口页数', min: 4, max: 64, fallback: 16 },
-  { key: 'max_concurrent_windows', label: '并发窗口数', min: 1, max: 2, fallback: 1 },
+}
+
+const GLOBAL_LOCAL_MEMORY_FIELDS: ReadonlyArray<BudgetFieldSpec> = [
+  { key: 'vlm_idle_unload_secs', label: 'VLM 空闲卸载（秒）', min: 15, max: 600, fallback: 90 },
   { key: 'llama_parallel', label: 'llama.cpp --parallel', min: 1, max: 8, fallback: 2 },
   { key: 'pdf_render_dpi', label: 'PDF 渲染 DPI', min: 72, max: 300, fallback: 168 },
-  { key: 'vlm_idle_unload_secs', label: 'VLM 空闲卸载（秒）', min: 15, max: 600, fallback: 90 },
+]
+
+const MINERU_TUNING_FIELDS: ReadonlyArray<BudgetFieldSpec> = [
+  { key: 'processing_window_size', label: '滑动窗口页数', min: 4, max: 64, fallback: 16 },
+  { key: 'max_concurrent_windows', label: '并发窗口数', min: 1, max: 2, fallback: 1 },
 ]
 
 function groupLabelFor(p: ProviderProfile): 'local' | 'cn' | 'us' | 'ocr' {
@@ -226,6 +250,7 @@ export function ServiceHub({
   initialTab = 'overview',
   initialProviderId = 'mineru_local',
   typography: typographyProp,
+  ocrDescriptors: ocrDescriptorsProp,
   onOfflineLockChange,
   onOfflineLockSync,
   onActiveCloudCountChange,
@@ -240,6 +265,10 @@ export function ServiceHub({
   onOpenSetup,
 }: ServiceHubProps) {
   const desktopConnected = isTauriRuntime()
+  const ocrDescriptors =
+    ocrDescriptorsProp && ocrDescriptorsProp.length > 0
+      ? ocrDescriptorsProp
+      : FALLBACK_OCR_ENGINE_DESCRIPTORS
   const [activeTab, setActiveTab] = useState<ServiceHubTab>(initialTab)
   const [presets, setPresets] = useState<PresetBundle>(FALLBACK_PRESETS)
   const [providers, setProviders] = useState<ProviderProfile[]>(FALLBACK_PROVIDERS)
@@ -266,10 +295,10 @@ export function ServiceHub({
   const [batchDownloadProgress, setBatchDownloadProgress] = useState<
     Record<string, ModelBatchProgress>
   >({})
+  const [deletingModels, setDeletingModels] = useState<Record<string, boolean>>({})
   const [testResults, setTestResults] = useState<Record<string, ConnectionTestResult>>({})
   const [testingProviderId, setTestingProviderId] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
-  const [modelDrafts, setModelDrafts] = useState<Record<string, string>>({})
   const [budgetDrafts, setBudgetDrafts] = useState<Partial<Record<BudgetNumericKey, string>>>({})
 
   const batchDownloadingRef = useRef(batchDownloadingModels)
@@ -604,6 +633,11 @@ export function ServiceHub({
 
   function handleUpdateRoute(capability: CapabilityId, patch: Partial<CapabilityRoute>) {
     const current = configRef.current
+    if (capability === 'ocr') {
+      const synced = withSyncedOcrRoute(current, patch, ocrDescriptors)
+      void persistConfig({ ...synced, preset: 'custom' })
+      return
+    }
     const nextRoutes = current.routes.map((r) =>
       r.capability === capability ? { ...r, ...patch } : r,
     )
@@ -798,6 +832,7 @@ export function ServiceHub({
   async function handleDownloadModelBatch(
     modelId: string,
     files: ModelCatalogStatus['entry']['default_files'],
+    options?: { force?: boolean },
   ) {
     if (batchDownloadingRef.current[modelId]) return
     if (configRef.current.model_source === 'local') {
@@ -813,6 +848,7 @@ export function ServiceHub({
       return
     }
 
+    const forceRedownload = Boolean(options?.force)
     batchCancelFlagsRef.current[modelId] = false
     const activeFiles = new Set<string>()
     batchActiveFilesRef.current[modelId] = activeFiles
@@ -852,7 +888,10 @@ export function ServiceHub({
             `${modelId}::${file.filename}`,
             modelId,
             file.filename,
-            () => ipc.downloadModel(modelId, file.filename),
+            () =>
+              forceRedownload
+                ? ipc.downloadModel(modelId, file.filename, true)
+                : ipc.downloadModel(modelId, file.filename),
             { skipRestart: true, silentSuccess: true },
           )
           if (!result.ok) {
@@ -938,7 +977,7 @@ export function ServiceHub({
   async function handleDownloadModel(
     modelId: string,
     filename: string,
-    options?: { skipRestart?: boolean },
+    options?: { skipRestart?: boolean; force?: boolean },
   ): Promise<boolean> {
     if (!filename.trim()) {
       notify('暂无预置文件清单，请在本地目录放置权重。', 'info')
@@ -948,10 +987,83 @@ export function ServiceHub({
       `${modelId}::${filename}`,
       modelId,
       filename,
-      () => ipc.downloadModel(modelId, filename),
+      () =>
+        options?.force
+          ? ipc.downloadModel(modelId, filename, true)
+          : ipc.downloadModel(modelId, filename),
       { skipRestart: options?.skipRestart },
     )
     return result.ok
+  }
+
+  async function handleRedownloadModel(model: ModelCatalogStatus) {
+    const files = model.entry.default_files
+    if (files.length === 0) return
+    await handleDownloadModelBatch(model.entry.id, files, { force: true })
+  }
+
+  async function handleDeleteModel(model: ModelCatalogStatus) {
+    const modelId = model.entry.id
+    if (deletingModels[modelId]) return
+    if (!desktopConnected) {
+      setModels((prev) =>
+        prev.map((m) =>
+          m.entry.id === modelId
+            ? { ...m, installed: false, deletable: false, installed_size_bytes: null }
+            : m,
+        ),
+      )
+      notify(`已删除模型：${model.entry.display_name}（预览模式）。`, 'ok')
+      onModelsChanged?.()
+      return
+    }
+    setDeletingModels((prev) => ({ ...prev, [modelId]: true }))
+    try {
+      const outcome = await ipc.deleteModel(modelId)
+      try {
+        setModels(await ipc.listModelCatalog())
+      } catch {
+        setModels((prev) =>
+          prev.map((m) =>
+            m.entry.id === modelId
+              ? {
+                  ...m,
+                  installed: outcome.external_copy_present,
+                  deletable: false,
+                  installed_size_bytes: outcome.external_copy_present
+                    ? m.installed_size_bytes
+                    : null,
+                }
+              : m,
+          ),
+        )
+      }
+      onModelsChanged?.()
+      if (isMineruModelId(modelId)) {
+        try {
+          const health = await ipc.checkMineruHealth()
+          setMineruHealth(health)
+          onMineruHealthChange?.(health)
+        } catch {
+          // non-fatal health refresh
+        }
+      }
+      if (outcome.external_copy_present) {
+        notify(SERVICE_HUB_COPY.deleteModelExternalCopyNotice, 'info')
+      } else {
+        const freedLabel =
+          outcome.freed_bytes > 0 ? `，已释放 ${formatModelBytes(outcome.freed_bytes)}` : ''
+        notify(`已删除模型：${model.entry.display_name}${freedLabel}。`, 'ok')
+      }
+    } catch (err: unknown) {
+      notify(ipcErrorMessage(err, '删除模型失败。'), 'error')
+    } finally {
+      setDeletingModels((prev) => {
+        const next = { ...prev }
+        delete next[modelId]
+        return next
+      })
+    }
   }
 
   async function handleCancelDownload(modelId: string, filename: string) {
@@ -1195,6 +1307,49 @@ export function ServiceHub({
   const safePct = Math.min(100, Math.round((safeMb / Math.max(1, totalMb)) * 100))
   const usedPct = Math.min(100, Math.round((peakMb / Math.max(1, totalMb)) * 100))
 
+  const activeOcrRoute = useMemo(
+    () => config.routes.find((r) => r.capability === 'ocr'),
+    [config.routes],
+  )
+  const activeOcrProviderId =
+    activeOcrRoute?.enabled &&
+    (activeOcrRoute.target === 'local' || activeOcrRoute.target === 'cloud')
+      ? (activeOcrRoute.provider_id ?? null)
+      : null
+  const isOcrDisabled =
+    !activeOcrRoute?.enabled || activeOcrRoute?.target === 'disabled' || !activeOcrProviderId
+  const activeOcrDescriptor = useMemo(
+    () => (isOcrDisabled ? null : getOcrEngineDescriptor(activeOcrProviderId, ocrDescriptors)),
+    [isOcrDisabled, activeOcrProviderId, ocrDescriptors],
+  )
+  const isMineruOcrActive = !isOcrDisabled && activeOcrProviderId === 'mineru_local'
+  const isOvisOcrActive = !isOcrDisabled && activeOcrProviderId === OVIS_OCR3_PROVIDER_ID
+  const ovisModelStatus = useMemo(
+    () => models.find((m) => m.entry.id === OVIS_OCR3_MODEL_HUB_ID) ?? null,
+    [models],
+  )
+  const normalizedActiveParseTier = useMemo(
+    () =>
+      normalizeTierForEngine(activeOcrProviderId, config.default_parse_tier, ocrDescriptors),
+    [activeOcrProviderId, config.default_parse_tier, ocrDescriptors],
+  )
+  const normalizedActiveDpi = useMemo(
+    () =>
+      normalizeDpiForEngine(
+        activeOcrProviderId,
+        config.memory_budget.pdf_render_dpi,
+        ocrDescriptors,
+      ),
+    [activeOcrProviderId, config.memory_budget.pdf_render_dpi, ocrDescriptors],
+  )
+  const hasEngineSpecificParseControls = Boolean(
+    activeOcrDescriptor &&
+      (activeOcrDescriptor.supports_parse_tier ||
+        activeOcrDescriptor.supports_parse_mode ||
+        activeOcrDescriptor.supports_image_analysis ||
+        activeOcrDescriptor.allowed_dpi_values.length > 0),
+  )
+
   const selectedProvider = providerById.get(selectedProviderId) ?? providers[0]
   const cloudCount = useMemo(() => computeActiveCloudCount(config), [config])
   const scopedModels = useMemo(
@@ -1399,14 +1554,37 @@ export function ServiceHub({
           <section className="rounded-lg border border-hairline bg-surface p-4 space-y-3">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="space-y-1">
-                <h2 className="text-xs font-semibold text-ink">本地解析准备</h2>
+                <h2 className="text-xs font-semibold text-ink">
+                  {isMineruOcrActive
+                    ? '本地解析准备'
+                    : isOvisOcrActive
+                      ? '本地解析下载源'
+                      : '本地下载源与镜像'}
+                </h2>
                 <p className="text-[11px] text-ink-muted">
-                  首次使用先安装 MinerU 4.5.6，再下载模型。默认优先使用 Hugging Face 与阿里云 PyPI 镜像，可按需切换。
+                  {isMineruOcrActive
+                    ? '首次使用先安装 MinerU 4.5.6，再下载模型。默认优先使用 Hugging Face 与阿里云 PyPI 镜像，可按需切换。'
+                    : isOvisOcrActive
+                      ? '当前使用 OvisOCR 3.0（本地 Metal），免安装 Python/MinerU；仅需下载 703 MB 视觉权重即可离线解析。'
+                      : '配置本地模型下载源与 PyPI 镜像（当后续切换本地解析或下载本地权重时生效）。'}
                 </p>
               </div>
-              {setupNeeded && onOpenSetup && (
+              {isMineruOcrActive && setupNeeded && onOpenSetup && (
                 <Button size="sm" variant="default" onClick={onOpenSetup} data-testid="open-setup">
                   完成本地解析设置
+                </Button>
+              )}
+              {isOvisOcrActive && !ovisModelStatus?.installed && (
+                <Button
+                  size="sm"
+                  variant="default"
+                  data-testid="overview-open-ovis-download"
+                  onClick={() => {
+                    setSelectedProviderId(OVIS_OCR3_PROVIDER_ID)
+                    setActiveTab('providers')
+                  }}
+                >
+                  去下载 OvisOCR 3.0
                 </Button>
               )}
             </div>
@@ -1414,11 +1592,13 @@ export function ServiceHub({
               <ModelSourceSelector
                 value={config.model_source}
                 onChange={(src) => void handleModelSourceChange(src)}
+                layout="inline"
                 testIdPrefix="overview-model-source"
               />
               <PypiMirrorSelector
                 value={config.pypi_mirror ?? 'aliyun'}
                 onChange={(mirror) => void handlePypiMirrorChange(mirror)}
+                layout="inline"
                 testIdPrefix="overview-pypi-mirror"
               />
             </div>
@@ -1434,51 +1614,174 @@ export function ServiceHub({
             onDeleteProxyPassword={() => handleDeleteKey(PROXY_PASSWORD_SECRET_ID)}
           />
 
-          {/* Local MinerU Process Card */}
-          <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-hairline bg-surface p-4">
-            <div className="min-w-0 flex-1 space-y-1">
-              <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-ink">
-                <span>MinerU 4.5.6 本地服务</span>
-                <Badge tone={mineruHealth?.reachable ? 'ok' : 'neutral'} data-testid="mineru-status-badge">
-                  {mineruHealth?.reachable
-                    ? `运行中${mineruHealth.version ? ` · ${mineruHealth.version}` : ''}`
-                    : !mineruHealth
-                      ? '未检测'
-                      : mineruHealth.status === 'stopped'
-                        ? '已停止'
-                        : '未启动'}
-                </Badge>
+          {/* Active OCR Engine Status Card (dynamically scoped to current OCR route) */}
+          {isOcrDisabled ? (
+            <section
+              data-testid="overview-ocr-engine-card"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-hairline bg-surface p-4"
+            >
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-ink">
+                  <span>当前解析引擎：{SERVICE_HUB_COPY.disabled}</span>
+                  <Badge tone="neutral" data-testid="ocr-disabled-badge">
+                    {SERVICE_HUB_COPY.disabled}
+                  </Badge>
+                </div>
+                <p className="text-[11px] text-ink-muted">
+                  当前已关闭 OCR 解析路由，请在能力路由中启用本地或云端解析引擎。
+                </p>
               </div>
-              <p className="font-mono text-[11px] text-ink-muted">
-                {mineruHealth?.endpoint ?? 'http://127.0.0.1:8000/v1'} · 小模型 ONNX + 可选 VLM 精排
-              </p>
-              {mineruHealth &&
-                !mineruHealth.reachable &&
-                mineruHealth.status &&
-                mineruHealth.status !== 'stopped' && (
-                  <p
-                    data-testid="mineru-status-detail"
-                    className="break-words text-[11px] text-ink-secondary"
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  data-testid="overview-enable-ocr-btn"
+                  onClick={() => setActiveTab('routing')}
+                >
+                  去能力路由启用
+                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                </Button>
+              </div>
+            </section>
+          ) : isMineruOcrActive ? (
+            <section
+              data-testid="overview-ocr-engine-card"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-hairline bg-surface p-4"
+            >
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-ink">
+                  <span>MinerU 4.5.6 本地服务</span>
+                  <Badge
+                    tone={mineruHealth?.reachable ? 'ok' : 'neutral'}
+                    data-testid="mineru-status-badge"
                   >
-                    {mineruHealth.status}
-                  </p>
-                )}
-            </div>
-            <div className="flex shrink-0 items-center gap-1.5">
-              <Button size="sm" variant="secondary" disabled={mineruBusy} onClick={() => void handleMineruAction('check')}>
-                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                检查状态
-              </Button>
-              <Button size="sm" variant="default" disabled={mineruBusy} onClick={() => void handleMineruAction('start')}>
-                <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                启动
-              </Button>
-              <Button size="sm" variant="ghost" disabled={mineruBusy} onClick={() => void handleMineruAction('stop')}>
-                <Square className="h-3.5 w-3.5" aria-hidden="true" />
-                停止
-              </Button>
-            </div>
-          </section>
+                    {mineruHealth?.reachable
+                      ? `运行中${mineruHealth.version ? ` · ${mineruHealth.version}` : ''}`
+                      : !mineruHealth
+                        ? '未检测'
+                        : mineruHealth.status === 'stopped'
+                          ? '已停止'
+                          : '未启动'}
+                  </Badge>
+                </div>
+                <p className="font-mono text-[11px] text-ink-muted">
+                  {mineruHealth?.endpoint ?? 'http://127.0.0.1:8000/v1'} · 小模型 ONNX + 可选 VLM 精排
+                </p>
+                {mineruHealth &&
+                  !mineruHealth.reachable &&
+                  mineruHealth.status &&
+                  mineruHealth.status !== 'stopped' && (
+                    <p
+                      data-testid="mineru-status-detail"
+                      className="break-words text-[11px] text-ink-secondary"
+                    >
+                      {mineruHealth.status}
+                    </p>
+                  )}
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={mineruBusy}
+                  onClick={() => void handleMineruAction('check')}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  检查状态
+                </Button>
+                <Button
+                  size="sm"
+                  variant="default"
+                  disabled={mineruBusy}
+                  onClick={() => void handleMineruAction('start')}
+                >
+                  <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                  启动
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={mineruBusy}
+                  onClick={() => void handleMineruAction('stop')}
+                >
+                  <Square className="h-3.5 w-3.5" aria-hidden="true" />
+                  停止
+                </Button>
+              </div>
+            </section>
+          ) : isOvisOcrActive && activeOcrDescriptor ? (
+            <section
+              data-testid="overview-ocr-engine-card"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-hairline bg-surface p-4"
+            >
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-ink">
+                  <span>{activeOcrDescriptor.display_name}</span>
+                  <Badge
+                    tone={ovisModelStatus?.installed ? 'ok' : 'amber'}
+                    data-testid="ovis-status-badge"
+                  >
+                    {ovisModelStatus?.installed
+                      ? SERVICE_HUB_COPY.ovisOcr3Ready
+                      : SERVICE_HUB_COPY.ovisOcr3NeedDownload}
+                  </Badge>
+                </div>
+                <p className="text-[11px] text-ink-muted">{activeOcrDescriptor.runtime_summary}</p>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button
+                  size="sm"
+                  variant={ovisModelStatus?.installed ? 'secondary' : 'default'}
+                  onClick={() => {
+                    setSelectedProviderId(OVIS_OCR3_PROVIDER_ID)
+                    setActiveTab('providers')
+                  }}
+                >
+                  {ovisModelStatus?.installed ? '管理模型' : '去下载模型'}
+                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                </Button>
+              </div>
+            </section>
+          ) : activeOcrDescriptor ? (
+            <section
+              data-testid="overview-ocr-engine-card"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-hairline bg-surface p-4"
+            >
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-ink">
+                  <span>当前解析引擎：{activeOcrDescriptor.display_name}</span>
+                  <Badge tone={activeOcrRoute?.target === 'cloud' ? 'amber' : 'neutral'}>
+                    {activeOcrRoute?.target === 'cloud'
+                      ? SERVICE_HUB_COPY.cloudProvider
+                      : SERVICE_HUB_COPY.localRuntime}
+                  </Badge>
+                  {activeOcrRoute?.model_id && (
+                    <Badge tone="neutral" className="font-mono">
+                      {activeOcrRoute.model_id}
+                    </Badge>
+                  )}
+                </div>
+                <p className="text-[11px] text-ink-muted">{activeOcrDescriptor.runtime_summary}</p>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    if (activeOcrProviderId) {
+                      setSelectedProviderId(activeOcrProviderId)
+                      setActiveTab('providers')
+                    } else {
+                      setActiveTab('routing')
+                    }
+                  }}
+                >
+                  {activeOcrProviderId ? '去配置' : '调整路由'}
+                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                </Button>
+              </div>
+            </section>
+          ) : null}
 
           {!desktopConnected && (
             <p className="text-[11px] text-ink-muted">{SERVICE_HUB_COPY.previewModeHint}</p>
@@ -1503,23 +1806,52 @@ export function ServiceHub({
                     p.capabilities.includes(r.capability),
                 )
                 const activeProvider = r.provider_id ? providerById.get(r.provider_id) : undefined
-                const draftKey = r.capability
-                const modelValue =
-                  draftKey in modelDrafts ? modelDrafts[draftKey] : r.model_id ?? ''
+                const routeModelOptions = activeProvider
+                  ? filterModelsForCapability(activeProvider.default_models, r.capability)
+                  : []
+                const allowCustomModel = activeProvider
+                  ? !FIXED_MODEL_PROVIDER_IDS.has(activeProvider.id)
+                  : true
 
-                const targetOptions: Array<{ value: RouteTargetKind; label: string }> = [
-                  { value: 'local', label: '本地' },
-                  { value: 'cloud', label: '云端' },
-                  ...(r.capability !== 'chat'
-                    ? [{ value: 'follow_chat' as const, label: SERVICE_HUB_COPY.followChat }]
-                    : []),
-                  { value: 'disabled', label: SERVICE_HUB_COPY.disabled },
-                ]
+                const hasLocal = providers.some(
+                  (p) => p.kind === 'local' && p.capabilities.includes(r.capability),
+                )
+                const hasCloud = providers.some(
+                  (p) => p.kind === 'cloud' && p.capabilities.includes(r.capability),
+                )
+                const canFollowChat =
+                  r.capability !== 'ocr' &&
+                  r.capability !== 'chat' &&
+                  r.capability !== 'dictionary'
+                const cloudDisabled = offlineLock && r.target !== 'cloud'
+
+                const targetOptions: Array<{
+                  value: RouteTargetKind
+                  label: string
+                  disabled?: boolean
+                }> = []
+                if (hasLocal || r.target === 'local') {
+                  targetOptions.push({ value: 'local', label: '本地' })
+                }
+                if (hasCloud || r.target === 'cloud') {
+                  targetOptions.push({
+                    value: 'cloud',
+                    label: '云端',
+                    disabled: cloudDisabled,
+                  })
+                }
+                if (canFollowChat || r.target === 'follow_chat') {
+                  targetOptions.push({
+                    value: 'follow_chat',
+                    label: SERVICE_HUB_COPY.followChat,
+                  })
+                }
+                targetOptions.push({ value: 'disabled', label: SERVICE_HUB_COPY.disabled })
 
                 return (
                   <div
                     key={r.capability}
-                    className="grid items-center gap-2.5 px-4 py-3 md:grid-cols-[minmax(156px,1.15fr)_112px_minmax(152px,1.05fr)_minmax(144px,1fr)_80px]"
+                    className="grid items-center gap-2.5 px-4 py-3 md:grid-cols-[minmax(156px,1.15fr)_128px_minmax(152px,1.05fr)_minmax(144px,1fr)_80px]"
                     data-testid={`route-row-${r.capability}`}
                   >
                     <div className="min-w-0 space-y-0.5">
@@ -1527,15 +1859,22 @@ export function ServiceHub({
                       <div className="text-[11px] text-ink-muted">{meta.note}</div>
                     </div>
 
-                    <div className="min-w-0">
+                    <div className="flex min-w-0 items-center gap-1">
                       <Select
                         ariaLabel={`${meta.label}运行位置`}
                         size="sm"
-                        className="w-full"
+                        className="min-w-0 flex-1"
                         value={r.target}
                         options={targetOptions}
                         onValueChange={(next) => handleTargetChange(r.capability, next)}
                       />
+                      {offlineLock && hasCloud && (
+                        <InfoHint
+                          content="严格离线锁已开启，禁止切换云端路由"
+                          ariaLabel={`${meta.label}云端路由受限说明`}
+                          testId={`route-offline-hint-${r.capability}`}
+                        />
+                      )}
                     </div>
 
                     <div className="min-w-0">
@@ -1556,11 +1895,6 @@ export function ServiceHub({
                           }
                           onValueChange={(pid) => {
                             const matched = providers.find((p) => p.id === pid)
-                            setModelDrafts((prev) => {
-                              const next = { ...prev }
-                              delete next[draftKey]
-                              return next
-                            })
                             const overrideDefaultModel =
                               pid === 'custom_local'
                                 ? configRef.current.provider_overrides?.custom_local?.default_model?.trim() || null
@@ -1578,41 +1912,23 @@ export function ServiceHub({
 
                     <div className="min-w-0">
                       {r.enabled && activeProvider && activeProvider.id !== 'mdx_local' ? (
-                        <>
-                          <input
-                            type="text"
-                            list={`models-${r.capability}`}
-                            aria-label={`${meta.label}模型`}
-                            value={modelValue}
-                            placeholder="输入或选择模型 ID"
-                            onChange={(e) =>
-                              setModelDrafts((prev) => ({ ...prev, [draftKey]: e.target.value }))
+                        <ModelCombobox
+                          ariaLabel={`${meta.label}模型`}
+                          size="sm"
+                          className="w-full"
+                          value={r.model_id ?? ''}
+                          options={routeModelOptions}
+                          allowCustom={allowCustomModel}
+                          placeholder={allowCustomModel ? '输入或选择模型 ID' : '选择模型'}
+                          inputTestId={`route-model-input-${r.capability}`}
+                          triggerTestId={`route-model-trigger-${r.capability}`}
+                          onValueChange={(nextModelId) => {
+                            const trimmed = nextModelId.trim()
+                            if ((r.model_id ?? '') !== trimmed) {
+                              handleUpdateRoute(r.capability, { model_id: trimmed || null })
                             }
-                            onBlur={(e) => {
-                              const val = e.target.value.trim()
-                              setModelDrafts((prev) => {
-                                const next = { ...prev }
-                                delete next[draftKey]
-                                return next
-                              })
-                              if ((r.model_id ?? '') !== val) {
-                                handleUpdateRoute(r.capability, { model_id: val || null })
-                              }
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') {
-                                if (e.nativeEvent.isComposing || e.keyCode === 229) return
-                                e.currentTarget.blur()
-                              }
-                            }}
-                            className="h-7 w-full rounded-md border border-hairline bg-surface-elevated px-2 font-mono text-[11px] text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
-                          />
-                          <datalist id={`models-${r.capability}`}>
-                            {filterModelsForCapability(activeProvider.default_models, r.capability).map((m) => (
-                              <option key={m} value={m} />
-                            ))}
-                          </datalist>
-                        </>
+                          }}
+                        />
                       ) : (
                         <span className="text-[11px] text-ink-muted">—</span>
                       )}
@@ -1770,6 +2086,9 @@ export function ServiceHub({
                 onSaveConfig={handleSaveProviderConfig}
                 onDownloadModel={handleDownloadModel}
                 onDownloadAllModels={handleDownloadModelBatch}
+                onRedownloadModel={handleRedownloadModel}
+                onDeleteModel={handleDeleteModel}
+                deletingModels={deletingModels}
                 onAfterModelBatchDownload={async (modelId) => {
                   if (isMineruModelId(modelId)) {
                     await handleRestartMineruAfterDownload()
@@ -1783,34 +2102,29 @@ export function ServiceHub({
           </div>
         </TabsPanel>
 
-        {/* Tab 4: Reader Typography, Parse Defaults & Guardrails */}
+        {/* Tab 4: Reader Typography, Active OCR Engine Config & Global Guardrails */}
         <TabsPanel value="typography" className="space-y-4">
           <section className="rounded-lg border border-hairline bg-surface p-5 space-y-4">
             <h2 className="text-sm font-semibold text-ink">阅读与排版</h2>
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="grid items-start gap-4 sm:grid-cols-2 lg:grid-cols-3">
               <div className="space-y-1.5 text-xs">
-                <span className="text-ink-secondary">默认字体</span>
-                <div className="inline-flex gap-1 rounded-md border border-hairline bg-canvas/70 p-0.5">
-                  {(['sans', 'serif'] as const).map((f) => {
-                    const active = typography.font_family === f
-                    return (
-                      <Button
-                        key={f}
-                        size="sm"
-                        variant={active ? 'default' : 'ghost'}
-                        aria-pressed={active}
-                        onClick={() => handleTypographyPatch({ font_family: f })}
-                        className="flex-1"
-                      >
-                        {FONT_LABELS[f]}
-                      </Button>
-                    )
-                  })}
+                <span className="flex h-5 items-center text-ink-secondary">默认字体</span>
+                <div className="flex h-8 items-center">
+                  <SegmentedControl
+                    value={typography.font_family}
+                    onValueChange={(font_family) => handleTypographyPatch({ font_family })}
+                    ariaLabel="默认字体"
+                    size="sm"
+                    options={(['sans', 'serif'] as const).map((f) => ({
+                      value: f,
+                      label: FONT_LABELS[f],
+                    }))}
+                  />
                 </div>
               </div>
 
               <div className="space-y-1.5 text-xs">
-                <span className="text-ink-secondary">默认视图</span>
+                <span className="flex h-5 items-center text-ink-secondary">默认视图</span>
                 <Select
                   ariaLabel="默认阅读视图"
                   value={typography.view_mode}
@@ -1831,21 +2145,27 @@ export function ServiceHub({
                   { key: 'preload_pages', label: '预载页数', min: 0, max: 5, step: 1, display: `前后 ${typography.preload_pages} 页` },
                 ] as const
               ).map((s) => (
-                <label key={s.key} className="space-y-1.5 text-xs">
-                  <span className="flex justify-between text-ink-secondary tabular-nums">
+                <div key={s.key} className="space-y-1.5 text-xs">
+                  <label
+                    htmlFor={`typo-${s.key}`}
+                    className="flex h-5 items-center justify-between text-ink-secondary tabular-nums"
+                  >
                     <span>{s.label}</span>
                     <span>{s.display}</span>
-                  </span>
-                  <input
-                    type="range"
-                    min={s.min}
-                    max={s.max}
-                    step={s.step}
-                    value={typography[s.key]}
-                    onChange={(e) => handleTypographyPatch({ [s.key]: Number(e.target.value) })}
-                    className="w-full"
-                  />
-                </label>
+                  </label>
+                  <div className="flex h-8 items-center">
+                    <input
+                      id={`typo-${s.key}`}
+                      type="range"
+                      min={s.min}
+                      max={s.max}
+                      step={s.step}
+                      value={typography[s.key]}
+                      onChange={(e) => handleTypographyPatch({ [s.key]: Number(e.target.value) })}
+                      className="w-full"
+                    />
+                  </div>
+                </div>
               ))}
             </div>
 
@@ -1864,59 +2184,185 @@ export function ServiceHub({
             </div>
           </section>
 
-          <section className="rounded-lg border border-hairline bg-surface p-5 space-y-4">
-            <h2 className="text-sm font-semibold text-ink">解析默认档、翻译与护栏</h2>
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              <div className="space-y-1.5 text-xs">
-                <span className="text-ink-secondary">默认解析档位</span>
-                <Select
-                  ariaLabel="默认解析档位"
-                  value={normalizeParseTier(config.default_parse_tier)}
-                  className="w-full"
-                  options={PARSE_TIERS.map((t) => ({
-                    value: t,
-                    label: TIER_META[t].label,
-                  }))}
-                  onValueChange={(default_parse_tier) =>
-                    void persistConfig(withSyncedParseTier(configRef.current, default_parse_tier))
-                  }
-                />
+          {/* Card 1: Engine-scoped OCR configuration (dynamically adapted to active OcrEngineDescriptor) */}
+          <section
+            data-testid="active-ocr-engine-config"
+            className="rounded-lg border border-hairline bg-surface p-5 space-y-4"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold text-ink">当前解析引擎配置</h2>
+                  {isOcrDisabled || !activeOcrDescriptor ? (
+                    <Badge tone="neutral" data-testid="active-ocr-engine-badge">
+                      {SERVICE_HUB_COPY.disabled}
+                    </Badge>
+                  ) : (
+                    <Badge
+                      tone={activeOcrDescriptor.manages_local_process ? 'ok' : 'amber'}
+                      data-testid="active-ocr-engine-badge"
+                    >
+                      {activeOcrDescriptor.display_name}
+                    </Badge>
+                  )}
+                </div>
+                {!isOcrDisabled && activeOcrDescriptor && (
+                  <p className="text-[11px] text-ink-muted">{activeOcrDescriptor.runtime_summary}</p>
+                )}
               </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                data-testid="switch-ocr-engine-btn"
+                onClick={() => setActiveTab('routing')}
+              >
+                {isOcrDisabled ? '去能力路由启用' : '切换引擎'}
+                <ArrowRight className="h-3 w-3" aria-hidden="true" />
+              </Button>
+            </div>
 
-              <div className="space-y-1.5 text-xs">
-                <span className="text-ink-secondary">默认解析模式</span>
-                <Select
-                  ariaLabel="默认解析模式"
-                  value={config.default_parse_mode}
-                  className="w-full"
-                  options={(['auto', 'txt', 'ocr'] as ParseMode[]).map((m) => ({
-                    value: m,
-                    label: MODE_META[m].label,
-                  }))}
-                  onValueChange={(default_parse_mode) =>
-                    void persistConfig({ ...configRef.current, default_parse_mode })
-                  }
-                />
-              </div>
+            {isOcrDisabled || !activeOcrDescriptor ? (
+              <p
+                data-testid="active-ocr-engine-disabled"
+                className="rounded-md border border-hairline bg-canvas/50 px-3 py-2.5 text-xs text-ink-secondary"
+              >
+                当前已关闭 OCR 解析路由，请在能力路由中启用本地或云端解析引擎。
+              </p>
+            ) : hasEngineSpecificParseControls ? (
+              <>
+                <div className="grid items-start gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  {activeOcrDescriptor.supports_parse_tier &&
+                    activeOcrDescriptor.parse_profiles.length > 0 && (
+                      <div className="space-y-1.5 text-xs">
+                        <span className="flex h-5 items-center text-ink-secondary">默认解析档位</span>
+                        <Select
+                          ariaLabel="默认解析档位"
+                          testId="default-parse-tier-select"
+                          value={normalizedActiveParseTier}
+                          className="w-full"
+                          options={activeOcrDescriptor.parse_profiles.map((profile) => ({
+                            value: profile.tier,
+                            label: profile.label,
+                          }))}
+                          onValueChange={(nextTier) => {
+                            const nextConfig = isMineruOcrActive
+                              ? withSyncedParseTier(configRef.current, nextTier)
+                              : { ...configRef.current, default_parse_tier: nextTier }
+                            void persistConfig(nextConfig)
+                          }}
+                        />
+                        <p className="text-[11px] text-ink-muted">
+                          {activeOcrDescriptor.parse_profiles.find(
+                            (p) => p.tier === normalizedActiveParseTier,
+                          )?.description ?? ''}
+                        </p>
+                      </div>
+                    )}
 
-              <div className="space-y-1.5 text-xs">
-                <span className="text-ink-secondary">失败回退策略</span>
-                <Select
-                  ariaLabel="失败回退策略"
-                  value={config.fallback_policy}
-                  className="w-full"
-                  options={[
-                    { value: 'never_escalate_to_cloud' as FallbackPolicy, label: '永不自动上云' },
-                    { value: 'ask_before_cloud' as FallbackPolicy, label: '上云前先询问' },
-                  ]}
-                  onValueChange={(fallback_policy) =>
-                    void persistConfig({ ...configRef.current, fallback_policy })
-                  }
-                />
-              </div>
+                  {activeOcrDescriptor.supports_parse_mode &&
+                    activeOcrDescriptor.supported_parse_modes.length > 0 && (
+                      <div className="space-y-1.5 text-xs">
+                        <span className="flex h-5 items-center text-ink-secondary">默认解析模式</span>
+                        <Select
+                          ariaLabel="默认解析模式"
+                          testId="default-parse-mode-select"
+                          value={
+                            activeOcrDescriptor.supported_parse_modes.includes(
+                              config.default_parse_mode,
+                            )
+                              ? config.default_parse_mode
+                              : activeOcrDescriptor.supported_parse_modes[0]
+                          }
+                          className="w-full"
+                          options={activeOcrDescriptor.supported_parse_modes.map((m: ParseMode) => ({
+                            value: m,
+                            label: MODE_META[m].label,
+                          }))}
+                          onValueChange={(default_parse_mode) =>
+                            void persistConfig({ ...configRef.current, default_parse_mode })
+                          }
+                        />
+                        <p className="text-[11px] text-ink-muted">
+                          {MODE_META[
+                            activeOcrDescriptor.supported_parse_modes.includes(
+                              config.default_parse_mode,
+                            )
+                              ? config.default_parse_mode
+                              : activeOcrDescriptor.supported_parse_modes[0]
+                          ].note}
+                        </p>
+                      </div>
+                    )}
 
+                  {activeOcrDescriptor.allowed_dpi_values.length > 0 && (
+                    <div className="space-y-1.5 text-xs">
+                      <span className="flex h-5 items-center text-ink-secondary">渲染 DPI</span>
+                      <Select
+                        ariaLabel="解析引擎渲染 DPI"
+                        testId="engine-dpi-select"
+                        value={String(normalizedActiveDpi)}
+                        className="w-full"
+                        options={activeOcrDescriptor.allowed_dpi_values.map((dpi) => ({
+                          value: String(dpi),
+                          label: `${dpi} DPI`,
+                        }))}
+                        onValueChange={(nextDpi) => {
+                          const parsed = Number.parseInt(nextDpi, 10)
+                          if (Number.isFinite(parsed)) {
+                            updateBudgetField('pdf_render_dpi', parsed)
+                          }
+                        }}
+                      />
+                      <p className="text-[11px] text-ink-muted">
+                        当前引擎仅支持 {activeOcrDescriptor.allowed_dpi_values.join(' / ')} DPI。
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                {activeOcrDescriptor.supports_image_analysis && (
+                  <div className="flex items-center justify-between gap-3 border-t border-hairline pt-3 text-xs">
+                    <div>
+                      <p className="font-medium text-ink">图表语义分析</p>
+                      <p className="text-[11px] text-ink-muted">
+                        仅 MinerU 本地生效：解析时提取图表标题与描述，增加少量 VLM 耗时。
+                      </p>
+                    </div>
+                    <Switch
+                      aria-label="图表语义分析"
+                      checked={config.image_analysis_enabled}
+                      onCheckedChange={(v) =>
+                        void persistConfig({ ...configRef.current, image_analysis_enabled: v })
+                      }
+                    />
+                  </div>
+                )}
+              </>
+            ) : (
+              <p
+                data-testid="active-ocr-engine-no-knobs"
+                className="rounded-md border border-hairline bg-canvas/50 px-3 py-2.5 text-xs text-ink-secondary"
+              >
+                当前引擎由能力路由中的供应商与模型 ID 直接控制，无需额外设置解析档位或解析模式。
+              </p>
+            )}
+          </section>
+
+          {/* Card 2: Model-independent translation & global guardrails */}
+          <section
+            data-testid="global-guardrails-config"
+            className="rounded-lg border border-hairline bg-surface p-5 space-y-4"
+          >
+            <div className="space-y-1">
+              <h2 className="text-sm font-semibold text-ink">翻译与全局护栏</h2>
+              <p className="text-[11px] text-ink-muted">
+                以下选项与当前所选 OCR / 问答 / 翻译模型无关，对全应用统一生效。
+              </p>
+            </div>
+            <div className="grid items-start gap-4 sm:grid-cols-2">
               <div className="space-y-1.5 text-xs">
-                <span className="text-ink-secondary">
+                <span className="flex h-5 items-center text-ink-secondary">
                   {SERVICE_HUB_COPY.translationTargetLangLabel}
                 </span>
                 <Select
@@ -1932,21 +2378,33 @@ export function ServiceHub({
                     void persistConfig({ ...configRef.current, translation_target_lang })
                   }
                 />
+                <p className="text-[11px] text-ink-muted">
+                  {SERVICE_HUB_COPY.translationTargetLangHint}
+                </p>
+              </div>
+
+              <div className="space-y-1.5 text-xs">
+                <span className="flex h-5 items-center text-ink-secondary">失败回退策略</span>
+                <Select
+                  ariaLabel="失败回退策略"
+                  value={config.fallback_policy}
+                  className="w-full"
+                  options={[
+                    { value: 'never_escalate_to_cloud' as FallbackPolicy, label: '永不自动上云' },
+                    { value: 'ask_before_cloud' as FallbackPolicy, label: '上云前先询问' },
+                  ]}
+                  onValueChange={(fallback_policy) =>
+                    void persistConfig({ ...configRef.current, fallback_policy })
+                  }
+                />
+                <p className="text-[11px] text-ink-muted">
+                  本地引擎不可用时是否允许询问切换云端，严格离线锁开启时始终拦截云端请求。
+                </p>
               </div>
             </div>
-            <p className="text-[11px] text-ink-muted">
-              {SERVICE_HUB_COPY.translationTargetLangHint}
-            </p>
 
             <div className="divide-y divide-hairline border-t border-hairline">
               {[
-                {
-                  label: '图表语义分析',
-                  note: '解析时提取图表标题与描述，增加少量 VLM 耗时。',
-                  checked: config.image_analysis_enabled,
-                  onChange: (v: boolean) =>
-                    void persistConfig({ ...configRef.current, image_analysis_enabled: v }),
-                },
                 {
                   label: '引用编号硬校验',
                   note: '伴读回答中自动过滤不存在的 [n] 编号。',
@@ -1980,57 +2438,151 @@ export function ServiceHub({
 
         {/* Tab 5: Advanced Tuning & System Tools */}
         <TabsPanel value="advanced" className="space-y-4">
-          <details className="rounded-lg border border-hairline bg-surface p-4">
+          <details className="rounded-lg border border-hairline bg-surface p-4" open>
             <summary className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-ink select-none">
               <SlidersHorizontal className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />
               <span>
-                MinerU / {memoryReport?.device_profile ?? config.memory_budget.device_profile} 性能调参
+                本地内存与引擎性能调参（{memoryReport?.device_profile ?? config.memory_budget.device_profile}）
               </span>
             </summary>
-            <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3 text-xs">
-              {ADVANCED_TUNING_FIELDS.map((f) => {
-                const draftValue =
-                  f.key in budgetDrafts ? budgetDrafts[f.key] ?? '' : String(config.memory_budget[f.key])
-                return (
-                  <label key={f.key} className="space-y-1">
-                    <span className="text-ink-secondary">{f.label}</span>
-                    <input
-                      type="number"
-                      min={f.min}
-                      max={f.max}
-                      value={draftValue}
-                      onChange={(e) =>
-                        setBudgetDrafts((prev) => ({ ...prev, [f.key]: e.target.value }))
-                      }
-                      onBlur={(e) => {
-                        const clamped = clampBudgetInt(e.target.value, f.min, f.max, f.fallback)
-                        setBudgetDrafts((prev) => {
-                          const next = { ...prev }
-                          delete next[f.key]
-                          return next
-                        })
-                        if (clamped !== config.memory_budget[f.key]) {
-                          updateBudgetField(f.key, clamped)
-                        }
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          if (e.nativeEvent.isComposing || e.keyCode === 229) return
-                          e.currentTarget.blur()
-                        }
-                      }}
-                      className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-ink"
-                    />
-                  </label>
-                )
-              })}
-              <div className="flex items-center justify-between gap-2 pt-4">
-                <span className="text-ink-secondary">低分扫描页自动超分</span>
-                <Switch
-                  aria-label="低分扫描页自动超分"
-                  checked={config.memory_budget.auto_upscale}
-                  onCheckedChange={(v) => updateBudgetField('auto_upscale', v)}
-                />
+
+            <div className="mt-4 space-y-5">
+              {/* Global local-model memory & rendering controls */}
+              <div className="space-y-2.5" data-testid="global-memory-tuning">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-xs font-semibold text-ink">通用本地内存与渲染</h3>
+                  <Badge tone="neutral">全局本地模型适用</Badge>
+                </div>
+                <div className="grid items-start gap-4 sm:grid-cols-2 lg:grid-cols-3 text-xs">
+                  {GLOBAL_LOCAL_MEMORY_FIELDS.map((f) => {
+                    const draftValue =
+                      f.key in budgetDrafts
+                        ? (budgetDrafts[f.key] ?? '')
+                        : String(config.memory_budget[f.key])
+                    return (
+                      <div key={f.key} className="space-y-1.5">
+                        <label
+                          htmlFor={`budget-${f.key}`}
+                          className="flex h-5 items-center text-ink-secondary"
+                        >
+                          {f.label}
+                        </label>
+                        <input
+                          id={`budget-${f.key}`}
+                          type="number"
+                          min={f.min}
+                          max={f.max}
+                          value={draftValue}
+                          onChange={(e) =>
+                            setBudgetDrafts((prev) => ({ ...prev, [f.key]: e.target.value }))
+                          }
+                          onBlur={(e) => {
+                            const clamped = clampBudgetInt(
+                              e.target.value,
+                              f.min,
+                              f.max,
+                              f.fallback,
+                            )
+                            setBudgetDrafts((prev) => {
+                              const next = { ...prev }
+                              delete next[f.key]
+                              return next
+                            })
+                            if (clamped !== config.memory_budget[f.key]) {
+                              updateBudgetField(f.key, clamped)
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                              e.currentTarget.blur()
+                            }
+                          }}
+                          className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-ink focus:border-accent-blue focus:outline-none"
+                        />
+                      </div>
+                    )
+                  })}
+                </div>
+              </div>
+
+              {/* MinerU-specific engine tuning */}
+              <div
+                className="space-y-2.5 border-t border-hairline pt-4"
+                data-testid="mineru-scoped-tuning"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-xs font-semibold text-ink">MinerU 专属引擎调参</h3>
+                  <Badge tone={isMineruOcrActive ? 'ok' : 'neutral'}>
+                    {isMineruOcrActive ? '当前生效' : '仅本地 MinerU 生效'}
+                  </Badge>
+                </div>
+                <div className="grid items-start gap-4 sm:grid-cols-2 lg:grid-cols-3 text-xs">
+                  {MINERU_TUNING_FIELDS.map((f) => {
+                    const draftValue =
+                      f.key in budgetDrafts
+                        ? (budgetDrafts[f.key] ?? '')
+                        : String(config.memory_budget[f.key])
+                    return (
+                      <div key={f.key} className="space-y-1.5">
+                        <label
+                          htmlFor={`budget-${f.key}`}
+                          className="flex h-5 items-center text-ink-secondary"
+                        >
+                          {f.label}
+                        </label>
+                        <input
+                          id={`budget-${f.key}`}
+                          type="number"
+                          min={f.min}
+                          max={f.max}
+                          value={draftValue}
+                          onChange={(e) =>
+                            setBudgetDrafts((prev) => ({ ...prev, [f.key]: e.target.value }))
+                          }
+                          onBlur={(e) => {
+                            const clamped = clampBudgetInt(
+                              e.target.value,
+                              f.min,
+                              f.max,
+                              f.fallback,
+                            )
+                            setBudgetDrafts((prev) => {
+                              const next = { ...prev }
+                              delete next[f.key]
+                              return next
+                            })
+                            if (clamped !== config.memory_budget[f.key]) {
+                              updateBudgetField(f.key, clamped)
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              if (e.nativeEvent.isComposing || e.keyCode === 229) return
+                              e.currentTarget.blur()
+                            }
+                          }}
+                          className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-ink focus:border-accent-blue focus:outline-none"
+                        />
+                      </div>
+                    )
+                  })}
+                  <div className="space-y-1.5">
+                    <span className="flex h-5 items-center text-ink-secondary">
+                      低分扫描页自动超分
+                    </span>
+                    <div className="flex h-8 items-center justify-between rounded-md border border-hairline bg-canvas/50 px-2.5">
+                      <span className="text-[11px] text-ink-muted">
+                        {config.memory_budget.auto_upscale ? '已开启' : '已关闭'}
+                      </span>
+                      <Switch
+                        aria-label="低分扫描页自动超分"
+                        checked={config.memory_budget.auto_upscale}
+                        onCheckedChange={(v) => updateBudgetField('auto_upscale', v)}
+                      />
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
           </details>

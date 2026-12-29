@@ -141,7 +141,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.1',
+      version: '0.1.1-alpha.2',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -317,7 +317,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.1',
+      version: '0.1.1-alpha.2',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -413,7 +413,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.1',
+      version: '0.1.1-alpha.2',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -661,7 +661,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.1',
+      version: '0.1.1-alpha.2',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -778,7 +778,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.1',
+      version: '0.1.1-alpha.2',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -942,7 +942,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.1',
+      version: '0.1.1-alpha.2',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1116,7 +1116,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.1',
+      version: '0.1.1-alpha.2',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1381,7 +1381,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.1',
+      version: '0.1.1-alpha.2',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1501,6 +1501,198 @@ describe('Quiet Atelier Shell', () => {
       spyConvs.mockRestore()
       spyViewport.mockRestore()
       spyReparse.mockRestore()
+    }
+  })
+
+  it('QuickRoutingPopover shows offline lock InfoHint and normalizes default_parse_tier when switching OCR engines', async () => {
+    const { QuickRoutingPopover } = await import('@/components/QuickRoutingPopover')
+    const config = structuredClone(FALLBACK_PRESETS.hybrid_fast)
+    config.default_parse_tier = 'advanced'
+    const onUpdateRoute = vi.fn()
+
+    render(
+      <QuickRoutingPopover
+        config={config}
+        providers={FALLBACK_PROVIDERS}
+        offlineLock
+        onUpdateRoute={onUpdateRoute}
+        onOpenDetailedSettings={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByTestId('quick-routing-trigger'))
+    const hintBtn = await screen.findByTestId('quick-routing-offline-hint')
+    fireEvent.focus(hintBtn)
+    expect(await screen.findByText('严格离线锁已开启，禁止切换云端路由')).toBeInTheDocument()
+    expect(screen.getByTestId('quick-route-offline-hint-ocr')).toBeInTheDocument()
+
+    // Switch OCR provider to OvisOCR 3.0 -> route updates cleanly
+    fireEvent.click(screen.getByTestId('quick-route-provider-ocr'))
+    const ovisOpt = await screen.findByRole('option', { name: 'OvisOCR 3.0（本地 Metal）' })
+    fireEvent.pointerDown(ovisOpt)
+    fireEvent.mouseDown(ovisOpt)
+    fireEvent.pointerUp(ovisOpt)
+    fireEvent.mouseUp(ovisOpt)
+    fireEvent.click(ovisOpt)
+
+    await waitFor(() => {
+      expect(onUpdateRoute).toHaveBeenCalledWith(
+        'ocr',
+        expect.objectContaining({
+          capability: 'ocr',
+          provider_id: 'ovis_ocr3',
+          model_id: 'OvisOCR3-Q4_K_M',
+        }),
+      )
+    })
+
+    // Also verify App-level QuickRoutingPopover normalizes default_parse_tier when switching MinerU(advanced) -> OvisOCR 3.0
+    const { withSyncedOcrRoute } = await import('@/lib/ocrEngines')
+    const synced = withSyncedOcrRoute(config, {
+      target: 'local',
+      provider_id: 'ovis_ocr3',
+      model_id: 'OvisOCR3-Q4_K_M',
+    })
+    expect(synced.default_parse_tier).toBe('standard')
+  })
+
+  it('does not masquerade as mineru_local in ReaderView or LibraryView when OCR route is disabled', async () => {
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      transformCallback: () => 0,
+      invoke: async () => 0,
+      unregisterCallback: () => {},
+    }
+    ;(window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: () => {},
+    }
+
+    const disabledHub = structuredClone(FALLBACK_PRESETS.hybrid_fast)
+    disabledHub.routes = disabledHub.routes.map((r) =>
+      r.capability === 'ocr'
+        ? { ...r, enabled: false, target: 'disabled', provider_id: null, model_id: null }
+        : r,
+    )
+    const book = {
+      id: 'bk_disabled_ocr',
+      title: 'Disabled OCR Book',
+      authors_json: '[]',
+      file_path: '/tmp/disabled.pdf',
+      file_sha256: 'sha',
+      file_format: 'pdf',
+      page_count: 1,
+      last_page_idx: 0,
+      parse_tier: 'standard',
+      parse_mode: 'auto',
+      engine_id: null,
+      added_at: 1,
+      updated_at: 1,
+    }
+    const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([book])
+    const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
+    const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
+    const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
+      name: 'Folio',
+      version: '0.1.1-alpha.2',
+      platform: 'macos',
+      arch: 'aarch64',
+      target_baseline: 'M1 Pro 16GB',
+      active_cloud_count: 0,
+      offline_lock: false,
+    })
+    const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockResolvedValue({
+      theme: 'dark',
+      locale: 'zh-CN',
+      typography: {
+        font_family: 'sans',
+        font_size_px: 16,
+        line_height: 1.75,
+        measure_ch: 68,
+        preload_pages: 2,
+        original_dark_invert: false,
+        view_mode: 'reflow',
+      },
+      service_hub: disabledHub,
+    })
+    const spyChatReadiness = vi.spyOn(ipc, 'checkChatReadiness').mockResolvedValue({
+      configured: true,
+      provider_id: 'omlx',
+      model_id: null,
+      has_cloud_key: false,
+    })
+    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockResolvedValue({
+      runtime: {
+        mineru_api_found: false,
+        mineru_version_ok: false,
+        python_found: true,
+        python_version: '3.12',
+        python_ok: true,
+        uv_found: true,
+        onnx_ready: false,
+        torch_ready: false,
+        gguf_ready: false,
+        mlx_ready: false,
+        small_backend: 'onnx',
+        vlm_engine: 'llama-cpp',
+        default_tier: 'standard',
+        required_models: [],
+        missing_models: [],
+        downloads: [],
+        runtime_ready: false,
+        install_hint: '',
+      },
+      setup: {
+        completed: true,
+        deferred: false,
+        auto_start_mineru: true,
+        mineru_choice: 'local',
+        pack_choice: 'recommended',
+      },
+      mineru_reachable: false,
+      local_ocr: true,
+      show_setup: false,
+    })
+    const spyListJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+    const spyGetBlocks = vi.spyOn(ipc, 'getBookBlocks').mockResolvedValue([])
+    const spyNativeBlocks = vi.spyOn(ipc, 'getBookNativeBlocks').mockResolvedValue([])
+    const spyToc = vi.spyOn(ipc, 'getBookToc').mockResolvedValue([])
+    const spySnaps = vi.spyOn(ipc, 'listPageSnapshots').mockResolvedValue([])
+    const spyConvs = vi.spyOn(ipc, 'listConversations').mockResolvedValue([])
+    const spyViewport = vi.spyOn(ipc, 'updateViewportPriority').mockResolvedValue()
+
+    let unmountApp: (() => void) | null = null
+    try {
+      const rendered = render(<App />)
+      unmountApp = rendered.unmount
+
+      await screen.findByTestId('book-card-bk_disabled_ocr')
+      // LibraryView readiness strip must NOT show MinerU pill or setup blocker
+      expect(screen.queryByTestId('ocr-readiness-pill')).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: '完成本地解析设置' })).not.toBeInTheDocument()
+
+      // ReaderView popover shows disabled descriptor ("已关闭") with no MinerU tier selector
+      fireEvent.click(screen.getByRole('button', { name: '打开阅读' }))
+      fireEvent.click(await screen.findByTestId('reader-more-trigger'))
+      expect(await screen.findByTestId('reader-active-ocr-badge')).toHaveTextContent('已关闭')
+      expect(screen.queryByTestId('reader-reparse-tier-select')).not.toBeInTheDocument()
+      expect(screen.getByTestId('reflow-empty-page').textContent).not.toContain('MinerU 4.5.6')
+    } finally {
+      unmountApp?.()
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      delete (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__
+      spyListBooks.mockRestore()
+      spyListExcerpts.mockRestore()
+      spyNativePdf.mockRestore()
+      spyAppInfo.mockRestore()
+      spyGetSettings.mockRestore()
+      spyChatReadiness.mockRestore()
+      spySetupStatus.mockRestore()
+      spyListJobs.mockRestore()
+      spyGetBlocks.mockRestore()
+      spyNativeBlocks.mockRestore()
+      spyToc.mockRestore()
+      spySnaps.mockRestore()
+      spyConvs.mockRestore()
+      spyViewport.mockRestore()
     }
   })
 })

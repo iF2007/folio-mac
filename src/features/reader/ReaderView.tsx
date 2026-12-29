@@ -24,6 +24,7 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { EmptyState } from '@/components/ui/empty-state'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs'
@@ -38,7 +39,6 @@ import {
   FONT_LABELS,
   getTierMeta,
   SECTION_EMPTY_STATES,
-  TIER_META,
   TRANSLATION_TARGET_LANGS,
   VIEW_MODE_LABELS,
 } from '@/lib/copy'
@@ -48,11 +48,12 @@ import {
   ipcErrorMessage,
   isTauriRuntime,
   normalizeParseTier,
-  PARSE_TIERS,
+  OVIS_OCR3_PROVIDER_ID,
   type BookRecord,
   type ExcerptRecord,
   type MinerUPackChoice,
   type NormalizedRect,
+  type OcrEngineDescriptor,
   type ParsedBlockRow,
   type ParseTier,
   type PdfTocEntry,
@@ -61,6 +62,11 @@ import {
   type TranslateBlockResult,
   type ViewMode,
 } from '@/lib/ipc'
+import {
+  getOcrEngineDescriptor,
+  getParseProfileOption,
+  normalizeTierForEngine,
+} from '@/lib/ocrEngines'
 import { cn } from '@/lib/utils'
 import { DictPopover, type DictLookupResult } from './DictPopover'
 import { EpubSandbox } from './EpubSandbox'
@@ -79,6 +85,8 @@ interface ReaderViewProps {
   epubHtml?: string
   effectiveTheme?: 'dark' | 'light'
   packChoice?: MinerUPackChoice
+  ocrDescriptor?: OcrEngineDescriptor
+  defaultParseTier?: ParseTier
   translations: Record<string, TranslateBlockResult>
   bilingualEnabled: boolean
   translationTargetLang?: string
@@ -212,10 +220,23 @@ function saveStoredCompanionWidth(widthPx: number) {
 export function resolveFormulaUpgradeTier(
   currentTier: ParseTier,
   packChoice: MinerUPackChoice = 'recommended',
-): ParseTier {
-  if (packChoice === 'small_only') return 'basic'
-  if (currentTier === 'flash' || currentTier === 'basic') return 'standard'
-  return 'advanced'
+  engineId = 'mineru_local',
+): ParseTier | null {
+  const desc = getOcrEngineDescriptor(engineId)
+  if (!desc.supports_parse_tier) return null
+  if (desc.provider_id === OVIS_OCR3_PROVIDER_ID) {
+    return currentTier === 'flash' || currentTier === 'basic' ? 'standard' : null
+  }
+  if (desc.provider_id === 'mineru_local') {
+    if (packChoice === 'small_only') return 'basic'
+    if (currentTier === 'flash' || currentTier === 'basic') return 'standard'
+    return 'advanced'
+  }
+  const idx = desc.parse_profiles.findIndex((p) => p.tier === currentTier)
+  if (idx >= 0 && idx + 1 < desc.parse_profiles.length) {
+    return desc.parse_profiles[idx + 1].tier
+  }
+  return null
 }
 
 export function ReaderView({
@@ -230,6 +251,8 @@ export function ReaderView({
   epubHtml,
   effectiveTheme = 'dark',
   packChoice = 'recommended',
+  ocrDescriptor,
+  defaultParseTier,
   translations,
   bilingualEnabled,
   translationTargetLang = 'auto',
@@ -258,11 +281,19 @@ export function ReaderView({
   onBackToLibrary,
   companionSlot,
 }: ReaderViewProps) {
+  const activeOcrDescriptor = useMemo(
+    () => ocrDescriptor ?? getOcrEngineDescriptor('mineru_local'),
+    [ocrDescriptor],
+  )
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [drawerTab, setDrawerTab] = useState<'toc' | 'excerpts'>('toc')
   const [scale, setScale] = useState(1.4)
   const [selectedTier, setSelectedTier] = useState<ParseTier>(() =>
-    book ? normalizeParseTier(book.parse_tier) : 'standard',
+    normalizeTierForEngine(
+      activeOcrDescriptor.provider_id,
+      book ? book.parse_tier : (defaultParseTier ?? activeOcrDescriptor.default_tier),
+      [activeOcrDescriptor],
+    ),
   )
   const [pageInput, setPageInput] = useState(String(pageIdx + 1))
   const [regionSelectMode, setRegionSelectMode] = useState(false)
@@ -417,10 +448,20 @@ export function ReaderView({
   }, [pageIdx])
 
   useEffect(() => {
-    if (book) {
-      setSelectedTier(normalizeParseTier(book.parse_tier))
-    }
-  }, [book?.id, book?.parse_tier])
+    const sourceTier = book
+      ? book.parse_tier
+      : (defaultParseTier ?? activeOcrDescriptor.default_tier)
+    setSelectedTier(
+      normalizeTierForEngine(activeOcrDescriptor.provider_id, sourceTier, [activeOcrDescriptor]),
+    )
+  }, [
+    book?.id,
+    book?.parse_tier,
+    defaultParseTier,
+    activeOcrDescriptor.provider_id,
+    activeOcrDescriptor.default_tier,
+    activeOcrDescriptor,
+  ])
 
   useEffect(() => {
     if (searchTrigger > 0 && book) {
@@ -523,7 +564,20 @@ export function ReaderView({
   const isEpub = format === 'epub'
   const isImage = ['png', 'jpg', 'jpeg', 'webp'].includes(format)
   const normalizedTier = normalizeParseTier(book.parse_tier)
-  const tierInfo = TIER_META[normalizedTier]
+  const bookEngineId = book.engine_id || activeOcrDescriptor.provider_id
+  const bookTierProfile = getParseProfileOption(bookEngineId, normalizedTier, [activeOcrDescriptor])
+  const toolbarTierBadge = isEpub
+    ? '已索引'
+    : bookEngineId === 'mineru_local' ||
+        bookEngineId.toLowerCase().startsWith('mineru-4.5') ||
+        bookEngineId.toLowerCase() === 'mineru'
+      ? normalizedTier
+      : bookTierProfile.short_label
+  const formulaUpgradeTier = resolveFormulaUpgradeTier(
+    normalizedTier,
+    packChoice,
+    activeOcrDescriptor.provider_id,
+  )
 
   function jumpToSearchHit(delta: number) {
     if (searchHits.length === 0) return
@@ -597,14 +651,18 @@ export function ReaderView({
       translations={translations}
       translationTargetLang={translationTargetLang}
       translationRouteKey={translationRouteKey}
+      activeOcrEngineName={activeOcrDescriptor.display_name}
+      activeOcrProviderId={activeOcrDescriptor.provider_id}
+      canUpgradeFormula={formulaUpgradeTier !== null}
       fontFamily={fontFamily}
       fontSizePx={typography.font_size_px}
       lineHeight={typography.line_height}
       measureCh={typography.measure_ch}
       onSelectBlock={onSelectBlock}
       onUpgradeAdvanced={(p) => {
+        if (!formulaUpgradeTier) return
         onChangePage(p)
-        onReparsePage(resolveFormulaUpgradeTier(normalizedTier, packChoice))
+        onReparsePage(formulaUpgradeTier)
       }}
       onTextSelection={(text, block) => setSelectionBar({ text, block })}
       onRequestTranslateVisible={onRequestTranslateVisible}
@@ -682,7 +740,7 @@ export function ReaderView({
             </span>
           </Tooltip>
           <Badge tone={!isEpub && normalizedTier === 'flash' ? 'amber' : 'neutral'} className="hidden sm:inline-flex">
-            {isEpub ? '已索引' : tierInfo.short}
+            {toolbarTierBadge}
           </Badge>
         </div>
 
@@ -732,32 +790,17 @@ export function ReaderView({
         <div className="flex shrink-0 items-center gap-1">
           {!isEpub && (
             <>
-              <div
-                className="inline-flex items-center rounded-md border border-hairline bg-canvas p-0.5"
-                role="group"
-                aria-label="阅读视图模式"
-              >
-                {(['original', 'split', 'pip', 'reflow'] as ViewMode[]).map((mode) => {
-                  const active = viewMode === mode
-                  return (
-                    <button
-                      key={mode}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => onTypographyChange({ view_mode: mode })}
-                      data-testid={`view-mode-${mode}`}
-                      className={cn(
-                        'rounded px-2 py-0.5 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer',
-                        active
-                          ? 'bg-accent-blue-btn text-white shadow-xs'
-                          : 'text-ink-muted hover:text-ink',
-                      )}
-                    >
-                      {VIEW_MODE_LABELS[mode]}
-                    </button>
-                  )
-                })}
-              </div>
+              <SegmentedControl
+                ariaLabel="阅读视图模式"
+                size="sm"
+                value={viewMode}
+                testIdPrefix="view-mode"
+                options={(['original', 'split', 'pip', 'reflow'] as ViewMode[]).map((mode) => ({
+                  value: mode,
+                  label: VIEW_MODE_LABELS[mode],
+                }))}
+                onValueChange={(mode) => onTypographyChange({ view_mode: mode })}
+              />
 
               <Tooltip content="切换交错双语翻译" side="bottom">
                 <Button
@@ -794,7 +837,14 @@ export function ReaderView({
               )}
 
               <Popover open={pageCopyOpen} onOpenChange={setPageCopyOpen}>
-                <Tooltip content="复制本页识别内容" side="bottom">
+                <Tooltip
+                  content={
+                    pageBlocks.length === 0
+                      ? '当前页尚未生成重排文本块，暂不可复制'
+                      : '复制本页识别内容'
+                  }
+                  side="bottom"
+                >
                   <PopoverTrigger
                     render={
                       <Button
@@ -901,33 +951,62 @@ export function ReaderView({
               {/* Parse Tier & Reparse */}
               {!isEpub && (
               <div className="space-y-2 border-b border-hairline pb-3">
-                <p className="text-[11px] font-semibold text-ink">解析与重排</p>
-                <div className="flex items-center gap-1.5">
-                  <Select
-                    ariaLabel="选择重解析档位"
-                    size="sm"
-                    value={selectedTier}
-                    className="flex-1"
-                    options={PARSE_TIERS.map((t) => ({
-                      value: t,
-                      label: TIER_META[t].label,
-                    }))}
-                    onValueChange={setSelectedTier}
-                  />
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[11px] font-semibold text-ink">解析与重排</p>
+                  <Badge
+                    tone="neutral"
+                    data-testid="reader-active-ocr-badge"
+                    className="max-w-[164px] truncate"
+                    title={activeOcrDescriptor.display_name}
+                  >
+                    <span className="truncate">{activeOcrDescriptor.display_name}</span>
+                  </Badge>
+                </div>
+                {activeOcrDescriptor.supports_parse_tier &&
+                activeOcrDescriptor.parse_profiles.length > 0 ? (
+                  <div className="flex items-center gap-1.5">
+                    <Select
+                      ariaLabel="选择重解析档位"
+                      testId="reader-reparse-tier-select"
+                      size="sm"
+                      value={selectedTier}
+                      className="flex-1"
+                      options={activeOcrDescriptor.parse_profiles.map((profile) => ({
+                        value: profile.tier,
+                        label: profile.label,
+                      }))}
+                      onValueChange={setSelectedTier}
+                    />
+                    <Button
+                      size="sm"
+                      variant="default"
+                      disabled={reparsing}
+                      onClick={() => onReparsePage(selectedTier)}
+                    >
+                      {reparsing ? (
+                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                      )}
+                      重排当前页
+                    </Button>
+                  </div>
+                ) : (
                   <Button
                     size="sm"
                     variant="default"
+                    className="w-full"
                     disabled={reparsing}
-                    onClick={() => onReparsePage(selectedTier)}
+                    onClick={() => onReparsePage(activeOcrDescriptor.default_tier)}
                   >
                     {reparsing ? (
                       <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
                     ) : (
                       <RefreshCw className="h-3 w-3" aria-hidden="true" />
                     )}
-                    重排当前页
+                    使用当前引擎重排当前页
                   </Button>
-                </div>
+                )}
               </div>
               )}
 
@@ -989,18 +1068,16 @@ export function ReaderView({
               <div className="space-y-2.5 text-[11px]">
                 <div className="flex items-center justify-between">
                   <span className="text-ink-secondary">重排字体</span>
-                  <div className="flex gap-1">
-                    {(['sans', 'serif'] as const).map((f) => (
-                      <Button
-                        key={f}
-                        size="sm"
-                        variant={fontFamily === f ? 'default' : 'secondary'}
-                        onClick={() => onTypographyChange({ font_family: f })}
-                      >
-                        {FONT_LABELS[f]}
-                      </Button>
-                    ))}
-                  </div>
+                  <SegmentedControl
+                    ariaLabel="重排字体"
+                    size="sm"
+                    value={fontFamily}
+                    options={(['sans', 'serif'] as const).map((f) => ({
+                      value: f,
+                      label: FONT_LABELS[f],
+                    }))}
+                    onValueChange={(f) => onTypographyChange({ font_family: f })}
+                  />
                 </div>
 
                 {(
