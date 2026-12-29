@@ -13,7 +13,7 @@ use crate::core::http::{HttpClient, HttpError};
 #[cfg(test)]
 use crate::core::types::{BlockType, ParseMode, ParseTier};
 use crate::core::types::{
-    CustomGatewayProtocol, ProviderOverride, ProviderProfile, ProviderProtocol,
+    CustomGatewayProtocol, ProviderOverride, ProviderProfile, ProviderProtocol, ReasoningLevel,
 };
 use crate::providers::ocr::{
     DocumentParser, OcrError, OcrRequest, VlmOcrDriver, GENERIC_VISION_PROFILE,
@@ -230,6 +230,8 @@ pub struct ChatRequest {
     pub thinking: ThinkingMode,
     pub clear_thinking: Option<bool>,
     pub provider_pin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_level: Option<ReasoningLevel>,
     pub stream: bool,
 }
 
@@ -243,9 +245,33 @@ impl ChatRequest {
             thinking: ThinkingMode::Default,
             clear_thinking: None,
             provider_pin: None,
+            reasoning_level: None,
             stream: false,
         }
     }
+}
+
+/// Resolve the effective [`ReasoningLevel`] combining per-request [`ThinkingMode`] with an
+/// optional [`ProviderOverride`].
+///
+/// Strict invariant: returns `None` whenever `override_cfg.reasoning_level` is `None`,
+/// guaranteeing zero wire payload injection for providers that do not configure a level.
+pub fn resolve_effective_reasoning_level(
+    thinking: ThinkingMode,
+    override_cfg: Option<&ProviderOverride>,
+) -> Option<ReasoningLevel> {
+    let configured = override_cfg.and_then(|o| o.reasoning_level)?;
+    Some(match thinking {
+        ThinkingMode::Default => configured,
+        ThinkingMode::Disabled => ReasoningLevel::Off,
+        ThinkingMode::Enabled => {
+            if configured == ReasoningLevel::Off {
+                ReasoningLevel::High
+            } else {
+                configured
+            }
+        }
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,7 +372,7 @@ pub fn build_openai_chat_payload(
     provider: &ProviderProfile,
     req: &ChatRequest,
 ) -> Result<serde_json::Value, LlmError> {
-    if req.thinking == ThinkingMode::Disabled
+    if (req.thinking == ThinkingMode::Disabled || req.reasoning_level == Some(ReasoningLevel::Off))
         && is_glm_rejecting_thinking_disabled(provider, &req.model)
     {
         return Err(LlmError::UnsupportedThinkingConfig(format!(
@@ -414,10 +440,20 @@ pub fn build_openai_chat_payload(
             "type": t_type,
             "clear_thinking": clear,
         });
-    } else if req.thinking == ThinkingMode::Disabled {
-        body["thinking"] = serde_json::json!({ "type": "disabled" });
-    } else if req.thinking == ThinkingMode::Enabled {
-        body["thinking"] = serde_json::json!({ "type": "enabled" });
+    } else if req.reasoning_level.is_none() {
+        if req.thinking == ThinkingMode::Disabled {
+            body["thinking"] = serde_json::json!({ "type": "disabled" });
+        } else if req.thinking == ThinkingMode::Enabled {
+            body["thinking"] = serde_json::json!({ "type": "enabled" });
+        }
+    }
+
+    if let Some(level) = req.reasoning_level {
+        let enable_thinking = level != ReasoningLevel::Off;
+        body["reasoning_effort"] = serde_json::Value::String(level.as_effort_str().to_string());
+        body["chat_template_kwargs"] = serde_json::json!({
+            "enable_thinking": enable_thinking,
+        });
     }
 
     if provider.supports_provider_pin {
@@ -515,6 +551,11 @@ pub fn build_openai_responses_payload(
     }
     if let Some(max_tok) = req.max_tokens {
         body["max_output_tokens"] = serde_json::json!(max_tok);
+    }
+    if let Some(level) = req.reasoning_level {
+        body["reasoning"] = serde_json::json!({
+            "effort": level.as_effort_str(),
+        });
     }
 
     merge_extra_body(&mut body, extra_body, &req.model, req.stream);
@@ -1408,6 +1449,8 @@ pub struct AnthropicDriver {
     pub profile: ProviderProfile,
     pub api_key: Option<String>,
     pub base_url_override: Option<String>,
+    pub extra_headers: BTreeMap<String, String>,
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl AnthropicDriver {
@@ -1416,6 +1459,8 @@ impl AnthropicDriver {
             profile,
             api_key,
             base_url_override: None,
+            extra_headers: BTreeMap::new(),
+            extra_body: None,
         }
     }
 
@@ -1436,7 +1481,8 @@ impl AnthropicDriver {
         Url::parse(&full).map_err(|e| LlmError::InvalidUrl(e.to_string()))
     }
 
-    fn headers(&self) -> HeaderMap {
+    fn headers(&self) -> Result<HeaderMap, LlmError> {
+        validate_custom_headers(&self.extra_headers)?;
         let mut h = HeaderMap::new();
         h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         h.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
@@ -1446,11 +1492,18 @@ impl AnthropicDriver {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if let Ok(val) = HeaderValue::from_str(key) {
-                h.insert("x-api-key", val);
-            }
+            let val = HeaderValue::from_str(key)
+                .map_err(|_| LlmError::InvalidConfig("API Key 包含非法请求头字符。".into()))?;
+            h.insert("x-api-key", val);
         }
-        h
+        for (k, v) in &self.extra_headers {
+            let name = reqwest::header::HeaderName::from_bytes(k.trim().as_bytes())
+                .map_err(|_| LlmError::InvalidConfig(format!("自定义请求头名称不合法: {k}")))?;
+            let val = HeaderValue::from_str(v)
+                .map_err(|_| LlmError::InvalidConfig(format!("自定义请求头 {k} 的值无效。")))?;
+            h.insert(name, val);
+        }
+        Ok(h)
     }
 
     fn build_payload(&self, req: &ChatRequest) -> serde_json::Value {
@@ -1521,6 +1574,7 @@ impl AnthropicDriver {
                 }
             }
         }
+        merge_extra_body(&mut body, self.extra_body.as_ref(), &req.model, req.stream);
         body
     }
 }
@@ -1539,10 +1593,11 @@ impl LlmGateway for AnthropicDriver {
     ) -> Result<ChatResponse, LlmError> {
         req.stream = false;
         let url = self.endpoint("messages")?;
+        let headers = self.headers()?;
         let payload = self.build_payload(&req);
         let builder = http
             .request(reqwest::Method::POST, url.as_str())?
-            .headers(self.headers())
+            .headers(headers)
             .timeout(Duration::from_secs(120))
             .json(&payload);
         let resp = tokio::select! {
@@ -1614,10 +1669,11 @@ impl LlmGateway for AnthropicDriver {
     ) -> Result<ChatResponse, LlmError> {
         req.stream = true;
         let url = self.endpoint("messages")?;
+        let headers = self.headers()?;
         let payload = self.build_payload(&req);
         let builder = http
             .request(reqwest::Method::POST, url.as_str())?
-            .headers(self.headers())
+            .headers(headers)
             .timeout(Duration::from_secs(180))
             .json(&payload);
         let resp = tokio::select! {
@@ -1712,9 +1768,10 @@ impl LlmGateway for AnthropicDriver {
 
     async fn list_models(&self, http: &HttpClient) -> Result<Vec<String>, LlmError> {
         let url = self.endpoint("models")?;
+        let headers = self.headers()?;
         let resp = http
             .request(reqwest::Method::GET, url.as_str())?
-            .headers(self.headers())
+            .headers(headers)
             .timeout(Duration::from_secs(20))
             .send()
             .await?;
@@ -1796,6 +1853,10 @@ pub fn build_llm_gateway_with_override(
             profile,
             api_key,
             base_url_override,
+            extra_headers: override_cfg
+                .map(|o| o.custom_headers.clone())
+                .unwrap_or_default(),
+            extra_body: override_cfg.and_then(|o| o.extra_body.clone()),
         }),
         _ => Box::new(OpenAiCompatDriver {
             profile,
@@ -1845,12 +1906,13 @@ impl DocumentParser for VisionLlmOcrDriver {
     }
 }
 
-/// Wrapper applying user `ProviderOverride` defaults (`clear_thinking`, `provider_pin`)
-/// to any `LlmGateway` request that leaves them unset.
+/// Wrapper applying user `ProviderOverride` defaults (`clear_thinking`, `provider_pin`,
+/// `reasoning_level`) to any `LlmGateway` request that leaves them unset.
 pub struct OverrideLlmGateway {
     pub inner: Box<dyn LlmGateway>,
     pub clear_thinking: Option<bool>,
     pub provider_pin: Option<String>,
+    pub reasoning_level: Option<ReasoningLevel>,
 }
 
 #[async_trait]
@@ -1871,6 +1933,13 @@ impl LlmGateway for OverrideLlmGateway {
         if req.provider_pin.is_none() {
             req.provider_pin = self.provider_pin.clone();
         }
+        if req.reasoning_level.is_none() {
+            let ov = ProviderOverride {
+                reasoning_level: self.reasoning_level,
+                ..ProviderOverride::default()
+            };
+            req.reasoning_level = resolve_effective_reasoning_level(req.thinking, Some(&ov));
+        }
         self.inner.complete(req, http, cancel).await
     }
 
@@ -1886,6 +1955,13 @@ impl LlmGateway for OverrideLlmGateway {
         }
         if req.provider_pin.is_none() {
             req.provider_pin = self.provider_pin.clone();
+        }
+        if req.reasoning_level.is_none() {
+            let ov = ProviderOverride {
+                reasoning_level: self.reasoning_level,
+                ..ProviderOverride::default()
+            };
+            req.reasoning_level = resolve_effective_reasoning_level(req.thinking, Some(&ov));
         }
         self.inner.stream_chat(req, http, tx, cancel).await
     }
@@ -2134,12 +2210,12 @@ mod tests {
     async fn rerank_honors_base_url_override_and_offline_lock_preserves_variant() {
         let body = r#"{"results":[{"index":0,"relevance_score":0.95}]}"#.to_string();
         let override_base = serve_http_once("application/json", body).await;
-        // Offline lock ON proves request hits loopback override, NOT public siliconflow.cn rerank_url!
+        // Offline lock ON proves request hits loopback override, NOT public dashscope rerank_url!
         let http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
-        let mut drv = OpenAiCompatDriver::new(find_preset("siliconflow"), Some("k".into()));
+        let mut drv = OpenAiCompatDriver::new(find_preset("dashscope"), Some("k".into()));
         drv.base_url_override = Some(override_base);
         let items = drv
-            .rerank("BAAI/bge-reranker-v2-m3", "q", &["doc".into()], 1, &http)
+            .rerank("qwen3.7-text-rerank", "q", &["doc".into()], 1, &http)
             .await
             .unwrap();
         assert_eq!(items.len(), 1);
@@ -2396,5 +2472,165 @@ mod tests {
             drv.embed("m", &["a".into(), "b".into()], &http).await,
             Err(LlmError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn resolve_effective_reasoning_level_matrix_and_zero_injection_invariant() {
+        let levels = [
+            None,
+            Some(ReasoningLevel::Off),
+            Some(ReasoningLevel::Low),
+            Some(ReasoningLevel::Medium),
+            Some(ReasoningLevel::High),
+            Some(ReasoningLevel::Xhigh),
+            Some(ReasoningLevel::Max),
+        ];
+        let modes = [
+            ThinkingMode::Default,
+            ThinkingMode::Disabled,
+            ThinkingMode::Enabled,
+        ];
+
+        for mode in modes {
+            // Strict invariant: unconfigured override ALWAYS resolves to None
+            assert_eq!(resolve_effective_reasoning_level(mode, None), None);
+            let empty_ov = ProviderOverride::default();
+            assert_eq!(
+                resolve_effective_reasoning_level(mode, Some(&empty_ov)),
+                None
+            );
+
+            for configured in levels {
+                let ov = ProviderOverride {
+                    reasoning_level: configured,
+                    ..ProviderOverride::default()
+                };
+                let got = resolve_effective_reasoning_level(mode, Some(&ov));
+                let expected = match (mode, configured) {
+                    (_, None) => None,
+                    (ThinkingMode::Default, Some(l)) => Some(l),
+                    (ThinkingMode::Disabled, Some(_)) => Some(ReasoningLevel::Off),
+                    (ThinkingMode::Enabled, Some(ReasoningLevel::Off)) => {
+                        Some(ReasoningLevel::High)
+                    }
+                    (ThinkingMode::Enabled, Some(l)) => Some(l),
+                };
+                assert_eq!(got, expected, "mode={mode:?}, configured={configured:?}");
+            }
+        }
+
+        // Verify zero payload injection when reasoning_level is None
+        let local = find_preset("custom_local");
+        let base_req =
+            ChatRequest::simple("qwen3-8b", vec![ChatMessage::text(ChatRole::User, "hi")]);
+        let chat_none = build_openai_chat_payload(&local, &base_req).unwrap();
+        assert!(chat_none.get("reasoning_effort").is_none());
+        assert!(chat_none.get("chat_template_kwargs").is_none());
+        let resp_none = build_openai_responses_payload(&base_req, None);
+        assert!(resp_none.get("reasoning").is_none());
+
+        // Verify Off and all active levels on both Chat Completions and Responses payloads
+        for (level, effort, enable_thinking) in [
+            (ReasoningLevel::Off, "none", false),
+            (ReasoningLevel::Low, "low", true),
+            (ReasoningLevel::Medium, "medium", true),
+            (ReasoningLevel::High, "high", true),
+            (ReasoningLevel::Xhigh, "xhigh", true),
+            (ReasoningLevel::Max, "max", true),
+        ] {
+            let mut req = base_req.clone();
+            req.reasoning_level = Some(level);
+            req.thinking = if level == ReasoningLevel::Off {
+                ThinkingMode::Disabled
+            } else {
+                ThinkingMode::Enabled
+            };
+
+            let chat_body = build_openai_chat_payload(&local, &req).unwrap();
+            assert_eq!(chat_body["reasoning_effort"], effort);
+            assert_eq!(
+                chat_body["chat_template_kwargs"]["enable_thinking"],
+                enable_thinking
+            );
+            assert!(
+                chat_body.get("thinking").is_none(),
+                "custom_local with reasoning_level should not emit duplicate top-level thinking"
+            );
+
+            let resp_body = build_openai_responses_payload(&req, None);
+            assert_eq!(resp_body["reasoning"]["effort"], effort);
+        }
+
+        // GLM guard still rejects reasoning_level = Off on GLM-5.3+
+        let glm = find_preset("zhipu_glm");
+        let mut glm_req =
+            ChatRequest::simple("glm-5.4", vec![ChatMessage::text(ChatRole::User, "hi")]);
+        glm_req.reasoning_level = Some(ReasoningLevel::Off);
+        assert!(matches!(
+            build_openai_chat_payload(&glm, &glm_req),
+            Err(LlmError::UnsupportedThinkingConfig(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn anthropic_driver_honors_custom_headers_and_extra_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+            let lower = raw.to_ascii_lowercase();
+            assert!(lower.contains("x-gateway-tenant: team-alpha"), "{raw}");
+            let (_, body_str) = raw.split_once("\r\n\r\n").unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(body_str).unwrap();
+            assert_eq!(parsed["model"], "claude-sonnet-5-6");
+            assert_eq!(parsed["stream"], false);
+            assert_eq!(parsed["top_k"], 40);
+            assert_eq!(parsed["metadata"]["user_id"], "u-1");
+
+            let resp_body = r#"{"model":"claude-sonnet-5-6","content":[{"type":"text","text":"anthropic-gw-ok"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let mut custom_headers = BTreeMap::new();
+        custom_headers.insert("X-Gateway-Tenant".into(), "team-alpha".into());
+        let mut extra_body = serde_json::Map::new();
+        extra_body.insert("top_k".into(), serde_json::json!(40));
+        extra_body.insert("metadata".into(), serde_json::json!({"user_id": "u-1"}));
+        // Authoritative fields must not be spoofed by extra_body
+        extra_body.insert("model".into(), serde_json::json!("spoofed"));
+        extra_body.insert("stream".into(), serde_json::json!(true));
+
+        let ov = ProviderOverride {
+            base_url: Some(format!("http://{addr}")),
+            custom_headers,
+            extra_body: Some(extra_body),
+            ..ProviderOverride::default()
+        };
+        let gw = build_llm_gateway_with_override(
+            find_preset("anthropic"),
+            Some("sk-ant-test".into()),
+            Some(&ov),
+        );
+        let http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
+        let res = gw
+            .complete(
+                ChatRequest::simple(
+                    "claude-sonnet-5-6",
+                    vec![ChatMessage::text(ChatRole::User, "hello")],
+                ),
+                &http,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        srv.await.unwrap();
+        assert_eq!(res.content, "anthropic-gw-ok");
     }
 }

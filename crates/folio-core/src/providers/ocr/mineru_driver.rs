@@ -26,6 +26,49 @@ use crate::providers::ocr::{
 
 const MINERU_CANCEL_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// Exponential polling backoff (`initial -> 2x -> ... -> cap`, e.g. `15ms -> 30ms -> 60ms -> 100ms`)
+/// so fast local MinerU pages complete with minimal polling latency while long jobs stay quiet.
+async fn poll_with_backoff_until_ready<T, F, Fut, OnCancel, CancelFut>(
+    initial_interval: Duration,
+    max_interval: Duration,
+    deadline: tokio::time::Instant,
+    label: &str,
+    cancel: &CancellationToken,
+    mut step: F,
+    mut on_cancel: OnCancel,
+) -> Result<T, OcrError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<PollOutcome<T>, OcrError>>,
+    OnCancel: FnMut() -> CancelFut,
+    CancelFut: std::future::Future<Output = ()>,
+{
+    let cap = max_interval.max(initial_interval);
+    let mut wait = initial_interval;
+    loop {
+        if cancel.is_cancelled() {
+            on_cancel().await;
+            return Err(OcrError::Canceled);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(OcrError::Timeout(label.into()));
+        }
+        match step().await? {
+            PollOutcome::Ready(val) => return Ok(val),
+            PollOutcome::Pending => {
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        on_cancel().await;
+                        return Err(OcrError::Canceled);
+                    }
+                    _ = tokio::time::sleep(wait) => {}
+                }
+                wait = wait.saturating_mul(2).min(cap);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExtractedMinerUZip {
     pub middle_json: Vec<u8>,
@@ -720,7 +763,7 @@ impl MinerUV1Driver {
             base_url: base_url.into().trim_end_matches('/').into(),
             api_key,
             cloud_mode: false,
-            poll_interval: Duration::from_millis(150),
+            poll_interval: Duration::from_millis(15),
             timeout: Duration::from_secs(300),
         }
     }
@@ -754,6 +797,37 @@ impl MinerUV1Driver {
         } else {
             req
         }
+    }
+
+    pub fn format_contiguous_page_range(page_indices: &[u32]) -> Option<String> {
+        if page_indices.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<u32> = page_indices.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut ranges = Vec::new();
+        let mut start = sorted[0];
+        let mut prev = sorted[0];
+        for &p in &sorted[1..] {
+            if p == prev + 1 {
+                prev = p;
+            } else {
+                if start == prev {
+                    ranges.push(format!("{}", start + 1));
+                } else {
+                    ranges.push(format!("{}-{}", start + 1, prev + 1));
+                }
+                start = p;
+                prev = p;
+            }
+        }
+        if start == prev {
+            ranges.push(format!("{}", start + 1));
+        } else {
+            ranges.push(format!("{}-{}", start + 1, prev + 1));
+        }
+        Some(ranges.join(","))
     }
 
     pub async fn cancel_task(&self, task_id: &str, http: &HttpClient) -> Result<(), OcrError> {
@@ -863,8 +937,9 @@ impl MinerUV1Driver {
         send_and_read_ok_until(put, MAX_HTTP_JSON_BYTES, cancel, dl, &task_id).await?;
 
         let poll_url = format!("{}/tasks/{task_id}", self.base_url);
-        let result_url = poll_until_ready(
+        let result_url = poll_with_backoff_until_ready(
             self.poll_interval,
+            Duration::from_millis(100),
             dl,
             &task_id,
             cancel,
@@ -1346,5 +1421,18 @@ mod tests {
             ("doc-rt", ParseTier::Basic, 11)
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn format_contiguous_page_range_batches_runs_into_1_based_mineru_ranges() {
+        assert_eq!(MinerUV1Driver::format_contiguous_page_range(&[]), None);
+        assert_eq!(
+            MinerUV1Driver::format_contiguous_page_range(&[0]),
+            Some("1".into())
+        );
+        assert_eq!(
+            MinerUV1Driver::format_contiguous_page_range(&[2, 0, 1, 2, 5, 6, 9]),
+            Some("1-3,6-7,10".into())
+        );
     }
 }

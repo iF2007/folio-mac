@@ -80,6 +80,16 @@ fn validate_doc_invariants(doc: &ParsedDocument, label: &str) {
             b.x1 > b.x0 && b.y1 > b.y0,
             "degenerate bbox in {label}: {b:?}"
         );
+        if page.blocks.len() > 1 {
+            let is_placeholder = (b.x0 - 0.05).abs() < 1e-4
+                && (b.y0 - 0.05).abs() < 1e-4
+                && (b.x1 - 0.95).abs() < 1e-4
+                && (b.y1 - 0.95).abs() < 1e-4;
+            assert!(
+                !is_placeholder,
+                "placeholder bbox [0.05,0.05,0.95,0.95] leaked in {label}: {b:?}"
+            );
+        }
         assert!(
             blk.image_path.is_none(),
             "VlmOcrDriver must never emit dangling image_path in {label}: {:?}",

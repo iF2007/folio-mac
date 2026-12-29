@@ -363,6 +363,11 @@ pub struct LlamaServerCapabilities {
     pub reasoning_budget: bool,
     pub image_min_tokens: bool,
     pub image_max_tokens: bool,
+    pub cache_type_k: bool,
+    pub cache_type_v: bool,
+    pub batch_size: bool,
+    pub ubatch_size: bool,
+    pub cache_reuse: bool,
 }
 
 impl LlamaServerCapabilities {
@@ -372,6 +377,11 @@ impl LlamaServerCapabilities {
             reasoning_budget: help.contains("--reasoning-budget"),
             image_min_tokens: help.contains("--image-min-tokens"),
             image_max_tokens: help.contains("--image-max-tokens"),
+            cache_type_k: help.contains("--cache-type-k") || help.contains("-ctk"),
+            cache_type_v: help.contains("--cache-type-v") || help.contains("-ctv"),
+            batch_size: help.contains("--batch-size"),
+            ubatch_size: help.contains("--ubatch-size"),
+            cache_reuse: help.contains("--cache-reuse"),
         }
     }
 }
@@ -646,6 +656,18 @@ pub fn build_llama_server_args(
     ];
     if caps.kv_unified {
         args.push("--kv-unified".into());
+    }
+    if caps.cache_type_k {
+        args.extend(["-ctk".into(), "q8_0".into()]);
+    }
+    if caps.cache_type_v {
+        args.extend(["-ctv".into(), "q8_0".into()]);
+    }
+    if caps.batch_size {
+        args.extend(["-b".into(), "2048".into()]);
+    }
+    if caps.ubatch_size {
+        args.extend(["-ub".into(), "512".into()]);
     }
     if profile.disable_thinking && caps.reasoning_budget {
         args.extend(["--reasoning-budget".into(), "0".into()]);
@@ -1061,13 +1083,18 @@ mod tests {
     #[test]
     fn capability_probe_parses_optional_flags_and_gates_cli_args() {
         let full = LlamaServerCapabilities::from_help_text(
-            "--kv-unified\n--reasoning-budget N\n--image-min-tokens N\n--image-max-tokens N\n",
+            "--kv-unified\n--reasoning-budget N\n--image-min-tokens N\n--image-max-tokens N\n-ctk, --cache-type-k TYPE\n-ctv, --cache-type-v TYPE\n-b, --batch-size N\n-ub, --ubatch-size N\n--cache-reuse N\n",
         );
         assert!(
             full.kv_unified
                 && full.reasoning_budget
                 && full.image_min_tokens
                 && full.image_max_tokens
+                && full.cache_type_k
+                && full.cache_type_v
+                && full.batch_size
+                && full.ubatch_size
+                && full.cache_reuse
         );
         let args_full = build_llama_server_args(
             &OVIS_OCR3_PROFILE,
@@ -1078,6 +1105,10 @@ mod tests {
         );
         for flag in [
             "--kv-unified",
+            "-ctk",
+            "-ctv",
+            "-b",
+            "-ub",
             "--reasoning-budget",
             "--image-min-tokens",
             "--image-max-tokens",
@@ -1098,6 +1129,10 @@ mod tests {
         );
         for opt in [
             "--kv-unified",
+            "-ctk",
+            "-ctv",
+            "-b",
+            "-ub",
             "--reasoning-budget",
             "--image-min-tokens",
             "--image-max-tokens",

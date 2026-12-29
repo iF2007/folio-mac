@@ -296,13 +296,17 @@ pub fn model_capability_meta(
             Some("完整 safetensors 仓库无固定预置文件清单，且 Folio 不托管 mlx-vlm 进程；请在终端运行 mlx-vlm 服务后通过上方接口地址连接。".into()),
             vec!["mlx_vlm".into()],
         ),
-        "google/embeddinggemma-2"
-        | "Qwen/Qwen3-Embedding-0.6B"
-        | "Qwen/Qwen3-Reranker-0.6B" => (
+        "google/embeddinggemma-2" | "Qwen/Qwen3-Embedding-0.6B" => (
             false,
             LocalInferenceSupport::Unsupported,
-            Some("Folio 不托管 oMLX / 外部向量推理进程且无固定权重文件清单；请在 oMLX 或 llama.cpp 中加载模型后连接本机端点。".into()),
-            vec!["omlx".into(), "llama_cpp".into()],
+            Some("Folio 不托管 oMLX 向量服务进程且 MLX/Safetensors 权重无固定单文件清单；请在 oMLX 中加载该模型后连接本机端点（GGUF 向量请通过 llama.cpp 加载 Q8_0 权重）。".into()),
+            vec!["omlx".into()],
+        ),
+        "Qwen/Qwen3-Reranker-0.6B" => (
+            false,
+            LocalInferenceSupport::Unsupported,
+            Some("Folio 不托管外部 llama-server 重排进程（oMLX 无原生 /rerank 接口）；请在 llama.cpp 中加载 GGUF 重排权重后连接本机端点。".into()),
+            vec!["llama_cpp".into()],
         ),
         _ => (
             false,
@@ -2982,20 +2986,25 @@ mod tests {
         assert_eq!(mlx.provider_ids, vec!["mlx_vlm"]);
         assert!(mlx.unsupported_reason.is_some());
 
-        for id in [
-            "google/embeddinggemma-2",
-            "Qwen/Qwen3-Embedding-0.6B",
-            "Qwen/Qwen3-Reranker-0.6B",
-        ] {
+        for id in ["google/embeddinggemma-2", "Qwen/Qwen3-Embedding-0.6B"] {
             let item = by_id(id);
             assert!(!item.downloadable, "{id}");
             assert_eq!(
                 item.local_inference_support,
                 LocalInferenceSupport::Unsupported
             );
-            assert_eq!(item.provider_ids, vec!["omlx", "llama_cpp"]);
+            assert_eq!(item.provider_ids, vec!["omlx"], "{id}");
             assert!(item.unsupported_reason.is_some());
         }
+
+        let reranker = by_id("Qwen/Qwen3-Reranker-0.6B");
+        assert!(!reranker.downloadable);
+        assert_eq!(
+            reranker.local_inference_support,
+            LocalInferenceSupport::Unsupported
+        );
+        assert_eq!(reranker.provider_ids, vec!["llama_cpp"]);
+        assert!(reranker.unsupported_reason.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

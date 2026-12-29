@@ -19,6 +19,12 @@
   --color-accent-blue-btn: var(--folio-blue-btn);
   --color-accent-blue-soft: var(--folio-blue-soft);
   --color-accent-blue-border: var(--folio-blue-border);
+  --color-local-text: var(--folio-local-text);
+  --color-local-bg: var(--folio-local-bg);
+  --color-local-border: var(--folio-local-border);
+  --color-cloud-text: var(--folio-cloud-text);
+  --color-cloud-bg: var(--folio-cloud-bg);
+  --color-cloud-border: var(--folio-cloud-border);
   --color-status-ok: var(--folio-ok);
   --color-status-warn: var(--folio-warn);
   --color-danger: var(--folio-danger);
@@ -46,6 +52,14 @@
   --folio-blue-soft: oklch(0.65 0.17 258 / 0.24);
   --folio-blue-border: oklch(0.68 0.16 258 / 0.60);
 
+  /* Semantic Local (Emerald) vs Cloud (Indigo) route tokens */
+  --folio-local-text: #34d399;
+  --folio-local-bg: rgba(16, 185, 129, 0.14);
+  --folio-local-border: rgba(52, 211, 153, 0.38);
+  --folio-cloud-text: #818cf8;
+  --folio-cloud-bg: rgba(99, 102, 241, 0.16);
+  --folio-cloud-border: rgba(129, 140, 248, 0.42);
+
   --folio-ok: #4cb782;
   --folio-warn: #d99b43;
   --folio-danger: #f28b92;
@@ -58,30 +72,43 @@
   scrollbar-color: var(--folio-scrollbar-thumb) var(--folio-scrollbar-track);
 }
 
-/* Warm Paper Light (explicit override or system preference when meta allows light) */
+/* Crisp Daylight Paper Light (explicit override or system preference when meta allows light) */
 :root[data-theme="light"],
 :root:has(> head > meta[name="color-scheme"][content="light"]) {
   color-scheme: light;
-  --folio-canvas: #faf8f4;
-  --folio-surface: #f2efe9;
+  --folio-canvas: #ffffff;
+  --folio-surface: #f6f8fa;
   --folio-surface-elevated: #ffffff;
-  --folio-hairline: #e2ddd3;
-  --folio-ink: #1d1c1a;
-  --folio-ink-secondary: #53504a;
-  --folio-ink-muted: #635e56;
-  --folio-amber: #b87414;
-  --folio-amber-text: #8f5608;
-  --folio-amber-soft: oklch(0.72 0.14 70 / 0.15);
-  --folio-blue: #1d56d8;
-  --folio-blue-btn: #1d56d8;
-  --folio-blue-soft: oklch(0.55 0.2 260 / 0.16);
-  --folio-blue-border: oklch(0.52 0.2 260 / 0.50);
-  --folio-ok: #1b6f44;
-  --folio-warn: #8f5608;
-  --folio-danger: #b4232c;
-  --folio-danger-btn: #b4232c;
-  --folio-scrollbar-track: #f2efe9;
-  --folio-scrollbar-thumb: #8a8377;
+  --folio-hairline: #e2e8f0;
+  --folio-ink: #0f172a;
+  --folio-ink-secondary: #334155;
+  --folio-ink-muted: #64748b;
+
+  /* 5-way sync highlight: crisp golden-amber */
+  --folio-amber: #d97706;
+  --folio-amber-text: #b45309;
+  --folio-amber-soft: rgba(245, 158, 11, 0.12);
+
+  /* Primary interactive blue */
+  --folio-blue: #2563eb;
+  --folio-blue-btn: #2563eb;
+  --folio-blue-soft: rgba(37, 99, 235, 0.10);
+  --folio-blue-border: rgba(37, 99, 235, 0.38);
+
+  /* Semantic Local (Emerald) vs Cloud (Indigo) route tokens */
+  --folio-local-text: #047857;
+  --folio-local-bg: rgba(16, 185, 129, 0.10);
+  --folio-local-border: rgba(16, 185, 129, 0.34);
+  --folio-cloud-text: #4338ca;
+  --folio-cloud-bg: rgba(99, 102, 241, 0.10);
+  --folio-cloud-border: rgba(99, 102, 241, 0.34);
+
+  --folio-ok: #059669;
+  --folio-warn: #b45309;
+  --folio-danger: #dc2626;
+  --folio-danger-btn: #dc2626;
+  --folio-scrollbar-track: #f1f5f9;
+  --folio-scrollbar-thumb: #94a3b8;
 }
 
 html,

@@ -193,8 +193,8 @@ export function SystemToolsSection({
   }
 
   return (
-    <section className="space-y-4 rounded-lg border border-hairline bg-surface p-5">
-      <div className="space-y-1">
+    <section className="space-y-3 rounded-lg border border-hairline bg-surface p-3.5">
+      <div className="space-y-0.5">
         <h2 className="text-sm font-semibold text-ink">系统工具与词典</h2>
         <p className="text-xs text-ink-secondary">
           管理离线 .mdx 词典、本机只读 MCP、无凭据全库备份与 MinerU 阶段基准分析。
@@ -202,7 +202,7 @@ export function SystemToolsSection({
       </div>
 
       {/* Offline .mdx Dictionaries */}
-      <div className="rounded-md border border-hairline bg-canvas/50 p-3.5 space-y-2.5">
+      <div className="rounded-md border border-hairline bg-canvas/50 p-3 space-y-2">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-xs font-medium text-ink">
             <BookText className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />
@@ -247,8 +247,8 @@ export function SystemToolsSection({
       </div>
 
       {/* Local Read-Only MCP Server */}
-      <div className="flex items-center justify-between gap-4 rounded-md border border-hairline bg-canvas/50 p-3.5">
-        <div className="space-y-1">
+      <div className="flex items-center justify-between gap-4 rounded-md border border-hairline bg-canvas/50 p-3">
+        <div className="space-y-0.5">
           <div className="flex items-center gap-2 text-xs font-medium text-ink">
             <Server className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />
             <span>本机只读 MCP 服务</span>
@@ -268,8 +268,8 @@ export function SystemToolsSection({
       </div>
 
       {/* Full Library Backup & Restore */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-hairline bg-canvas/50 p-3.5">
-        <div className="space-y-1">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-hairline bg-canvas/50 p-3">
+        <div className="space-y-0.5">
           <p className="text-xs font-medium text-ink">全库备份与恢复</p>
           <p className="text-[11px] text-ink-muted">
             导出 SQLite 快照与书库文件，自动剔除 secrets 表密文与 master.dek 主密钥。
@@ -288,7 +288,7 @@ export function SystemToolsSection({
       </div>
 
       {/* MINERU_PROFILE_STAGES=1 Benchmark Log Analyzer */}
-      <div className="rounded-md border border-hairline bg-canvas/50 p-3.5 space-y-2.5">
+      <div className="rounded-md border border-hairline bg-canvas/50 p-3 space-y-2">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-xs font-medium text-ink">
             <Gauge className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />
@@ -319,7 +319,7 @@ export function SystemToolsSection({
       </div>
 
       {/* Backend Benchmark Report Comparison */}
-      <details className="rounded-md border border-hairline bg-canvas/50 p-3.5">
+      <details className="rounded-md border border-hairline bg-canvas/50 p-3">
         <summary className="flex cursor-pointer items-center gap-2 text-xs font-medium text-ink select-none">
           <BarChart3 className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />
           <span>后端吞吐报告对比</span>

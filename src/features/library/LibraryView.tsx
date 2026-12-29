@@ -197,7 +197,7 @@ export function LibraryView({
   return (
     <section
       className={cn(
-        'mx-auto flex w-full max-w-5xl flex-1 flex-col gap-5 rounded-xl pb-10 transition-colors',
+        'mx-auto flex w-full max-w-5xl flex-1 flex-col gap-3.5 rounded-xl pb-6 transition-colors',
         draggingOver && 'ring-2 ring-accent-blue ring-offset-4 ring-offset-canvas',
       )}
       onDragOver={(e) => {
@@ -248,7 +248,7 @@ export function LibraryView({
 
       {/* Compact First-Run Readiness Strip */}
       <div
-        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-hairline bg-surface px-3.5 py-2.5 text-xs"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-hairline bg-surface px-3 py-2 text-xs"
         data-testid="readiness-strip"
       >
         <div className="flex flex-wrap items-center gap-2">
@@ -278,7 +278,7 @@ export function LibraryView({
             <button
               type="button"
               data-testid="ocr-readiness-pill"
-              onClick={() => onOpenSettings('overview')}
+              onClick={() => onOpenSettings('providers', 'mineru_local')}
               className="inline-flex items-center gap-1.5 rounded-full border border-hairline bg-surface-elevated px-2.5 py-0.5 text-[11px] font-medium text-ink-secondary hover:border-ink-muted hover:text-ink cursor-pointer"
             >
               <CheckCircle2
@@ -429,7 +429,7 @@ export function LibraryView({
           footer={!desktopConnected ? PREVIEW_MODE_NOTICE : undefined}
         />
       ) : (
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:grid-cols-3">
           {filtered.map((book) => {
             const isActive = book.id === activeBookId
             const hasPages = book.page_count > 0
@@ -454,18 +454,23 @@ export function LibraryView({
                 : isMineruBook
                   ? normalizedTier
                   : profile.short_label
+            const showParseModeBadge = !isEpub && book.parse_mode && book.parse_mode !== 'auto'
+            const showEngineBadge =
+              !isEpub &&
+              Boolean(book.engine_id) &&
+              book.engine_id?.toLowerCase() !== tierBadgeText.toLowerCase()
             return (
               <article
                 key={book.id}
                 data-testid={`book-card-${book.id}`}
                 className={cn(
-                  'group flex flex-col justify-between rounded-lg border p-4 transition-colors',
+                  'group flex flex-col justify-between rounded-lg border p-3.5 transition-colors',
                   isActive
                     ? 'border-accent-blue-border bg-accent-blue-soft/35 ring-1 ring-accent-blue/30'
                     : 'border-hairline bg-surface hover:border-ink-muted/70',
                 )}
               >
-                <div className="space-y-2.5">
+                <div className="space-y-2">
                   <div className="flex items-start justify-between gap-2">
                     <h2 className="min-w-0 line-clamp-2 break-words text-sm font-medium text-ink">
                       {book.title}
@@ -481,12 +486,12 @@ export function LibraryView({
                     >
                       {tierBadgeText}
                     </Badge>
-                    {!isEpub && <Badge tone="neutral">{book.parse_mode}</Badge>}
-                    {!isEpub && book.engine_id && <Badge tone="neutral">{book.engine_id}</Badge>}
+                    {showParseModeBadge && <Badge tone="neutral">{book.parse_mode}</Badge>}
+                    {showEngineBadge && <Badge tone="neutral">{book.engine_id}</Badge>}
                   </div>
                 </div>
 
-                <div className="mt-4 space-y-2">
+                <div className="mt-2.5 space-y-1.5">
                   <div className="flex items-center justify-between text-[11px] text-ink-muted tabular-nums">
                     <span>
                       {hasPages

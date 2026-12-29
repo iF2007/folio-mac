@@ -508,6 +508,70 @@ pub enum CustomGatewayProtocol {
     Responses,
 }
 
+/// Configured reasoning intensity for custom local OpenAI-compatible gateways.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningLevel {
+    Off,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl ReasoningLevel {
+    pub const fn as_effort_str(self) -> &'static str {
+        match self {
+            Self::Off => "none",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+pub const fn default_custom_cloud_protocol() -> ProviderProtocol {
+    ProviderProtocol::OpenaiCompat
+}
+
+/// User-defined custom cloud gateway persisted in [`ServiceHubConfig`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomCloudGateway {
+    /// Stable ID prefixed with `"custom_cloud_"` (validated ASCII alphanumeric + `_` + `-`, <= 48 chars, unique).
+    pub id: String,
+    pub name: String,
+    /// `ProviderProtocol::OpenaiCompat` or `ProviderProtocol::AnthropicMessages`.
+    #[serde(default = "default_custom_cloud_protocol")]
+    pub protocol: ProviderProtocol,
+    /// Non-empty valid `http://` or `https://` URL.
+    pub base_url: String,
+    #[serde(default)]
+    pub capabilities: Vec<CapabilityId>,
+    #[serde(default)]
+    pub default_models: Vec<String>,
+    #[serde(default)]
+    pub notes: String,
+    /// Optional explicit SecretVault key ID; defaults to `format!("{id}_api_key")` when `None`.
+    /// Preserved for lossless migration of removed legacy presets (e.g. `"siliconflow"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_key_id: Option<String>,
+}
+
+impl CustomCloudGateway {
+    /// Resolve the SecretVault key ID for this custom cloud gateway.
+    pub fn effective_secret_key_id(&self) -> String {
+        self.secret_key_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{}_api_key", self.id))
+    }
+}
+
 /// SecretVault key identifier storing the optional encrypted proxy password.
 pub const PROXY_PASSWORD_SECRET_ID: &str = "proxy_password";
 
@@ -649,6 +713,9 @@ pub struct ProviderOverride {
     /// Selected or manually entered default model ID for this provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
+    /// Configured reasoning level for custom local gateways (`None` = omit / provider default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_level: Option<ReasoningLevel>,
     /// Custom HTTP request headers (`header-name -> header-value`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_headers: BTreeMap<String, String>,
@@ -681,6 +748,8 @@ pub struct ServiceHubConfig {
     pub routes: Vec<CapabilityRoute>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider_overrides: BTreeMap<String, ProviderOverride>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_cloud_gateways: Vec<CustomCloudGateway>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -841,6 +910,7 @@ mod tests {
             serde_json::from_str(r#"{"base_url":"http://127.0.0.1:1234/v1"}"#).unwrap();
         assert_eq!(legacy_ov.api_protocol, None);
         assert_eq!(legacy_ov.default_model, None);
+        assert_eq!(legacy_ov.reasoning_level, None);
         assert!(legacy_ov.custom_headers.is_empty());
         assert_eq!(legacy_ov.extra_body, None);
 
@@ -849,6 +919,7 @@ mod tests {
                 "base_url":"http://127.0.0.1:1234/v1",
                 "api_protocol":"responses",
                 "default_model":"qwen3-8b",
+                "reasoning_level":"xhigh",
                 "custom_headers":{"X-Custom":"val"},
                 "extra_body":{"top_p":0.9,"reasoning":{"effort":"medium"}}
             }"#,
@@ -856,6 +927,35 @@ mod tests {
         .unwrap();
         assert_eq!(full_ov.api_protocol, Some(CustomGatewayProtocol::Responses));
         assert_eq!(full_ov.default_model.as_deref(), Some("qwen3-8b"));
+        assert_eq!(full_ov.reasoning_level, Some(ReasoningLevel::Xhigh));
+        for (level, wire) in [
+            (ReasoningLevel::Off, "\"off\""),
+            (ReasoningLevel::Low, "\"low\""),
+            (ReasoningLevel::Medium, "\"medium\""),
+            (ReasoningLevel::High, "\"high\""),
+            (ReasoningLevel::Xhigh, "\"xhigh\""),
+            (ReasoningLevel::Max, "\"max\""),
+        ] {
+            assert_eq!(serde_json::to_string(&level).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<ReasoningLevel>(wire).unwrap(), level);
+        }
+
+        let gw: CustomCloudGateway = serde_json::from_str(
+            r#"{
+                "id":"custom_cloud_lab",
+                "name":"Lab Gateway",
+                "base_url":"https://gw.example.com/v1",
+                "capabilities":["chat","translation"]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(gw.protocol, ProviderProtocol::OpenaiCompat);
+        assert_eq!(gw.effective_secret_key_id(), "custom_cloud_lab_api_key");
+        let migrated_gw = CustomCloudGateway {
+            secret_key_id: Some("siliconflow".into()),
+            ..gw
+        };
+        assert_eq!(migrated_gw.effective_secret_key_id(), "siliconflow");
         assert_eq!(
             full_ov.custom_headers.get("X-Custom").map(String::as_str),
             Some("val")

@@ -4,7 +4,7 @@ pub mod pdf_bridge;
 pub mod protocol;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use commands::AppState;
@@ -110,6 +110,9 @@ pub fn run() {
             let local_vlm_port = local_vlm_mgr.active_port_handle();
             let pdf_backend: Arc<dyn folio_core::NativePdfBackend> =
                 Arc::from(pdf_bridge::create_platform_pdf_backend());
+            let local_vlm_parallel = folio_core::providers::ocr::vlm::OVIS_OCR3_PROFILE
+                .default_parallel
+                .max(2) as usize;
 
             app.manage(AppState {
                 db: Arc::new(tokio::sync::RwLock::new(Some(db))),
@@ -119,12 +122,12 @@ pub fn run() {
                 asset_root,
                 mineru_models_root: folio_core::mineru_models_dir(),
                 memory_guard: Arc::new(Mutex::new(detect_memory_guard())),
-                scheduler: PriorityScheduler::new(2),
+                scheduler: PriorityScheduler::new(local_vlm_parallel),
                 mineru: Arc::new(tokio::sync::Mutex::new(MinerUManager::new(mineru_cfg))),
                 local_vlm: Arc::new(tokio::sync::Mutex::new(local_vlm_mgr)),
                 local_vlm_port,
                 mineru_sem: Arc::new(tokio::sync::Semaphore::new(1)),
-                local_vlm_sem: Arc::new(tokio::sync::Semaphore::new(2)),
+                local_vlm_sem: Arc::new(tokio::sync::Semaphore::new(local_vlm_parallel)),
                 mineru_base_url: Arc::new(Mutex::new(mineru_base_url)),
                 mineru_port: Arc::new(AtomicU16::new(mineru_port)),
                 mineru_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
@@ -182,7 +185,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 parse_worker::bootstrap_runtime(handle).await;
             });
-            fit_main_window_to_work_area(app.handle());
+            fit_main_window_to_work_area(app.handle(), false);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -259,7 +262,7 @@ pub fn run() {
         .expect("Folio 启动失败")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Ready) {
-                fit_main_window_to_work_area(app);
+                fit_main_window_to_work_area(app, true);
             }
             if matches!(event, tauri::RunEvent::Exit) {
                 let state = app.state::<AppState>();
@@ -274,47 +277,89 @@ pub fn run() {
         });
 }
 
-fn fit_main_window_to_work_area(app: &tauri::AppHandle) {
+static COLD_LAUNCH_WINDOW_FITTED: AtomicBool = AtomicBool::new(false);
+
+/// Compute the initial physical window frame `(x, y, inner_w, inner_h)` so the main window
+/// fills 100% of the monitor work area's vertical height (`outer_h == work_h`, `y == work_y`)
+/// while preserving current width clamped to `work_w` and compensating for any window chrome delta.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_initial_window_frame_phys(
+    work_x: i32,
+    work_y: i32,
+    work_w: u32,
+    work_h: u32,
+    cur_inner_w: u32,
+    cur_x: i32,
+    chrome_w: u32,
+    chrome_h: u32,
+) -> (i32, i32, u32, u32) {
+    let max_inner_w = work_w.saturating_sub(chrome_w).max(1);
+    let next_inner_w = cur_inner_w.clamp(1, max_inner_w);
+    let next_outer_w = next_inner_w.saturating_add(chrome_w).min(work_w.max(1));
+    let next_inner_h = work_h.saturating_sub(chrome_h).max(1);
+    let max_x = work_x.saturating_add(work_w.saturating_sub(next_outer_w) as i32);
+    let next_x = if cur_x < work_x {
+        work_x
+    } else if cur_x > max_x {
+        max_x
+    } else {
+        cur_x
+    };
+    (next_x, work_y, next_inner_w, next_inner_h)
+}
+
+fn fit_main_window_to_work_area(app: &tauri::AppHandle, mark_ready_done: bool) {
+    if mark_ready_done && COLD_LAUNCH_WINDOW_FITTED.load(Ordering::Acquire) {
+        return;
+    }
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    let Ok(Some(monitor)) = window.current_monitor() else {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let Some(monitor) = monitor else {
         return;
     };
-    let scale = monitor.scale_factor().max(1.0);
     let work = monitor.work_area();
-    let work_w = f64::from(work.size.width) / scale;
-    let work_h = f64::from(work.size.height) / scale;
-    if work_w < 320.0 || work_h < 240.0 {
+    if work.size.width < 320 || work.size.height < 240 {
         return;
     }
     let Ok(outer) = window.outer_size() else {
         return;
     };
+    let Ok(inner) = window.inner_size() else {
+        return;
+    };
     let Ok(pos) = window.outer_position() else {
         return;
     };
-    let next_w = (f64::from(outer.width) / scale).min(work_w);
-    let next_h = (f64::from(outer.height) / scale).min(work_h);
-    let _ = window.set_size(tauri::LogicalSize::new(next_w, next_h));
-
-    let work_x = f64::from(work.position.x) / scale;
-    let work_y = f64::from(work.position.y) / scale;
-    let mut x = f64::from(pos.x) / scale;
-    let mut y = f64::from(pos.y) / scale;
-    if x < work_x {
-        x = work_x;
+    let chrome_w = outer.width.saturating_sub(inner.width);
+    let chrome_h = outer.height.saturating_sub(inner.height);
+    let (next_x, next_y, next_inner_w, next_inner_h) = compute_initial_window_frame_phys(
+        work.position.x,
+        work.position.y,
+        work.size.width,
+        work.size.height,
+        inner.width,
+        pos.x,
+        chrome_w,
+        chrome_h,
+    );
+    // Move to the top of the work area BEFORE resizing so macOS AppKit does not clamp
+    // the expanded height against the pre-move centered `y` coordinate, then re-assert
+    // position after resize.
+    let target_pos = tauri::PhysicalPosition::new(next_x, next_y);
+    let pos_ok = window.set_position(target_pos).is_ok();
+    let size_ok = window
+        .set_size(tauri::PhysicalSize::new(next_inner_w, next_inner_h))
+        .is_ok();
+    let reassert_ok = window.set_position(target_pos).is_ok();
+    if mark_ready_done && pos_ok && size_ok && reassert_ok {
+        COLD_LAUNCH_WINDOW_FITTED.store(true, Ordering::Release);
     }
-    if y < work_y {
-        y = work_y;
-    }
-    if x + next_w > work_x + work_w {
-        x = (work_x + work_w - next_w).max(work_x);
-    }
-    if y + next_h > work_y + work_h {
-        y = (work_y + work_h - next_h).max(work_y);
-    }
-    let _ = window.set_position(tauri::LogicalPosition::new(x, y));
 }
 
 fn detect_memory_guard() -> MemoryGuard {
@@ -399,5 +444,50 @@ mod tests {
             report_32.app_safe_limit_mb,
             folio_core::recommended_app_safe_limit_mb(32_768)
         );
+    }
+
+    #[test]
+    fn compute_initial_window_frame_phys_fills_full_vertical_work_area() {
+        // Retina displays: 14" / 16" MacBook Pro, 5K Studio Display, non-zero menu bar offset & chrome deltas
+        for (
+            work_x,
+            work_y,
+            work_w,
+            work_h,
+            cur_inner_w,
+            cur_x,
+            chrome_w,
+            chrome_h,
+            exp_x,
+            exp_w,
+        ) in [
+            (0, 74, 2880, 1750, 2560, 160, 0, 0, 160, 2560),
+            (0, 74, 3024, 1890, 2560, 200, 16, 56, 200, 2560),
+            (0, 62, 3456, 2160, 2560, 1200, 0, 0, 896, 2560),
+            (0, 50, 5120, 2780, 2560, -100, 0, 44, 0, 2560),
+            (1920, 50, 2560, 1390, 3000, 2100, 20, 0, 1920, 2540),
+        ] {
+            let (x, y, w, h) = compute_initial_window_frame_phys(
+                work_x,
+                work_y,
+                work_w,
+                work_h,
+                cur_inner_w,
+                cur_x,
+                chrome_w,
+                chrome_h,
+            );
+            assert_eq!(
+                x, exp_x,
+                "x mismatch for work=({work_x},{work_y},{work_w},{work_h})"
+            );
+            assert_eq!(y, work_y, "y must align with top of work area");
+            assert_eq!(w, exp_w, "inner width mismatch");
+            assert_eq!(
+                h,
+                work_h - chrome_h,
+                "inner height + chrome_h must fill 100% of vertical work area"
+            );
+        }
     }
 }

@@ -74,7 +74,7 @@ export function ExcerptsView({
   const emptyMeta = SECTION_EMPTY_STATES.excerpts
 
   return (
-    <section className="mx-auto flex w-full max-w-4xl flex-1 flex-col gap-5">
+    <section className="mx-auto flex w-full max-w-4xl flex-1 flex-col gap-3.5 pb-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="space-y-1">
           <h1 className="text-lg font-semibold tracking-tight text-ink">摘录</h1>
@@ -152,16 +152,16 @@ export function ExcerptsView({
           }
         />
       ) : (
-        <div className="space-y-3">
+        <div className="space-y-2.5">
           {filtered.map((exc) => {
             const isEditing = editingId === exc.id
             return (
               <article
                 key={exc.id}
                 data-testid={`excerpt-item-${exc.id}`}
-                className="rounded-lg border border-hairline bg-surface p-4"
+                className="rounded-lg border border-hairline bg-surface p-3"
               >
-                <div className="flex flex-wrap items-center justify-between gap-2 pb-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5">
                   <div className="flex items-center gap-2 min-w-0">
                     <Badge tone="amber">第 {exc.page_idx + 1} 页</Badge>
                     <span className="truncate text-xs font-medium text-ink-secondary">

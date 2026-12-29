@@ -1,5 +1,7 @@
-//! Background parse worker: 2-slot scheduler gated by per-engine semaphores
-//! (`mineru_local = 1`, `ovis_ocr3 = 2`), plus 15s idle VLM unloader.
+//! Background parse worker: dynamically sized to `OVIS_OCR3_PROFILE.default_parallel`
+//! gated by per-engine semaphores (`mineru_local = 1`, `ovis_ocr3 = default_parallel`),
+//! overlapping CPU CoreGraphics JPEG rendering with concurrent Metal VLM slots, plus 15s
+//! idle VLM unloader.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -44,7 +46,7 @@ pub async fn bootstrap_runtime(app: AppHandle) {
     };
     insert_book_paths(&state, &books);
 
-    let (mineru_app, idle_app, worker_b) = (app.clone(), app.clone(), app.clone());
+    let (mineru_app, idle_app) = (app.clone(), app.clone());
     tokio::spawn(async move { auto_start_mineru_if_ready(&mineru_app).await });
     tokio::spawn(async move { run_vlm_idle_unloader(idle_app).await });
 
@@ -52,7 +54,11 @@ pub async fn bootstrap_runtime(app: AppHandle) {
         restore_mcp_config(&app),
         refresh_library_runtime_with_books(&app, books)
     );
-    tokio::spawn(async move { run_parse_worker(worker_b).await });
+    let worker_count = (folio_core::OVIS_OCR3_PROFILE.default_parallel as usize).max(2);
+    for _ in 1..worker_count {
+        let worker_app = app.clone();
+        tokio::spawn(async move { run_parse_worker(worker_app).await });
+    }
     run_parse_worker(app).await;
 }
 

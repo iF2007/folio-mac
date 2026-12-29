@@ -34,7 +34,7 @@ export function EpubSandbox({
     const safeBody = sanitizeHtml(chapterHtml)
     const palette =
       theme === 'light'
-        ? { bg: '#faf8f4', fg: '#1d1c1a', muted: '#635e56', border: '#e2ddd3', link: '#1d56d8' }
+        ? { bg: '#ffffff', fg: '#0f172a', muted: '#64748b', border: '#e2e8f0', link: '#2563eb' }
         : { bg: '#0f1012', fg: '#f0efe9', muted: '#8e939e', border: '#292c33', link: '#4f8ef7' }
     const fontCss =
       fontFamily === 'serif'

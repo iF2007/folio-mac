@@ -185,46 +185,45 @@ function cloudPreset(
   }
 }
 
-/** Synced 1:1 with `crates/folio-core/src/core/presets.rs` (31 providers). */
+/** Synced 1:1 with `crates/folio-core/src/core/presets.rs` (28 curated providers, sorted A→Z within each group). */
 export const FALLBACK_PROVIDERS: ProviderProfile[] = [
-  // 9 local Apple Silicon runtimes
-  localPreset('mineru_local', 'MinerU 4.5.6（本地 ONNX）', 'mineru_local_v1', 'http://127.0.0.1:8000/v1', ['ocr'], ['MinerU-4.5-standard', 'MinerU-4.5-basic', 'MinerU-4.5-flash', 'MinerU-4.5-advanced'], 3900, 'ONNX 小模型（433 MB）+ Q8_0 视觉模型，窗口 16 页，空闲 90 秒卸载。', 'mineru_local_api_key'),
-  localPreset('ovis_ocr3', 'OvisOCR 3.0（本地 Metal）', 'local_vlm_ocr', 'http://127.0.0.1:18090/v1', ['ocr'], ['OvisOCR3-Q4_K_M', 'OvisOCR3-Q8_0'], 1390, '0.8B 轻量本地视觉 OCR（Q4_K_M + BF16 视觉，703 MB），复用本机 llama-server Metal，支持公式、表格、双栏与离线运行。'),
-  localPreset('omlx', 'oMLX（本地连续批处理）', 'openai_compat', 'http://127.0.0.1:8088/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], ['embeddinggemma-2'], 256, '支持 OpenAI / Anthropic 协议与 SSD KV 前缀缓存。'),
-  localPreset('llama_cpp', 'llama.cpp（Metal）', 'openai_compat', 'http://127.0.0.1:30000/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'reranker'], ['Hy-MT3-1.8B-Q8_0', 'Qwen3-Embedding-0.6B-Q8_0', 'Qwen3-Reranker-0.6B-Q8_0'], 1900, 'Metal Q8_0，默认 --parallel 2，兼容标准 GGUF 权重。'),
-  localPreset('mlx_lm', 'mlx-lm', 'openai_compat', 'http://127.0.0.1:8081/v1', ['chat', 'translation', 'postprocess'], ['Hy-MT3-1.8B-8bit'], 1900, 'Apple Silicon MLX 8-bit 文本推理服务。'),
-  localPreset('mlx_vlm', 'mlx-vlm', 'openai_compat', 'http://127.0.0.1:8080/v1', ['ocr', 'vision_qa'], ['MinerU2.5-Pro-2605-1.2B-8bit'], 1800, '进阶 8-bit 视觉模型后端，约占 1.76 GB 内存。'),
-  localPreset('ollama', 'Ollama', 'ollama', 'http://127.0.0.1:11434/v1', ['chat', 'vision_qa', 'translation', 'embedding'], [], 0, '复用本机 Ollama 服务；无原生 /rerank 接口。'),
-  localPreset('custom_local', '自定义本地网关', 'openai_compat', 'http://127.0.0.1:1234/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], [], 0, '支持 Chat Completions 与 Responses 协议，可配置端点 URL、模型、可选 API Key、自定义请求头与额外请求体。', 'custom_local_api_key'),
-  localPreset('mdx_local', '本地 .mdx 词典', 'local_mdx', 'file://local-mdx', ['dictionary'], [], 24, 'memmap2 只读映射，支持 MDict v1.2 / v2.0 词库。'),
+  // 9 local Apple Silicon runtimes (sorted A→Z within purpose/group)
+  localPreset('mineru_local', 'MinerU 4.5.6（本地 ONNX）', 'mineru_local_v1', 'http://127.0.0.1:8000/v1', ['ocr'], ['MinerU-4.5-standard', 'MinerU-4.5-basic', 'MinerU-4.5-flash', 'MinerU-4.5-advanced'], 3900, 'Folio 托管本地 ONNX 小模型（433 MB）+ 可选 VLM，专注复杂 PDF 版面/表格/公式 OCR，窗口 16 页，空闲 90 秒卸载。', 'mineru_local_api_key'),
+  localPreset('ovis_ocr3', 'OvisOCR 3.0（本地 Metal）', 'local_vlm_ocr', 'http://127.0.0.1:18090/v1', ['ocr'], ['OvisOCR3-Q4_K_M', 'OvisOCR3-Q8_0'], 1260, 'Folio 托管本地 Metal llama-server 0.8B 视觉 OCR（703 MB），低内存快速离线解析公式、表格与双栏。'),
+  localPreset('mlx_vlm', 'mlx-vlm', 'openai_compat', 'http://127.0.0.1:8080/v1', ['ocr', 'vision_qa'], ['MinerU2.5-Pro-2605-1.2B-8bit'], 1800, '独立 MLX 视觉服务（127.0.0.1:8080/v1），专用于 MLX 8-bit 视觉 OCR 与框选视觉问答，约占 1.76 GB 内存。'),
+  localPreset('llama_cpp', 'llama.cpp（Metal）', 'openai_compat', 'http://127.0.0.1:30000/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'reranker'], ['Hy-MT3-1.8B-Q8_0', 'Qwen3-Embedding-0.6B-Q8_0', 'Qwen3-Reranker-0.6B-Q8_0'], 1900, '通用 GGUF Metal 推理服务（127.0.0.1:30000/v1），适合 GGUF 翻译（Hy-MT3-1.8B-Q8_0）、GGUF 向量（Qwen3-Embedding-0.6B-Q8_0）与重排（Qwen3-Reranker-0.6B-Q8_0）。'),
+  localPreset('mlx_lm', 'mlx-lm', 'openai_compat', 'http://127.0.0.1:8081/v1', ['chat', 'translation', 'postprocess'], ['Hy-MT3-1.8B-8bit'], 1900, '轻量 MLX 纯文本服务（127.0.0.1:8081/v1），适合纯文本对话与 MLX 8-bit 翻译（Hy-MT3-1.8B-8bit）。'),
+  localPreset('ollama', 'Ollama', 'ollama', 'http://127.0.0.1:11434/v1', ['chat', 'vision_qa', 'translation', 'embedding'], [], 0, '本机 Ollama 服务（127.0.0.1:11434/v1），复用已拉取的本地对话/视觉/向量模型（无原生 /rerank 接口）。'),
+  localPreset('omlx', 'oMLX（本地连续批处理）', 'openai_compat', 'http://127.0.0.1:8088/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], ['embeddinggemma-2', 'Qwen3-Embedding-0.6B'], 256, 'Apple Silicon MLX 连续批处理服务（127.0.0.1:8088/v1），支持 SSD KV 前缀缓存，同时承载 MLX 对话/视觉/翻译与 MLX 向量模型（如 embeddinggemma-2、Qwen3-Embedding-0.6B；无原生 /rerank）。'),
+  localPreset('custom_local', '自定义本地网关', 'openai_compat', 'http://127.0.0.1:1234/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], [], 0, '自定义本地 OpenAI 兼容网关，支持 Chat Completions / Responses、推理强度（Reasoning Level）、可选 API Key、自定义请求头与额外请求体。', 'custom_local_api_key'),
+  localPreset('mdx_local', '本地 .mdx 词典', 'local_mdx', 'file://local-mdx', ['dictionary'], [], 24, '本地只读 .mdx 词典映射（memmap2），支持 MDict v1.2 / v2.0 词库。'),
 
-  // 7 CN cloud LLM/API providers
+  // 6 curated CN cloud LLM providers (sorted A→Z ascending)
+  cloudPreset('dashscope', 'Alibaba DashScope（阿里云百炼 / Qwen）', 'cn', 'openai_compat', 'https://dashscope.aliyuncs.com/compatible-mode/v1', ['ocr', 'chat', 'vision_qa', 'translation', 'embedding', 'reranker', 'postprocess'], ['qwen3.5-ocr', 'qwen-vl-ocr-2025-11-20', 'qwen3.7-text-embedding', 'text-embedding-v4', 'qwen3.7-text-rerank', 'qwen3-rerank'], '重排接口使用复数路径 /compatible-api/v1/reranks。', { rerank_url: 'https://dashscope.aliyuncs.com/compatible-api/v1/reranks' }),
   cloudPreset('deepseek', 'DeepSeek', 'cn', 'openai_compat', 'https://api.deepseek.com/v1', ['chat', 'translation', 'postprocess'], ['deepseek-v4-pro', 'deepseek-flash'], '支持 reasoning_content 思考流；工作日高峰计费为离峰 2 倍。'),
-  cloudPreset('dashscope', '阿里云 Qwen / DashScope', 'cn', 'openai_compat', 'https://dashscope.aliyuncs.com/compatible-mode/v1', ['ocr', 'chat', 'vision_qa', 'translation', 'embedding', 'reranker', 'postprocess'], ['qwen3.5-ocr', 'qwen-vl-ocr-2025-11-20', 'qwen3.7-text-embedding', 'text-embedding-v4', 'qwen3.7-text-rerank', 'qwen3-rerank'], '重排接口使用复数路径 /compatible-api/v1/reranks。', { rerank_url: 'https://dashscope.aliyuncs.com/compatible-api/v1/reranks' }),
-  cloudPreset('zhipu_glm', '智谱 GLM（Z.ai）', 'cn', 'openai_compat', 'https://open.bigmodel.cn/api/paas/v4', ['ocr', 'chat', 'vision_qa', 'translation', 'postprocess'], ['glm-5.4', 'glm-5.3-flash', 'zai-org/glm-ocr'], '支持 clear_thinking 裁剪；GLM-5.4 不接受 thinking.type=disabled。', { supports_clear_thinking: true, rejects_thinking_disabled: true }),
   cloudPreset('moonshot', 'Moonshot Kimi', 'cn', 'openai_compat', 'https://api.moonshot.cn/v1', ['chat', 'translation', 'postprocess'], ['kimi-k3.1-pro', 'kimi-k3'], '长上下文对话与推理，支持 stream_options.include_usage。'),
-  cloudPreset('volc_ark', '火山引擎豆包（Ark）', 'cn', 'openai_compat', 'https://ark.cn-beijing.volces.com/api/v3', ['chat', 'vision_qa', 'translation', 'postprocess'], [], '需填写控制台部署的推理接入点 ID（ep-...）。'),
-  cloudPreset('minimax', 'MiniMax', 'cn', 'openai_compat', 'https://api.minimaxi.com/v1', ['chat', 'vision_qa', 'translation', 'postprocess'], ['MiniMax-M4', 'MiniMax-M4-Highspeed', 'MiniMax-M3.1-Flash'], 'M3/M4 支持视觉输入，推理内容通过 reasoning_content 返回。'),
-  cloudPreset('siliconflow', '硅基流动 SiliconFlow', 'cn', 'openai_compat', 'https://api.siliconflow.cn/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'reranker', 'postprocess'], ['Qwen/Qwen3-Reranker-0.6B', 'BAAI/bge-reranker-v2-m3'], '聚合对话、向量与重排（/v1/rerank）。', { rerank_url: 'https://api.siliconflow.cn/v1/rerank' }),
+  cloudPreset('tencent', 'Tencent Hunyuan（腾讯混元）', 'cn', 'openai_compat', 'https://api.hunyuan.cloud.tencent.com/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], ['hunyuan-turbos-latest', 'hunyuan-t1-latest', 'hunyuan-vision', 'hunyuan-embedding'], '腾讯混元 OpenAI 兼容接口，支持对话、T1 推理、视觉、翻译与向量。'),
+  cloudPreset('volc_ark', 'Volcengine Ark（火山引擎豆包）', 'cn', 'openai_compat', 'https://ark.cn-beijing.volces.com/api/v3', ['chat', 'vision_qa', 'translation', 'postprocess'], [], '需填写控制台部署的推理接入点 ID（ep-...）。'),
+  cloudPreset('zhipu_glm', 'Zhipu GLM（智谱 Z.ai）', 'cn', 'openai_compat', 'https://open.bigmodel.cn/api/paas/v4', ['ocr', 'chat', 'vision_qa', 'translation', 'postprocess'], ['glm-5.4', 'glm-5.3-flash', 'zai-org/glm-ocr'], '支持 clear_thinking 裁剪；GLM-5.4 不接受 thinking.type=disabled。', { supports_clear_thinking: true, rejects_thinking_disabled: true }),
 
-  // 8 US cloud LLM/API providers
-  cloudPreset('openai', 'OpenAI', 'us', 'openai_compat', 'https://api.openai.com/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], ['gpt-6.3-astra', 'gpt-6.2-sol', 'text-embedding-3-small'], '支持对话、视觉、reasoning_effort 与向量接口。'),
+  // 6 curated US cloud LLM providers (sorted A→Z ascending; Fireworks & Together removed)
   cloudPreset('anthropic', 'Anthropic Claude', 'us', 'anthropic_messages', 'https://api.anthropic.com', ['chat', 'vision_qa', 'translation', 'postprocess'], ['claude-sonnet-5-6', 'claude-opus-5-6'], '原生 Messages API（x-api-key，anthropic-version: 2023-06-01）。'),
   cloudPreset('gemini', 'Google Gemini', 'us', 'openai_compat', 'https://generativelanguage.googleapis.com/v1beta/openai/', ['chat', 'vision_qa', 'translation', 'postprocess'], ['gemini-helium', 'gemini-3.8-flash'], 'Base URL 需保留末尾 /v1beta/openai/；部分 OpenAI 参数兼容。'),
-  cloudPreset('xai', 'xAI Grok', 'us', 'openai_compat', 'https://api.grok.com/v1', ['chat', 'vision_qa', 'translation', 'postprocess'], ['grok-4.7'], 'OpenAI 兼容接口，支持视觉与推理。'),
-  cloudPreset('openrouter', 'OpenRouter', 'us', 'openai_compat', 'https://openrouter.ai/api/v1', ['chat', 'vision_qa', 'translation', 'postprocess'], [], '支持 provider 路由固定与 ZDR；已拦截 HTTP 200 content: null 异常响应。', { supports_provider_pin: true }),
-  cloudPreset('fireworks', 'Fireworks AI', 'us', 'openai_compat', 'https://api.fireworks.ai/inference/v1', ['chat', 'vision_qa', 'translation', 'postprocess'], [], '开放权重高速推理，OpenAI 兼容。'),
-  cloudPreset('together', 'Together AI', 'us', 'openai_compat', 'https://api.together.xyz/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], [], '开放权重推理与向量服务。'),
   cloudPreset('mistral', 'Mistral AI', 'us', 'openai_compat', 'https://api.mistral.ai/v1', ['ocr', 'chat', 'translation', 'postprocess'], ['mistral-ocr-4-1', 'mistral-ocr-latest'], 'OCR 使用 mistral-ocr-4-1（美国区勿用 mistral-ocr-4 别名）。'),
+  cloudPreset('openai', 'OpenAI', 'us', 'openai_compat', 'https://api.openai.com/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'postprocess'], ['gpt-6.3-astra', 'gpt-6.2-sol', 'text-embedding-3-small'], '支持对话、视觉、reasoning_effort 与向量接口。'),
+  cloudPreset('openrouter', 'OpenRouter', 'us', 'openai_compat', 'https://openrouter.ai/api/v1', ['chat', 'vision_qa', 'translation', 'postprocess'], [], '支持 provider 路由固定与 ZDR；已拦截 HTTP 200 content: null 异常响应。', { supports_provider_pin: true }),
+  cloudPreset('xai', 'xAI Grok', 'us', 'openai_compat', 'https://api.grok.com/v1', ['chat', 'vision_qa', 'translation', 'postprocess'], ['grok-4.7'], 'OpenAI 兼容接口，支持视觉与推理。'),
+
+  // Keyless specialty translation service
   cloudPreset('google_translate', 'Google 翻译（免 API Key）', 'us', 'google_translate_free', 'https://translate.googleapis.com/translate_a/single', ['translation'], ['google-translate-free'], '免 API Key，支持自动探测源语言、默认中英互译与显式目标语言，遵循全局代理与离线锁。', { secret_key_id: null, requires_api_key: false }),
 
-  // 6 dedicated structured OCR cloud presets
+  // 6 dedicated structured OCR cloud presets (sorted A→Z ascending)
+  cloudPreset('azure_doc_intel', 'Azure Document Intelligence v4', 'us', 'structured_ocr_api', 'https://{resource}.cognitiveservices.azure.com', ['ocr'], ['prebuilt-layout'], 'api-version=2024-11-30；PDF 坐标单位为 inch，图片为 pixel。'),
+  cloudPreset('llamaparse', 'LlamaParse v2', 'us', 'structured_ocr_api', 'https://api.cloud.llamaindex.ai', ['ocr'], ['agentic'], 'tier 必须同时指定 version；查询需携带 expand=markdown,items。'),
   cloudPreset('mineru_cloud', 'MinerU Cloud（/api/v4）', 'cn', 'mineru_cloud_v4', 'https://mineru.net/api/v4', ['ocr'], ['vlm', 'pipeline'], 'JWT 鉴权，本地文件经 /file-urls/batch 预签名上传。'),
   cloudPreset('paddleocr_vl', 'PaddleOCR-VL 1.8', 'cn', 'structured_ocr_api', 'https://paddleocr.aistudio-app.com/api/v2/ocr', ['ocr'], ['PaddleOCR-VL-1.8', 'PaddleOCR-VL-1.6'], '托管 API 与自建 /layout-parsing 均使用 PaddleOCR-VL-1.8。'),
-  cloudPreset('textin', '合合 TextIn xParse', 'cn', 'structured_ocr_api', 'https://api.textin.com/ai/service/v1/pdf_to_markdown', ['ocr'], ['auto', 'scan', 'parse'], '裸二进制请求体；DPI 仅支持 72 / 144 / 216。', { secret_key_id: 'textin_secret' }),
-  cloudPreset('llamaparse', 'LlamaParse v2', 'us', 'structured_ocr_api', 'https://api.cloud.llamaindex.ai', ['ocr'], ['agentic'], 'tier 必须同时指定 version；查询需携带 expand=markdown,items。'),
   cloudPreset('reducto', 'Reducto Parse', 'us', 'structured_ocr_api', 'https://platform.reducto.ai', ['ocr'], ['r-1', 'r-1-mini'], '返回已归一化 [0,1] 坐标；大文档通过 result.url 拉取。'),
-  cloudPreset('azure_doc_intel', 'Azure Document Intelligence v4', 'us', 'structured_ocr_api', 'https://{resource}.cognitiveservices.azure.com', ['ocr'], ['prebuilt-layout'], 'api-version=2024-11-30；PDF 坐标单位为 inch，图片为 pixel。'),
+  cloudPreset('textin', 'TextIn xParse（合合）', 'cn', 'structured_ocr_api', 'https://api.textin.com/ai/service/v1/pdf_to_markdown', ['ocr'], ['auto', 'scan', 'parse'], '裸二进制请求体；DPI 仅支持 72 / 144 / 216。', { secret_key_id: 'textin_secret' }),
 ]
 
 interface ModelCapabilityMeta {
@@ -402,53 +401,53 @@ export const FALLBACK_MODELS: ModelCatalogStatus[] = [
   ),
   modelStatus(
     'google/embeddinggemma-2',
-    'EmbeddingGemma 2（768d）',
+    'EmbeddingGemma 2（768d · MLX）',
     'embedding',
     'google/embeddinggemma-2',
     null,
     null,
     null,
     [],
-    '740M 参数，768 维原生（纯文本约占 191 MB）。',
+    '740M 参数，768 维原生（纯文本约占 191 MB），通过 oMLX MLX 端点加载。',
     {
       downloadable: false,
       local_inference_support: 'unsupported',
       unsupported_reason: UNSUPPORTED_EXTERNAL_EMBED_REASON,
-      provider_ids: ['omlx', 'llama_cpp'],
+      provider_ids: ['omlx'],
     },
   ),
   modelStatus(
     'Qwen/Qwen3-Embedding-0.6B',
-    'Qwen3-Embedding-0.6B（1024d）',
+    'Qwen3-Embedding-0.6B（1024d · MLX）',
     'embedding',
     'Qwen/Qwen3-Embedding-0.6B',
     'Qwen/Qwen3-Embedding-0.6B',
     null,
     null,
     [],
-    '32K 上下文，1024 维原生，支持多语言 MRL。',
+    '32K 上下文，1024 维原生，支持多语言 MRL；llama.cpp 请使用 GGUF（Qwen3-Embedding-0.6B-Q8_0）。',
     {
       downloadable: false,
       local_inference_support: 'unsupported',
       unsupported_reason: UNSUPPORTED_EXTERNAL_EMBED_REASON,
-      provider_ids: ['omlx', 'llama_cpp'],
+      provider_ids: ['omlx'],
     },
   ),
   modelStatus(
     'Qwen/Qwen3-Reranker-0.6B',
-    'Qwen3-Reranker-0.6B',
+    'Qwen3-Reranker-0.6B（GGUF）',
     'reranker',
     'Qwen/Qwen3-Reranker-0.6B',
     'Qwen/Qwen3-Reranker-0.6B',
     null,
     null,
     [],
-    '0.6B 可选重排模型，默认关闭（优先 RRF 融合）。',
+    '0.6B 可选重排模型（需支持 /rerank 的 llama.cpp GGUF 服务），默认关闭（优先 RRF 融合）。',
     {
       downloadable: false,
       local_inference_support: 'unsupported',
       unsupported_reason: UNSUPPORTED_EXTERNAL_EMBED_REASON,
-      provider_ids: ['omlx', 'llama_cpp'],
+      provider_ids: ['llama_cpp'],
     },
   ),
   modelStatus(
@@ -498,10 +497,10 @@ export const FALLBACK_MODELS: ModelCatalogStatus[] = [
 const LEGACY_PROVIDER_MODEL_PURPOSES: Record<string, ReadonlyArray<string>> = {
   mineru_local: ['ocr_small_mps', 'ocr_small_onnx', 'ocr_vlm_gguf'],
   ovis_ocr3: ['ocr_vlm_ovis'],
-  llama_cpp: ['ocr_vlm_alt', 'translation', 'embedding', 'reranker'],
+  llama_cpp: ['ocr_vlm_alt', 'translation', 'reranker'],
   mlx_vlm: ['ocr_vlm_mlx'],
   mlx_lm: [],
-  omlx: ['embedding', 'reranker'],
+  omlx: ['embedding'],
   ollama: [],
   mdx_local: [],
 }

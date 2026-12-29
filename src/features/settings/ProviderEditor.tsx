@@ -5,9 +5,11 @@ import {
   FolderOpen,
   KeyRound,
   Loader2,
+  Play,
   PlugZap,
   Plus,
   RefreshCw,
+  Square,
   Trash2,
   X,
 } from 'lucide-react'
@@ -20,18 +22,29 @@ import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Tooltip } from '@/components/ui/tooltip'
-import { SERVICE_HUB_COPY } from '@/lib/copy'
+import {
+  CAPABILITY_SHORT_LABELS,
+  REASONING_LEVEL_META,
+  SERVICE_HUB_COPY,
+} from '@/lib/copy'
 import { mapPool, SETUP_DOWNLOAD_CONCURRENCY } from '@/lib/downloadPool'
 import { formatModelBytes } from '@/lib/format'
 import {
+  isCustomCloudGatewayId,
   isMineruModelId,
   OVIS_OCR3_MODEL_HUB_ID,
+  REASONING_LEVELS,
   restartMineruIfRunning,
+  type CapabilityId,
+  type CustomCloudGateway,
   type CustomGatewayProtocol,
+  type MinerUHealthStatus,
   type ModelCatalogStatus,
   type ModelSource,
   type ProviderOverride,
   type ProviderProfile,
+  type ProviderProtocol,
+  type ReasoningLevel,
 } from '@/lib/ipc'
 import { DEFAULT_MODEL_DIR } from './defaults'
 
@@ -61,6 +74,8 @@ export interface SaveProviderConfigPayload {
   defaultModel?: string
   customHeaders?: Record<string, string>
   extraBody?: Record<string, unknown> | null
+  reasoningLevel?: ReasoningLevel | null
+  customCloudGateway?: CustomCloudGateway
 }
 
 export interface TestConnectionDraftOptions {
@@ -72,6 +87,7 @@ export interface TestConnectionDraftOptions {
 export interface ProviderEditorProps {
   provider: ProviderProfile
   override?: ProviderOverride
+  customCloudGateway?: CustomCloudGateway
   keyConfigured: boolean
   modelDir: string
   modelSource: ModelSource
@@ -83,6 +99,10 @@ export interface ProviderEditorProps {
   batchDownloadProgress?: Record<string, ModelBatchProgress>
   connectionTestResult?: ConnectionTestResult | null
   testingConnection?: boolean
+  mineruHealth?: MinerUHealthStatus | null
+  mineruBusy?: boolean
+  onMineruAction?: (action: 'check' | 'start' | 'stop') => void | Promise<void>
+  onDeleteCustomCloudGateway?: (gatewayId: string) => void | Promise<void>
   onOpenModelDir?: () => void | Promise<void>
   onRevealModelInFinder?: (modelId: string) => void | Promise<void>
   onModelSourceChange: (source: ModelSource) => void
@@ -225,9 +245,82 @@ const CUSTOM_GATEWAY_PROTOCOLS: ReadonlyArray<{
   },
 ]
 
+const CUSTOM_CLOUD_CAPABILITY_OPTIONS: ReadonlyArray<CapabilityId> = [
+  'ocr',
+  'chat',
+  'vision_qa',
+  'translation',
+  'embedding',
+  'reranker',
+  'postprocess',
+]
+
+const CUSTOM_CLOUD_PROTOCOLS: ReadonlyArray<{
+  id: 'openai_compat' | 'anthropic_messages'
+  label: string
+}> = [
+  { id: 'openai_compat', label: 'OpenAI 兼容' },
+  { id: 'anthropic_messages', label: 'Anthropic Messages' },
+]
+
+const LOCAL_CAPABILITY_MODEL_MAPPING: Record<
+  string,
+  ReadonlyArray<{ capability: string; format: string; models: string }>
+> = {
+  omlx: [
+    {
+      capability: '问答 / 视觉 / 翻译',
+      format: 'MLX 连续批处理',
+      models: '由 oMLX 服务加载的 MLX Chat / VLM 模型（支持 SSD KV 前缀缓存）',
+    },
+    {
+      capability: '语义向量',
+      format: 'MLX',
+      models: 'embeddinggemma-2 · Qwen3-Embedding-0.6B（无原生 /rerank）',
+    },
+  ],
+  llama_cpp: [
+    { capability: '双语翻译 / 问答', format: 'GGUF Metal', models: 'Hy-MT3-1.8B-Q8_0 等 GGUF 模型' },
+    { capability: '语义向量', format: 'GGUF Metal', models: 'Qwen3-Embedding-0.6B-Q8_0' },
+    { capability: '语义重排', format: 'GGUF Metal', models: 'Qwen3-Reranker-0.6B-Q8_0（/rerank）' },
+  ],
+  mlx_lm: [
+    { capability: '纯文本问答 / 翻译', format: 'MLX 8-bit', models: 'Hy-MT3-1.8B-8bit 等纯文本 MLX 模型' },
+  ],
+  mlx_vlm: [
+    {
+      capability: '视觉 OCR / 框选问答',
+      format: 'MLX 8-bit',
+      models: 'MinerU2.5-Pro-2605-1.2B-8bit 等多模态 MLX 模型',
+    },
+  ],
+  ollama: [
+    {
+      capability: '问答 / 视觉 / 翻译 / 向量',
+      format: 'Ollama GGUF',
+      models: '复用本机 ollama pull 已拉取模型（如 nomic-embed-text、bge-m3；无原生 /rerank）',
+    },
+  ],
+}
+
+export function validateHttpBaseUrl(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed) return '请填写有效的接口地址（http:// 或 https://）。'
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '接口地址必须以 http:// 或 https:// 开头。'
+    }
+    return null
+  } catch {
+    return '接口地址格式无效，请填写完整的 http:// 或 https:// URL。'
+  }
+}
+
 export function ProviderEditor({
   provider,
   override,
+  customCloudGateway,
   keyConfigured,
   modelDir,
   modelSource,
@@ -239,6 +332,10 @@ export function ProviderEditor({
   batchDownloadProgress,
   connectionTestResult,
   testingConnection = false,
+  mineruHealth = null,
+  mineruBusy = false,
+  onMineruAction,
+  onDeleteCustomCloudGateway,
   onOpenModelDir,
   onRevealModelInFinder,
   onModelSourceChange,
@@ -255,16 +352,33 @@ export function ProviderEditor({
   onCancelModelBatchDownload,
   onTestConnection,
 }: ProviderEditorProps) {
-  const defaultBaseUrl = override?.base_url ?? provider.base_url
+  const isCustomCloud = isCustomCloudGatewayId(provider.id)
+  const isCustomLocal = provider.id === 'custom_local'
+  const isCustomGateway = isCustomLocal || isCustomCloud
+
+  const defaultBaseUrl = override?.base_url ?? customCloudGateway?.base_url ?? provider.base_url
   const defaultClearThinking = override?.clear_thinking_enabled ?? provider.supports_clear_thinking
   const defaultProviderPin = override?.provider_pin ?? ''
   const defaultApiProtocol: CustomGatewayProtocol = override?.api_protocol ?? 'chat_completions'
   const defaultModelValue = override?.default_model ?? ''
+  const defaultReasoningLevel: ReasoningLevel | '' = override?.reasoning_level ?? ''
   const defaultCustomHeaders = override?.custom_headers ?? {}
   const defaultExtraBodyText =
     override?.extra_body && Object.keys(override.extra_body).length > 0
       ? JSON.stringify(override.extra_body, null, 2)
       : ''
+
+  const defaultGatewayName = customCloudGateway?.name ?? provider.name
+  const defaultGatewayProtocol: 'openai_compat' | 'anthropic_messages' =
+    (customCloudGateway?.protocol ?? provider.protocol) === 'anthropic_messages'
+      ? 'anthropic_messages'
+      : 'openai_compat'
+  const defaultGatewayCapabilities: CapabilityId[] =
+    customCloudGateway?.capabilities ?? provider.capabilities
+  const defaultGatewayModelsText = (
+    customCloudGateway?.default_models ?? provider.default_models
+  ).join(', ')
+  const defaultGatewayNotes = customCloudGateway?.notes ?? provider.notes
 
   const [baseUrl, setBaseUrl] = useState(defaultBaseUrl)
   const [apiKeyDraft, setApiKeyDraft] = useState('')
@@ -273,10 +387,21 @@ export function ProviderEditor({
   const [providerPin, setProviderPin] = useState(defaultProviderPin)
   const [apiProtocol, setApiProtocol] = useState<CustomGatewayProtocol>(defaultApiProtocol)
   const [defaultModel, setDefaultModel] = useState(defaultModelValue)
+  const [reasoningLevel, setReasoningLevel] = useState<ReasoningLevel | ''>(defaultReasoningLevel)
   const [headerRows, setHeaderRows] = useState<HeaderRow[]>(() =>
     headersRecordToRows(defaultCustomHeaders),
   )
   const [extraBodyText, setExtraBodyText] = useState(defaultExtraBodyText)
+  const [gatewayName, setGatewayName] = useState(defaultGatewayName)
+  const [gatewayProtocol, setGatewayProtocol] = useState<'openai_compat' | 'anthropic_messages'>(
+    defaultGatewayProtocol,
+  )
+  const [gatewayCapabilities, setGatewayCapabilities] = useState<CapabilityId[]>(
+    defaultGatewayCapabilities,
+  )
+  const [gatewayModelsText, setGatewayModelsText] = useState(defaultGatewayModelsText)
+  const [gatewayNotes, setGatewayNotes] = useState(defaultGatewayNotes)
+  const [pendingDeleteGateway, setPendingDeleteGateway] = useState(false)
   const [localBatchDownloading, setLocalBatchDownloading] = useState<Record<string, boolean>>({})
   const [localBatchProgress, setLocalBatchProgress] = useState<Record<string, ModelBatchProgress>>(
     {},
@@ -295,6 +420,10 @@ export function ProviderEditor({
     () => stableJson(override?.extra_body ?? null),
     [override?.extra_body],
   )
+  const defaultGatewayCapsSignature = useMemo(
+    () => [...defaultGatewayCapabilities].sort().join(','),
+    [defaultGatewayCapabilities],
+  )
 
   useEffect(() => {
     setBaseUrl(defaultBaseUrl)
@@ -302,8 +431,14 @@ export function ProviderEditor({
     setProviderPin(defaultProviderPin)
     setApiProtocol(defaultApiProtocol)
     setDefaultModel(defaultModelValue)
+    setReasoningLevel(defaultReasoningLevel)
     setHeaderRows(headersRecordToRows(defaultCustomHeaders))
     setExtraBodyText(defaultExtraBodyText)
+    setGatewayName(defaultGatewayName)
+    setGatewayProtocol(defaultGatewayProtocol)
+    setGatewayCapabilities(defaultGatewayCapabilities)
+    setGatewayModelsText(defaultGatewayModelsText)
+    setGatewayNotes(defaultGatewayNotes)
   }, [
     provider.id,
     defaultBaseUrl,
@@ -311,17 +446,22 @@ export function ProviderEditor({
     defaultProviderPin,
     defaultApiProtocol,
     defaultModelValue,
+    defaultReasoningLevel,
     defaultHeadersSignature,
     defaultExtraBodySignature,
     defaultExtraBodyText,
+    defaultGatewayName,
+    defaultGatewayProtocol,
+    defaultGatewayCapsSignature,
+    defaultGatewayModelsText,
+    defaultGatewayNotes,
   ])
 
   const isLocal = provider.kind === 'local'
   const isLocalVlmOcr = provider.protocol === 'local_vlm_ocr'
-  const isCustomGateway = provider.id === 'custom_local'
   const isGoogleTranslate = provider.protocol === 'google_translate_free'
   const showModelStorage =
-    isLocal && !isCustomGateway && provider.id !== 'mdx_local' && provider.id !== 'ollama'
+    isLocal && !isCustomLocal && provider.id !== 'mdx_local' && provider.id !== 'ollama'
   const showApiKey =
     (provider.requires_api_key || Boolean(provider.secret_key_id)) &&
     provider.protocol !== 'local_mdx' &&
@@ -329,15 +469,34 @@ export function ProviderEditor({
     !isGoogleTranslate
   const keyId = provider.secret_key_id ?? provider.id
   const effectiveReadOnlyModelDir = modelDir.trim() || DEFAULT_MODEL_DIR
+  const localMappingRows = LOCAL_CAPABILITY_MODEL_MAPPING[provider.id] ?? null
 
   const headerValidation = useMemo(() => validateCustomHeaderRows(headerRows), [headerRows])
   const extraBodyValidation = useMemo(() => parseExtraBodyText(extraBodyText), [extraBodyText])
+  const customCloudMetaError = useMemo(() => {
+    if (!isCustomCloud) return null
+    if (!gatewayName.trim()) return '自定义云端网关名称不能为空。'
+    const urlErr = validateHttpBaseUrl(baseUrl)
+    if (urlErr) return urlErr
+    if (gatewayCapabilities.length === 0) return '请至少勾选一项能力标签。'
+    return null
+  }, [isCustomCloud, gatewayName, baseUrl, gatewayCapabilities])
+
   const customGatewayErrorMessage = isCustomGateway
-    ? (headerValidation.error || extraBodyValidation.error)
+    ? (customCloudMetaError || headerValidation.error || extraBodyValidation.error)
     : null
   const hasCustomGatewayErrors = Boolean(customGatewayErrorMessage)
 
   const fetchedModels = connectionTestResult?.models ?? []
+
+  const parsedGatewayDefaultModels = useMemo(
+    () =>
+      gatewayModelsText
+        .split(/[\n,，]/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    [gatewayModelsText],
+  )
 
   const isDirty = useMemo(() => {
     if (baseUrl.trim() !== defaultBaseUrl.trim()) return true
@@ -346,6 +505,7 @@ export function ProviderEditor({
     if (isCustomGateway) {
       if (apiProtocol !== defaultApiProtocol) return true
       if (defaultModel.trim() !== defaultModelValue.trim()) return true
+      if (isCustomLocal && reasoningLevel !== defaultReasoningLevel) return true
       if (stableJson(headerValidation.headers) !== defaultHeadersSignature) return true
       if (
         extraBodyValidation.error !== null ||
@@ -353,6 +513,13 @@ export function ProviderEditor({
       ) {
         return true
       }
+    }
+    if (isCustomCloud) {
+      if (gatewayName.trim() !== defaultGatewayName.trim()) return true
+      if (gatewayProtocol !== defaultGatewayProtocol) return true
+      if ([...gatewayCapabilities].sort().join(',') !== defaultGatewayCapsSignature) return true
+      if (gatewayModelsText.trim() !== defaultGatewayModelsText.trim()) return true
+      if (gatewayNotes.trim() !== defaultGatewayNotes.trim()) return true
     }
     return false
   }, [
@@ -363,15 +530,29 @@ export function ProviderEditor({
     providerPin,
     defaultProviderPin,
     isCustomGateway,
+    isCustomLocal,
+    isCustomCloud,
     apiProtocol,
     defaultApiProtocol,
     defaultModel,
     defaultModelValue,
+    reasoningLevel,
+    defaultReasoningLevel,
     headerValidation.headers,
     defaultHeadersSignature,
     extraBodyValidation.error,
     extraBodyValidation.value,
     defaultExtraBodySignature,
+    gatewayName,
+    defaultGatewayName,
+    gatewayProtocol,
+    defaultGatewayProtocol,
+    gatewayCapabilities,
+    defaultGatewayCapsSignature,
+    gatewayModelsText,
+    defaultGatewayModelsText,
+    gatewayNotes,
+    defaultGatewayNotes,
   ])
 
   async function submitApiKey() {
@@ -412,17 +593,53 @@ export function ProviderEditor({
     setHeaderRows((prev) => prev.filter((row) => row.id !== id))
   }
 
+  function toggleGatewayCapability(cap: CapabilityId) {
+    setGatewayCapabilities((prev) =>
+      prev.includes(cap) ? prev.filter((c) => c !== cap) : [...prev, cap],
+    )
+  }
+
   function handleSave() {
     if (hasCustomGatewayErrors) return
+    const mergedModels = Array.from(
+      new Set([
+        ...parsedGatewayDefaultModels,
+        ...(defaultModel.trim() ? [defaultModel.trim()] : []),
+      ]),
+    )
     const payload: SaveProviderConfigPayload = {
       clearThinking,
       providerPin: providerPin.trim(),
       ...(isCustomGateway
         ? {
-            apiProtocol,
+            apiProtocol:
+              isCustomCloud && gatewayProtocol === 'anthropic_messages'
+                ? 'chat_completions'
+                : apiProtocol,
             defaultModel: defaultModel.trim(),
             customHeaders: headerValidation.headers,
             extraBody: extraBodyValidation.value,
+          }
+        : {}),
+      ...(isCustomLocal
+        ? {
+            reasoningLevel: reasoningLevel || null,
+          }
+        : {}),
+      ...(isCustomCloud
+        ? {
+            customCloudGateway: {
+              id: provider.id,
+              name: gatewayName.trim(),
+              protocol: gatewayProtocol as ProviderProtocol,
+              base_url: baseUrl.trim(),
+              capabilities: gatewayCapabilities,
+              default_models: mergedModels,
+              notes: gatewayNotes.trim(),
+              ...(customCloudGateway?.secret_key_id
+                ? { secret_key_id: customCloudGateway.secret_key_id }
+                : {}),
+            },
           }
         : {}),
     }
@@ -558,18 +775,24 @@ export function ProviderEditor({
 
   return (
     <div
-      className="rounded-lg border border-hairline bg-surface-elevated p-4 space-y-4"
+      className="rounded-lg border border-hairline bg-surface-elevated p-3.5 space-y-3"
       data-testid={`provider-editor-${provider.id}`}
     >
       {/* Section 1: Header & Connection Status */}
-      <section className="space-y-2.5">
+      <section className="space-y-2">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="space-y-1 min-w-0">
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <h3 className="text-sm font-semibold text-ink">{provider.name}</h3>
-              <Badge tone={isLocal ? 'ok' : 'amber'}>
+              <span
+                className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                  isLocal
+                    ? 'border-local-border bg-local-bg text-local-text'
+                    : 'border-cloud-border bg-cloud-bg text-cloud-text'
+                }`}
+              >
                 {isLocal ? SERVICE_HUB_COPY.localRuntime : SERVICE_HUB_COPY.cloudProvider}
-              </Badge>
+              </span>
               <Badge tone="neutral">{provider.protocol}</Badge>
               {(isGoogleTranslate || isLocalVlmOcr) && (
                 <Badge tone="ok" data-testid="no-api-key-badge">
@@ -577,10 +800,22 @@ export function ProviderEditor({
                 </Badge>
               )}
             </div>
+            {provider.capabilities.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1" data-testid="provider-capability-tags">
+                {provider.capabilities.map((cap) => (
+                  <span
+                    key={cap}
+                    className="rounded border border-hairline bg-surface px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary"
+                  >
+                    {CAPABILITY_SHORT_LABELS[cap]}
+                  </span>
+                ))}
+              </div>
+            )}
             <p className="text-xs text-ink-secondary">{provider.notes}</p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             {showApiKey && (
               <Badge tone={keyConfigured ? 'ok' : 'neutral'}>
                 <KeyRound className="h-3 w-3" aria-hidden="true" />
@@ -588,6 +823,19 @@ export function ProviderEditor({
                   {keyConfigured ? SERVICE_HUB_COPY.keyConfigured : SERVICE_HUB_COPY.keyMissing}
                 </span>
               </Badge>
+            )}
+            {isCustomCloud && onDeleteCustomCloudGateway && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                data-testid="delete-custom-cloud-gateway-btn"
+                onClick={() => setPendingDeleteGateway(true)}
+                className="text-danger hover:text-danger"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{SERVICE_HUB_COPY.deleteCustomCloudGateway}</span>
+              </Button>
             )}
             {customGatewayErrorMessage ? (
               <Tooltip content={customGatewayErrorMessage} side="top">
@@ -651,6 +899,97 @@ export function ProviderEditor({
             {typeof connectionTestResult.latencyMs === 'number' && (
               <span className="font-mono tabular-nums">{connectionTestResult.latencyMs} ms</span>
             )}
+          </div>
+        )}
+
+        {/* Local MinerU lifecycle controls hosted inside mineru_local editor */}
+        {provider.id === 'mineru_local' && onMineruAction && (
+          <div
+            data-testid="mineru-service-controls"
+            className="flex flex-wrap items-center justify-between gap-2.5 rounded-md border border-hairline bg-surface px-3 py-2"
+          >
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-ink">
+                <span>MinerU 本地服务进程</span>
+                <Badge
+                  tone={mineruHealth?.reachable ? 'ok' : 'neutral'}
+                  data-testid="mineru-status-badge"
+                >
+                  {mineruHealth?.reachable
+                    ? `运行中${mineruHealth.version ? ` · ${mineruHealth.version}` : ''}`
+                    : !mineruHealth
+                      ? '未检测'
+                      : mineruHealth.status === 'stopped'
+                        ? '已停止'
+                        : '未启动'}
+                </Badge>
+              </div>
+              {mineruHealth &&
+                !mineruHealth.reachable &&
+                mineruHealth.status &&
+                mineruHealth.status !== 'stopped' && (
+                  <p
+                    data-testid="mineru-status-detail"
+                    className="break-words text-[11px] text-ink-secondary"
+                  >
+                    {mineruHealth.status}
+                  </p>
+                )}
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                disabled={mineruBusy}
+                onClick={() => void onMineruAction('check')}
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>检查状态</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="default"
+                disabled={mineruBusy}
+                onClick={() => void onMineruAction('start')}
+              >
+                <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>启动</span>
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                disabled={mineruBusy}
+                onClick={() => void onMineruAction('stop')}
+              >
+                <Square className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>停止</span>
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {/* Purpose-to-Model Mapping clarity strip for multi-capability local runtimes */}
+        {localMappingRows && (
+          <div
+            data-testid={`engine-capability-map-${provider.id}`}
+            className="rounded-md border border-hairline bg-surface px-3 py-2 space-y-1.5"
+          >
+            <div className="text-[11px] font-semibold text-ink">能力与模型格式对应</div>
+            <div className="space-y-1">
+              {localMappingRows.map((row) => (
+                <div
+                  key={row.capability}
+                  className="grid gap-1 text-[11px] sm:grid-cols-[118px_96px_minmax(0,1fr)]"
+                >
+                  <span className="font-medium text-ink">{row.capability}</span>
+                  <span className="font-mono text-local-text">{row.format}</span>
+                  <span className="text-ink-secondary">{row.models}</span>
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </section>
@@ -766,32 +1105,179 @@ export function ProviderEditor({
             )}
           </div>
 
-        {/* Custom Local Gateway Controls */}
+        {/* Custom Local / Cloud Gateway Controls */}
         {isCustomGateway && (
-          <div className="space-y-4 border-t border-hairline pt-3" data-testid="custom-gateway-config">
-            {/* Protocol Selector */}
-            <div className="space-y-1.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-medium text-ink">接口协议</span>
-                <SegmentedControl
-                  value={apiProtocol}
-                  onValueChange={setApiProtocol}
-                  ariaLabel="自定义网关协议"
-                  size="sm"
-                  options={CUSTOM_GATEWAY_PROTOCOLS.map((proto) => ({
-                    value: proto.id,
-                    testId: `custom-protocol-${proto.id}`,
-                    label: (
-                      <>
-                        <span>{proto.label}</span>
-                        <span className="font-mono text-[10px] opacity-80">{proto.path}</span>
-                      </>
-                    ),
-                  }))}
-                />
+          <div className="space-y-3 border-t border-hairline pt-3" data-testid="custom-gateway-config">
+            {/* Custom Cloud Gateway Metadata: Name, Wire Protocol, Capability Tags, Default Models, Notes */}
+            {isCustomCloud && (
+              <div className="space-y-3 border-b border-hairline/70 pb-3" data-testid="custom-cloud-meta">
+                <div className="grid items-start gap-3 sm:grid-cols-2">
+                  <div className="space-y-1 text-xs">
+                    <label
+                      htmlFor={`custom-cloud-name-${provider.id}`}
+                      className="flex h-5 items-center text-ink-secondary"
+                    >
+                      网关名称
+                    </label>
+                    <input
+                      id={`custom-cloud-name-${provider.id}`}
+                      type="text"
+                      value={gatewayName}
+                      onChange={(e) => setGatewayName(e.target.value)}
+                      data-testid="custom-cloud-name-input"
+                      placeholder="例如：公司网关 / 自建 One API"
+                      className="h-8 w-full rounded-md border border-hairline bg-surface-elevated px-2.5 text-xs text-ink focus:border-accent-blue focus:outline-none"
+                    />
+                  </div>
+                  <div className="space-y-1 text-xs">
+                    <span className="flex h-5 items-center text-ink-secondary">供应商协议</span>
+                    <div className="flex h-8 items-center">
+                      <SegmentedControl
+                        value={gatewayProtocol}
+                        onValueChange={setGatewayProtocol}
+                        ariaLabel="自定义云端网关协议"
+                        size="sm"
+                        options={CUSTOM_CLOUD_PROTOCOLS.map((p) => ({
+                          value: p.id,
+                          testId: `custom-cloud-proto-${p.id}`,
+                          label: p.label,
+                        }))}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 text-xs">
+                  <span className="text-ink-secondary block">支持的能力标签（可多选）</span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {CUSTOM_CLOUD_CAPABILITY_OPTIONS.map((cap) => {
+                      const checked = gatewayCapabilities.includes(cap)
+                      return (
+                        <label
+                          key={cap}
+                          data-testid={`custom-cloud-cap-${cap}`}
+                          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] transition-colors ${
+                            checked
+                              ? 'border-cloud-border bg-cloud-bg font-medium text-cloud-text'
+                              : 'border-hairline bg-surface-elevated text-ink-secondary hover:text-ink'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleGatewayCapability(cap)}
+                            className="h-3 w-3 accent-accent-blue"
+                          />
+                          <span>{CAPABILITY_SHORT_LABELS[cap]}</span>
+                        </label>
+                      )
+                    })}
+                  </div>
+                </div>
+
+                <div className="grid items-start gap-3 sm:grid-cols-2">
+                  <div className="space-y-1 text-xs">
+                    <label
+                      htmlFor={`custom-cloud-models-${provider.id}`}
+                      className="flex h-5 items-center text-ink-secondary"
+                    >
+                      预置模型列表（逗号分隔，可选）
+                    </label>
+                    <input
+                      id={`custom-cloud-models-${provider.id}`}
+                      type="text"
+                      value={gatewayModelsText}
+                      onChange={(e) => setGatewayModelsText(e.target.value)}
+                      data-testid="custom-cloud-models-input"
+                      placeholder="gpt-4.1-mini, text-embedding-3-small"
+                      className="h-8 w-full rounded-md border border-hairline bg-surface-elevated px-2.5 font-mono text-xs text-ink focus:border-accent-blue focus:outline-none"
+                    />
+                  </div>
+                  <div className="space-y-1 text-xs">
+                    <label
+                      htmlFor={`custom-cloud-notes-${provider.id}`}
+                      className="flex h-5 items-center text-ink-secondary"
+                    >
+                      备注说明（可选）
+                    </label>
+                    <input
+                      id={`custom-cloud-notes-${provider.id}`}
+                      type="text"
+                      value={gatewayNotes}
+                      onChange={(e) => setGatewayNotes(e.target.value)}
+                      data-testid="custom-cloud-notes-input"
+                      placeholder="例如：中转 API，支持问答与向量"
+                      className="h-8 w-full rounded-md border border-hairline bg-surface-elevated px-2.5 text-xs text-ink focus:border-accent-blue focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                {customCloudMetaError && (
+                  <p role="alert" data-testid="custom-cloud-meta-error" className="text-[11px] text-danger">
+                    {customCloudMetaError}
+                  </p>
+                )}
               </div>
-              <p className="text-[11px] text-ink-muted">{activeProtocolMeta.hint}</p>
-            </div>
+            )}
+
+            {/* OpenAI Wire Endpoint Selector (Chat Completions vs Responses) */}
+            {(!isCustomCloud || gatewayProtocol === 'openai_compat') && (
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-ink">接口协议</span>
+                  <SegmentedControl
+                    value={apiProtocol}
+                    onValueChange={setApiProtocol}
+                    ariaLabel="自定义网关协议"
+                    size="sm"
+                    options={CUSTOM_GATEWAY_PROTOCOLS.map((proto) => ({
+                      value: proto.id,
+                      testId: `custom-protocol-${proto.id}`,
+                      label: (
+                        <>
+                          <span>{proto.label}</span>
+                          <span className="font-mono text-[10px] opacity-80">{proto.path}</span>
+                        </>
+                      ),
+                    }))}
+                  />
+                </div>
+                <p className="text-[11px] text-ink-muted">{activeProtocolMeta.hint}</p>
+              </div>
+            )}
+
+            {/* Local Custom Gateway Reasoning Level Selector */}
+            {isCustomLocal && (
+              <div className="space-y-1.5 border-t border-hairline/70 pt-3">
+                <div className="grid items-start gap-2.5 sm:grid-cols-[minmax(0,1fr)_220px]">
+                  <div className="space-y-0.5">
+                    <span className="text-xs font-medium text-ink">
+                      {SERVICE_HUB_COPY.reasoningLevelLabel}
+                    </span>
+                    <p className="text-[11px] text-ink-muted">
+                      {reasoningLevel
+                        ? REASONING_LEVEL_META[reasoningLevel].note
+                        : SERVICE_HUB_COPY.reasoningLevelHint}
+                    </p>
+                  </div>
+                  <Select
+                    ariaLabel={SERVICE_HUB_COPY.reasoningLevelLabel}
+                    testId="custom-local-reasoning-level-select"
+                    size="sm"
+                    value={reasoningLevel}
+                    className="w-full"
+                    options={[
+                      { value: '', label: SERVICE_HUB_COPY.reasoningLevelDefault },
+                      ...REASONING_LEVELS.map((lvl) => ({
+                        value: lvl,
+                        label: REASONING_LEVEL_META[lvl].label,
+                      })),
+                    ]}
+                    onValueChange={(next) => setReasoningLevel(next as ReasoningLevel | '')}
+                  />
+                </div>
+              </div>
+            )}
 
             {/* Model Selection: Fetch Model List + Picker + Manual Model ID Input */}
             <div className="space-y-2">
@@ -1414,8 +1900,10 @@ export function ProviderEditor({
       {/* Section 5: Footer Save Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-3">
         <span className="text-[11px] text-ink-muted tabular-nums">
-          {hasCustomGatewayErrors ? (
-            <span className="font-medium text-danger">请先修正上方自定义请求头或额外请求体错误</span>
+          {hasCustomGatewayErrors && customGatewayErrorMessage ? (
+            <span className="font-medium text-danger" data-testid="custom-gateway-footer-error">
+              {customGatewayErrorMessage}
+            </span>
           ) : isDirty ? (
             <span className="font-medium text-amber-text">有未保存修改 · 点击右侧保存生效</span>
           ) : isCustomGateway ? (
@@ -1452,6 +1940,22 @@ export function ProviderEditor({
           </Button>
         )}
       </div>
+
+      <ConfirmDialog
+        open={pendingDeleteGateway}
+        onOpenChange={setPendingDeleteGateway}
+        title="删除自定义云端网关"
+        description={`将删除「${provider.name}」，清除本地安全库中对应的 API Key，并关闭指向该网关的能力路由。`}
+        confirmLabel="确认删除"
+        cancelLabel="取消"
+        destructive
+        onConfirm={() => {
+          setPendingDeleteGateway(false)
+          if (onDeleteCustomCloudGateway) {
+            void onDeleteCustomCloudGateway(provider.id)
+          }
+        }}
+      />
 
       <ConfirmDialog
         open={Boolean(pendingDeleteModel)}

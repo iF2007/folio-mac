@@ -226,10 +226,10 @@ export function CompanionPanel({
           const el = e.currentTarget
           stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
         }}
-        className="folio-scroll flex-1 space-y-3 overflow-y-auto p-3 text-xs"
+        className="folio-scroll flex-1 space-y-2.5 overflow-y-auto p-2.5 text-xs"
       >
         {messages.length === 0 ? (
-          <div className="space-y-2 rounded-md border border-hairline bg-surface-elevated/50 p-3 text-ink-secondary">
+          <div className="space-y-1.5 rounded-md border border-hairline bg-surface-elevated/50 p-2.5 text-ink-secondary">
             <p>围绕当前文档提问，回复中的 [n] 引用编号经硬校验后可点击跳转至原文坐标。</p>
             <p className="text-[11px] text-ink-muted">
               选中段落可触发「问伴读」；点击工具栏「⋯ → 框选截图」或按住 Option 拖曳可框选图表提问。
@@ -244,8 +244,8 @@ export function CompanionPanel({
               key={msg.id}
               className={
                 msg.role === 'user'
-                  ? 'ml-6 rounded-lg bg-accent-blue-soft px-3 py-2 text-ink'
-                  : 'rounded-lg border border-hairline bg-surface-elevated px-3 py-2 text-ink-secondary'
+                  ? 'ml-6 rounded-lg bg-accent-blue-soft px-2.5 py-2 text-ink'
+                  : 'rounded-lg border border-hairline bg-surface-elevated px-2.5 py-2 text-ink-secondary'
               }
             >
               {msg.reasoning_content && (

@@ -1,5 +1,6 @@
 import type {
   CapabilityRoute,
+  CustomCloudGateway,
   OcrEngineDescriptor,
   OcrParseProfileOption,
   ParseTier,
@@ -63,14 +64,21 @@ const OVIS_OCR3_PROFILES: OcrParseProfileOption[] = [
     id: 'markdown_fast',
     short_label: '快速',
     label: '快速 · Markdown 对齐',
-    description: 'Markdown 快速识别并结合 PDF 原生文本行对齐坐标（扫描页自动回退结构化识别）。',
+    description: 'Markdown 快速识别并结合 PDF 原生文本行对齐坐标（扫描页自动使用版面定位）。',
   },
   {
     tier: 'standard',
-    id: 'structured',
+    id: 'markdown_layout',
     short_label: '标准',
-    label: '标准 · 结构化识别',
-    description: '端到端输出带归一化坐标的结构化 JSON、LaTeX 公式与 HTML 表格。',
+    label: '标准 · 快速识别',
+    description: '快速 Markdown 识别 + 原生版面定位，兼顾 2× 以上端到端速度与真实坐标。',
+  },
+  {
+    tier: 'advanced',
+    id: 'structured',
+    short_label: '高精',
+    label: '高精 · 原生结构化 JSON',
+    description: '端到端输出模型原生结构化 JSON、归一化坐标、LaTeX 公式与 HTML 表格。',
   },
 ]
 
@@ -152,7 +160,7 @@ export const FALLBACK_OCR_ENGINE_DESCRIPTORS: ReadonlyArray<OcrEngineDescriptor>
     allowed_dpi_values: [],
     supports_mineru_window_tuning: false,
     manages_local_process: true,
-    runtime_summary: 'Folio 自动托管本机 llama-server（Metal 2 并发槽），空闲后自动卸载释放统一内存。',
+    runtime_summary: 'Folio 自动托管本机 llama-server（Metal 3 并发槽），空闲后自动卸载释放统一内存。',
   },
   {
     provider_id: 'mineru_cloud',
@@ -171,7 +179,7 @@ export const FALLBACK_OCR_ENGINE_DESCRIPTORS: ReadonlyArray<OcrEngineDescriptor>
   },
   {
     provider_id: 'textin',
-    display_name: '合合 TextIn xParse',
+    display_name: 'TextIn xParse（合合）',
     supports_parse_tier: false,
     parse_profiles: [],
     default_tier: 'standard',
@@ -216,15 +224,33 @@ export const FALLBACK_OCR_ENGINE_DESCRIPTORS: ReadonlyArray<OcrEngineDescriptor>
   ),
   visionLlmDescriptor(
     'dashscope',
-    '阿里云 Qwen / DashScope',
+    'Alibaba DashScope（阿里云百炼 / Qwen）',
     '视觉语言模型 OCR：将页面渲染为图像后交由所选视觉模型解析，由路由模型 ID 控制。',
   ),
   visionLlmDescriptor(
     'zhipu_glm',
-    '智谱 GLM（Z.ai）',
+    'Zhipu GLM（智谱 Z.ai）',
     '视觉语言模型 OCR：将页面渲染为图像后交由所选视觉模型解析，由路由模型 ID 控制。',
   ),
 ]
+
+/** Merge OCR-capable `custom_cloud_gateways` into an `OcrEngineDescriptor` list. */
+export function mergeCustomCloudOcrDescriptors(
+  baseDescriptors: ReadonlyArray<OcrEngineDescriptor>,
+  customGateways?: ReadonlyArray<CustomCloudGateway>,
+): OcrEngineDescriptor[] {
+  const base = baseDescriptors.filter((d) => !d.provider_id.startsWith('custom_cloud_'))
+  const extra = (customGateways ?? [])
+    .filter((gw) => gw.capabilities.includes('ocr') || gw.capabilities.includes('vision_qa'))
+    .map((gw) =>
+      visionLlmDescriptor(
+        gw.id,
+        gw.name,
+        '自定义云端视觉 OCR 网关：将页面渲染为图像后发送至路由模型解析。',
+      ),
+    )
+  return [...base, ...extra]
+}
 
 function canonicalProviderId(providerId: string): string {
   const trimmed = providerId.trim()
@@ -292,7 +318,7 @@ export function normalizeTierForEngine(
     return canonical
   }
 
-  // OvisOCR 3.0: flash -> basic, advanced -> standard
+  // OvisOCR 3.0: flash -> basic (advanced is directly supported)
   if (desc.provider_id === OVIS_OCR3_ID) {
     if (canonical === 'flash' && desc.parse_profiles.some((p) => p.tier === 'basic')) {
       return 'basic'

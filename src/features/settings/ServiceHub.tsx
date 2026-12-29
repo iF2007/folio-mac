@@ -4,11 +4,10 @@ import {
   Cpu,
   Lock,
   LockOpen,
-  Play,
-  RefreshCw,
+  Plus,
   Search,
   SlidersHorizontal,
-  Square,
+  X,
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
@@ -24,10 +23,12 @@ import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs'
 import {
   CAPABILITY_META,
+  CAPABILITY_SHORT_LABELS,
   FONT_LABELS,
   MODE_META,
   MODEL_SOURCE_META,
   PRESET_META,
+  PURPOSE_GROUP_META,
   PYPI_MIRROR_META,
   SERVICE_HUB_COPY,
   SERVICE_HUB_TABS,
@@ -39,9 +40,13 @@ import {
 import { formatModelBytes } from '@/lib/format'
 import {
   applyPresetToConfig,
+  compareProviderNames,
+  CUSTOM_CLOUD_ID_PREFIX,
   DEFAULT_TYPOGRAPHY,
+  effectiveCustomCloudSecretKeyId,
   ipc,
   ipcErrorMessage,
+  isCustomCloudGatewayId,
   isMineruModelId,
   isTauriRuntime,
   listenModelDownloadProgress,
@@ -51,11 +56,13 @@ import {
   OVIS_OCR3_MODEL_HUB_ID,
   OVIS_OCR3_PROVIDER_ID,
   PROXY_PASSWORD_SECRET_ID,
+  resolveProvidersWithCustomGateways,
   restartMineruIfRunning,
   withSyncedParseTier,
   type AppSettings,
   type CapabilityId,
   type CapabilityRoute,
+  type CustomCloudGateway,
   type FallbackPolicy,
   type MemoryBudgetReport,
   type MinerUHealthStatus,
@@ -67,7 +74,9 @@ import {
   type PresetId,
   type ProviderOverride,
   type ProviderProfile,
+  type ProviderProtocol,
   type ProxyConfig,
+  type PurposeGroup,
   type PypiMirror,
   type ReaderTypography,
   type RouteTargetKind,
@@ -77,6 +86,7 @@ import {
 import {
   FALLBACK_OCR_ENGINE_DESCRIPTORS,
   getOcrEngineDescriptor,
+  mergeCustomCloudOcrDescriptors,
   normalizeDpiForEngine,
   normalizeTierForEngine,
   withSyncedOcrRoute,
@@ -95,6 +105,7 @@ import {
 } from './defaults'
 import {
   ProviderEditor,
+  validateHttpBaseUrl,
   type ConnectionTestResult,
   type FileDownloadProgress,
   type ModelBatchProgress,
@@ -131,6 +142,10 @@ export interface ServiceHubProps {
   onTypographyChange?: (next: ReaderTypography) => void
   onSettingsLoaded?: (settings: AppSettings) => void
   onSettingsChange?: (settings: AppSettings) => void
+  onProvidersChanged?: (
+    providers: ProviderProfile[],
+    descriptors?: OcrEngineDescriptor[],
+  ) => void
   onSecretsChanged?: () => void
   onLibraryRestored?: () => void
   onMineruHealthChange?: (health: MinerUHealthStatus) => void
@@ -232,17 +247,125 @@ const MINERU_TUNING_FIELDS: ReadonlyArray<BudgetFieldSpec> = [
   { key: 'max_concurrent_windows', label: '并发窗口数', min: 1, max: 2, fallback: 1 },
 ]
 
-function groupLabelFor(p: ProviderProfile): 'local' | 'cn' | 'us' | 'ocr' {
-  if (p.kind === 'local') return 'local'
+type PurposeFilter = 'all' | PurposeGroup
+
+type SidebarGroupId =
+  | 'local_ocr'
+  | 'local_llm'
+  | 'local_dictionary'
+  | 'local_filtered'
+  | 'cn'
+  | 'us'
+  | 'ocr'
+  | 'custom_cloud'
+
+const PURPOSE_CAPABILITY_SET: Record<PurposeGroup, ReadonlySet<CapabilityId>> = {
+  ocr: new Set(['ocr']),
+  llm: new Set(['chat', 'vision_qa', 'translation', 'postprocess']),
+  semantic: new Set(['embedding', 'reranker']),
+  dictionary: new Set(['dictionary']),
+}
+
+function providerMatchesPurpose(p: ProviderProfile, purpose: PurposeFilter): boolean {
+  if (purpose === 'all') return true
+  const caps = PURPOSE_CAPABILITY_SET[purpose]
+  return p.capabilities.some((c) => caps.has(c))
+}
+
+function primaryLocalGroupFor(p: ProviderProfile): 'local_ocr' | 'local_llm' | 'local_dictionary' {
+  if (p.capabilities.includes('dictionary') && p.capabilities.length === 1) {
+    return 'local_dictionary'
+  }
+  if (p.capabilities.includes('ocr')) {
+    return 'local_ocr'
+  }
+  return 'local_llm'
+}
+
+function cloudGroupFor(p: ProviderProfile): 'cn' | 'us' | 'ocr' | 'custom_cloud' {
+  if (isCustomCloudGatewayId(p.id) || p.region === 'custom') return 'custom_cloud'
   if (DEDICATED_OCR_IDS.has(p.id)) return 'ocr'
   return p.region === 'cn' ? 'cn' : 'us'
 }
 
-const GROUP_META: ReadonlyArray<{ id: 'local' | 'cn' | 'us' | 'ocr'; label: string }> = [
-  { id: 'local', label: '本地' },
-  { id: 'cn', label: '国内云端' },
-  { id: 'us', label: '海外云端' },
-  { id: 'ocr', label: '专用 OCR' },
+function buildSidebarGroups(
+  items: ReadonlyArray<ProviderProfile>,
+  purpose: PurposeFilter,
+): Array<{ id: SidebarGroupId; label: string; kind: 'local' | 'cloud'; items: ProviderProfile[] }> {
+  const localItems = items.filter((p) => p.kind === 'local')
+  const cloudItems = items.filter((p) => p.kind === 'cloud')
+
+  const groups: Array<{
+    id: SidebarGroupId
+    label: string
+    kind: 'local' | 'cloud'
+    items: ProviderProfile[]
+  }> = []
+
+  if (purpose === 'all') {
+    const localBuckets: Array<{ id: 'local_ocr' | 'local_llm' | 'local_dictionary'; label: string }> = [
+      { id: 'local_ocr', label: '本地 · 文档解析 OCR' },
+      { id: 'local_llm', label: '本地 · 问答/翻译/向量引擎' },
+      { id: 'local_dictionary', label: '本地 · 离线词典' },
+    ]
+    for (const bucket of localBuckets) {
+      const bucketItems = localItems
+        .filter((p) => primaryLocalGroupFor(p) === bucket.id)
+        .sort(compareProviderNames)
+      if (bucketItems.length > 0) {
+        groups.push({ id: bucket.id, label: bucket.label, kind: 'local', items: bucketItems })
+      }
+    }
+  } else {
+    const sortedLocal = [...localItems].sort(compareProviderNames)
+    if (sortedLocal.length > 0) {
+      groups.push({ id: 'local_filtered', label: '本地引擎', kind: 'local', items: sortedLocal })
+    }
+  }
+
+  const cloudBuckets: Array<{ id: 'cn' | 'us' | 'ocr' | 'custom_cloud'; label: string }> = [
+    { id: 'cn', label: '国内云端' },
+    { id: 'us', label: '海外云端' },
+    { id: 'ocr', label: '云端专用 OCR' },
+    { id: 'custom_cloud', label: '自定义云端网关' },
+  ]
+  for (const bucket of cloudBuckets) {
+    const bucketItems = cloudItems
+      .filter((p) => cloudGroupFor(p) === bucket.id)
+      .sort(compareProviderNames)
+    if (bucketItems.length > 0) {
+      groups.push({ id: bucket.id, label: bucket.label, kind: 'cloud', items: bucketItems })
+    }
+  }
+
+  return groups
+}
+
+function generateCustomCloudId(name: string, existingIds: ReadonlySet<string>): string {
+  const asciiSlug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 24)
+  const baseSlug = asciiSlug || `gw_${Date.now().toString(36)}`
+  let candidate = `${CUSTOM_CLOUD_ID_PREFIX}${baseSlug}`
+  let suffix = 2
+  while (existingIds.has(candidate)) {
+    const suffixStr = `_${suffix}`
+    candidate = `${CUSTOM_CLOUD_ID_PREFIX}${baseSlug.slice(0, 32 - suffixStr.length)}${suffixStr}`
+    suffix += 1
+  }
+  return candidate
+}
+
+const NEW_CLOUD_GATEWAY_CAPS: ReadonlyArray<CapabilityId> = [
+  'ocr',
+  'chat',
+  'vision_qa',
+  'translation',
+  'embedding',
+  'reranker',
+  'postprocess',
 ]
 
 export function ServiceHub({
@@ -257,6 +380,7 @@ export function ServiceHub({
   onTypographyChange,
   onSettingsLoaded,
   onSettingsChange,
+  onProvidersChanged,
   onSecretsChanged,
   onLibraryRestored,
   onMineruHealthChange,
@@ -265,7 +389,7 @@ export function ServiceHub({
   onOpenSetup,
 }: ServiceHubProps) {
   const desktopConnected = isTauriRuntime()
-  const ocrDescriptors =
+  const baseOcrDescriptors =
     ocrDescriptorsProp && ocrDescriptorsProp.length > 0
       ? ocrDescriptorsProp
       : FALLBACK_OCR_ENGINE_DESCRIPTORS
@@ -288,7 +412,22 @@ export function ServiceHub({
   const [mineruHealth, setMineruHealth] = useState<MinerUHealthStatus | null>(null)
   const [mineruBusy, setMineruBusy] = useState(false)
   const [selectedProviderId, setSelectedProviderId] = useState<string>(initialProviderId)
+  const [purposeFilter, setPurposeFilter] = useState<PurposeFilter>('all')
   const [providerQuery, setProviderQuery] = useState('')
+  const [addingCloudGateway, setAddingCloudGateway] = useState(false)
+  const [newGwName, setNewGwName] = useState('')
+  const [newGwProtocol, setNewGwProtocol] = useState<'openai_compat' | 'anthropic_messages'>(
+    'openai_compat',
+  )
+  const [newGwBaseUrl, setNewGwBaseUrl] = useState('')
+  const [newGwCaps, setNewGwCaps] = useState<CapabilityId[]>([
+    'chat',
+    'vision_qa',
+    'translation',
+  ])
+  const [newGwModels, setNewGwModels] = useState('')
+  const [newGwNotes, setNewGwNotes] = useState('')
+  const [newGwError, setNewGwError] = useState<string | null>(null)
   const [activeDownloads, setActiveDownloads] = useState<Record<string, boolean>>({})
   const [downloadProgress, setDownloadProgress] = useState<Record<string, FileDownloadProgress>>({})
   const [batchDownloadingModels, setBatchDownloadingModels] = useState<Record<string, boolean>>({})
@@ -300,6 +439,11 @@ export function ServiceHub({
   const [testingProviderId, setTestingProviderId] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [budgetDrafts, setBudgetDrafts] = useState<Partial<Record<BudgetNumericKey, string>>>({})
+
+  const ocrDescriptors = useMemo(
+    () => mergeCustomCloudOcrDescriptors(baseOcrDescriptors, config.custom_cloud_gateways),
+    [baseOcrDescriptors, config.custom_cloud_gateways],
+  )
 
   const batchDownloadingRef = useRef(batchDownloadingModels)
   batchDownloadingRef.current = batchDownloadingModels
@@ -313,6 +457,8 @@ export function ServiceHub({
   >({})
   const configRef = useRef(config)
   configRef.current = config
+  const providersRef = useRef(providers)
+  providersRef.current = providers
   const proxyConfigRef = useRef(proxyConfig)
   proxyConfigRef.current = proxyConfig
   const appSettingsRef = useRef(appSettings)
@@ -415,7 +561,12 @@ export function ServiceHub({
           hybrid_fast: normalizeServiceHubConfig(presetBundle.hybrid_fast),
           cloud_lite: normalizeServiceHubConfig(presetBundle.cloud_lite),
         })
-        setProviders(providerList)
+        const resolvedProviders = resolveProvidersWithCustomGateways(
+          providerList,
+          normalizedSettings.service_hub.custom_cloud_gateways,
+        )
+        providersRef.current = resolvedProviders
+        setProviders(resolvedProviders)
         setModels(catalog)
         setMemoryReport(budget)
         onOfflineLockSync?.(normalizedSettings.service_hub.offline_lock)
@@ -423,7 +574,7 @@ export function ServiceHub({
 
         const keyIds = Array.from(
           new Set([
-            ...providerList
+            ...resolvedProviders
               .map((p) => p.secret_key_id)
               .filter((id): id is string => Boolean(id)),
             PROXY_PASSWORD_SECRET_ID,
@@ -465,12 +616,32 @@ export function ServiceHub({
     return next
   }
 
+  function syncResolvedProviders(
+    baseList: ReadonlyArray<ProviderProfile>,
+    gateways?: ReadonlyArray<CustomCloudGateway>,
+  ): ProviderProfile[] {
+    const merged = resolveProvidersWithCustomGateways(baseList, gateways)
+    providersRef.current = merged
+    setProviders(merged)
+    const nextDescriptors = mergeCustomCloudOcrDescriptors(baseOcrDescriptors, gateways)
+    onProvidersChanged?.(merged, nextDescriptors)
+    return merged
+  }
+
   function persistConfig(
     nextConfig: ServiceHubConfig,
-    opts?: { successNotice?: string; syncOfflineLock?: boolean; refreshCatalog?: boolean },
+    opts?: {
+      successNotice?: string
+      syncOfflineLock?: boolean
+      refreshCatalog?: boolean
+      syncProviders?: boolean
+    },
   ): Promise<void> {
     configRef.current = nextConfig
     setConfig(nextConfig)
+    if (opts?.syncProviders) {
+      syncResolvedProviders(providersRef.current, nextConfig.custom_cloud_gateways)
+    }
 
     if (!desktopConnected) {
       if (opts?.syncOfflineLock) {
@@ -506,6 +677,22 @@ export function ServiceHub({
         setAppSettings(normalizedSaved)
         setConfig(normalizedSaved.service_hub)
         setProxyConfig(normalizedSaved.proxy!)
+        if (opts?.syncProviders) {
+          try {
+            const [freshProviders, freshDescriptors] = await Promise.all([
+              ipc.listProviders(),
+              ipc.listOcrEngineDescriptors(),
+            ])
+            providersRef.current = freshProviders
+            setProviders(freshProviders)
+            onProvidersChanged?.(freshProviders, freshDescriptors)
+          } catch {
+            syncResolvedProviders(
+              providersRef.current,
+              normalizedSaved.service_hub.custom_cloud_gateways,
+            )
+          }
+        }
         onSettingsLoaded?.(normalizedSaved)
         onSettingsChange?.(normalizedSaved)
         if (opts?.syncOfflineLock) {
@@ -527,6 +714,9 @@ export function ServiceHub({
         if (rollback) {
           configRef.current = rollback
           setConfig(rollback)
+          if (opts?.syncProviders) {
+            syncResolvedProviders(providersRef.current, rollback.custom_cloud_gateways)
+          }
         }
         notify(ipcErrorMessage(err, '保存配置失败。'), 'error')
       }
@@ -1177,6 +1367,9 @@ export function ServiceHub({
   ) {
     const current = configRef.current
     const profile = providers.find((p) => p.id === providerId)
+    const isCustomLocal = providerId === 'custom_local'
+    const isCustomCloud = isCustomCloudGatewayId(providerId)
+    const isCustom = isCustomLocal || isCustomCloud
     const trimmedUrl = baseUrl.trim()
     const trimmedPin = flags.providerPin.trim()
     const trimmedDefaultModel = flags.defaultModel?.trim() || undefined
@@ -1188,7 +1381,7 @@ export function ServiceHub({
       base_url: trimmedUrl || undefined,
       clear_thinking_enabled: profile?.supports_clear_thinking ? flags.clearThinking : undefined,
       provider_pin: profile?.supports_provider_pin && trimmedPin ? trimmedPin : undefined,
-      ...(providerId === 'custom_local'
+      ...(isCustom
         ? {
             api_protocol: flags.apiProtocol ?? 'chat_completions',
             default_model: trimmedDefaultModel ?? null,
@@ -1196,24 +1389,157 @@ export function ServiceHub({
             extra_body: hasExtraBody ? flags.extraBody : null,
           }
         : {}),
+      ...(isCustomLocal && flags.reasoningLevel
+        ? {
+            reasoning_level: flags.reasoningLevel,
+          }
+        : {}),
     }
     const nextOverrides: Record<string, ProviderOverride> = {
       ...(current.provider_overrides ?? {}),
       [providerId]: nextOverride,
     }
-    const nextRoutes =
-      providerId === 'custom_local' && trimmedDefaultModel
-        ? current.routes.map((r) =>
-            r.provider_id === 'custom_local' && !r.model_id?.trim()
-              ? { ...r, model_id: trimmedDefaultModel }
-              : r,
-          )
-        : current.routes
+    const nextCustomGateways =
+      isCustomCloud && flags.customCloudGateway
+        ? (current.custom_cloud_gateways ?? []).some((g) => g.id === providerId)
+          ? (current.custom_cloud_gateways ?? []).map((g) =>
+              g.id === providerId ? flags.customCloudGateway! : g,
+            )
+          : [...(current.custom_cloud_gateways ?? []), flags.customCloudGateway]
+        : current.custom_cloud_gateways
+
+    const updatedCaps =
+      isCustomCloud && flags.customCloudGateway
+        ? new Set<CapabilityId>(flags.customCloudGateway.capabilities)
+        : null
+
+    const nextRoutes = current.routes.map((r) => {
+      if (r.provider_id !== providerId) return r
+      if (updatedCaps && !updatedCaps.has(r.capability)) {
+        return {
+          ...r,
+          enabled: false,
+          target: 'disabled' as RouteTargetKind,
+          provider_id: null,
+          model_id: null,
+        }
+      }
+      if (isCustom && trimmedDefaultModel && !r.model_id?.trim()) {
+        return { ...r, model_id: trimmedDefaultModel }
+      }
+      return r
+    })
 
     await persistConfig(
-      { ...current, routes: nextRoutes, provider_overrides: nextOverrides },
-      { successNotice: `已保存配置：${profile?.name ?? providerId}。` },
+      {
+        ...current,
+        routes: nextRoutes,
+        provider_overrides: nextOverrides,
+        custom_cloud_gateways: nextCustomGateways,
+      },
+      {
+        successNotice: `已保存配置：${flags.customCloudGateway?.name ?? profile?.name ?? providerId}。`,
+        syncProviders: isCustomCloud,
+      },
     )
+  }
+
+  async function handleCreateCustomCloudGateway(e: React.FormEvent) {
+    e.preventDefault()
+    const trimmedName = newGwName.trim()
+    if (!trimmedName) {
+      setNewGwError('请填写网关名称。')
+      return
+    }
+    const urlErr = validateHttpBaseUrl(newGwBaseUrl)
+    if (urlErr) {
+      setNewGwError(urlErr)
+      return
+    }
+    if (newGwCaps.length === 0) {
+      setNewGwError('请至少勾选一项能力标签。')
+      return
+    }
+    setNewGwError(null)
+
+    const current = configRef.current
+    const existingIds = new Set([
+      ...providers.map((p) => p.id),
+      ...(current.custom_cloud_gateways ?? []).map((g) => g.id),
+    ])
+    const id = generateCustomCloudId(trimmedName, existingIds)
+    const defaultModels = newGwModels
+      .split(/[\n,，]/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+
+    const newGateway: CustomCloudGateway = {
+      id,
+      name: trimmedName,
+      protocol: newGwProtocol as ProviderProtocol,
+      base_url: newGwBaseUrl.trim(),
+      capabilities: [...newGwCaps],
+      default_models: defaultModels,
+      notes: newGwNotes.trim() || '用户自定义云端网关。',
+    }
+    const nextGateways = [...(current.custom_cloud_gateways ?? []), newGateway]
+    await persistConfig(
+      { ...current, custom_cloud_gateways: nextGateways },
+      {
+        successNotice: `已添加自定义云端网关：${newGateway.name}。`,
+        syncProviders: true,
+      },
+    )
+    setAddingCloudGateway(false)
+    setNewGwName('')
+    setNewGwBaseUrl('')
+    setNewGwProtocol('openai_compat')
+    setNewGwCaps(['chat', 'vision_qa', 'translation'])
+    setNewGwModels('')
+    setNewGwNotes('')
+    setPurposeFilter('all')
+    setSelectedProviderId(id)
+  }
+
+  async function handleDeleteCustomCloudGateway(gatewayId: string) {
+    const current = configRef.current
+    const existing = (current.custom_cloud_gateways ?? []).find((g) => g.id === gatewayId)
+    const secretId = existing
+      ? effectiveCustomCloudSecretKeyId(existing)
+      : `${gatewayId}_api_key`
+
+    const nextGateways = (current.custom_cloud_gateways ?? []).filter((g) => g.id !== gatewayId)
+    const nextOverrides = { ...(current.provider_overrides ?? {}) }
+    delete nextOverrides[gatewayId]
+
+    const nextRoutes = current.routes.map((r) =>
+      r.provider_id === gatewayId
+        ? { ...r, enabled: false, target: 'disabled' as RouteTargetKind, provider_id: null, model_id: null }
+        : r,
+    )
+
+    await persistConfig(
+      {
+        ...current,
+        routes: nextRoutes,
+        provider_overrides: nextOverrides,
+        custom_cloud_gateways: nextGateways,
+      },
+      {
+        successNotice: `已删除自定义云端网关：${existing?.name ?? gatewayId}。`,
+        syncProviders: true,
+      },
+    )
+
+    if (keyStatusMap[secretId]) {
+      await handleDeleteKey(secretId)
+    } else if (desktopConnected) {
+      await ipc.deleteSecret(secretId).catch(() => {})
+    }
+
+    if (selectedProviderId === gatewayId) {
+      setSelectedProviderId('mineru_local')
+    }
   }
 
   async function handleMineruAction(action: 'check' | 'start' | 'stop') {
@@ -1258,21 +1584,22 @@ export function ServiceHub({
 
   const filteredProviders = useMemo(() => {
     const q = providerQuery.trim().toLowerCase()
-    if (!q) return providers
-    return providers.filter(
-      (p) =>
+    return providers.filter((p) => {
+      if (!providerMatchesPurpose(p, purposeFilter)) return false
+      if (!q) return true
+      return (
         p.name.toLowerCase().includes(q) ||
         p.id.toLowerCase().includes(q) ||
-        p.protocol.toLowerCase().includes(q),
-    )
-  }, [providers, providerQuery])
+        p.protocol.toLowerCase().includes(q) ||
+        p.default_models.some((m) => m.toLowerCase().includes(q))
+      )
+    })
+  }, [providers, purposeFilter, providerQuery])
 
-  const groupedProviders = useMemo(() => {
-    return GROUP_META.map((g) => ({
-      ...g,
-      items: filteredProviders.filter((p) => groupLabelFor(p) === g.id),
-    })).filter((g) => g.items.length > 0)
-  }, [filteredProviders])
+  const groupedProviders = useMemo(
+    () => buildSidebarGroups(filteredProviders, purposeFilter),
+    [filteredProviders, purposeFilter],
+  )
 
   const { flatFilteredIds, flatIdxById } = useMemo(() => {
     const ids = groupedProviders.flatMap((g) => g.items.map((p) => p.id))
@@ -1351,7 +1678,10 @@ export function ServiceHub({
   )
 
   const selectedProvider = providerById.get(selectedProviderId) ?? providers[0]
-  const cloudCount = useMemo(() => computeActiveCloudCount(config), [config])
+  const selectedCustomGateway = useMemo(
+    () => (config.custom_cloud_gateways ?? []).find((g) => g.id === selectedProvider.id),
+    [config.custom_cloud_gateways, selectedProvider.id],
+  )
   const scopedModels = useMemo(
     () =>
       selectedProvider.kind === 'local'
@@ -1389,37 +1719,31 @@ export function ServiceHub({
   }
 
   return (
-    <div className="mx-auto w-full max-w-5xl space-y-5 pb-10" data-testid="service-hub">
-      {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="space-y-1">
-          <h1 className="text-lg font-semibold tracking-tight text-ink">
+    <div className="mx-auto w-full max-w-5xl space-y-3.5 pb-6" data-testid="service-hub">
+      {/* Header (device_profile & cloudCount live in top bar / memory card — zero duplication) */}
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <div className="flex flex-wrap items-baseline gap-2.5">
+          <h1 className="text-base font-semibold tracking-tight text-ink">
             {SERVICE_HUB_COPY.heading}
           </h1>
-          <p className="text-xs text-ink-secondary">{SERVICE_HUB_COPY.subtitle}</p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Badge tone={cloudCount > 0 ? 'amber' : 'neutral'}>
-            {STATUS_COPY.activeCloudBadge(cloudCount)}
-          </Badge>
-          <Badge tone="neutral">{config.memory_budget.device_profile}</Badge>
+          <p className="text-xs text-ink-muted">{SERVICE_HUB_COPY.subtitle}</p>
         </div>
       </div>
 
       {loadError && (
         <div
           role="alert"
-          className="rounded-md border border-amber-highlight/40 bg-amber-soft px-3.5 py-2 text-xs text-ink"
+          className="rounded-md border border-amber-highlight/40 bg-amber-soft px-3 py-1.5 text-xs text-ink"
         >
           {loadError}
         </div>
       )}
 
-      {/* 5 Progressive-Disclosure Tabs */}
+      {/* 5 Progressive-Disclosure Tabs (providers LEFT of routing) */}
       <Tabs
         value={activeTab}
         onValueChange={(v) => setActiveTab(v as ServiceHubTab)}
-        className="space-y-5"
+        className="space-y-3.5"
       >
         <TabsList aria-label="设置分类">
           {SERVICE_HUB_TABS.map((t) => (
@@ -1429,15 +1753,15 @@ export function ServiceHub({
           ))}
         </TabsList>
 
-        {/* Tab 1: Presets & Overview */}
-        <TabsPanel value="overview" className="space-y-4">
-          <section className="rounded-lg border border-hairline bg-surface p-4 space-y-4">
+        {/* Tab 1: Presets & Overview (NOTHING rendered below ProxySettingsCard) */}
+        <TabsPanel value="overview" className="space-y-3">
+          <section className="rounded-lg border border-hairline bg-surface p-3.5 space-y-3">
             <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="space-y-1">
+              <div className="space-y-0.5">
                 <h2 className="text-xs font-semibold text-ink">{SERVICE_HUB_COPY.presetsTitle}</h2>
                 <p className="text-[11px] text-ink-muted">一键切换 8 项能力的本地/云端组合，保留已填写的密钥与目录。</p>
               </div>
-              <div className="flex items-center gap-2.5 rounded-md border border-hairline bg-surface-elevated px-3 py-2">
+              <div className="flex items-center gap-2.5 rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5">
                 {offlineLock ? (
                   <Lock className="h-3.5 w-3.5 text-status-ok" aria-hidden="true" />
                 ) : (
@@ -1447,7 +1771,7 @@ export function ServiceHub({
                   <div className="font-medium text-ink">
                     {offlineLock ? STATUS_COPY.offlineLockOn : STATUS_COPY.offlineLockOff}
                   </div>
-                  <div className="text-[11px] text-ink-muted">{SERVICE_HUB_COPY.neverEscalate}</div>
+                  <div className="text-[10px] text-ink-muted">{SERVICE_HUB_COPY.neverEscalate}</div>
                 </div>
                 <Switch
                   aria-label={SERVICE_HUB_COPY.enableOfflineLock}
@@ -1463,7 +1787,7 @@ export function ServiceHub({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
               {PRESET_META.map((preset) => {
                 const active = config.preset === preset.id
                 return (
@@ -1474,7 +1798,7 @@ export function ServiceHub({
                     onClick={() => void handleSelectPreset(preset.id)}
                     data-testid={`preset-${preset.id}`}
                     className={cn(
-                      'flex min-w-0 flex-col items-start rounded-lg border p-3 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue cursor-pointer',
+                      'flex min-w-0 flex-col items-start rounded-lg border p-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue cursor-pointer',
                       active
                         ? 'border-accent-blue bg-accent-blue-soft ring-1 ring-accent-blue/40'
                         : 'border-hairline bg-surface-elevated hover:border-ink-muted',
@@ -1488,7 +1812,7 @@ export function ServiceHub({
                         <Check className="h-3.5 w-3.5 shrink-0 text-accent-blue" aria-hidden="true" />
                       )}
                     </span>
-                    <span className="mt-1 block w-full break-words text-[11px] leading-relaxed text-ink-secondary">
+                    <span className="mt-1 block w-full break-words text-[11px] leading-snug text-ink-secondary">
                       {preset.description}
                     </span>
                   </button>
@@ -1498,7 +1822,7 @@ export function ServiceHub({
           </section>
 
           {/* Dynamic Unified Memory Budget Bar */}
-          <section className="rounded-lg border border-hairline bg-surface p-4 space-y-2.5">
+          <section className="rounded-lg border border-hairline bg-surface p-3.5 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex items-center gap-1.5 font-medium text-ink">
                 <Cpu className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />
@@ -1518,7 +1842,7 @@ export function ServiceHub({
             </div>
 
             <div
-              className="relative h-2.5 w-full overflow-hidden rounded-full border border-hairline bg-surface-elevated"
+              className="relative h-2 w-full overflow-hidden rounded-full border border-hairline bg-surface-elevated"
               role="progressbar"
               aria-valuenow={peakMb}
               aria-valuemin={0}
@@ -1551,9 +1875,9 @@ export function ServiceHub({
             </div>
           </section>
 
-          <section className="rounded-lg border border-hairline bg-surface p-4 space-y-3">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="space-y-1">
+          <section className="rounded-lg border border-hairline bg-surface p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-start justify-between gap-2.5">
+              <div className="space-y-0.5">
                 <h2 className="text-xs font-semibold text-ink">
                   {isMineruOcrActive
                     ? '本地解析准备'
@@ -1588,7 +1912,7 @@ export function ServiceHub({
                 </Button>
               )}
             </div>
-            <div className="space-y-2">
+            <div className="space-y-1.5">
               <ModelSourceSelector
                 value={config.model_source}
                 onChange={(src) => void handleModelSourceChange(src)}
@@ -1604,7 +1928,7 @@ export function ServiceHub({
             </div>
           </section>
 
-          {/* Global Network Proxy Settings */}
+          {/* Global Network Proxy Settings (last block in Overview tab) */}
           <ProxySettingsCard
             proxy={proxyConfig}
             passwordConfigured={Boolean(keyStatusMap[PROXY_PASSWORD_SECRET_ID])}
@@ -1613,353 +1937,225 @@ export function ServiceHub({
             onSaveProxyPassword={(pwd) => handleSaveKey(PROXY_PASSWORD_SECRET_ID, pwd)}
             onDeleteProxyPassword={() => handleDeleteKey(PROXY_PASSWORD_SECRET_ID)}
           />
-
-          {/* Active OCR Engine Status Card (dynamically scoped to current OCR route) */}
-          {isOcrDisabled ? (
-            <section
-              data-testid="overview-ocr-engine-card"
-              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-hairline bg-surface p-4"
-            >
-              <div className="min-w-0 flex-1 space-y-1">
-                <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-ink">
-                  <span>当前解析引擎：{SERVICE_HUB_COPY.disabled}</span>
-                  <Badge tone="neutral" data-testid="ocr-disabled-badge">
-                    {SERVICE_HUB_COPY.disabled}
-                  </Badge>
-                </div>
-                <p className="text-[11px] text-ink-muted">
-                  当前已关闭 OCR 解析路由，请在能力路由中启用本地或云端解析引擎。
-                </p>
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  data-testid="overview-enable-ocr-btn"
-                  onClick={() => setActiveTab('routing')}
-                >
-                  去能力路由启用
-                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
-                </Button>
-              </div>
-            </section>
-          ) : isMineruOcrActive ? (
-            <section
-              data-testid="overview-ocr-engine-card"
-              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-hairline bg-surface p-4"
-            >
-              <div className="min-w-0 flex-1 space-y-1">
-                <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-ink">
-                  <span>MinerU 4.5.6 本地服务</span>
-                  <Badge
-                    tone={mineruHealth?.reachable ? 'ok' : 'neutral'}
-                    data-testid="mineru-status-badge"
-                  >
-                    {mineruHealth?.reachable
-                      ? `运行中${mineruHealth.version ? ` · ${mineruHealth.version}` : ''}`
-                      : !mineruHealth
-                        ? '未检测'
-                        : mineruHealth.status === 'stopped'
-                          ? '已停止'
-                          : '未启动'}
-                  </Badge>
-                </div>
-                <p className="font-mono text-[11px] text-ink-muted">
-                  {mineruHealth?.endpoint ?? 'http://127.0.0.1:8000/v1'} · 小模型 ONNX + 可选 VLM 精排
-                </p>
-                {mineruHealth &&
-                  !mineruHealth.reachable &&
-                  mineruHealth.status &&
-                  mineruHealth.status !== 'stopped' && (
-                    <p
-                      data-testid="mineru-status-detail"
-                      className="break-words text-[11px] text-ink-secondary"
-                    >
-                      {mineruHealth.status}
-                    </p>
-                  )}
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={mineruBusy}
-                  onClick={() => void handleMineruAction('check')}
-                >
-                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                  检查状态
-                </Button>
-                <Button
-                  size="sm"
-                  variant="default"
-                  disabled={mineruBusy}
-                  onClick={() => void handleMineruAction('start')}
-                >
-                  <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                  启动
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  disabled={mineruBusy}
-                  onClick={() => void handleMineruAction('stop')}
-                >
-                  <Square className="h-3.5 w-3.5" aria-hidden="true" />
-                  停止
-                </Button>
-              </div>
-            </section>
-          ) : isOvisOcrActive && activeOcrDescriptor ? (
-            <section
-              data-testid="overview-ocr-engine-card"
-              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-hairline bg-surface p-4"
-            >
-              <div className="min-w-0 flex-1 space-y-1">
-                <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-ink">
-                  <span>{activeOcrDescriptor.display_name}</span>
-                  <Badge
-                    tone={ovisModelStatus?.installed ? 'ok' : 'amber'}
-                    data-testid="ovis-status-badge"
-                  >
-                    {ovisModelStatus?.installed
-                      ? SERVICE_HUB_COPY.ovisOcr3Ready
-                      : SERVICE_HUB_COPY.ovisOcr3NeedDownload}
-                  </Badge>
-                </div>
-                <p className="text-[11px] text-ink-muted">{activeOcrDescriptor.runtime_summary}</p>
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <Button
-                  size="sm"
-                  variant={ovisModelStatus?.installed ? 'secondary' : 'default'}
-                  onClick={() => {
-                    setSelectedProviderId(OVIS_OCR3_PROVIDER_ID)
-                    setActiveTab('providers')
-                  }}
-                >
-                  {ovisModelStatus?.installed ? '管理模型' : '去下载模型'}
-                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
-                </Button>
-              </div>
-            </section>
-          ) : activeOcrDescriptor ? (
-            <section
-              data-testid="overview-ocr-engine-card"
-              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-hairline bg-surface p-4"
-            >
-              <div className="min-w-0 flex-1 space-y-1">
-                <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-ink">
-                  <span>当前解析引擎：{activeOcrDescriptor.display_name}</span>
-                  <Badge tone={activeOcrRoute?.target === 'cloud' ? 'amber' : 'neutral'}>
-                    {activeOcrRoute?.target === 'cloud'
-                      ? SERVICE_HUB_COPY.cloudProvider
-                      : SERVICE_HUB_COPY.localRuntime}
-                  </Badge>
-                  {activeOcrRoute?.model_id && (
-                    <Badge tone="neutral" className="font-mono">
-                      {activeOcrRoute.model_id}
-                    </Badge>
-                  )}
-                </div>
-                <p className="text-[11px] text-ink-muted">{activeOcrDescriptor.runtime_summary}</p>
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  onClick={() => {
-                    if (activeOcrProviderId) {
-                      setSelectedProviderId(activeOcrProviderId)
-                      setActiveTab('providers')
-                    } else {
-                      setActiveTab('routing')
-                    }
-                  }}
-                >
-                  {activeOcrProviderId ? '去配置' : '调整路由'}
-                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
-                </Button>
-              </div>
-            </section>
-          ) : null}
-
-          {!desktopConnected && (
-            <p className="text-[11px] text-ink-muted">{SERVICE_HUB_COPY.previewModeHint}</p>
-          )}
         </TabsPanel>
 
-        {/* Tab 2: 8-Row Capability Routing Matrix */}
-        <TabsPanel value="routing" className="space-y-4">
-          <section className="overflow-hidden rounded-lg border border-hairline bg-surface">
-            <div className="flex items-center justify-between border-b border-hairline px-4 py-3">
-              <h2 className="text-xs font-semibold text-ink">{SERVICE_HUB_COPY.routingTitle}</h2>
-              <span className="text-[11px] text-ink-muted">修改立即生效并自动切换至自定义组合</span>
-            </div>
-
-            <div className="divide-y divide-hairline">
-              {config.routes.map((r) => {
-                const meta = CAPABILITY_META[r.capability]
-                const eligibleProviders = providers.filter(
-                  (p) =>
-                    (r.target === 'local' || r.target === 'cloud') &&
-                    p.kind === r.target &&
-                    p.capabilities.includes(r.capability),
-                )
-                const activeProvider = r.provider_id ? providerById.get(r.provider_id) : undefined
-                const routeModelOptions = activeProvider
-                  ? filterModelsForCapability(activeProvider.default_models, r.capability)
-                  : []
-                const allowCustomModel = activeProvider
-                  ? !FIXED_MODEL_PROVIDER_IDS.has(activeProvider.id)
-                  : true
-
-                const hasLocal = providers.some(
-                  (p) => p.kind === 'local' && p.capabilities.includes(r.capability),
-                )
-                const hasCloud = providers.some(
-                  (p) => p.kind === 'cloud' && p.capabilities.includes(r.capability),
-                )
-                const canFollowChat =
-                  r.capability !== 'ocr' &&
-                  r.capability !== 'chat' &&
-                  r.capability !== 'dictionary'
-                const cloudDisabled = offlineLock && r.target !== 'cloud'
-
-                const targetOptions: Array<{
-                  value: RouteTargetKind
-                  label: string
-                  disabled?: boolean
-                }> = []
-                if (hasLocal || r.target === 'local') {
-                  targetOptions.push({ value: 'local', label: '本地' })
-                }
-                if (hasCloud || r.target === 'cloud') {
-                  targetOptions.push({
-                    value: 'cloud',
-                    label: '云端',
-                    disabled: cloudDisabled,
-                  })
-                }
-                if (canFollowChat || r.target === 'follow_chat') {
-                  targetOptions.push({
-                    value: 'follow_chat',
-                    label: SERVICE_HUB_COPY.followChat,
-                  })
-                }
-                targetOptions.push({ value: 'disabled', label: SERVICE_HUB_COPY.disabled })
-
+        {/* Tab 2: Purpose-First Engine & Provider Pool (LEFT of Routing) */}
+        <TabsPanel value="providers" className="space-y-3">
+          {/* Purpose Filter Bar */}
+          <div
+            role="group"
+            aria-label="按功能目的筛选引擎与供应商"
+            data-testid="purpose-filter-bar"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-hairline bg-surface px-3 py-2"
+          >
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-medium text-ink-muted mr-1">功能目的</span>
+              {(
+                [
+                  { id: 'all' as const, label: '全部' },
+                  ...PURPOSE_GROUP_META.map((p) => ({ id: p.id, label: p.shortLabel })),
+                ]
+              ).map((pill) => {
+                const active = purposeFilter === pill.id
                 return (
-                  <div
-                    key={r.capability}
-                    className="grid items-center gap-2.5 px-4 py-3 md:grid-cols-[minmax(156px,1.15fr)_128px_minmax(152px,1.05fr)_minmax(144px,1fr)_80px]"
-                    data-testid={`route-row-${r.capability}`}
+                  <button
+                    key={pill.id}
+                    type="button"
+                    aria-pressed={active}
+                    data-testid={`purpose-filter-${pill.id}`}
+                    onClick={() => setPurposeFilter(pill.id)}
+                    className={cn(
+                      'rounded-md border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
+                      active
+                        ? 'border-accent-blue-border bg-accent-blue-soft text-accent-blue'
+                        : 'border-hairline bg-surface-elevated text-ink-secondary hover:text-ink',
+                    )}
                   >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="text-xs font-medium text-ink">{meta.label}</div>
-                      <div className="text-[11px] text-ink-muted">{meta.note}</div>
-                    </div>
-
-                    <div className="flex min-w-0 items-center gap-1">
-                      <Select
-                        ariaLabel={`${meta.label}运行位置`}
-                        size="sm"
-                        className="min-w-0 flex-1"
-                        value={r.target}
-                        options={targetOptions}
-                        onValueChange={(next) => handleTargetChange(r.capability, next)}
-                      />
-                      {offlineLock && hasCloud && (
-                        <InfoHint
-                          content="严格离线锁已开启，禁止切换云端路由"
-                          ariaLabel={`${meta.label}云端路由受限说明`}
-                          testId={`route-offline-hint-${r.capability}`}
-                        />
-                      )}
-                    </div>
-
-                    <div className="min-w-0">
-                      {r.target === 'follow_chat' ? (
-                        <Badge tone="neutral">{SERVICE_HUB_COPY.followChat}</Badge>
-                      ) : r.target === 'disabled' ? (
-                        <Badge tone="neutral">{SERVICE_HUB_COPY.disabled}</Badge>
-                      ) : (
-                        <Select
-                          ariaLabel={`${meta.label}供应商`}
-                          size="sm"
-                          value={r.provider_id ?? ''}
-                          className="w-full"
-                          options={
-                            eligibleProviders.length === 0
-                              ? [{ value: '', label: '无匹配供应商', disabled: true }]
-                              : eligibleProviders.map((p) => ({ value: p.id, label: p.name }))
-                          }
-                          onValueChange={(pid) => {
-                            const matched = providers.find((p) => p.id === pid)
-                            const overrideDefaultModel =
-                              pid === 'custom_local'
-                                ? configRef.current.provider_overrides?.custom_local?.default_model?.trim() || null
-                                : null
-                            handleUpdateRoute(r.capability, {
-                              provider_id: pid || null,
-                              model_id:
-                                overrideDefaultModel ??
-                                pickDefaultModelForCapability(matched, r.capability),
-                            })
-                          }}
-                        />
-                      )}
-                    </div>
-
-                    <div className="min-w-0">
-                      {r.enabled && activeProvider && activeProvider.id !== 'mdx_local' ? (
-                        <ModelCombobox
-                          ariaLabel={`${meta.label}模型`}
-                          size="sm"
-                          className="w-full"
-                          value={r.model_id ?? ''}
-                          options={routeModelOptions}
-                          allowCustom={allowCustomModel}
-                          placeholder={allowCustomModel ? '输入或选择模型 ID' : '选择模型'}
-                          inputTestId={`route-model-input-${r.capability}`}
-                          triggerTestId={`route-model-trigger-${r.capability}`}
-                          onValueChange={(nextModelId) => {
-                            const trimmed = nextModelId.trim()
-                            if ((r.model_id ?? '') !== trimmed) {
-                              handleUpdateRoute(r.capability, { model_id: trimmed || null })
-                            }
-                          }}
-                        />
-                      ) : (
-                        <span className="text-[11px] text-ink-muted">—</span>
-                      )}
-                    </div>
-
-                    <div className="flex justify-end">
-                      {activeProvider && (
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => {
-                            setSelectedProviderId(activeProvider.id)
-                            setActiveTab('providers')
-                          }}
-                        >
-                          去配置
-                          <ArrowRight className="h-3 w-3" aria-hidden="true" />
-                        </Button>
-                      )}
-                    </div>
-                  </div>
+                    {pill.label}
+                  </button>
                 )
               })}
             </div>
-          </section>
-        </TabsPanel>
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              data-testid="add-custom-cloud-gateway-btn"
+              onClick={() => {
+                setNewGwError(null)
+                setAddingCloudGateway((v) => !v)
+              }}
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{SERVICE_HUB_COPY.addCustomCloudGateway}</span>
+            </Button>
+          </div>
 
-        {/* Tab 3: Grouped, Searchable Provider Pool + Single ProviderEditor */}
-        <TabsPanel value="providers" className="space-y-4">
-          <div className="grid gap-4 md:grid-cols-[220px_minmax(0,1fr)] lg:grid-cols-[248px_minmax(0,1fr)]">
-            <aside className="rounded-lg border border-hairline bg-surface p-2.5 flex flex-col gap-2.5">
+          {/* Inline Create Custom Cloud Gateway Form */}
+          {addingCloudGateway && (
+            <form
+              onSubmit={(e) => void handleCreateCustomCloudGateway(e)}
+              data-testid="add-custom-cloud-gateway-form"
+              className="rounded-lg border border-cloud-border bg-surface p-3.5 space-y-3"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <h3 className="text-xs font-semibold text-ink">
+                    {SERVICE_HUB_COPY.addCustomCloudGateway}
+                  </h3>
+                  <span className="rounded-full border border-cloud-border bg-cloud-bg px-2 py-0.5 text-[10px] font-medium text-cloud-text">
+                    云端自定义
+                  </span>
+                </div>
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="ghost"
+                  aria-label="关闭添加表单"
+                  onClick={() => setAddingCloudGateway(false)}
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </Button>
+              </div>
+
+              <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                <div className="space-y-1 text-xs">
+                  <label htmlFor="new-cloud-gw-name" className="text-ink-secondary block">
+                    网关名称
+                  </label>
+                  <input
+                    id="new-cloud-gw-name"
+                    type="text"
+                    value={newGwName}
+                    onChange={(e) => setNewGwName(e.target.value)}
+                    placeholder="例如：公司 OpenAI 网关"
+                    data-testid="new-cloud-gw-name"
+                    className="h-8 w-full rounded-md border border-hairline bg-surface-elevated px-2.5 text-xs text-ink focus:border-accent-blue focus:outline-none"
+                  />
+                </div>
+                <div className="space-y-1 text-xs">
+                  <label htmlFor="new-cloud-gw-url" className="text-ink-secondary block">
+                    接口地址（Base URL）
+                  </label>
+                  <input
+                    id="new-cloud-gw-url"
+                    type="text"
+                    value={newGwBaseUrl}
+                    onChange={(e) => setNewGwBaseUrl(e.target.value)}
+                    placeholder="https://gateway.example.com/v1"
+                    data-testid="new-cloud-gw-url"
+                    className="h-8 w-full rounded-md border border-hairline bg-surface-elevated px-2.5 font-mono text-xs text-ink focus:border-accent-blue focus:outline-none"
+                  />
+                </div>
+                <div className="space-y-1 text-xs">
+                  <span className="text-ink-secondary block">协议</span>
+                  <div className="flex h-8 items-center">
+                    <SegmentedControl
+                      value={newGwProtocol}
+                      onValueChange={setNewGwProtocol}
+                      ariaLabel="新云端网关协议"
+                      size="sm"
+                      options={[
+                        { value: 'openai_compat', label: 'OpenAI 兼容', testId: 'new-cloud-gw-proto-openai' },
+                        {
+                          value: 'anthropic_messages',
+                          label: 'Anthropic Messages',
+                          testId: 'new-cloud-gw-proto-anthropic',
+                        },
+                      ]}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-1.5 text-xs">
+                <span className="text-ink-secondary block">能力标签（按需勾选）</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {NEW_CLOUD_GATEWAY_CAPS.map((cap) => {
+                    const checked = newGwCaps.includes(cap)
+                    return (
+                      <label
+                        key={cap}
+                        data-testid={`new-cloud-gw-cap-${cap}`}
+                        className={cn(
+                          'inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-[11px]',
+                          checked
+                            ? 'border-cloud-border bg-cloud-bg font-medium text-cloud-text'
+                            : 'border-hairline bg-surface-elevated text-ink-secondary',
+                        )}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setNewGwCaps((prev) =>
+                              prev.includes(cap) ? prev.filter((c) => c !== cap) : [...prev, cap],
+                            )
+                          }
+                          className="h-3 w-3 accent-accent-blue"
+                        />
+                        <span>{CAPABILITY_SHORT_LABELS[cap]}</span>
+                      </label>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                <div className="space-y-1 text-xs">
+                  <label htmlFor="new-cloud-gw-models" className="text-ink-secondary block">
+                    默认模型（逗号分隔，可选）
+                  </label>
+                  <input
+                    id="new-cloud-gw-models"
+                    type="text"
+                    value={newGwModels}
+                    onChange={(e) => setNewGwModels(e.target.value)}
+                    placeholder="gpt-4.1-mini, text-embedding-3-small"
+                    data-testid="new-cloud-gw-models"
+                    className="h-8 w-full rounded-md border border-hairline bg-surface-elevated px-2.5 font-mono text-xs text-ink focus:border-accent-blue focus:outline-none"
+                  />
+                </div>
+                <div className="space-y-1 text-xs">
+                  <label htmlFor="new-cloud-gw-notes" className="text-ink-secondary block">
+                    备注（可选）
+                  </label>
+                  <input
+                    id="new-cloud-gw-notes"
+                    type="text"
+                    value={newGwNotes}
+                    onChange={(e) => setNewGwNotes(e.target.value)}
+                    placeholder="例如：内部代理网关"
+                    data-testid="new-cloud-gw-notes"
+                    className="h-8 w-full rounded-md border border-hairline bg-surface-elevated px-2.5 text-xs text-ink focus:border-accent-blue focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              {newGwError && (
+                <p role="alert" data-testid="new-cloud-gw-error" className="text-[11px] text-danger">
+                  {newGwError}
+                </p>
+              )}
+
+              <div className="flex justify-end gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setAddingCloudGateway(false)}
+                >
+                  取消
+                </Button>
+                <Button type="submit" size="sm" variant="default" data-testid="new-cloud-gw-submit">
+                  创建并配置密钥
+                </Button>
+              </div>
+            </form>
+          )}
+
+          <div className="grid gap-3.5 md:grid-cols-[240px_minmax(0,1fr)] lg:grid-cols-[264px_minmax(0,1fr)]">
+            <aside className="rounded-lg border border-hairline bg-surface p-2.5 flex flex-col gap-2">
               <div className="relative">
                 <Search
                   className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted"
@@ -1969,7 +2165,7 @@ export function ServiceHub({
                   type="search"
                   value={providerQuery}
                   onChange={(e) => setProviderQuery(e.target.value)}
-                  placeholder="筛选供应商或协议"
+                  placeholder="筛选引擎、供应商或模型"
                   aria-label="筛选供应商"
                   className="h-8 w-full rounded-md border border-hairline bg-canvas pl-8 pr-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
                 />
@@ -1980,16 +2176,21 @@ export function ServiceHub({
                 role="tablist"
                 aria-label={SERVICE_HUB_COPY.poolTitle}
                 aria-orientation="vertical"
-                className="folio-scroll max-h-52 space-y-4 overflow-y-auto pr-0.5 md:max-h-[460px] lg:max-h-[540px]"
+                className="folio-scroll max-h-56 space-y-3 overflow-y-auto pr-0.5 md:max-h-[500px] lg:max-h-[580px]"
               >
                 {groupedProviders.map((group) => (
                   <div
                     key={group.id}
-                    className="space-y-1.5"
+                    className="space-y-1"
                     data-testid={`provider-group-${group.id}`}
                   >
-                    <div className="flex items-center justify-between gap-2 px-1.5">
-                      <span className="text-[11px] font-semibold tracking-wide text-ink-secondary">
+                    <div className="flex items-center justify-between gap-2 px-1">
+                      <span
+                        className={cn(
+                          'text-[11px] font-semibold tracking-wide',
+                          group.kind === 'local' ? 'text-local-text' : 'text-cloud-text',
+                        )}
+                      >
                         {group.label}
                       </span>
                       <span className="rounded-full border border-hairline bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-ink-muted tabular-nums">
@@ -1997,7 +2198,7 @@ export function ServiceHub({
                       </span>
                     </div>
                     <div
-                      className="ml-3 border-l border-hairline/80 pl-3 space-y-1"
+                      className="ml-2.5 border-l border-hairline/80 pl-2.5 space-y-0.5"
                       data-testid={`provider-group-items-${group.id}`}
                     >
                       {group.items.map((p) => {
@@ -2028,20 +2229,39 @@ export function ServiceHub({
                             onKeyDown={(e) => handleProviderKeyDown(e, flatIdx)}
                             data-testid={`provider-tab-${p.id}`}
                             className={cn(
-                              'flex w-full items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue cursor-pointer',
+                              'flex w-full flex-col gap-1 rounded-md border px-2 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue cursor-pointer',
                               active
                                 ? 'border-accent-blue-border bg-accent-blue-soft font-semibold text-accent-blue shadow-xs'
                                 : 'border-transparent text-ink-secondary hover:bg-surface-elevated hover:text-ink',
                             )}
                           >
-                            <span className="truncate">{p.name}</span>
-                            <span
-                              className={cn(
-                                'h-2 w-2 shrink-0 rounded-full',
-                                configured ? 'bg-status-ok' : 'bg-hairline',
-                              )}
-                              aria-hidden="true"
-                            />
+                            <span className="flex w-full items-center justify-between gap-1.5">
+                              <span className="truncate">{p.name}</span>
+                              <span
+                                className={cn(
+                                  'h-2 w-2 shrink-0 rounded-full',
+                                  configured ? 'bg-status-ok' : 'bg-hairline',
+                                )}
+                                aria-hidden="true"
+                              />
+                            </span>
+                            {p.capabilities.length > 1 && (
+                              <span className="flex flex-wrap gap-1">
+                                {p.capabilities.slice(0, 4).map((cap) => (
+                                  <span
+                                    key={cap}
+                                    className="rounded border border-hairline/80 bg-canvas/70 px-1 py-0 text-[9px] font-normal text-ink-muted"
+                                  >
+                                    {CAPABILITY_SHORT_LABELS[cap]}
+                                  </span>
+                                ))}
+                                {p.capabilities.length > 4 && (
+                                  <span className="text-[9px] font-normal text-ink-muted">
+                                    +{p.capabilities.length - 4}
+                                  </span>
+                                )}
+                              </span>
+                            )}
                           </button>
                         )
                       })}
@@ -2065,6 +2285,7 @@ export function ServiceHub({
                 key={selectedProvider.id}
                 provider={selectedProvider}
                 override={config.provider_overrides?.[selectedProvider.id]}
+                customCloudGateway={selectedCustomGateway}
                 keyConfigured={Boolean(
                   selectedProvider.secret_key_id && keyStatusMap[selectedProvider.secret_key_id],
                 )}
@@ -2078,6 +2299,10 @@ export function ServiceHub({
                 batchDownloadProgress={batchDownloadProgress}
                 connectionTestResult={testResults[selectedProvider.id] ?? null}
                 testingConnection={testingProviderId === selectedProvider.id}
+                mineruHealth={mineruHealth}
+                mineruBusy={mineruBusy}
+                onMineruAction={handleMineruAction}
+                onDeleteCustomCloudGateway={handleDeleteCustomCloudGateway}
                 onOpenModelDir={handleOpenModelDir}
                 onRevealModelInFinder={handleRevealModelInFinder}
                 onModelSourceChange={(src) => void handleModelSourceChange(src)}
@@ -2102,11 +2327,241 @@ export function ServiceHub({
           </div>
         </TabsPanel>
 
+        {/* Tab 3: 8-Row Capability Routing Matrix (Purpose-Grouped with Local/Cloud Color Coding) */}
+        <TabsPanel value="routing" className="space-y-3">
+          <section className="overflow-hidden rounded-lg border border-hairline bg-surface">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline px-3.5 py-2.5">
+              <div className="flex items-center gap-2">
+                <h2 className="text-xs font-semibold text-ink">{SERVICE_HUB_COPY.routingTitle}</h2>
+                <span className="inline-flex items-center gap-1 rounded-full border border-local-border bg-local-bg px-2 py-0.5 text-[10px] font-medium text-local-text">
+                  本地
+                </span>
+                <span className="inline-flex items-center gap-1 rounded-full border border-cloud-border bg-cloud-bg px-2 py-0.5 text-[10px] font-medium text-cloud-text">
+                  云端
+                </span>
+              </div>
+              <span className="text-[11px] text-ink-muted">修改立即生效并自动切换至自定义组合</span>
+            </div>
+
+            <div className="divide-y divide-hairline">
+              {PURPOSE_GROUP_META.map((purposeGroup) => {
+                const groupRoutes = purposeGroup.capabilities
+                  .map((cap) => config.routes.find((r) => r.capability === cap))
+                  .filter((r): r is CapabilityRoute => Boolean(r))
+                if (groupRoutes.length === 0) return null
+                return (
+                  <div key={purposeGroup.id} data-testid={`routing-purpose-${purposeGroup.id}`}>
+                    <div className="bg-canvas/40 px-3.5 py-1.5 text-[11px] font-semibold text-ink-secondary">
+                      {purposeGroup.label}
+                    </div>
+                    <div className="divide-y divide-hairline/70">
+                      {groupRoutes.map((r) => {
+                        const meta = CAPABILITY_META[r.capability]
+                        const eligibleProviders = providers
+                          .filter(
+                            (p) =>
+                              (r.target === 'local' || r.target === 'cloud') &&
+                              p.kind === r.target &&
+                              p.capabilities.includes(r.capability),
+                          )
+                          .sort(compareProviderNames)
+                        const activeProvider = r.provider_id
+                          ? providerById.get(r.provider_id)
+                          : undefined
+                        const routeModelOptions = activeProvider
+                          ? filterModelsForCapability(activeProvider.default_models, r.capability)
+                          : []
+                        const allowCustomModel = activeProvider
+                          ? !FIXED_MODEL_PROVIDER_IDS.has(activeProvider.id)
+                          : true
+
+                        const hasLocal = providers.some(
+                          (p) => p.kind === 'local' && p.capabilities.includes(r.capability),
+                        )
+                        const hasCloud = providers.some(
+                          (p) => p.kind === 'cloud' && p.capabilities.includes(r.capability),
+                        )
+                        const canFollowChat =
+                          r.capability !== 'ocr' &&
+                          r.capability !== 'chat' &&
+                          r.capability !== 'dictionary'
+                        const cloudDisabled = offlineLock && r.target !== 'cloud'
+
+                        const targetOptions: Array<{
+                          value: RouteTargetKind
+                          label: string
+                          disabled?: boolean
+                        }> = []
+                        if (hasLocal || r.target === 'local') {
+                          targetOptions.push({ value: 'local', label: '本地' })
+                        }
+                        if (hasCloud || r.target === 'cloud') {
+                          targetOptions.push({
+                            value: 'cloud',
+                            label: '云端',
+                            disabled: cloudDisabled,
+                          })
+                        }
+                        if (canFollowChat || r.target === 'follow_chat') {
+                          targetOptions.push({
+                            value: 'follow_chat',
+                            label: SERVICE_HUB_COPY.followChat,
+                          })
+                        }
+                        targetOptions.push({ value: 'disabled', label: SERVICE_HUB_COPY.disabled })
+
+                        const rowAccentClass =
+                          r.target === 'local'
+                            ? 'border-l-2 border-l-local-text'
+                            : r.target === 'cloud'
+                              ? 'border-l-2 border-l-cloud-text'
+                              : 'border-l-2 border-l-transparent'
+
+                        return (
+                          <div
+                            key={r.capability}
+                            className={cn(
+                              'grid items-center gap-2 px-3.5 py-2 md:grid-cols-[minmax(156px,1.15fr)_136px_minmax(156px,1.05fr)_minmax(144px,1fr)_76px]',
+                              rowAccentClass,
+                            )}
+                            data-testid={`route-row-${r.capability}`}
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center gap-1.5 text-xs font-medium text-ink">
+                                <span>{meta.label}</span>
+                                {r.target === 'local' && (
+                                  <span
+                                    data-testid={`route-kind-badge-${r.capability}`}
+                                    className="rounded border border-local-border bg-local-bg px-1 py-0 text-[10px] font-medium text-local-text"
+                                  >
+                                    本地
+                                  </span>
+                                )}
+                                {r.target === 'cloud' && (
+                                  <span
+                                    data-testid={`route-kind-badge-${r.capability}`}
+                                    className="rounded border border-cloud-border bg-cloud-bg px-1 py-0 text-[10px] font-medium text-cloud-text"
+                                  >
+                                    云端
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-ink-muted">{meta.note}</div>
+                            </div>
+
+                            <div className="flex min-w-0 items-center gap-1">
+                              <Select
+                                ariaLabel={`${meta.label}运行位置`}
+                                size="sm"
+                                className="min-w-0 flex-1"
+                                value={r.target}
+                                options={targetOptions}
+                                onValueChange={(next) => handleTargetChange(r.capability, next)}
+                              />
+                              {offlineLock && hasCloud && (
+                                <InfoHint
+                                  content="严格离线锁已开启，禁止切换云端路由"
+                                  ariaLabel={`${meta.label}云端路由受限说明`}
+                                  testId={`route-offline-hint-${r.capability}`}
+                                />
+                              )}
+                            </div>
+
+                            <div className="min-w-0">
+                              {r.target === 'follow_chat' ? (
+                                <Badge tone="neutral">{SERVICE_HUB_COPY.followChat}</Badge>
+                              ) : r.target === 'disabled' ? (
+                                <Badge tone="neutral">{SERVICE_HUB_COPY.disabled}</Badge>
+                              ) : (
+                                <Select
+                                  ariaLabel={`${meta.label}供应商`}
+                                  size="sm"
+                                  value={r.provider_id ?? ''}
+                                  className="w-full"
+                                  options={
+                                    eligibleProviders.length === 0
+                                      ? [{ value: '', label: '无匹配供应商', disabled: true }]
+                                      : eligibleProviders.map((p) => ({
+                                          value: p.id,
+                                          label: p.name,
+                                        }))
+                                  }
+                                  onValueChange={(pid) => {
+                                    const matched = providers.find((p) => p.id === pid)
+                                    const overrideDefaultModel =
+                                      pid === 'custom_local' || isCustomCloudGatewayId(pid)
+                                        ? configRef.current.provider_overrides?.[pid]?.default_model?.trim() ||
+                                          null
+                                        : null
+                                    handleUpdateRoute(r.capability, {
+                                      provider_id: pid || null,
+                                      model_id:
+                                        overrideDefaultModel ??
+                                        pickDefaultModelForCapability(matched, r.capability),
+                                    })
+                                  }}
+                                />
+                              )}
+                            </div>
+
+                            <div className="min-w-0">
+                              {r.enabled && activeProvider && activeProvider.id !== 'mdx_local' ? (
+                                <ModelCombobox
+                                  ariaLabel={`${meta.label}模型`}
+                                  size="sm"
+                                  className="w-full"
+                                  value={r.model_id ?? ''}
+                                  options={routeModelOptions}
+                                  allowCustom={allowCustomModel}
+                                  placeholder={allowCustomModel ? '输入或选择模型 ID' : '选择模型'}
+                                  inputTestId={`route-model-input-${r.capability}`}
+                                  triggerTestId={`route-model-trigger-${r.capability}`}
+                                  onValueChange={(nextModelId) => {
+                                    const trimmed = nextModelId.trim()
+                                    if ((r.model_id ?? '') !== trimmed) {
+                                      handleUpdateRoute(r.capability, {
+                                        model_id: trimmed || null,
+                                      })
+                                    }
+                                  }}
+                                />
+                              ) : (
+                                <span className="text-[11px] text-ink-muted">—</span>
+                              )}
+                            </div>
+
+                            <div className="flex justify-end">
+                              {activeProvider && (
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() => {
+                                    setPurposeFilter('all')
+                                    setSelectedProviderId(activeProvider.id)
+                                    setActiveTab('providers')
+                                  }}
+                                >
+                                  去配置
+                                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </section>
+        </TabsPanel>
+
         {/* Tab 4: Reader Typography, Active OCR Engine Config & Global Guardrails */}
-        <TabsPanel value="typography" className="space-y-4">
-          <section className="rounded-lg border border-hairline bg-surface p-5 space-y-4">
+        <TabsPanel value="typography" className="space-y-3">
+          <section className="rounded-lg border border-hairline bg-surface p-3.5 space-y-3">
             <h2 className="text-sm font-semibold text-ink">阅读与排版</h2>
-            <div className="grid items-start gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="grid items-start gap-3 sm:grid-cols-2 lg:grid-cols-3">
               <div className="space-y-1.5 text-xs">
                 <span className="flex h-5 items-center text-ink-secondary">默认字体</span>
                 <div className="flex h-8 items-center">
@@ -2187,7 +2642,7 @@ export function ServiceHub({
           {/* Card 1: Engine-scoped OCR configuration (dynamically adapted to active OcrEngineDescriptor) */}
           <section
             data-testid="active-ocr-engine-config"
-            className="rounded-lg border border-hairline bg-surface p-5 space-y-4"
+            className="rounded-lg border border-hairline bg-surface p-3.5 space-y-3"
           >
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div className="space-y-1">
@@ -2352,7 +2807,7 @@ export function ServiceHub({
           {/* Card 2: Model-independent translation & global guardrails */}
           <section
             data-testid="global-guardrails-config"
-            className="rounded-lg border border-hairline bg-surface p-5 space-y-4"
+            className="rounded-lg border border-hairline bg-surface p-3.5 space-y-3"
           >
             <div className="space-y-1">
               <h2 className="text-sm font-semibold text-ink">翻译与全局护栏</h2>
@@ -2437,8 +2892,8 @@ export function ServiceHub({
         </TabsPanel>
 
         {/* Tab 5: Advanced Tuning & System Tools */}
-        <TabsPanel value="advanced" className="space-y-4">
-          <details className="rounded-lg border border-hairline bg-surface p-4" open>
+        <TabsPanel value="advanced" className="space-y-3">
+          <details className="rounded-lg border border-hairline bg-surface p-3.5" open>
             <summary className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-ink select-none">
               <SlidersHorizontal className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />
               <span>
