@@ -1,10 +1,64 @@
 # OCR benchmark: OvisOCR 3.0 & MinerU 4.5.6 on Apple Silicon
 
-This document reports reproducible accuracy, latency, memory, and OCR codebase size measurements on Apple Silicon (**Apple M5, 10 cores, 16.0 GiB unified memory, macOS `27.3.1` / `arm64`**) using the self-authored `CC0-1.0` synthetic test suite in [`tests/ocr_cases/`](../tests/ocr_cases/) (10 cases, 12 total pages).
+This document reports reproducible accuracy, latency, memory, and architecture measurements on Apple Silicon (**Apple M5 `Mac17,3` fanless, 10 cores [4P + 6E], 16.0 GiB unified memory, macOS `27.3.1` / `arm64`**) using both the self-authored `CC0-1.0` 10-case / 12-page suite in [`tests/ocr_cases/`](../tests/ocr_cases/) and a real local PDF (`bk_0e728ff4fc42ff32/source.pdf`).
 
-All measurements compare the `v0.1.0-alpha.8` baseline (`64d91c2`, MinerU 4.5.6) against `v0.1.1-alpha.1` (OvisOCR 3.0 local Metal `llama-server`, CoreGraphics JPEG rendering, 2-slot Metal batching, native PDFKit `FlashPreIndex` fast-path, and refactored multi-OCR core).
+## 0. `v0.1.1-alpha.3` First-Principles OCR Optimization (vs `d144a9e` Baseline)
 
-## 1. OvisOCR 3.0 Apple Silicon model & runtime selection (11-run matrix)
+**Verdict: Faster (`2.46×–3.18×` paired pure-OCR speedup across all three real `ParseMode::Ocr` workloads; `3.32×–4.47×` cool), with lower peak RSS (`-2 MB` to `-157 MB`), zero accuracy regression, zero bbox violations, zero placeholder bboxes, and zero errors.**
+
+### What changed and why (Primary Limiter)
+- **Primary limiter**: On `d144a9e`, 85–92% of OvisOCR 3.0 per-page latency was autoregressive Metal token decoding: `structured` JSON emitted `7,414` tokens across 12 pages vs `2,547` tokens in `markdown` (`2.91×` overhead spent repeating `{"bbox":[...],"category":"...","content":"..."}` keys), while `markdown` already matched or beat `structured` in accuracy (`0.9935–0.9955` Mean Sim, `1.000` Table F1, `0.972` Formula Sim).
+- **Eliminating token waste without losing real bboxes**:
+  1. **Compact Markdown default + `< 3 ms` pure-Rust XY-cut visual bbox localizer (`crates/folio-core/src/providers/ocr/postprocess.rs`, `vlm.rs`)**: `Flash`/`Basic`/`Standard` decode compact Markdown (`max_tokens: 2048`) and localize every block to tight ink-aligned regions via adaptive luminance thresholding + recursive XY-cut projection profiles (handling two-column papers, bordered tables, paragraph valleys, and 90°-rotated vertical text while preserving exact `<img src="images/bbox_...">` coords). Born-digital PDFs refine bboxes further with PDFKit `NativeLineRect`s via `BboxAligner`. `ParseTier::Advanced` (or `force_markdown_mode = Some(false)`) keeps native structured JSON (`max_tokens: 4096`).
+  2. **Whitespace margin auto-crop + exact inverse affine bbox mapping (`postprocess.rs`, `vlm.rs`)**: Native macOS CoreGraphics/ImageIO crops uniform paper borders (`16 px` pad) whenever trimming saves `>= 15%` pixel area (`16.8%–69.4%` saved across the 10 test cases; `55.8%` on `source.pdf`), cutting vision prefill tokens up to `45%` and mapping returned bboxes back to full-page `[0, 1]` space.
+  3. **Metal `llama-server` & concurrency tuning (`local_server.rs`, `lib.rs`, `parse_worker.rs`)**: Probed & enabled `-ctk q8_0 -ctv q8_0 -b 2048 -ub 512` (`q8_0` KV cuts peak RSS by ~150–250 MB so `--parallel 3` stays strictly below baseline RSS; `-ub 512` avoids the `-ub 1024/2048` Metal decode contention measured on M5; `--image-max-tokens 1024` kept because `768` lowered Table F1 `1.000 → 0.983`). Wired `PriorityScheduler`, `local_vlm_sem`, and `parse_worker` loops to `OVIS_OCR3_PROFILE.default_parallel` (`3`).
+  4. **MinerU desktop pipeline hygiene (`mineru.rs`, `mineru_driver.rs`)**: Replaced fixed `150 ms` local polling with `15 ms → 30 ms → 60 ms → 100 ms` exponential backoff, added `format_contiguous_page_range` batching helper, and pinned `MINERU_INTRA_OP_NUM_THREADS=4` / `MINERU_INTER_OP_NUM_THREADS=1` matching M5's 4 P-cores.
+
+### Apples-to-Apples Pure-OCR (`ParseMode::Ocr`) A/B Results on Apple M5
+
+> Every row below runs real OCR inference on every page (born-digital PDFKit `FlashPreIndex` is strictly excluded). Because the host is a fanless M5 (`Mac17,3`) running interactive desktop apps (`uptime` load `10–89` during back-to-back GPU runs), all primary speedups below were measured **paired back-to-back / interleaved** under matching thermal and load conditions. Raw optimized 10-case JSON: [`tests/ocr_cases/results/ovisocr3_v0.1.1_alpha3_m5.json`](../tests/ocr_cases/results/ovisocr3_v0.1.1_alpha3_m5.json).
+
+| Pure-OCR Workload (`ParseMode::Ocr`) | Baseline A (`d144a9e`: `structured`, `p=2`, FP16 KV, no crop) | Optimized B (`v0.1.1-alpha.3`: `markdown` + XY-cut/PDFKit bbox, `p=3`, `q8_0` KV, auto-crop) | Paired Speedup | Peak RSS (A → B) | Quality & Invariants |
+| :--- | :--- | :--- | :---: | :---: | :--- |
+| **1. 10-Case / 12-Page Suite** (`eval_ocr.py`, paired back-to-back, load `10.1→40.1`) | Seq: `167.95 s` (`13,010.7 ms/p` warm)<br>2-slot batch: `101.45 s` (`8,454.5 ms/p`, `7.1 p/min`)<br>`7,414` completion tok | Seq: **`82.96 s`** (`6,122.6 ms/p` warm)<br>3-slot batch: **`31.91 s`** (`2,658.8 ms/p`, `22.6 p/min`)<br>`2,547` tok (**`2.91×` fewer**) | **Seq: `2.02×`** (`2.13×` warm)<br>**Batch: `3.18×`**<br>*(Cool M5: `3.32×` seq / `4.47×` batch vs `d144a9e` `112.5 s` / `80.74 s`)* | Server: `1,087.2 → 1,048.3 MB` (`-38.9 MB`)<br>Tree: `1,174.1 MB` (`<= 1,301.1 MB` baseline) | `10/10` ok, `0` errors, Mean Sim **`0.9935`** (vs `0.9929`), Table F1 **`1.000`**, Formula Sim **`0.972`**, `0` inv, `0` bbox err |
+| **2a. Live Rust Image E2E** (`live_ovisocr3_e2e`, `--release`, 6 images + SQLite FTS5, paired load `18.6`) | `53.66 s` (`d144a9e` cool ref: `25.62 s`) | **`21.83 s`** (`20.58 s` earlier run) | **`2.46×`** | `1,067.1 → 1,065.4 MB` (`-1.7 MB`) | `6/6` images + FTS5 pass, `0` errors, `0` placeholder bboxes on all multi-block images |
+| **2b. Live Rust Desktop PDF E2E** (`live_ovisocr3_desktop_pdf_jpeg_e2e`, `--release`, 4 PDFs / 6p CoreGraphics JPEG → `reparse_page_inner` `Standard` → FTS5, paired) | `147.46 s` (`d144a9e` cool ref: `70.96 s`, `1,190.2 MB` max RSS) | **`50.62 s`** (`50.51 s` test; `01` `13.6 s`, `02` `11.9 s`, `03` scan `6.5 s`, `04` `6.2/5.9/5.3 s`) | **`2.91×`** | `1,047.8 → 1,033.4 MB` (`-14.4 MB`; **`-156.8 MB`** vs `1,190.2 MB` ref) | `4/4` PDFs (incl. scanned `03`) + FTS5 pass, `0` errors, `0` placeholder bboxes |
+| **3. Real User PDF** (`bk_0e728ff4fc42ff32/source.pdf`, 1p, **5 interleaved A/B pairs**, load `13.8→87.5`) | Cold-KV median **`15,710.5 ms`** (`12,145.9–17,273.4 ms`)<br>Warm-KV median **`14,643.5 ms`** (`11,595.5–15,870.3 ms`)<br>`1,320` pt / `635` ct, `7` blks, `509` ch | Cold-KV median **`5,236.1 ms`** (`4,689.3–7,071.8 ms`)<br>Warm-KV median **`4,907.6 ms`** (`4,770.4–8,255.4 ms`)<br>`724` pt (`-45.2%`) / `226` ct (`2.81×` fewer), `8` blks, `521` ch | **Cold: `3.00×`** (`2.40×–3.02×`)<br>**Warm: `2.98×`** (`1.92×–3.02×`) | `1,102.4 → 1,034.3 MB` (`-68.1 MB`; `-104.3 MB` vs `1,138.6 MB` ref) | `5/5` pairs valid, `0` errors, `0` bbox violations |
+
+### Extensibility Preserved
+- **OCR models**: `DocumentParser` trait, declarative `VlmOcrProfile` registry (`OVIS_OCR3_PROFILE`, `GLM_OCR_PROFILE`, `GENERIC_VISION_PROFILE`), `VlmOcrDriver` (supporting both local `llama-server` and remote `LlmGateway` transports), `MinerUV1Driver`, and `StructuredDocApiDriver` (Azure / LlamaParse / MinerU Cloud / PaddleOCR-VL / Reducto / TextIn) remain cleanly decoupled.
+- **Gateway providers**: `ServiceHubConfig::resolved_providers()` + `ocr_engine_descriptors_for()` dynamically expose built-in and user-defined `CustomCloudGateway` OCR/LLM providers with zero hardcoded engine branching.
+
+### Reproduce `v0.1.1-alpha.3` Benchmarks
+
+```bash
+# 1. Optimized 10-case / 12-page OvisOCR 3.0 benchmark (matches Folio v0.1.1-alpha.3 defaults)
+~/mineru-venv/bin/python scripts/eval_ocr.py \
+  --engine ovis_ocr3 \
+  --model-dir "$HOME/Library/Application Support/com.folio-mac.app/models" \
+  --modes markdown \
+  --parallel 3 --dpi 120 --image-max-tokens 1024 \
+  --kv-cache-type q8_0 --ubatch-size 512 --auto-crop \
+  --output-json tests/ocr_cases/results/ovisocr3_v0.1.1_alpha3_m5.json
+
+# 2. Baseline d144a9e comparison on the exact same machine
+~/mineru-venv/bin/python scripts/eval_ocr.py \
+  --engine ovis_ocr3 \
+  --model-dir "$HOME/Library/Application Support/com.folio-mac.app/models" \
+  --modes structured \
+  --parallel 2 --dpi 120 --image-max-tokens 1024 \
+  --output-json /tmp/ovisocr3_baseline_d144a9e.json
+
+# 3. Live Rust production E2E (with /usr/bin/time -l for RSS)
+/usr/bin/time -l cargo test --release -p folio-core --test live_ovisocr3_e2e -- --ignored --nocapture
+/usr/bin/time -l cargo test --release -p folio-mac --lib live_ovisocr3_desktop_pdf_jpeg_e2e -- --ignored --nocapture
+```
+
+---
+
+## 1. Historical OvisOCR 3.0 Model & Runtime Selection Matrix (`v0.1.1-alpha.1`)
+
+All measurements below were captured when introducing OvisOCR 3.0 against `v0.1.0-alpha.8` (`64d91c2`, MinerU 4.5.6):
 
 Selected production stack for `folio-mac` (`aarch64-apple-darwin`):
 - **Model & distribution**: `ATH-MaaS/OvisOCR3` (`Qwen3.5-0.8B`, Apache-2.0), distributed via `prithivMLmods/ATH-MaaS-OvisOCR3-GGUF` (**verified byte-identical SHA-256 across Hugging Face, HF-Mirror, and ModelScope**).

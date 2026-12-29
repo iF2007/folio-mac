@@ -13,6 +13,25 @@ export type CapabilityId =
   | 'dictionary'
   | 'postprocess'
 
+export type PurposeGroup = 'ocr' | 'llm' | 'semantic' | 'dictionary'
+
+export type ReasoningLevel = 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
+export const REASONING_LEVELS: readonly ReasoningLevel[] = [
+  'off',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]
+
+export const CUSTOM_CLOUD_ID_PREFIX = 'custom_cloud_'
+
+export function isCustomCloudGatewayId(providerId: string | null | undefined): boolean {
+  return Boolean(providerId && providerId.startsWith(CUSTOM_CLOUD_ID_PREFIX))
+}
+
 export type PresetId = 'local_offline' | 'hybrid_fast' | 'cloud_lite' | 'custom'
 export type ModelSource = 'huggingface' | 'hf_mirror' | 'modelscope' | 'local'
 export type PypiMirror = 'aliyun' | 'tsinghua' | 'official'
@@ -140,6 +159,17 @@ export interface MemoryBudgetReport {
   summary: string
 }
 
+export interface CustomCloudGateway {
+  id: string
+  name: string
+  protocol: ProviderProtocol
+  base_url: string
+  capabilities: CapabilityId[]
+  default_models: string[]
+  notes: string
+  secret_key_id?: string
+}
+
 export interface ProviderOverride {
   base_url?: string
   clear_thinking_enabled?: boolean
@@ -148,6 +178,7 @@ export interface ProviderOverride {
   default_model?: string | null
   custom_headers?: Record<string, string>
   extra_body?: Record<string, unknown> | null
+  reasoning_level?: ReasoningLevel
 }
 
 export interface ServiceHubConfig {
@@ -166,9 +197,10 @@ export interface ServiceHubConfig {
   memory_budget: MemoryBudget
   routes: CapabilityRoute[]
   provider_overrides?: Record<string, ProviderOverride>
+  custom_cloud_gateways?: CustomCloudGateway[]
 }
 
-/** Merge a scene preset template while preserving user-level directory, mirrors, target language, and provider overrides. */
+/** Merge a scene preset template while preserving user-level directory, mirrors, target language, custom gateways, and provider overrides. */
 export function applyPresetToConfig(
   current: ServiceHubConfig,
   template: ServiceHubConfig,
@@ -182,8 +214,54 @@ export function applyPresetToConfig(
     translation_target_lang:
       current.translation_target_lang ?? template.translation_target_lang ?? 'auto',
     provider_overrides: current.provider_overrides,
+    custom_cloud_gateways: current.custom_cloud_gateways,
     preset: presetId,
   }
+}
+
+export function compareProviderNames(a: { name: string }, b: { name: string }): number {
+  return a.name.localeCompare(b.name, 'en', { sensitivity: 'base' })
+}
+
+export function effectiveCustomCloudSecretKeyId(gw: CustomCloudGateway): string {
+  const explicit = gw.secret_key_id?.trim()
+  return explicit || `${gw.id}_api_key`
+}
+
+export function customCloudGatewayToProvider(gw: CustomCloudGateway): ProviderProfile {
+  return {
+    id: gw.id,
+    name: gw.name,
+    kind: 'cloud',
+    region: 'custom',
+    protocol: gw.protocol || 'openai_compat',
+    base_url: gw.base_url,
+    rerank_url: null,
+    capabilities: [...gw.capabilities],
+    default_models: [...gw.default_models],
+    secret_key_id: effectiveCustomCloudSecretKeyId(gw),
+    requires_api_key: true,
+    estimated_memory_mb: 0,
+    supports_clear_thinking: false,
+    rejects_thinking_disabled: false,
+    supports_provider_pin: false,
+    notes: gw.notes,
+  }
+}
+
+/**
+ * Merge built-in providers with user-configured `custom_cloud_gateways`, deduplicating by ID
+ * so edits/additions/deletions reflect immediately in UI state.
+ */
+export function resolveProvidersWithCustomGateways(
+  baseProviders: ReadonlyArray<ProviderProfile>,
+  customGateways?: ReadonlyArray<CustomCloudGateway>,
+): ProviderProfile[] {
+  const builtIn = baseProviders.filter((p) => !isCustomCloudGatewayId(p.id))
+  const custom = (customGateways ?? [])
+    .map(customCloudGatewayToProvider)
+    .sort(compareProviderNames)
+  return [...builtIn, ...custom]
 }
 
 /** Return true when OCR is enabled and routed to local MinerU. */

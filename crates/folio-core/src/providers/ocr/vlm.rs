@@ -14,7 +14,8 @@ use crate::core::types::{
 };
 use crate::providers::llm::{ChatMessage, ChatRequest, LlmGateway};
 use crate::providers::ocr::{
-    make_block, parse_block_type, send_and_read_ok_until, DocumentParser, OcrError, OcrRequest,
+    auto_crop_image_margins, localize_markdown_blocks_from_image_bytes, make_block,
+    parse_block_type, send_and_read_ok_until, DocumentParser, OcrError, OcrRequest,
     MAX_HTTP_JSON_BYTES,
 };
 
@@ -78,11 +79,11 @@ pub const OVIS_OCR3_PROFILE: VlmOcrProfile = VlmOcrProfile {
     max_edge_px: 1536,
     min_image_tokens: 256,
     max_image_tokens: 1024,
-    default_parallel: 2,
+    default_parallel: 3,
     ctx_size: 8192,
     disable_thinking: true,
     default_port: 18090,
-    estimated_memory_mb: 1_390,
+    estimated_memory_mb: 1_260,
 };
 
 pub const GLM_OCR_PROFILE: VlmOcrProfile = VlmOcrProfile {
@@ -146,6 +147,9 @@ pub struct VlmOcrDriver {
     pub model: String,
     pub engine_id: String,
     pub force_markdown_mode: Option<bool>,
+    /// Auto-crop uniform whitespace margins (`>= 15%` area saved) before vision encoding
+    /// and apply the exact inverse affine transform back to full-page `[0, 1]` coordinates.
+    pub auto_crop_margins: bool,
     transport: VlmTransport,
 }
 
@@ -161,6 +165,7 @@ impl VlmOcrDriver {
             profile,
             model: model.into(),
             force_markdown_mode: None,
+            auto_crop_margins: true,
             transport: VlmTransport::OpenAiEndpoint {
                 base_url: base_url.into().trim_end_matches('/').into(),
                 api_key,
@@ -180,6 +185,7 @@ impl VlmOcrDriver {
             model: model.into(),
             engine_id: engine_id.into(),
             force_markdown_mode: None,
+            auto_crop_margins: true,
             transport: VlmTransport::Gateway(gateway),
         }
     }
@@ -192,6 +198,7 @@ impl VlmOcrDriver {
         prompt: &str,
         media_type: &str,
         b64: String,
+        max_tokens: u32,
         http: &HttpClient,
         cancel: CancellationToken,
     ) -> Result<String, OcrError> {
@@ -208,7 +215,7 @@ impl VlmOcrDriver {
                         { "type": "text", "text": prompt }
                     ] }],
                     "temperature": 0.0,
-                    "max_tokens": 4096
+                    "max_tokens": max_tokens
                 });
                 if self.profile.disable_thinking {
                     body["chat_template_kwargs"] = json!({ "enable_thinking": false });
@@ -235,7 +242,7 @@ impl VlmOcrDriver {
                     vec![ChatMessage::user_with_image(prompt, media_type, b64)],
                 );
                 req.temperature = Some(0.0);
-                req.max_tokens = Some(4096);
+                req.max_tokens = Some(max_tokens);
                 gw.complete(req, http, cancel)
                     .await
                     .map(|r| r.content)
@@ -298,11 +305,16 @@ impl DocumentParser for VlmOcrDriver {
         http: &HttpClient,
         cancel: CancellationToken,
     ) -> Result<ParsedDocument, OcrError> {
-        let media = validate_vlm_image_mime(&req)?;
+        let orig_media = validate_vlm_image_mime(&req)?;
+        // Default fast path for OvisOCR 3.0 (`Flash` / `Basic` / `Standard`): decode compact
+        // Markdown (`~2.9x` fewer autoregressive tokens with equal or higher accuracy) and
+        // localize real ink-tight bboxes in `< 3 ms` via XY-cut projection profiles (or PDFKit
+        // `BboxAligner` when native lines exist). `ParseTier::Advanced` (or `force_markdown_mode
+        // = Some(false)`) preserves explicit native structured JSON output.
         let use_md = self.profile.prompt_markdown.is_some()
             && self
                 .force_markdown_mode
-                .unwrap_or(matches!(req.tier, ParseTier::Flash | ParseTier::Basic));
+                .unwrap_or(!matches!(req.tier, ParseTier::Advanced));
         let prompt = if use_md {
             self.profile
                 .prompt_markdown
@@ -310,7 +322,20 @@ impl DocumentParser for VlmOcrDriver {
         } else {
             self.profile.prompt_structured
         };
-        let b64 = base64::engine::general_purpose::STANDARD.encode(req.file_bytes.as_slice());
+        let max_tokens = if use_md { 2048 } else { 4096 };
+
+        // Optional whitespace margin auto-crop (`< 2 ms`): trims >= 15% empty paper border so
+        // vision prefill processes fewer patches while preserving exact full-page coordinates.
+        let cropped = self
+            .auto_crop_margins
+            .then(|| auto_crop_image_margins(req.file_bytes.as_slice(), 16, 0.15))
+            .flatten();
+        let (send_bytes, send_media, crop_tf): (&[u8], &str, Option<_>) = match &cropped {
+            Some((jpg, tf)) => (jpg.as_slice(), "image/jpeg", Some(*tf)),
+            None => (req.file_bytes.as_slice(), orig_media, None),
+        };
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(send_bytes);
         let model = req
             .model_override
             .as_deref()
@@ -318,19 +343,52 @@ impl DocumentParser for VlmOcrDriver {
             .filter(|s| !s.is_empty())
             .unwrap_or(&self.model);
         let raw = self
-            .send_vlm_chat(&req.doc_id, model, prompt, media, b64, http, cancel)
+            .send_vlm_chat(
+                &req.doc_id,
+                model,
+                prompt,
+                send_media,
+                b64,
+                max_tokens,
+                http,
+                cancel,
+            )
             .await?;
-        let blocks = match (self.profile.output_format, use_md) {
+        let mut blocks = match (self.profile.output_format, use_md) {
             (VlmOutputFormat::OvisStructuredJson, false) => {
-                parse_ovis_structured_blocks(&req.doc_id, 0, &raw)
+                let mut blks = parse_ovis_structured_blocks(&req.doc_id, 0, &raw);
+                if let Some(tf) = crop_tf {
+                    tf.map_blocks_to_full_page(&mut blks);
+                }
+                blks
             }
             (VlmOutputFormat::OvisStructuredJson, true) | (VlmOutputFormat::OvisMarkdown, _) => {
-                parse_ovis_markdown_blocks(&req.doc_id, 0, &raw)
+                let mut blks = parse_ovis_markdown_blocks(&req.doc_id, 0, &raw);
+                // Any `<img src="images/bbox_...">` returned by the VLM is in cropped-image space;
+                // map those exact image bboxes back to full-page coordinates before localizing the
+                // remaining markdown blocks against the full-page grayscale image.
+                if let Some(tf) = crop_tf {
+                    for blk in &mut blks {
+                        if matches!(blk.block_type, BlockType::Image | BlockType::Chart) {
+                            blk.bbox = tf.map_rect_to_full_page(blk.bbox);
+                        }
+                    }
+                }
+                localize_markdown_blocks_from_image_bytes(&mut blks, req.file_bytes.as_slice());
+                blks
             }
             (VlmOutputFormat::GenericVisionJson, _) => {
-                parse_generic_vision_blocks(&req.doc_id, 0, &raw)
+                let mut blks = parse_generic_vision_blocks(&req.doc_id, 0, &raw);
+                if let Some(tf) = crop_tf {
+                    tf.map_blocks_to_full_page(&mut blks);
+                }
+                blks
             }
         };
+        // Ensure every block carries valid sequential indices after any fallback parsing.
+        for (i, blk) in blocks.iter_mut().enumerate() {
+            blk.index = i as u32;
+        }
         Ok(ParsedDocument {
             schema_version: self.profile.schema_version.into(),
             doc_id: req.doc_id,
@@ -937,25 +995,25 @@ mod tests {
             version_override: None,
         };
 
+        let doc_adv = drv
+            .parse(mk_req(ParseTier::Advanced), &http, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(doc_adv.pages[0].blocks.len(), 2);
+        assert_eq!(doc_adv.pages[0].blocks[0].block_type, BlockType::DocTitle);
+        assert_eq!(doc_adv.pages[0].blocks[0].text, "Ovis Title");
+        assert_eq!(
+            doc_adv.pages[0].blocks[1].latex.as_deref(),
+            Some("x^2 + y^2 = z^2")
+        );
+
         let doc_std = drv
             .parse(mk_req(ParseTier::Standard), &http, CancellationToken::new())
             .await
             .unwrap();
-        assert_eq!(doc_std.pages[0].blocks.len(), 2);
-        assert_eq!(doc_std.pages[0].blocks[0].block_type, BlockType::DocTitle);
-        assert_eq!(doc_std.pages[0].blocks[0].text, "Ovis Title");
-        assert_eq!(
-            doc_std.pages[0].blocks[1].latex.as_deref(),
-            Some("x^2 + y^2 = z^2")
-        );
-
-        let doc_basic = drv
-            .parse(mk_req(ParseTier::Basic), &http, CancellationToken::new())
-            .await
-            .unwrap();
-        assert_eq!(doc_basic.pages[0].blocks.len(), 3);
-        assert_eq!(doc_basic.pages[0].blocks[2].block_type, BlockType::Table);
-        assert_eq!(doc_basic.pages[0].blocks[2].text, "C1 C2");
+        assert_eq!(doc_std.pages[0].blocks.len(), 3);
+        assert_eq!(doc_std.pages[0].blocks[2].block_type, BlockType::Table);
+        assert_eq!(doc_std.pages[0].blocks[2].text, "C1 C2");
 
         srv.await.unwrap();
         let reqs = captured.lock().unwrap();
@@ -963,6 +1021,7 @@ mod tests {
         let r1: serde_json::Value = serde_json::from_str(&reqs[1]).unwrap();
         assert_eq!(r0["temperature"], 0.0);
         assert_eq!(r0["max_tokens"], 4096);
+        assert_eq!(r1["max_tokens"], 2048);
         assert_eq!(r0["chat_template_kwargs"]["enable_thinking"], false);
         assert!(r0["messages"][0]["content"][1]["text"]
             .as_str()

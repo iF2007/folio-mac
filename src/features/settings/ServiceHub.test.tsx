@@ -43,11 +43,72 @@ function Harness() {
 }
 
 describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
-  it('syncs all 31 provider presets (including ovis_ocr3 & google_translate) and filters models per runtime', async () => {
+  it('syncs curated 28 provider presets (6 CN incl. Tencent, 6 US excl. Fireworks/Together, sorted A→Z) and aligns model bindings per runtime', async () => {
     const { FALLBACK_MODELS } = await import('./defaults')
-    expect(FALLBACK_PROVIDERS).toHaveLength(31)
+    expect(FALLBACK_PROVIDERS).toHaveLength(28)
     expect(FALLBACK_PROVIDERS.filter((p) => p.kind === 'local')).toHaveLength(9)
     expect(FALLBACK_PROVIDERS.some((p) => p.id === 'custom_local')).toBe(true)
+
+    // Curated 6 CN LLM providers sorted A→Z (with Tencent, without MiniMax/SiliconFlow)
+    const dedicatedOcrIds = new Set([
+      'azure_doc_intel',
+      'llamaparse',
+      'mineru_cloud',
+      'paddleocr_vl',
+      'reducto',
+      'textin',
+    ])
+    const cnLlm = FALLBACK_PROVIDERS.filter(
+      (p) => p.kind === 'cloud' && p.region === 'cn' && !dedicatedOcrIds.has(p.id),
+    )
+    expect(cnLlm.map((p) => p.id)).toEqual([
+      'dashscope',
+      'deepseek',
+      'moonshot',
+      'tencent',
+      'volc_ark',
+      'zhipu_glm',
+    ])
+    expect(cnLlm.map((p) => p.name)).toEqual([
+      'Alibaba DashScope（阿里云百炼 / Qwen）',
+      'DeepSeek',
+      'Moonshot Kimi',
+      'Tencent Hunyuan（腾讯混元）',
+      'Volcengine Ark（火山引擎豆包）',
+      'Zhipu GLM（智谱 Z.ai）',
+    ])
+
+    // Curated 6 US LLM providers sorted A→Z (Fireworks & Together strictly removed)
+    const usLlm = FALLBACK_PROVIDERS.filter(
+      (p) =>
+        p.kind === 'cloud' &&
+        p.region === 'us' &&
+        !dedicatedOcrIds.has(p.id) &&
+        p.id !== 'google_translate',
+    )
+    expect(usLlm.map((p) => p.id)).toEqual([
+      'anthropic',
+      'gemini',
+      'mistral',
+      'openai',
+      'openrouter',
+      'xai',
+    ])
+    expect(FALLBACK_PROVIDERS.some((p) => p.id === 'fireworks')).toBe(false)
+    expect(FALLBACK_PROVIDERS.some((p) => p.id === 'together')).toBe(false)
+    expect(FALLBACK_PROVIDERS.some((p) => p.id === 'minimax')).toBe(false)
+    expect(FALLBACK_PROVIDERS.some((p) => p.id === 'siliconflow')).toBe(false)
+
+    // Dedicated OCR (6) sorted A→Z
+    const dedicatedOcr = FALLBACK_PROVIDERS.filter((p) => dedicatedOcrIds.has(p.id))
+    expect(dedicatedOcr.map((p) => p.name)).toEqual([
+      'Azure Document Intelligence v4',
+      'LlamaParse v2',
+      'MinerU Cloud（/api/v4）',
+      'PaddleOCR-VL 1.8',
+      'Reducto Parse',
+      'TextIn xParse（合合）',
+    ])
 
     const ovisOcr3 = FALLBACK_PROVIDERS.find((p) => p.id === 'ovis_ocr3')
     expect(ovisOcr3).toBeDefined()
@@ -56,7 +117,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(ovisOcr3?.base_url).toBe('http://127.0.0.1:18090/v1')
     expect(ovisOcr3?.requires_api_key).toBe(false)
     expect(ovisOcr3?.secret_key_id).toBeNull()
-    expect(ovisOcr3?.estimated_memory_mb).toBe(1390)
+    expect(ovisOcr3?.estimated_memory_mb).toBe(1260)
     expect(ovisOcr3?.capabilities).toEqual(['ocr'])
     expect(ovisOcr3?.default_models).toEqual(['OvisOCR3-Q4_K_M', 'OvisOCR3-Q8_0'])
 
@@ -89,20 +150,22 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       },
     ])
 
+    // Strict model <-> runtime alignment (embeddinggemma-2 on omlx only, Qwen3-Reranker on llama_cpp only)
+    expect(filterModelsForProvider('omlx', FALLBACK_MODELS).map((m) => m.entry.id)).toEqual([
+      'google/embeddinggemma-2',
+      'Qwen/Qwen3-Embedding-0.6B',
+    ])
+    expect(filterModelsForProvider('llama_cpp', FALLBACK_MODELS).map((m) => m.entry.id)).toEqual([
+      'Qwen/Qwen3-Reranker-0.6B',
+      'tencent/Hy-MT3-1.8B-GGUF',
+      'ggml-org/GLM-OCR-GGUF',
+    ])
     expect(filterModelsForProvider('mdx_local', FALLBACK_MODELS)).toHaveLength(0)
     expect(filterModelsForProvider('ollama', FALLBACK_MODELS)).toHaveLength(0)
     expect(filterModelsForProvider('mineru_local', FALLBACK_MODELS).length).toBeGreaterThan(0)
     expect(filterModelsForProvider('ovis_ocr3', FALLBACK_MODELS).map((m) => m.entry.id)).toEqual([
       'OvisOCR3-GGUF',
     ])
-    expect(
-      filterModelsForProvider('llama_cpp', FALLBACK_MODELS).some(
-        (m) => m.entry.purpose === 'ocr_vlm_ovis',
-      ),
-    ).toBe(false)
-    expect(
-      filterModelsForProvider('omlx', FALLBACK_MODELS).some((m) => m.entry.purpose === 'ocr_small_mps'),
-    ).toBe(false)
   })
 
   it('orders model download sources as Hugging Face -> hf-mirror -> ModelScope -> 本地离线 with Hugging Face default', () => {
@@ -184,21 +247,68 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(screen.getByLabelText('OCR / 文档解析模型')).toBeInTheDocument()
   })
 
-  it('renders indented provider sidebar groups, read-only model path, hidden concrete files, and google_translate no-key badge', () => {
+  it('orders tabs with 引擎与供应商 LEFT of 能力路由 and renders zero content below ProxySettingsCard in overview', () => {
+    render(<Harness />)
+
+    // Tab order: overview -> providers -> routing -> typography -> advanced
+    const tabList = screen.getByRole('tablist', { name: '设置分类' })
+    const tabLabels = Array.from(tabList.querySelectorAll('[role="tab"]')).map((el) => el.textContent)
+    expect(tabLabels).toEqual([
+      '预设与概览',
+      '引擎与供应商',
+      '能力路由',
+      '阅读与排版',
+      '高级与工具',
+    ])
+
+    // Nothing rendered below ProxySettingsCard in overview tab
+    const proxyCard = screen.getByTestId('proxy-settings-card')
+    expect(proxyCard.nextElementSibling).toBeNull()
+    expect(screen.queryByTestId('overview-ocr-engine-card')).not.toBeInTheDocument()
+  })
+
+  it('renders purpose-first non-duplicated provider sidebar groups, read-only model path, hidden concrete files, and google_translate no-key badge', () => {
     render(<Harness />)
     fireEvent.click(screen.getByTestId('settings-tab-providers'))
 
-    // Sidebar indentation under category groups
-    for (const groupId of ['local', 'cn', 'us', 'ocr']) {
+    // Purpose filter bar exists and defaults to 'all'
+    expect(screen.getByTestId('purpose-filter-bar')).toBeInTheDocument()
+    expect(screen.getByTestId('purpose-filter-all')).toHaveAttribute('aria-pressed', 'true')
+
+    // Local engines are NEVER in one flat wall; grouped by primary purpose with zero duplicates
+    expect(screen.queryByTestId('provider-group-local')).not.toBeInTheDocument()
+    for (const groupId of ['local_ocr', 'local_llm', 'local_dictionary', 'cn', 'us', 'ocr']) {
       const container = screen.getByTestId(`provider-group-items-${groupId}`)
-      expect(container.className).toContain('ml-3')
-      expect(container.className).toContain('pl-3')
+      expect(container.className).toContain('ml-2.5')
+      expect(container.className).toContain('pl-2.5')
     }
 
-    // Default provider mineru_local: read-only model dir, NO editable input, NO concrete filenames
+    // Every provider appears at most ONCE in the sidebar (single entity + multi-tag)
+    const providerTabs = screen
+      .getByRole('tablist', { name: SERVICE_HUB_COPY.poolTitle })
+      .querySelectorAll('[role="tab"]')
+    const tabIds = Array.from(providerTabs).map((el) => el.getAttribute('data-testid'))
+    expect(new Set(tabIds).size).toBe(tabIds.length)
+    expect(tabIds).toHaveLength(28)
+
+    // Filtering by 向量与重排 narrows cleanly to semantic-capable engines/providers only
+    fireEvent.click(screen.getByTestId('purpose-filter-semantic'))
+    expect(screen.getByTestId('provider-tab-omlx')).toBeInTheDocument()
+    expect(screen.getByTestId('provider-tab-llama_cpp')).toBeInTheDocument()
+    expect(screen.getByTestId('provider-tab-dashscope')).toBeInTheDocument()
+    expect(screen.getByTestId('provider-tab-tencent')).toBeInTheDocument()
+    expect(screen.getByTestId('provider-tab-openai')).toBeInTheDocument()
+    expect(screen.queryByTestId('provider-tab-mineru_local')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('provider-tab-deepseek')).not.toBeInTheDocument()
+
+    // Back to all
+    fireEvent.click(screen.getByTestId('purpose-filter-all'))
+
+    // Default provider mineru_local: read-only model dir, MinerU lifecycle controls hosted here, NO concrete filenames
     const readOnlyDir = screen.getByTestId('readonly-model-dir')
     expect(readOnlyDir).toHaveTextContent(DEFAULT_MODEL_DIR)
     expect(readOnlyDir.tagName).toBe('CODE')
+    expect(screen.getByTestId('mineru-service-controls')).toBeInTheDocument()
     expect(screen.queryByRole('textbox', { name: SERVICE_HUB_COPY.modelDirLabel })).not.toBeInTheDocument()
 
     // Concrete filenames and AlternateVersionDownload must NOT be rendered
@@ -209,8 +319,9 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     // Pack-level download button exists for MinerU packs
     expect(screen.getByTestId('download-model-MinerU2.5-Pro-2605-1.2B-GGUF')).toBeInTheDocument()
 
-    // Switch to omlx: embedding/reranker models are unsupported for in-app download and show InfoHint
+    // Switch to omlx: capability map clearly separates MLX Chat/VLM vs MLX Embedding models
     fireEvent.click(screen.getByTestId('provider-tab-omlx'))
+    expect(screen.getByTestId('engine-capability-map-omlx')).toHaveTextContent('embeddinggemma-2')
     expect(screen.getByTestId('model-unsupported-hint-google/embeddinggemma-2')).toBeInTheDocument()
     expect(
       screen.queryByTestId('download-model-google/embeddinggemma-2'),
@@ -246,11 +357,12 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(screen.getByTestId('no-api-key-badge')).toHaveTextContent(SERVICE_HUB_COPY.noApiKeyRequired)
     expect(screen.queryByPlaceholderText(SERVICE_HUB_COPY.apiKeyPlaceholder)).not.toBeInTheDocument()
 
-    // Custom local gateway exposes protocol, model input, headers, extra_body, without model storage
+    // Custom local gateway exposes protocol, reasoning level selector, model input, headers, extra_body, without model storage
     fireEvent.click(screen.getByTestId('provider-tab-custom_local'))
     expect(screen.getByDisplayValue('http://127.0.0.1:1234/v1')).toBeInTheDocument()
     expect(screen.getByTestId('custom-protocol-chat_completions')).toBeInTheDocument()
     expect(screen.getByTestId('custom-protocol-responses')).toBeInTheDocument()
+    expect(screen.getByTestId('custom-local-reasoning-level-select')).toBeInTheDocument()
     expect(screen.getByTestId('custom-gateway-model-input')).toBeInTheDocument()
     expect(screen.getByTestId('custom-header-add')).toBeInTheDocument()
     expect(screen.getByTestId('custom-extra-body-input')).toBeInTheDocument()
@@ -531,6 +643,10 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
         target: { value: 'custom-deployed-model' },
       })
 
+      // Select Reasoning Level (`xhigh`) on custom_local
+      fireEvent.click(screen.getByTestId('custom-local-reasoning-level-select'))
+      clickSelectOption(await screen.findByRole('option', { name: 'xhigh · 超高推理' }))
+
       // Save configuration
       fireEvent.click(screen.getByRole('button', { name: SERVICE_HUB_COPY.saveConfig }))
       await waitFor(() => {
@@ -542,6 +658,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
           default_model: 'custom-deployed-model',
           custom_headers: { 'X-Tenant-Id': 'team-alpha' },
           extra_body: { top_p: 0.9, reasoning: { effort: 'medium' } },
+          reasoning_level: 'xhigh',
         })
       })
       // Empty chat route targeting custom_local receives the saved default model
@@ -729,9 +846,8 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(pickDefaultModelForCapability(byId('dashscope'), 'embedding')).toBe('qwen3.7-text-embedding')
     expect(pickDefaultModelForCapability(byId('dashscope'), 'reranker')).toBe('qwen3.7-text-rerank')
 
-    expect(pickDefaultModelForCapability(byId('siliconflow'), 'chat')).toBeNull()
-    expect(pickDefaultModelForCapability(byId('siliconflow'), 'translation')).toBeNull()
-    expect(pickDefaultModelForCapability(byId('siliconflow'), 'reranker')).toBe('Qwen/Qwen3-Reranker-0.6B')
+    expect(pickDefaultModelForCapability(byId('tencent'), 'chat')).toBe('hunyuan-turbos-latest')
+    expect(pickDefaultModelForCapability(byId('tencent'), 'embedding')).toBe('hunyuan-embedding')
 
     expect(pickDefaultModelForCapability(byId('mistral'), 'chat')).toBeNull()
     expect(pickDefaultModelForCapability(byId('mistral'), 'translation')).toBeNull()
@@ -822,20 +938,19 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
 
     try {
       render(<Harness />)
-      await waitFor(() => {
-        expect(screen.getByTestId('mineru-status-detail')).toHaveTextContent(longErr)
-      })
-      // B13: Badge stays compact while full sentence wraps underneath
-      expect(screen.getByTestId('mineru-status-badge')).toHaveTextContent('未启动')
-
       // B4: Overview PyPI mirror calls set_pypi_mirror
       fireEvent.click(screen.getByTestId('overview-pypi-mirror-tsinghua'))
       await waitFor(() => {
         expect(spySetPypi).toHaveBeenCalledWith('tsinghua')
       })
 
-      // B8: Opening ~/ model dir invokes open_model_dir directly
+      // B13 + B8: MinerU lifecycle controls & open_model_dir are inside mineru_local editor in providers tab
       fireEvent.click(screen.getByTestId('settings-tab-providers'))
+      await waitFor(() => {
+        expect(screen.getByTestId('mineru-status-detail')).toHaveTextContent(longErr)
+      })
+      expect(screen.getByTestId('mineru-status-badge')).toHaveTextContent('未启动')
+
       fireEvent.click(screen.getByRole('button', { name: '打开模型目录' }))
       await waitFor(() => {
         expect(spyOpenModelDir).toHaveBeenCalledTimes(1)
@@ -1424,27 +1539,31 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       expect(screen.getByRole('switch', { name: '图表语义分析' })).toBeInTheDocument()
       expect(screen.queryByTestId('engine-dpi-select')).not.toBeInTheDocument()
 
-      // 2. Switch OCR route to ovis_ocr3 -> advanced normalizes to standard; Tab 4 shows only 2 OvisOCR tiers and hides parse mode & image analysis
+      // 2. Switch OCR route to ovis_ocr3 -> advanced is directly supported; Tab 4 shows 3 OvisOCR tiers and hides parse mode & image analysis
       fireEvent.click(screen.getByTestId('settings-tab-routing'))
       fireEvent.click(screen.getByLabelText('OCR / 文档解析供应商'))
       clickSelectOption(await screen.findByRole('option', { name: 'OvisOCR 3.0（本地 Metal）' }))
       await waitFor(() => {
-        expect(persistedSettings.service_hub.default_parse_tier).toBe('standard')
+        expect(persistedSettings.service_hub.default_parse_tier).toBe('advanced')
       })
 
-      // Tab 1 now renders OvisOCR 3.0 status card (NOT MinerU hero)
+      // Tab 1 renders nothing below ProxySettingsCard (overview-ocr-engine-card removed)
       fireEvent.click(screen.getByTestId('settings-tab-overview'))
-      expect(screen.getByTestId('ovis-status-badge')).toBeInTheDocument()
-      expect(screen.queryByTestId('mineru-status-badge')).not.toBeInTheDocument()
+      expect(screen.queryByTestId('overview-ocr-engine-card')).not.toBeInTheDocument()
+      expect(screen.getByTestId('proxy-settings-card').nextElementSibling).toBeNull()
 
-      // Tab 4 shows OvisOCR 3.0 with 2 tiers only
+      // Tab 4 shows OvisOCR 3.0 with 3 tiers (basic / standard / advanced)
       fireEvent.click(screen.getByTestId('settings-tab-typography'))
       expect(screen.getByTestId('active-ocr-engine-badge')).toHaveTextContent('OvisOCR 3.0（本地 Metal）')
       expect(screen.queryByTestId('default-parse-mode-select')).not.toBeInTheDocument()
       expect(screen.queryByRole('switch', { name: '图表语义分析' })).not.toBeInTheDocument()
       fireEvent.click(screen.getByTestId('default-parse-tier-select'))
       const ovisOptions = screen.getAllByRole('option').map((el) => el.textContent)
-      expect(ovisOptions).toEqual(['快速 · Markdown 对齐', '标准 · 结构化识别'])
+      expect(ovisOptions).toEqual([
+        '快速 · Markdown 对齐',
+        '标准 · 快速识别',
+        '高精 · 原生结构化 JSON',
+      ])
       clickSelectOption(screen.getByRole('option', { name: '快速 · Markdown 对齐' }))
       await waitFor(() => {
         expect(persistedSettings.service_hub.default_parse_tier).toBe('basic')
@@ -1455,7 +1574,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       fireEvent.click(screen.getByLabelText('OCR / 文档解析运行位置'))
       clickSelectOption(await screen.findByRole('option', { name: '云端' }))
       fireEvent.click(screen.getByLabelText('OCR / 文档解析供应商'))
-      clickSelectOption(await screen.findByRole('option', { name: '合合 TextIn xParse' }))
+      clickSelectOption(await screen.findByRole('option', { name: 'TextIn xParse（合合）' }))
       await waitFor(() => {
         expect(
           persistedSettings.service_hub.routes.find((r) => r.capability === 'ocr')?.provider_id,
@@ -1463,7 +1582,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       })
 
       fireEvent.click(screen.getByTestId('settings-tab-typography'))
-      expect(screen.getByTestId('active-ocr-engine-badge')).toHaveTextContent('合合 TextIn xParse')
+      expect(screen.getByTestId('active-ocr-engine-badge')).toHaveTextContent('TextIn xParse（合合）')
       expect(screen.queryByTestId('default-parse-tier-select')).not.toBeInTheDocument()
       expect(screen.getByTestId('default-parse-mode-select')).toBeInTheDocument()
       expect(screen.getByTestId('engine-dpi-select')).toHaveTextContent('144 DPI')
@@ -1681,11 +1800,10 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     ])
     fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
 
-    // Tab 1 shows disabled OCR engine card (NOT MinerU local service)
+    // Tab 1 renders nothing below ProxySettingsCard
     fireEvent.click(screen.getByTestId('settings-tab-overview'))
-    expect(screen.getByTestId('ocr-disabled-badge')).toHaveTextContent(SERVICE_HUB_COPY.disabled)
-    expect(screen.getByTestId('overview-enable-ocr-btn')).toBeInTheDocument()
-    expect(screen.queryByTestId('mineru-status-badge')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('overview-ocr-engine-card')).not.toBeInTheDocument()
+    expect(screen.getByTestId('proxy-settings-card').nextElementSibling).toBeNull()
 
     // Tab 4 shows disabled OCR engine card with NO MinerU tier/mode/image-analysis controls
     fireEvent.click(screen.getByTestId('settings-tab-typography'))
@@ -1746,6 +1864,191 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       })
       fireEvent.pointerLeave(trigger, { pointerType: 'mouse' })
       fireEvent.mouseLeave(trigger)
+    }
+  })
+
+  it('supports Cloud Custom Gateway add, edit, routing sync, and delete with secret cleanup', async () => {
+    const { FALLBACK_PRESETS, FALLBACK_MODELS } = await import('./defaults')
+    const { ipc } = await import('@/lib/ipc')
+
+    let persistedSettings: AppSettings = createDefaultAppSettings('hybrid_fast')
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
+
+    const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockImplementation(async () =>
+      structuredClone(persistedSettings),
+    )
+    const spySaveSettings = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
+      persistedSettings = structuredClone(next)
+      return structuredClone(persistedSettings)
+    })
+    const spyGetPresets = vi.spyOn(ipc, 'getPresets').mockResolvedValue(structuredClone(FALLBACK_PRESETS))
+    const spyListProviders = vi.spyOn(ipc, 'listProviders').mockImplementation(async () => {
+      const { resolveProvidersWithCustomGateways } = await import('@/lib/ipc')
+      return resolveProvidersWithCustomGateways(
+        FALLBACK_PROVIDERS,
+        persistedSettings.service_hub.custom_cloud_gateways,
+      )
+    })
+    const spyListDescriptors = vi.spyOn(ipc, 'listOcrEngineDescriptors').mockImplementation(async () => {
+      const { FALLBACK_OCR_ENGINE_DESCRIPTORS, mergeCustomCloudOcrDescriptors } = await import(
+        '@/lib/ocrEngines'
+      )
+      return mergeCustomCloudOcrDescriptors(
+        FALLBACK_OCR_ENGINE_DESCRIPTORS,
+        persistedSettings.service_hub.custom_cloud_gateways,
+      )
+    })
+    const spyListModels = vi.spyOn(ipc, 'listModelCatalog').mockResolvedValue(structuredClone(FALLBACK_MODELS))
+    const spyGetMemory = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
+      device_profile: 'M1 Pro 16GB',
+      total_unified_memory_mb: 16384,
+      app_safe_limit_mb: 8704,
+      naive_sum_mb: 4180,
+      peak_active_mb: 4180,
+      resident_mb: 0,
+      active_local_providers: ['mineru_local'],
+      mutual_exclusion_groups: [],
+      over_safe_limit: false,
+      pressure_level: 'normal',
+      vlm_idle_unload_secs: 90,
+      translator_idle_unload_secs: 180,
+      summary: 'ok',
+    })
+    const spySecrets = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+    const spyDeleteSecret = vi.spyOn(ipc, 'deleteSecret').mockResolvedValue(true)
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: false,
+      status: 'stopped',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+    const onProvidersChanged = vi.fn()
+
+    try {
+      render(
+        <TooltipProvider>
+          <ServiceHub
+            offlineLock={false}
+            initialTab="providers"
+            onOfflineLockChange={vi.fn()}
+            onActiveCloudCountChange={vi.fn()}
+            onProvidersChanged={onProvidersChanged}
+          />
+        </TooltipProvider>,
+      )
+
+      await waitFor(() => {
+        expect(spyGetSettings).toHaveBeenCalledTimes(1)
+      })
+
+      // Open create form
+      fireEvent.click(screen.getByTestId('add-custom-cloud-gateway-btn'))
+      expect(screen.getByTestId('add-custom-cloud-gateway-form')).toBeInTheDocument()
+
+      // Fill new custom cloud gateway
+      fireEvent.change(screen.getByTestId('new-cloud-gw-name'), {
+        target: { value: 'Acme Relay' },
+      })
+      fireEvent.change(screen.getByTestId('new-cloud-gw-url'), {
+        target: { value: 'https://relay.acme.test/v1' },
+      })
+      fireEvent.change(screen.getByTestId('new-cloud-gw-models'), {
+        target: { value: 'acme-chat-1, acme-embed-1' },
+      })
+      // Also enable embedding tag
+      fireEvent.click(screen.getByTestId('new-cloud-gw-cap-embedding').querySelector('input')!)
+      fireEvent.click(screen.getByTestId('new-cloud-gw-submit'))
+
+      await waitFor(() => {
+        expect(persistedSettings.service_hub.custom_cloud_gateways).toHaveLength(1)
+      })
+      const created = persistedSettings.service_hub.custom_cloud_gateways![0]
+      expect(created.id).toBe('custom_cloud_acme_relay')
+      expect(created.name).toBe('Acme Relay')
+      expect(created.protocol).toBe('openai_compat')
+      expect(created.base_url).toBe('https://relay.acme.test/v1')
+      expect(created.capabilities).toContain('embedding')
+      expect(created.default_models).toEqual(['acme-chat-1', 'acme-embed-1'])
+      expect(onProvidersChanged).toHaveBeenCalled()
+
+      // Sidebar shows custom_cloud group and auto-selected editor
+      expect(await screen.findByTestId('provider-group-custom_cloud')).toBeInTheDocument()
+      expect(
+        await screen.findByTestId('provider-editor-custom_cloud_acme_relay'),
+      ).toBeInTheDocument()
+
+      // Footer displays exact metadata validation error when gateway name is cleared
+      fireEvent.change(screen.getByTestId('custom-cloud-name-input'), {
+        target: { value: '' },
+      })
+      expect(await screen.findByTestId('custom-gateway-footer-error')).toHaveTextContent(
+        '自定义云端网关名称不能为空。',
+      )
+
+      // Route embedding to this custom cloud gateway first
+      fireEvent.click(screen.getByTestId('settings-tab-routing'))
+      fireEvent.click(screen.getByLabelText('语义向量运行位置'))
+      clickSelectOption(await screen.findByRole('option', { name: '云端' }))
+      fireEvent.click(screen.getByLabelText('语义向量供应商'))
+      clickSelectOption(await screen.findByRole('option', { name: 'Acme Relay' }))
+      await waitFor(() => {
+        const embRoute = persistedSettings.service_hub.routes.find(
+          (r) => r.capability === 'embedding',
+        )
+        expect(embRoute?.provider_id).toBe('custom_cloud_acme_relay')
+        expect(embRoute?.enabled).toBe(true)
+      })
+
+      // Edit gateway name, switch to Anthropic Messages protocol, and UNCHECK embedding -> dangling embedding route MUST be disabled & cleared
+      fireEvent.click(screen.getByTestId('settings-tab-providers'))
+      fireEvent.click(screen.getByTestId('provider-tab-custom_cloud_acme_relay'))
+      fireEvent.change(screen.getByTestId('custom-cloud-name-input'), {
+        target: { value: 'Acme Claude Relay' },
+      })
+      fireEvent.click(screen.getByTestId('custom-cloud-proto-anthropic_messages'))
+      fireEvent.click(screen.getByTestId('custom-cloud-cap-embedding').querySelector('input')!)
+      fireEvent.click(screen.getByRole('button', { name: SERVICE_HUB_COPY.saveConfig }))
+
+      await waitFor(() => {
+        expect(persistedSettings.service_hub.custom_cloud_gateways?.[0]?.name).toBe(
+          'Acme Claude Relay',
+        )
+        expect(persistedSettings.service_hub.custom_cloud_gateways?.[0]?.protocol).toBe(
+          'anthropic_messages',
+        )
+        expect(persistedSettings.service_hub.custom_cloud_gateways?.[0]?.capabilities).not.toContain(
+          'embedding',
+        )
+        const embRoute = persistedSettings.service_hub.routes.find(
+          (r) => r.capability === 'embedding',
+        )
+        expect(embRoute?.enabled).toBe(false)
+        expect(embRoute?.target).toBe('disabled')
+        expect(embRoute?.provider_id).toBeNull()
+        expect(embRoute?.model_id).toBeNull()
+      })
+
+      // Delete custom cloud gateway via ConfirmDialog
+      fireEvent.click(screen.getByTestId('delete-custom-cloud-gateway-btn'))
+      const confirmDeleteBtn = await screen.findByRole('button', { name: '确认删除' })
+      fireEvent.click(confirmDeleteBtn)
+
+      await waitFor(() => {
+        expect(persistedSettings.service_hub.custom_cloud_gateways).toEqual([])
+        expect(spyDeleteSecret).toHaveBeenCalledWith('custom_cloud_acme_relay_api_key')
+      })
+      expect(screen.queryByTestId('provider-tab-custom_cloud_acme_relay')).not.toBeInTheDocument()
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      spyGetSettings.mockRestore()
+      spySaveSettings.mockRestore()
+      spyGetPresets.mockRestore()
+      spyListProviders.mockRestore()
+      spyListDescriptors.mockRestore()
+      spyListModels.mockRestore()
+      spyGetMemory.mockRestore()
+      spySecrets.mockRestore()
+      spyDeleteSecret.mockRestore()
+      spyHealth.mockRestore()
     }
   })
 })

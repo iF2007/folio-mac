@@ -9,7 +9,7 @@ use folio_core::{
     extract_epub_chapter_at, extract_epub_chapters, handle_mcp_jsonrpc, hybrid_retrieve,
     interpolate_unaligned_bboxes, list_mineru_tiers_endpoint, normalize_dpi_for_engine,
     normalize_tier_for_engine, parse_mineru_profile_stages, persist_parsed_document,
-    provider_presets, repair_parsed_document_from_native, repair_parsed_document_ocr_text,
+    repair_parsed_document_from_native, repair_parsed_document_ocr_text,
     resolve_llama_server_binary, resolve_local_vlm_weights, restore_library_backup_staged,
     start_mcp_http_server, tokenize_for_fts, translate_blocks_cached,
     translate_blocks_google_free_cached, translate_via_google_free, unix_now_ms,
@@ -88,6 +88,7 @@ fn pick_first_generation_model(models: &[String]) -> Option<String> {
 fn pick_fallback_cloud_provider(
     capability: CapabilityId,
     providers: &[ProviderProfile],
+    provider_overrides: &BTreeMap<String, ProviderOverride>,
     configured_key_ids: &HashSet<String>,
     offline_lock: bool,
 ) -> Option<(ProviderProfile, String)> {
@@ -107,6 +108,14 @@ fn pick_fallback_cloud_provider(
             if !configured_key_ids.contains(key_id) {
                 continue;
             }
+        }
+        if let Some(ov_model) = provider_overrides
+            .get(&profile.id)
+            .and_then(|o| o.default_model.as_deref())
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && !is_embedding_model_id(id))
+        {
+            return Some((profile.clone(), ov_model.to_string()));
         }
         if let Some(model_id) = pick_first_generation_model(&profile.default_models) {
             return Some((profile.clone(), model_id));
@@ -198,7 +207,7 @@ async fn resolve_generation_target(
     probe_configured_local: bool,
     preloaded_cloud_keys: Option<&HashSet<String>>,
 ) -> Result<Option<ResolvedGenerationTarget>, String> {
-    let providers = provider_presets();
+    let providers = settings.service_hub.resolved_providers();
     let offline_locked = settings.service_hub.offline_lock || state.http.is_offline_locked();
 
     // Honor explicit caller overrides (still refusing embedding models).
@@ -339,9 +348,13 @@ async fn resolve_generation_target(
                 &fetched_keys
             }
         };
-        if let Some((profile, model_id)) =
-            pick_fallback_cloud_provider(capability, &providers, configured_keys, false)
-        {
+        if let Some((profile, model_id)) = pick_fallback_cloud_provider(
+            capability,
+            &providers,
+            &settings.service_hub.provider_overrides,
+            configured_keys,
+            false,
+        ) {
             let api_key = if let Some(ref kid) = profile.secret_key_id {
                 state.secrets.get_key(kid).await.ok().flatten()
             } else {
@@ -441,7 +454,7 @@ pub async fn check_chat_readiness(
     state: State<'_, AppState>,
 ) -> Result<ChatReadinessStatus, String> {
     let settings = load_app_settings(&state).await?;
-    let providers = provider_presets();
+    let providers = settings.service_hub.resolved_providers();
     let cloud_keys = configured_cloud_key_ids(&state, &providers).await;
     let has_cloud_key = !cloud_keys.is_empty();
     let chat_route = settings
@@ -1687,10 +1700,7 @@ async fn parse_via_provider(
         )
         .await?;
         let has_native = is_pdf && !native_lines.is_empty();
-        let mut drv = VlmOcrDriver::local_endpoint(*vp, endpoint, weights.active_model_id, api_key);
-        if matches!(tier, ParseTier::Flash | ParseTier::Basic) && !has_native {
-            drv.force_markdown_mode = Some(false);
-        }
+        let drv = VlmOcrDriver::local_endpoint(*vp, endpoint, weights.active_model_id, api_key);
         let req = build_ocr_request(
             &book.id,
             file_name,
@@ -1707,18 +1717,18 @@ async fn parse_via_provider(
             .parse(req, &state.http, cancel)
             .await
             .map_err(|e| e.to_string())?;
-        if matches!(tier, ParseTier::Flash | ParseTier::Basic) && has_native {
+        if !matches!(tier, ParseTier::Advanced) && has_native {
             if let Some(page) = doc.pages.first_mut() {
-                if BboxAligner::align_blocks(&mut page.blocks, native_lines) == 0
-                    && !page.blocks.is_empty()
-                {
+                // Refine image-space XY-cut visual bboxes with exact PDFKit NativeLineRects when
+                // available. If native alignment matches 0 blocks, keep the already-localized
+                // XY-cut visual bboxes intact rather than overwriting them with dummy slices;
+                // only interpolate if placeholder [0.05, 0.05, 0.95, 0.95] rects remain.
+                let aligned = BboxAligner::align_blocks(&mut page.blocks, native_lines);
+                if aligned == 0 && page.blocks.iter().any(|blk| is_placeholder_bbox(blk.bbox)) {
                     let flags: Vec<bool> = page
                         .blocks
                         .iter()
-                        .map(|blk| {
-                            matches!(blk.block_type, BlockType::Image | BlockType::Chart)
-                                && !is_placeholder_bbox(blk.bbox)
-                        })
+                        .map(|blk| !is_placeholder_bbox(blk.bbox))
                         .collect();
                     interpolate_unaligned_bboxes(&mut page.blocks, &flags);
                 }
@@ -1825,7 +1835,17 @@ async fn parse_via_provider(
             .ok_or_else(|| format!("供应商 {chosen_provider} 未配置视觉 OCR 模型 ID。"))?;
         let (img_bytes, file_name, mime) =
             render_page_for_vlm(state, book, page_idx, dpi, folio_core::MAX_TILE_EDGE_PX).await?;
-        let gw = build_llm_gateway_with_override(profile, api_key, provider_override.as_ref());
+        let inner_gw =
+            build_llm_gateway_with_override(profile, api_key, provider_override.as_ref());
+        let ov = provider_override
+            .as_ref()
+            .or_else(|| settings.service_hub.provider_overrides.get(chosen_provider));
+        let gw: Box<dyn folio_core::LlmGateway> = Box::new(OverrideLlmGateway {
+            inner: inner_gw,
+            clear_thinking: ov.and_then(|o| o.clear_thinking_enabled),
+            provider_pin: ov.and_then(|o| o.provider_pin.clone()),
+            reasoning_level: ov.and_then(|o| o.reasoning_level),
+        });
         let req = build_ocr_request(
             &book.id,
             file_name,
@@ -2134,7 +2154,9 @@ async fn resolve_provider_and_key(
     settings: &AppSettings,
     provider_id: &str,
 ) -> Result<(ProviderProfile, Option<String>, Option<ProviderOverride>), String> {
-    let profile = provider_presets()
+    let profile = settings
+        .service_hub
+        .resolved_providers()
         .into_iter()
         .find(|p| p.id == provider_id)
         .ok_or_else(|| format!("未知供应商：{provider_id}。"))?;
@@ -2707,10 +2729,15 @@ pub async fn ask_companion(
 
     let mut req = ChatRequest::simple(model_id.clone(), messages);
     req.thinking = args.thinking_mode.unwrap_or(ThinkingMode::Default);
-    if let Some(ov) = settings.service_hub.provider_overrides.get(&provider_id) {
+    let effective_ov = provider_override
+        .as_ref()
+        .or_else(|| settings.service_hub.provider_overrides.get(&provider_id));
+    if let Some(ov) = effective_ov {
         req.clear_thinking = ov.clear_thinking_enabled;
         req.provider_pin = ov.provider_pin.clone();
     }
+    req.reasoning_level =
+        folio_core::providers::llm::resolve_effective_reasoning_level(req.thinking, effective_ov);
 
     // Stream deltas over Tauri event `companion-stream` while returning accumulated reply.
     let (tx, mut rx) = mpsc::channel::<StreamEvent>(64);
@@ -2957,6 +2984,7 @@ pub(crate) async fn translate_blocks_inner(
         inner: inner_gw,
         clear_thinking: ov.and_then(|o| o.clear_thinking_enabled),
         provider_pin: ov.and_then(|o| o.provider_pin.clone()),
+        reasoning_level: ov.and_then(|o| o.reasoning_level),
     };
 
     translate_blocks_cached(
@@ -3733,6 +3761,7 @@ pub async fn mcp_handle_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use folio_core::provider_presets;
 
     #[test]
     fn validate_safe_rel_image_path_blocks_traversal_and_non_images() {
@@ -3794,34 +3823,88 @@ mod tests {
     #[test]
     fn generation_fallback_respects_offline_lock_and_filters_non_chat_models() {
         let providers = provider_presets();
+        let empty_overrides = BTreeMap::new();
         let mut keys = HashSet::new();
         keys.insert("deepseek".to_string());
         keys.insert("dashscope".to_string());
-        keys.insert("siliconflow".to_string());
+        keys.insert("moonshot".to_string());
 
         // Offline lock blocks all cloud fallback.
-        assert!(
-            pick_fallback_cloud_provider(CapabilityId::Chat, &providers, &keys, true).is_none()
-        );
+        assert!(pick_fallback_cloud_provider(
+            CapabilityId::Chat,
+            &providers,
+            &empty_overrides,
+            &keys,
+            true
+        )
+        .is_none());
 
         // Saved DeepSeek key serves Chat and Translation, skipping non-generation defaults.
-        let (chat_provider, chat_model) =
-            pick_fallback_cloud_provider(CapabilityId::Chat, &providers, &keys, false)
-                .expect("deepseek chat fallback");
+        let (chat_provider, chat_model) = pick_fallback_cloud_provider(
+            CapabilityId::Chat,
+            &providers,
+            &empty_overrides,
+            &keys,
+            false,
+        )
+        .expect("deepseek chat fallback");
         assert_eq!(chat_provider.id, "deepseek");
         assert_eq!(chat_model, "deepseek-v4-pro");
 
         // Vision Q&A skips text-only DeepSeek and OCR/embed/rerank models.
-        assert!(
-            pick_fallback_cloud_provider(CapabilityId::VisionQa, &providers, &keys, false)
-                .is_none()
-        );
+        assert!(pick_fallback_cloud_provider(
+            CapabilityId::VisionQa,
+            &providers,
+            &empty_overrides,
+            &keys,
+            false
+        )
+        .is_none());
         keys.insert("openai".to_string());
-        let (vision_provider, vision_model) =
-            pick_fallback_cloud_provider(CapabilityId::VisionQa, &providers, &keys, false)
-                .expect("openai vision fallback");
+        let (vision_provider, vision_model) = pick_fallback_cloud_provider(
+            CapabilityId::VisionQa,
+            &providers,
+            &empty_overrides,
+            &keys,
+            false,
+        )
+        .expect("openai vision fallback");
         assert_eq!(vision_provider.id, "openai");
         assert_eq!(vision_model, "gpt-6.3-astra");
+
+        // Custom cloud gateway with empty default_models uses provider_overrides.default_model
+        let mut hub = folio_core::default_service_hub_config();
+        hub.custom_cloud_gateways
+            .push(folio_core::core::types::CustomCloudGateway {
+                id: "custom_cloud_only".into(),
+                name: "Custom Only".into(),
+                protocol: ProviderProtocol::OpenaiCompat,
+                base_url: "https://custom.example.com/v1".into(),
+                capabilities: vec![CapabilityId::Chat],
+                default_models: vec![],
+                notes: String::new(),
+                secret_key_id: None,
+            });
+        let mut custom_overrides = BTreeMap::new();
+        custom_overrides.insert(
+            "custom_cloud_only".to_string(),
+            ProviderOverride {
+                default_model: Some("custom-chat-v1".into()),
+                ..ProviderOverride::default()
+            },
+        );
+        let mut custom_keys = HashSet::new();
+        custom_keys.insert("custom_cloud_only_api_key".to_string());
+        let (custom_p, custom_m) = pick_fallback_cloud_provider(
+            CapabilityId::Chat,
+            &hub.resolved_providers(),
+            &custom_overrides,
+            &custom_keys,
+            false,
+        )
+        .expect("custom cloud gateway with override default_model should be eligible");
+        assert_eq!(custom_p.id, "custom_cloud_only");
+        assert_eq!(custom_m, "custom-chat-v1");
 
         // Live local model list skips embedding/rerank/ocr ids.
         let live_models = vec![
@@ -4929,10 +5012,17 @@ mod tests {
     #[test]
     fn google_translate_is_excluded_from_cloud_fallback_escalation() {
         let providers = provider_presets();
+        let empty_overrides = BTreeMap::new();
         let empty_keys = HashSet::new();
         assert!(
-            pick_fallback_cloud_provider(CapabilityId::Translation, &providers, &empty_keys, false)
-                .is_none(),
+            pick_fallback_cloud_provider(
+                CapabilityId::Translation,
+                &providers,
+                &empty_overrides,
+                &empty_keys,
+                false
+            )
+            .is_none(),
             "keyless google_translate must never be auto-selected by cloud fallback"
         );
     }
@@ -5510,6 +5600,12 @@ mod tests {
                         let rect: NormalizedRect = serde_json::from_str(&row.bbox_json)
                             .map_err(|e| format!("invalid bbox in {case_id} p{page_idx}: {e}"))?;
                         assert!(rect.x1 > rect.x0 && rect.y1 > rect.y0);
+                        if res.blocks.len() > 1 {
+                            assert!(
+                                !is_placeholder_bbox(rect),
+                                "placeholder bbox [0.05,0.05,0.95,0.95] leaked in {case_id} p{page_idx}: {rect:?}"
+                            );
+                        }
                         if let Some(ref rel_img) = row.image_path {
                             assert!(
                                 state.asset_root.join(&book.id).join(rel_img).is_file(),

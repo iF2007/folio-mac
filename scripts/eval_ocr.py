@@ -917,7 +917,17 @@ def _probe_llama_optional_flags(llama_bin: Path) -> set[str]:
         return set()
     return {
         flag
-        for flag in ("--kv-unified", "--reasoning-budget", "--image-min-tokens", "--image-max-tokens")
+        for flag in (
+            "--kv-unified",
+            "--reasoning-budget",
+            "--image-min-tokens",
+            "--image-max-tokens",
+            "--cache-type-k",
+            "--cache-type-v",
+            "--batch-size",
+            "--ubatch-size",
+            "--cache-reuse",
+        )
         if flag in help_text
     }
 
@@ -934,23 +944,60 @@ def _pick_free_loopback_port(preferred: int = 18940) -> int:
     raise RuntimeError("Unable to bind an ephemeral loopback port for llama-server.")
 
 
+def _crop_whitespace_margins_pil(
+    pil_img: Any,
+    pad_px: int = 16,
+    min_save_ratio: float = 0.15,
+) -> tuple[Any, tuple[float, float, float, float] | None]:
+    """Trim uniform paper margins when saving >= min_save_ratio pixel area; return inverse crop box."""
+    import numpy as np
+
+    rgb = pil_img.convert("RGB")
+    g = np.array(rgb.convert("L"))
+    h, w = g.shape
+    if w < 128 or h < 128:
+        return rgb, None
+    border = np.concatenate([g[0, :], g[-1, :], g[:, 0], g[:, -1]])
+    bg = float(np.median(border))
+    thresh = 18.0 if bg >= 230.0 else 15.0
+    fg = np.abs(g.astype(np.float32) - bg) > thresh
+    ys = np.where(fg.sum(axis=1) > max(2, w // 500))[0]
+    xs = np.where(fg.sum(axis=0) > max(2, h // 500))[0]
+    if len(ys) == 0 or len(xs) == 0:
+        return rgb, None
+    cy0 = max(0, int(ys[0]) - pad_px)
+    cy1 = min(h, int(ys[-1]) + 1 + pad_px)
+    cx0 = max(0, int(xs[0]) - pad_px)
+    cx1 = min(w, int(xs[-1]) + 1 + pad_px)
+    cw, ch = cx1 - cx0, cy1 - cy0
+    if cw < 64 or ch < 64:
+        return rgb, None
+    saved = 1.0 - (cw * ch) / float(w * h)
+    if saved < min_save_ratio:
+        return rgb, None
+    return rgb.crop((cx0, cy0, cx1, cy1)), (cx0 / float(w), cy0 / float(h), cx1 / float(w), cy1 / float(h))
+
+
 def _render_ovis_case_jpegs(
     case_path: Path,
     dpi: int = 120,
     jpeg_quality: int = 85,
     max_edge_px: int = 1536,
+    auto_crop: bool = False,
 ) -> list[tuple[bytes, str, tuple[int, int]]]:
-    """Mirror Folio's render_page_for_vlm: JPEG rasterization for PDFs, lossless passthrough for images."""
+    """Mirror Folio's render_page_for_vlm: JPEG rasterization for PDFs, optional margin auto-crop."""
     from PIL import Image
 
-    def _encode_jpeg(pil_img: Any) -> tuple[bytes, str, tuple[int, int]]:
+    def _encode_jpeg(pil_img: Any, q: int = jpeg_quality) -> tuple[bytes, str, tuple[int, int]]:
         img = pil_img.convert("RGB")
+        if auto_crop:
+            img, _ = _crop_whitespace_margins_pil(img)
         w, h = img.size
         if max(w, h) > max_edge_px:
             scale = max_edge_px / float(max(w, h))
             img = img.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=jpeg_quality)
+        img.save(buf, format="JPEG", quality=q)
         return buf.getvalue(), "image/jpeg", img.size
 
     if case_path.suffix.lower() == ".pdf":
@@ -968,9 +1015,9 @@ def _render_ovis_case_jpegs(
     mime_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
     with Image.open(case_path) as img:
         w, h = img.size
-        if ext in mime_map and max(w, h) <= max_edge_px:
+        if not auto_crop and ext in mime_map and max(w, h) <= max_edge_px:
             return [(case_path.read_bytes(), mime_map[ext], (w, h))]
-        return [_encode_jpeg(img)]
+        return [_encode_jpeg(img, q=88 if auto_crop else jpeg_quality)]
 
 
 def _strip_ovis_think_and_fences(raw: str) -> str:
@@ -1303,12 +1350,24 @@ def run_ovis_ocr3_benchmark(args: argparse.Namespace) -> int:
     ]
     if "--kv-unified" in optional_flags:
         cmd.append("--kv-unified")
+    kv_cache_type = getattr(args, "kv_cache_type", None)
+    if kv_cache_type:
+        if "--cache-type-k" in optional_flags:
+            cmd.extend(["-ctk", kv_cache_type])
+        if "--cache-type-v" in optional_flags:
+            cmd.extend(["-ctv", kv_cache_type])
+    ubatch_size = getattr(args, "ubatch_size", None)
+    if ubatch_size and "--ubatch-size" in optional_flags:
+        if "--batch-size" in optional_flags:
+            cmd.extend(["-b", "2048"])
+        cmd.extend(["-ub", str(ubatch_size)])
     if "--reasoning-budget" in optional_flags:
         cmd.extend(["--reasoning-budget", "0"])
     if "--image-min-tokens" in optional_flags:
         cmd.extend(["--image-min-tokens", "256"])
     if "--image-max-tokens" in optional_flags:
         cmd.extend(["--image-max-tokens", str(image_max_tokens)])
+    auto_crop = bool(getattr(args, "auto_crop", False))
 
     host_meta = collect_host_metadata()
     model_id = model_path.stem.replace(".", "-")
@@ -1367,10 +1426,13 @@ def run_ovis_ocr3_benchmark(args: argparse.Namespace) -> int:
                 with _TreeRssSampler(root_pid) as self_sampler, _TreeRssSampler(proc.pid) as srv_sampler:
                     try:
                         t_r0 = time.perf_counter()
-                        rendered = _render_ovis_case_jpegs(input_path, dpi=dpi, jpeg_quality=85)
+                        rendered = _render_ovis_case_jpegs(
+                            input_path, dpi=dpi, jpeg_quality=85, auto_crop=auto_crop
+                        )
                         render_ms = (time.perf_counter() - t_r0) * 1000.0
                         img_sizes = [[w, h] for _, _, (w, h) in rendered]
                         img_bytes_list = [len(b) for b, _, _ in rendered]
+                        mode_max_tok = 2048 if mode_id == "markdown" else 4096
 
                         if len(rendered) > 1 and parallel > 1:
                             with concurrent.futures.ThreadPoolExecutor(
@@ -1379,14 +1441,21 @@ def run_ovis_ocr3_benchmark(args: argparse.Namespace) -> int:
                                 resps = list(
                                     pool.map(
                                         lambda item: _call_ovis_llama_server(
-                                            port, item[0], item[1], prompt, model_id
+                                            port,
+                                            item[0],
+                                            item[1],
+                                            prompt,
+                                            model_id,
+                                            max_tokens=mode_max_tok,
                                         ),
                                         rendered,
                                     )
                                 )
                         else:
                             resps = [
-                                _call_ovis_llama_server(port, b, mime, prompt, model_id)
+                                _call_ovis_llama_server(
+                                    port, b, mime, prompt, model_id, max_tokens=mode_max_tok
+                                )
                                 for b, mime, _ in rendered
                             ]
 
@@ -1499,9 +1568,12 @@ def run_ovis_ocr3_benchmark(args: argparse.Namespace) -> int:
             concurrent_batch: dict[str, Any] | None = None
             if parallel > 1 and len(case_ids) >= 2:
                 all_rendered: list[tuple[str, int, bytes, str]] = []
+                mode_max_tok = 2048 if mode_id == "markdown" else 4096
                 for cid in case_ids:
                     gt = json.loads((cases_dir / "gt" / f"{cid}.json").read_text(encoding="utf-8"))
-                    rendered = _render_ovis_case_jpegs(cases_dir / gt["input"], dpi=dpi, jpeg_quality=85)
+                    rendered = _render_ovis_case_jpegs(
+                        cases_dir / gt["input"], dpi=dpi, jpeg_quality=85, auto_crop=auto_crop
+                    )
                     for p_idx, (b, mime, _) in enumerate(rendered):
                         all_rendered.append((cid, p_idx, b, mime))
                 t_batch0 = time.perf_counter()
@@ -1509,7 +1581,7 @@ def run_ovis_ocr3_benchmark(args: argparse.Namespace) -> int:
                     batch_resps = list(
                         pool.map(
                             lambda item: _call_ovis_llama_server(
-                                port, item[2], item[3], prompt, model_id
+                                port, item[2], item[3], prompt, model_id, max_tokens=mode_max_tok
                             ),
                             all_rendered,
                         )
@@ -2081,6 +2153,23 @@ def main() -> int:
         type=int,
         default=1024,
         help="Vision token budget passed to --image-max-tokens for --engine ovis_ocr3 (default: 1024).",
+    )
+    parser.add_argument(
+        "--kv-cache-type",
+        type=str,
+        default=None,
+        help="Optional KV cache quantization type passed to -ctk/-ctv (e.g. q8_0) for --engine ovis_ocr3.",
+    )
+    parser.add_argument(
+        "--ubatch-size",
+        type=int,
+        default=None,
+        help="Optional physical microbatch size passed to -ub (e.g. 1024) for --engine ovis_ocr3.",
+    )
+    parser.add_argument(
+        "--auto-crop",
+        action="store_true",
+        help="Enable whitespace margin auto-crop (>= 15%% area saved) for --engine ovis_ocr3.",
     )
     parser.add_argument(
         "--small-backend",

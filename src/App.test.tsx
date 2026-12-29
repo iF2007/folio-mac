@@ -18,7 +18,7 @@ import {
   STATUS_COPY,
   TIER_META,
 } from './lib/copy'
-import { ipc } from './lib/ipc'
+import { ipc, type AppSettings } from './lib/ipc'
 
 function assertCleanCopy(text: string, label: string) {
   for (const banned of BANNED_COPY_WORDS) {
@@ -141,7 +141,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.2',
+      version: '0.1.1-alpha.3',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -317,7 +317,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.2',
+      version: '0.1.1-alpha.3',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -413,7 +413,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.2',
+      version: '0.1.1-alpha.3',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -565,9 +565,18 @@ describe('Quiet Atelier Shell', () => {
         expect(trRoute?.model_id).toBe('google-translate-free')
       })
 
-      // Switch translation to local -> oMLX (whose default_models only contains embeddinggemma-2):
-      // model_id MUST be null, NOT 'embeddinggemma-2'!
+      // Switch translation to local -> A→Z sorted local candidates pick llama_cpp first
+      // (Hy-MT3-1.8B-Q8_0), then explicitly switching to oMLX keeps model_id: null
+      // (never assigns embeddinggemma-2 to translation!).
       await selectOption('quick-route-target-translation', '本地')
+      await waitFor(() => {
+        const trRoute = persisted.service_hub.routes.find((r) => r.capability === 'translation')
+        expect(trRoute?.target).toBe('local')
+        expect(trRoute?.provider_id).toBe('llama_cpp')
+        expect(trRoute?.model_id).toBe('Hy-MT3-1.8B-Q8_0')
+      })
+
+      await selectOption('quick-route-provider-translation', 'oMLX（本地连续批处理）')
       await waitFor(() => {
         const trRoute = persisted.service_hub.routes.find((r) => r.capability === 'translation')
         expect(trRoute?.target).toBe('local')
@@ -661,7 +670,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.2',
+      version: '0.1.1-alpha.3',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -778,7 +787,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.2',
+      version: '0.1.1-alpha.3',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -942,7 +951,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.2',
+      version: '0.1.1-alpha.3',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1116,7 +1125,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.2',
+      version: '0.1.1-alpha.3',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1381,7 +1390,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.2',
+      version: '0.1.1-alpha.3',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1546,14 +1555,21 @@ describe('Quiet Atelier Shell', () => {
       )
     })
 
-    // Also verify App-level QuickRoutingPopover normalizes default_parse_tier when switching MinerU(advanced) -> OvisOCR 3.0
+    // Also verify App-level QuickRoutingPopover normalizes default_parse_tier when switching MinerU(flash) -> OvisOCR 3.0 (flash -> basic, while advanced is now supported directly)
     const { withSyncedOcrRoute } = await import('@/lib/ocrEngines')
-    const synced = withSyncedOcrRoute(config, {
+    const flashConfig = { ...config, default_parse_tier: 'flash' as const }
+    const syncedFlash = withSyncedOcrRoute(flashConfig, {
       target: 'local',
       provider_id: 'ovis_ocr3',
       model_id: 'OvisOCR3-Q4_K_M',
     })
-    expect(synced.default_parse_tier).toBe('standard')
+    expect(syncedFlash.default_parse_tier).toBe('basic')
+    const syncedAdvanced = withSyncedOcrRoute(config, {
+      target: 'local',
+      provider_id: 'ovis_ocr3',
+      model_id: 'OvisOCR3-Q4_K_M',
+    })
+    expect(syncedAdvanced.default_parse_tier).toBe('advanced')
   })
 
   it('does not masquerade as mineru_local in ReaderView or LibraryView when OCR route is disabled', async () => {
@@ -1592,7 +1608,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.2',
+      version: '0.1.1-alpha.3',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1693,6 +1709,602 @@ describe('Quiet Atelier Shell', () => {
       spySnaps.mockRestore()
       spyConvs.mockRestore()
       spyViewport.mockRestore()
+    }
+  })
+
+  it('QuickRoutingPopover uses 580px width, purpose-first groups, distinct Local vs Cloud tokens, and A→Z provider sorting', async () => {
+    const { QuickRoutingPopover } = await import('@/components/QuickRoutingPopover')
+    const config = structuredClone(FALLBACK_PRESETS.hybrid_fast)
+    config.routes = config.routes.map((r) =>
+      r.capability === 'chat'
+        ? { ...r, enabled: true, target: 'cloud', provider_id: 'openai', model_id: 'gpt-6.3-astra' }
+        : r,
+    )
+
+    render(
+      <QuickRoutingPopover
+        config={config}
+        providers={FALLBACK_PROVIDERS}
+        offlineLock={false}
+        onUpdateRoute={vi.fn()}
+        onOpenDetailedSettings={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(screen.getByTestId('quick-routing-trigger'))
+    const popover = await screen.findByTestId('quick-routing-popover')
+    expect(popover.className).toContain('w-[580px]')
+    expect(popover.className).toContain('max-w-[94vw]')
+
+    // Purpose-first grouping sections rendered in order
+    expect(screen.getByTestId('quick-route-group-ocr')).toBeInTheDocument()
+    expect(screen.getByTestId('quick-route-group-llm')).toBeInTheDocument()
+    expect(screen.getByTestId('quick-route-group-semantic')).toBeInTheDocument()
+    expect(screen.getByTestId('quick-route-group-dict_post')).toBeInTheDocument()
+
+    // Distinct Local vs Cloud semantic markers & token classes
+    const ocrRow = screen.getByTestId('quick-route-row-ocr')
+    const chatRow = screen.getByTestId('quick-route-row-chat')
+    expect(ocrRow).toHaveAttribute('data-route-kind', 'local')
+    expect(ocrRow.className).toContain('border-l-local-text')
+    expect(screen.getByTestId('quick-route-target-ocr').className).toContain('text-local-text')
+    expect(chatRow).toHaveAttribute('data-route-kind', 'cloud')
+    expect(chatRow.className).toContain('border-l-cloud-text')
+    expect(screen.getByTestId('quick-route-target-chat').className).toContain('text-cloud-text')
+
+    // Cloud chat provider dropdown is sorted alphabetically A→Z
+    fireEvent.click(screen.getByTestId('quick-route-provider-chat'))
+    const optionTexts = (await screen.findAllByRole('option')).map((o) => o.textContent ?? '')
+    const sortedCopy = [...optionTexts].sort((a, b) =>
+      a.localeCompare(b, 'en', { sensitivity: 'base' }),
+    )
+    expect(optionTexts).toEqual(sortedCopy)
+    expect(optionTexts).toContain('Tencent Hunyuan（腾讯混元）')
+    expect(optionTexts.join(' ')).not.toMatch(/Fireworks|Together/i)
+  })
+
+  it('re-executes OCR (normalized tier), translation, companion (reusing last query+selection), and dictionary lookup from Reader QuickRoutingPopover', async () => {
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      transformCallback: () => 0,
+      invoke: async () => 0,
+      unregisterCallback: () => {},
+    }
+    ;(window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: () => {},
+    }
+
+    const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')
+    const origClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientHeight')
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { configurable: true, value: 800 })
+    Object.defineProperty(HTMLElement.prototype, 'clientHeight', { configurable: true, value: 800 })
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+      x: 0,
+      y: 0,
+      width: 640,
+      height: 800,
+      top: 0,
+      left: 0,
+      bottom: 800,
+      right: 640,
+      toJSON: () => {},
+    } as DOMRect)
+
+    const book = {
+      id: 'bk_rerun',
+      title: 'Quick Rerun Paper',
+      authors_json: '[]',
+      file_path: '/tmp/rerun.pdf',
+      file_sha256: 'sha_rerun',
+      file_format: 'pdf',
+      page_count: 2,
+      last_page_idx: 0,
+      parse_tier: 'advanced',
+      parse_mode: 'auto',
+      engine_id: 'mineru_local',
+      added_at: 1,
+      updated_at: 1,
+    }
+    const pageBlock = {
+      id: 'blk_rerun_0',
+      book_id: 'bk_rerun',
+      page_idx: 0,
+      block_index: 0,
+      block_type: 'text',
+      bbox_json: '[0.1,0.1,0.9,0.25]',
+      text: 'Quantum entanglement enables nonlocal correlations.',
+      tokenized_text: 'quantum entanglement enables nonlocal correlations',
+      content_html: null,
+      latex: null,
+      image_path: null,
+      level: null,
+      rotation_deg: 0,
+    }
+
+    let persisted: AppSettings = {
+      theme: 'dark',
+      locale: 'zh-CN',
+      typography: {
+        font_family: 'sans',
+        font_size_px: 16,
+        line_height: 1.75,
+        measure_ch: 68,
+        preload_pages: 2,
+        original_dark_invert: false,
+        view_mode: 'reflow',
+      },
+      service_hub: {
+        ...structuredClone(FALLBACK_PRESETS.hybrid_fast),
+        default_parse_tier: 'flash',
+      },
+    }
+
+    const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([book])
+    const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
+    const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
+    const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
+      name: 'Folio',
+      version: '0.1.1-alpha.3',
+      platform: 'macos',
+      arch: 'aarch64',
+      target_baseline: 'M1 Pro 16GB',
+      active_cloud_count: 0,
+      offline_lock: false,
+    })
+    const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockImplementation(async () => persisted)
+    const spySaveSettings = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => {
+      persisted = next
+      return next
+    })
+    const spyListProviders = vi
+      .spyOn(ipc, 'listProviders')
+      .mockResolvedValue(structuredClone(FALLBACK_PROVIDERS))
+    const spyChatReadiness = vi.spyOn(ipc, 'checkChatReadiness').mockResolvedValue({
+      configured: true,
+      provider_id: 'omlx',
+      model_id: 'qwen3',
+      has_cloud_key: false,
+    })
+    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockResolvedValue({
+      runtime: {
+        mineru_api_found: true,
+        mineru_version_ok: true,
+        python_found: true,
+        python_version: '3.12',
+        python_ok: true,
+        uv_found: true,
+        onnx_ready: true,
+        torch_ready: false,
+        gguf_ready: true,
+        mlx_ready: false,
+        small_backend: 'onnx',
+        vlm_engine: 'llama-cpp',
+        default_tier: 'standard',
+        required_models: [],
+        missing_models: [],
+        downloads: [],
+        runtime_ready: true,
+        install_hint: '',
+      },
+      setup: {
+        completed: true,
+        deferred: false,
+        auto_start_mineru: true,
+        mineru_choice: 'local',
+        pack_choice: 'recommended',
+      },
+      mineru_reachable: true,
+      local_ocr: true,
+      show_setup: false,
+    })
+    const spyListJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+    const spyGetBlocks = vi.spyOn(ipc, 'getBookBlocks').mockResolvedValue([pageBlock])
+    const spyToc = vi.spyOn(ipc, 'getBookToc').mockResolvedValue([])
+    const spySnaps = vi.spyOn(ipc, 'listPageSnapshots').mockResolvedValue([])
+    const spyConvs = vi.spyOn(ipc, 'listConversations').mockResolvedValue([])
+    const spyViewport = vi.spyOn(ipc, 'updateViewportPriority').mockResolvedValue()
+    const spyCatalog = vi.spyOn(ipc, 'listModelCatalog').mockResolvedValue([])
+    const spyReparse = vi.spyOn(ipc, 'reparsePage').mockResolvedValue({
+      blocks: [pageBlock],
+      snapshots: [],
+      engine_id: 'ovis_ocr3',
+      tier: 'standard',
+    })
+    const spyTranslate = vi.spyOn(ipc, 'translateBlocks').mockResolvedValue([
+      {
+        block_id: 'blk_rerun_0',
+        source_text: pageBlock.text,
+        translated_text: '量子纠缠支持非定域关联。',
+        from_cache: false,
+        shield_fallback: false,
+      },
+    ])
+    let askCallCount = 0
+    const spyAsk = vi.spyOn(ipc, 'askCompanion').mockImplementation(async () => ({
+      conversation_id: 'conv_rerun_1',
+      message_id: `msg_rerun_${++askCallCount}`,
+      content: '这是基于当前路由的回答。',
+      reasoning_content: null,
+      citations: [],
+      valid_refs: [],
+      invalid_refs: [],
+      model: 'deepseek-v4-pro',
+    }))
+    const spyLookup = vi.spyOn(ipc, 'lookupWord').mockResolvedValue({
+      word: 'entanglement',
+      resolved_word: 'entanglement',
+      dict_name: 'OALD',
+      html: '<p>quantum correlation</p>',
+    })
+
+    const selectOption = async (testId: string, label: string) => {
+      const trigger = await screen.findByTestId(testId)
+      fireEvent.click(trigger)
+      const opt = await screen.findByRole('option', { name: label })
+      fireEvent.pointerDown(opt)
+      fireEvent.mouseDown(opt)
+      fireEvent.pointerUp(opt)
+      fireEvent.mouseUp(opt)
+      fireEvent.click(opt)
+    }
+
+    let unmountApp: (() => void) | null = null
+    try {
+      const rendered = render(<App />)
+      unmountApp = rendered.unmount
+
+      // Open book into Reader view
+      await screen.findByTestId('book-card-bk_rerun')
+      fireEvent.click(screen.getByRole('button', { name: '打开阅读' }))
+      expect(await screen.findByText(/Quantum entanglement/)).toBeInTheDocument()
+
+      // 1) Select text -> Ask Companion so lastCompanionRequestRef captures query + selectedText
+      const blockEl = screen.getByText(/Quantum entanglement/)
+      const origSel1 = window.getSelection
+      window.getSelection = (() =>
+        ({
+          toString: () => 'Quantum entanglement',
+          isCollapsed: false,
+        }) as unknown as Selection) as typeof window.getSelection
+      try {
+        fireEvent.mouseUp(blockEl)
+      } finally {
+        window.getSelection = origSel1
+      }
+      fireEvent.click(await screen.findByRole('button', { name: '问伴读' }))
+      const composer = await screen.findByLabelText('伴读提问输入')
+      fireEvent.change(composer, { target: { value: '解释量子纠缠的物理含义' } })
+      fireEvent.click(screen.getByRole('button', { name: '发送问题' }))
+      await waitFor(() => {
+        expect(spyAsk).toHaveBeenCalledTimes(1)
+        expect(spyAsk).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            selected_text: 'Quantum entanglement',
+          }),
+        )
+      })
+
+      // 2) Open QuickRoutingPopover in Reader: switch OCR -> ovis_ocr3 (normalizing flash -> basic)
+      fireEvent.click(screen.getByTestId('quick-routing-trigger'))
+      await selectOption('quick-route-provider-ocr', 'OvisOCR 3.0（本地 Metal）')
+      await waitFor(() => {
+        expect(screen.getByTestId('quick-route-ocr-hint')).toBeInTheDocument()
+      })
+      // Switching OCR does NOT auto-rerun until user clicks 「重新解析」
+      expect(spyReparse).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByTestId('quick-route-rerun-ocr'))
+      await waitFor(() => {
+        expect(spyReparse).toHaveBeenCalledWith('bk_rerun', 0, 'basic', 'auto', 'ovis_ocr3')
+      })
+
+      // 3) Click 「重译本页」 -> forces translation execution ONCE (deduped against ReflowPane 120ms effect)
+      fireEvent.click(screen.getByTestId('quick-route-rerun-translation'))
+      await waitFor(() => {
+        expect(spyTranslate).toHaveBeenCalledWith(
+          'bk_rerun',
+          [{ block_id: 'blk_rerun_0', page_idx: 0, text: pageBlock.text }],
+          'auto',
+          'auto',
+        )
+      })
+      await new Promise((r) => setTimeout(r, 200))
+      expect(spyTranslate).toHaveBeenCalledTimes(1)
+
+      // 4) Switch chat provider -> click 「重新回答」 -> re-runs lastCompanionRequestRef
+      await selectOption('quick-route-target-chat', '云端')
+      await waitFor(() => {
+        expect(
+          persisted.service_hub.routes.find((r) => r.capability === 'chat')?.target,
+        ).toBe('cloud')
+      })
+      fireEvent.click(screen.getByTestId('quick-route-rerun-chat'))
+      await waitFor(() => {
+        expect(spyAsk).toHaveBeenCalledTimes(2)
+        expect(spyAsk).toHaveBeenLastCalledWith(
+          expect.objectContaining({
+            book_id: 'bk_rerun',
+            question: '解释量子纠缠的物理含义',
+            selected_text: 'Quantum entanglement',
+            thinking_mode: 'default',
+          }),
+        )
+      })
+
+      // 5) Dictionary lookup state enables 「重新查词」 -> re-invokes ipc.lookupWord
+      const blockElDict = screen.getByText(/Quantum entanglement/)
+      const origSelection = window.getSelection
+      window.getSelection = (() =>
+        ({
+          toString: () => 'entanglement',
+          isCollapsed: false,
+        }) as unknown as Selection) as typeof window.getSelection
+      try {
+        fireEvent.mouseUp(blockElDict)
+      } finally {
+        window.getSelection = origSelection
+      }
+      fireEvent.click(await screen.findByRole('button', { name: '查词' }))
+      await waitFor(() => {
+        expect(spyLookup).toHaveBeenCalledWith('entanglement')
+      })
+
+      fireEvent.click(screen.getByTestId('quick-routing-trigger'))
+      const rerunDictBtn = await screen.findByTestId('quick-route-rerun-dictionary')
+      fireEvent.click(rerunDictBtn)
+      await waitFor(() => {
+        expect(spyLookup).toHaveBeenCalledTimes(2)
+        expect(spyLookup).toHaveBeenLastCalledWith('entanglement')
+      })
+    } finally {
+      unmountApp?.()
+      if (origOffsetHeight) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).offsetHeight
+      if (origClientHeight) Object.defineProperty(HTMLElement.prototype, 'clientHeight', origClientHeight)
+      else delete (HTMLElement.prototype as unknown as Record<string, unknown>).clientHeight
+      rectSpy.mockRestore()
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      delete (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__
+      spyListBooks.mockRestore()
+      spyListExcerpts.mockRestore()
+      spyNativePdf.mockRestore()
+      spyAppInfo.mockRestore()
+      spyGetSettings.mockRestore()
+      spySaveSettings.mockRestore()
+      spyListProviders.mockRestore()
+      spyChatReadiness.mockRestore()
+      spySetupStatus.mockRestore()
+      spyListJobs.mockRestore()
+      spyGetBlocks.mockRestore()
+      spyToc.mockRestore()
+      spySnaps.mockRestore()
+      spyConvs.mockRestore()
+      spyViewport.mockRestore()
+      spyCatalog.mockRestore()
+      spyReparse.mockRestore()
+      spyTranslate.mockRestore()
+      spyAsk.mockRestore()
+      spyLookup.mockRestore()
+    }
+  })
+
+  it('syncs newly added Custom Cloud Gateway from ServiceHub into QuickRoutingPopover immediately via onProvidersChanged', async () => {
+    render(<App />)
+
+    // Navigate to Settings -> 引擎与供应商 tab
+    fireEvent.click(screen.getByRole('button', { name: '设置' }))
+    const providersTab = await screen.findByTestId('settings-tab-providers')
+    fireEvent.click(providersTab)
+
+    // Add a new Custom Cloud Gateway in ServiceHub
+    const addBtn = await screen.findByTestId('add-custom-cloud-gateway-btn')
+    fireEvent.click(addBtn)
+
+    const nameInput = await screen.findByTestId('new-cloud-gw-name')
+    const urlInput = screen.getByTestId('new-cloud-gw-url')
+    fireEvent.change(nameInput, { target: { value: 'Acme Relay Cloud' } })
+    fireEvent.change(urlInput, { target: { value: 'https://relay.acme.example/v1' } })
+    fireEvent.click(screen.getByTestId('new-cloud-gw-submit'))
+
+    // Immediately open QuickRoutingPopover -> switch chat to cloud -> new custom gateway is selectable
+    fireEvent.click(screen.getByTestId('quick-routing-trigger'))
+    fireEvent.click(await screen.findByTestId('quick-route-target-chat'))
+    const cloudOpt = await screen.findByRole('option', { name: '云端' })
+    fireEvent.pointerDown(cloudOpt)
+    fireEvent.mouseDown(cloudOpt)
+    fireEvent.pointerUp(cloudOpt)
+    fireEvent.mouseUp(cloudOpt)
+    fireEvent.click(cloudOpt)
+
+    fireEvent.click(await screen.findByTestId('quick-route-provider-chat'))
+    expect(await screen.findByRole('option', { name: 'Acme Relay Cloud' })).toBeInTheDocument()
+  })
+
+  it('navigates MinerU readiness pill to Settings -> providers -> mineru_local and marks model-less Custom Cloud Gateway chat as unconfigured (F-H2, F-M5)', async () => {
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+      transformCallback: () => 0,
+      invoke: async () => 0,
+      unregisterCallback: () => {},
+    }
+    ;(window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: () => {},
+    }
+
+    const customHub = structuredClone(FALLBACK_PRESETS.hybrid_fast)
+    customHub.custom_cloud_gateways = [
+      {
+        id: 'custom_cloud_empty',
+        name: 'Empty Model Cloud',
+        protocol: 'openai_compat',
+        base_url: 'https://empty.example/v1',
+        capabilities: ['chat'],
+        default_models: [],
+        notes: '',
+      },
+    ]
+    customHub.routes = customHub.routes.map((r) =>
+      r.capability === 'chat'
+        ? { ...r, enabled: true, target: 'cloud', provider_id: 'custom_cloud_empty', model_id: null }
+        : r,
+    )
+
+    const book = {
+      id: 'bk_f_h2',
+      title: 'Readiness & Custom Cloud Check',
+      authors_json: '[]',
+      file_path: '/tmp/fh2.pdf',
+      file_sha256: 'sha_fh2',
+      file_format: 'pdf',
+      page_count: 1,
+      last_page_idx: 0,
+      parse_tier: 'standard',
+      parse_mode: 'auto',
+      engine_id: 'mineru_local',
+      added_at: 1,
+      updated_at: 1,
+    }
+
+    const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([book])
+    const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
+    const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
+    const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
+      name: 'Folio',
+      version: '0.1.1-alpha.3',
+      platform: 'macos',
+      arch: 'aarch64',
+      target_baseline: 'M1 Pro 16GB',
+      active_cloud_count: 1,
+      offline_lock: false,
+    })
+    const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockResolvedValue({
+      theme: 'dark',
+      locale: 'zh-CN',
+      typography: {
+        font_family: 'sans',
+        font_size_px: 16,
+        line_height: 1.75,
+        measure_ch: 68,
+        preload_pages: 2,
+        original_dark_invert: false,
+        view_mode: 'reflow',
+      },
+      service_hub: customHub,
+    })
+    // Delay checkChatReadiness so syncSettingsSummary's heuristic is directly exercised first
+    const spyChatReadiness = vi
+      .spyOn(ipc, 'checkChatReadiness')
+      .mockImplementation(() => new Promise(() => {}))
+    const spySetupStatus = vi.spyOn(ipc, 'getSetupStatus').mockResolvedValue({
+      runtime: {
+        mineru_api_found: true,
+        mineru_version_ok: true,
+        python_found: true,
+        python_version: '3.12',
+        python_ok: true,
+        uv_found: true,
+        onnx_ready: true,
+        torch_ready: false,
+        gguf_ready: true,
+        mlx_ready: false,
+        small_backend: 'onnx',
+        vlm_engine: 'llama-cpp',
+        default_tier: 'standard',
+        required_models: [],
+        missing_models: [],
+        downloads: [],
+        runtime_ready: true,
+        install_hint: '',
+      },
+      setup: {
+        completed: true,
+        deferred: false,
+        auto_start_mineru: true,
+        mineru_choice: 'local',
+        pack_choice: 'recommended',
+      },
+      mineru_reachable: false,
+      local_ocr: true,
+      show_setup: false,
+    })
+    const spyListJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+    const spyGetBlocks = vi.spyOn(ipc, 'getBookBlocks').mockResolvedValue([])
+    const spyNativeBlocks = vi.spyOn(ipc, 'getBookNativeBlocks').mockResolvedValue([])
+    const spyToc = vi.spyOn(ipc, 'getBookToc').mockResolvedValue([])
+    const spySnaps = vi.spyOn(ipc, 'listPageSnapshots').mockResolvedValue([])
+    const spyConvs = vi.spyOn(ipc, 'listConversations').mockResolvedValue([])
+    const spyViewport = vi.spyOn(ipc, 'updateViewportPriority').mockResolvedValue()
+    const spyPresets = vi.spyOn(ipc, 'getPresets').mockResolvedValue(FALLBACK_PRESETS)
+    const spyProviders = vi.spyOn(ipc, 'listProviders').mockResolvedValue(FALLBACK_PROVIDERS)
+    const spyCatalog = vi.spyOn(ipc, 'listModelCatalog').mockResolvedValue([])
+    const spyBudget = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
+      device_profile: 'M1 Pro 16GB',
+      total_unified_memory_mb: 16384,
+      app_safe_limit_mb: 8704,
+      naive_sum_mb: 3900,
+      peak_active_mb: 3900,
+      resident_mb: 24,
+      active_local_providers: ['mineru_local'],
+      mutual_exclusion_groups: [],
+      over_safe_limit: false,
+      pressure_level: 'normal',
+      vlm_idle_unload_secs: 90,
+      translator_idle_unload_secs: 180,
+      summary: 'ok',
+    })
+    const spySecrets = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+    const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
+      reachable: false,
+      status: 'stopped',
+      endpoint: 'http://127.0.0.1:8000/v1',
+    })
+
+    let unmountApp: (() => void) | null = null
+    try {
+      const rendered = render(<App />)
+      unmountApp = rendered.unmount
+
+      // F-M5: Open book -> open Companion -> unconfigured banner shown for model-less Custom Cloud Gateway
+      await screen.findByTestId('book-card-bk_f_h2')
+      fireEvent.click(screen.getByRole('button', { name: '打开阅读' }))
+      // F-H2: ReflowPane empty-page hint directs user to 「设置 → 引擎与供应商」
+      expect(await screen.findByTestId('reflow-empty-page')).toHaveTextContent(
+        '设置 → 引擎与供应商',
+      )
+      fireEvent.click(screen.getByRole('button', { name: '开关伴读面板' }))
+      expect(await screen.findByTestId('companion-unconfigured-banner')).toBeInTheDocument()
+
+      // F-H2: Go back to Library -> click MinerU readiness pill -> opens Settings -> providers -> mineru_local
+      fireEvent.click(screen.getByRole('button', { name: '书库' }))
+      const pill = await screen.findByTestId('ocr-readiness-pill')
+      expect(pill).toHaveTextContent(/MinerU/)
+      fireEvent.click(pill)
+      expect(await screen.findByTestId('settings-tab-providers')).toHaveAttribute(
+        'aria-selected',
+        'true',
+      )
+      expect(await screen.findByTestId('provider-editor-mineru_local')).toBeInTheDocument()
+    } finally {
+      unmountApp?.()
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+      delete (window as unknown as Record<string, unknown>).__TAURI_EVENT_PLUGIN_INTERNALS__
+      spyListBooks.mockRestore()
+      spyListExcerpts.mockRestore()
+      spyNativePdf.mockRestore()
+      spyAppInfo.mockRestore()
+      spyGetSettings.mockRestore()
+      spyChatReadiness.mockRestore()
+      spySetupStatus.mockRestore()
+      spyListJobs.mockRestore()
+      spyGetBlocks.mockRestore()
+      spyNativeBlocks.mockRestore()
+      spyToc.mockRestore()
+      spySnaps.mockRestore()
+      spyConvs.mockRestore()
+      spyViewport.mockRestore()
+      spyPresets.mockRestore()
+      spyProviders.mockRestore()
+      spyCatalog.mockRestore()
+      spyBudget.mockRestore()
+      spySecrets.mockRestore()
+      spyHealth.mockRestore()
     }
   })
 })

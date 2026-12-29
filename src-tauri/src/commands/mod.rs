@@ -17,20 +17,19 @@ use folio_core::{
     list_hf_repo_files, list_model_catalog_status_with_mineru, load_or_create_engine_config,
     loose_series_match, migrate_legacy_model_id, mineru_models_dir, mineru_version_near,
     mineru_version_supported, model_capability_meta, normalize_hf_repo, normalize_tier_for_engine,
-    ocr_engine_descriptors, provider_presets, reclaim_mineru_listener,
-    recommended_app_safe_limit_mb, redact_proxy_credentials, required_mineru_model_ids,
-    resolve_download_url, resolve_hf_repo_file_url, resolve_install_command_spec,
-    resolve_installed_model_dir, resolve_model_target_path, sample_system_pressure,
-    save_engine_config, scene_preset_config, sync_mineru_packs, validate_custom_headers,
-    validate_model_filename, validate_proxy_config, wait_mineru_ready_unlocked, AppSettings,
-    CapabilityId, DbHandle, DeleteModelOutcome, DownloadOutcome, FolioEngineConfig, HfModelPreview,
-    HttpClient, JobSnapshot, KeyStatus, LocalRuntimeStatus, LocalVlmRuntimeManager,
-    McpServerConfig, McpServerHandle, MdxDictionary, MemoryBudgetReport, MemoryGuard, MinerUError,
-    MinerUHealthStatus, MinerUInstallPlan, MinerULaunchConfig, MinerUManager, MinerUPackChoice,
-    MinerUSmallBackend, MinerUVlmEngine, ModelCatalogStatus, ModelSource, NativePdfBackend,
-    OcrEngineDescriptor, ParseTier, PresetId, PriorityScheduler, ProviderProfile, ProxyConfig,
-    ProxyMode, PypiMirror, RouteTargetKind, SecretVault, ServiceHubConfig, SubprocessProxyEnv,
-    TileCache, PROXY_PASSWORD_SECRET_ID,
+    reclaim_mineru_listener, recommended_app_safe_limit_mb, redact_proxy_credentials,
+    required_mineru_model_ids, resolve_download_url, resolve_hf_repo_file_url,
+    resolve_install_command_spec, resolve_installed_model_dir, resolve_model_target_path,
+    sample_system_pressure, save_engine_config, scene_preset_config, sync_mineru_packs,
+    validate_custom_headers, validate_model_filename, validate_proxy_config,
+    wait_mineru_ready_unlocked, AppSettings, CapabilityId, DbHandle, DeleteModelOutcome,
+    DownloadOutcome, FolioEngineConfig, HfModelPreview, HttpClient, JobSnapshot, KeyStatus,
+    LocalRuntimeStatus, LocalVlmRuntimeManager, McpServerConfig, McpServerHandle, MdxDictionary,
+    MemoryBudgetReport, MemoryGuard, MinerUError, MinerUHealthStatus, MinerUInstallPlan,
+    MinerULaunchConfig, MinerUManager, MinerUPackChoice, MinerUSmallBackend, MinerUVlmEngine,
+    ModelCatalogStatus, ModelSource, NativePdfBackend, OcrEngineDescriptor, ParseTier, PresetId,
+    PriorityScheduler, ProviderProfile, ProxyConfig, ProxyMode, PypiMirror, RouteTargetKind,
+    SecretVault, ServiceHubConfig, SubprocessProxyEnv, TileCache, PROXY_PASSWORD_SECRET_ID,
 };
 use serde::Serialize;
 use tauri::{Emitter, State};
@@ -552,6 +551,20 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, Str
 
 pub async fn load_app_settings(state: &AppState) -> Result<AppSettings, String> {
     let db = state.db_handle().await?;
+    let retired_ids: Vec<String> = folio_core::core::presets::RETIRED_LEGACY_PROVIDER_IDS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let saved_retired_secret_ids: Vec<String> = state
+        .secrets
+        .key_status(&retired_ids)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| s.configured)
+        .map(|s| s.key_id)
+        .collect();
+
     let mut settings = match db
         .get_setting(SETTINGS_DB_KEY.to_string())
         .await
@@ -560,6 +573,10 @@ pub async fn load_app_settings(state: &AppState) -> Result<AppSettings, String> 
         Some(raw) => match serde_json::from_str::<AppSettings>(&raw) {
             Ok(mut parsed) => {
                 let mut changed = migrate_legacy_route_models(&mut parsed);
+                changed |= folio_core::core::presets::migrate_removed_providers_with_secret_ids(
+                    &mut parsed.service_hub,
+                    &saved_retired_secret_ids,
+                );
                 changed |= sync_ocr_tier_and_route_model(&mut parsed, None);
                 if parsed.service_hub.model_dir.trim().is_empty() {
                     parsed.service_hub.model_dir = DEFAULT_MODEL_DIR_DISPLAY.to_string();
@@ -575,10 +592,25 @@ pub async fn load_app_settings(state: &AppState) -> Result<AppSettings, String> 
             }
             Err(err) => {
                 tracing::warn!(error = %err, "设置 JSON 损坏，回退到默认设置以免阻塞书库加载");
-                default_app_settings()
+                let mut fallback = default_app_settings();
+                folio_core::core::presets::migrate_removed_providers_with_secret_ids(
+                    &mut fallback.service_hub,
+                    &saved_retired_secret_ids,
+                );
+                fallback
             }
         },
-        None => default_app_settings(),
+        None => {
+            let mut fresh = default_app_settings();
+            if folio_core::core::presets::migrate_removed_providers_with_secret_ids(
+                &mut fresh.service_hub,
+                &saved_retired_secret_ids,
+            ) {
+                let json = serde_json::to_string(&fresh).map_err(|e| e.to_string())?;
+                let _ = db.set_setting(SETTINGS_DB_KEY.to_string(), json).await;
+            }
+            fresh
+        }
     };
     overlay_live_memory_budget(&mut settings);
     overlay_engine_config(state, &mut settings);
@@ -781,15 +813,42 @@ pub(crate) async fn save_settings_inner(
         settings.service_hub.model_dir = DEFAULT_MODEL_DIR_DISPLAY.to_string();
     }
     migrate_legacy_route_models(&mut settings);
+    folio_core::core::presets::migrate_removed_providers(&mut settings.service_hub);
     sync_ocr_tier_and_route_model(&mut settings, Some(&prev_settings));
     let mineru_active = is_local_mineru_ocr_active(&settings);
 
-    // Validate global proxy configuration and provider override custom headers BEFORE
-    // writing SQLite or mutating any runtime state.
+    // Validate global proxy configuration, custom cloud gateways, and provider override
+    // custom headers BEFORE writing SQLite or mutating any runtime state.
     validate_proxy_config(&settings.proxy).map_err(|e| e.to_string())?;
+    folio_core::core::presets::validate_custom_cloud_gateways(
+        &settings.service_hub.custom_cloud_gateways,
+    )?;
     for (pid, ov) in &settings.service_hub.provider_overrides {
         validate_custom_headers(&ov.custom_headers).map_err(|e| format!("供应商 {pid} {e}"))?;
     }
+
+    // Collect secret key IDs belonging to custom cloud gateways that are being removed,
+    // excluding any key ID still referenced by a remaining built-in or custom provider.
+    let active_secret_ids: std::collections::HashSet<String> = settings
+        .service_hub
+        .resolved_providers()
+        .into_iter()
+        .filter_map(|p| p.secret_key_id)
+        .collect();
+    let removed_gateway_secret_ids: Vec<String> = prev_settings
+        .service_hub
+        .custom_cloud_gateways
+        .iter()
+        .filter(|old_gw| {
+            !settings
+                .service_hub
+                .custom_cloud_gateways
+                .iter()
+                .any(|cur| cur.id == old_gw.id)
+        })
+        .map(|old_gw| old_gw.effective_secret_key_id())
+        .filter(|kid| !active_secret_ids.contains(kid))
+        .collect();
 
     let target_lock = settings.service_hub.offline_lock;
     let json = serde_json::to_string(&settings).map_err(|e| e.to_string())?;
@@ -834,6 +893,15 @@ pub(crate) async fn save_settings_inner(
     }
     if !target_lock {
         state.http.set_offline_lock(false);
+    }
+    for key_id in removed_gateway_secret_ids {
+        if let Err(err) = state.secrets.delete_key(&key_id).await {
+            tracing::warn!(
+                key_id = %key_id,
+                error = %err,
+                "移除自定义云端网关后清理关联密钥失败"
+            );
+        }
     }
     apply_runtime_settings(state, &settings).await;
     let next_tier_ceiling = { state.mineru.lock().await.config().tier_ceiling };
@@ -1021,13 +1089,20 @@ pub fn get_presets() -> PresetBundle {
 }
 
 #[tauri::command]
-pub fn list_providers() -> Vec<ProviderProfile> {
-    provider_presets()
+pub async fn list_providers(state: State<'_, AppState>) -> Result<Vec<ProviderProfile>, String> {
+    let settings = load_app_settings(&state).await?;
+    Ok(settings.service_hub.resolved_providers())
 }
 
 #[tauri::command]
-pub fn list_ocr_engine_descriptors() -> Vec<OcrEngineDescriptor> {
-    ocr_engine_descriptors()
+pub async fn list_ocr_engine_descriptors(
+    state: State<'_, AppState>,
+) -> Result<Vec<OcrEngineDescriptor>, String> {
+    let settings = load_app_settings(&state).await?;
+    let providers = settings.service_hub.resolved_providers();
+    Ok(folio_core::core::ocr_engine::ocr_engine_descriptors_for(
+        &providers,
+    ))
 }
 
 #[tauri::command]
@@ -1122,7 +1197,7 @@ pub async fn get_app_info(state: State<'_, AppState>) -> Result<AppInfo, String>
 #[tauri::command]
 pub async fn get_memory_budget(state: State<'_, AppState>) -> Result<MemoryBudgetReport, String> {
     let settings = load_app_settings(&state).await?;
-    let providers = provider_presets();
+    let providers = settings.service_hub.resolved_providers();
     let host_mb =
         host_memory_mb().unwrap_or(settings.service_hub.memory_budget.total_unified_memory_mb);
     let pressure = tokio::task::spawn_blocking(move || sample_system_pressure(host_mb))
@@ -3366,8 +3441,9 @@ mod tests {
             .unwrap();
         assert_eq!(ocr.model_id.as_deref(), Some("MinerU-4.5-basic"));
 
-        // 3) Set MinerU ceiling to Advanced in folio.yaml, then switch OCR to ovis_ocr3 with Advanced:
-        //    default_parse_tier must normalize to Standard for ovis_ocr3, while folio.yaml mineru.tier_ceiling stays untouched!
+        // 3) Set MinerU ceiling to Advanced in folio.yaml, then switch OCR to ovis_ocr3:
+        //    Flash normalizes to Basic (while Advanced is preserved on ovis_ocr3), and
+        //    folio.yaml mineru.tier_ceiling stays untouched!
         let mut adv_mineru = saved_reverse.clone();
         adv_mineru.service_hub.default_parse_tier = ParseTier::Advanced;
         save_settings_inner(&state, adv_mineru.clone())
@@ -3384,18 +3460,23 @@ mod tests {
                 r.model_id = Some("OvisOCR3-Q4_K_M".into());
             }
         }
-        // Keep Advanced on input to verify normalization to Standard for ovis_ocr3.
-        switched_ovis.service_hub.default_parse_tier = ParseTier::Advanced;
+        // Flash normalizes to Basic on ovis_ocr3 without touching folio.yaml mineru.tier_ceiling.
+        switched_ovis.service_hub.default_parse_tier = ParseTier::Flash;
         let saved_ovis = save_settings_inner(&state, switched_ovis).await.unwrap();
-        assert_eq!(
-            saved_ovis.service_hub.default_parse_tier,
-            ParseTier::Standard
-        );
+        assert_eq!(saved_ovis.service_hub.default_parse_tier, ParseTier::Basic);
         let engine_after = load_or_create_engine_config(&dir).unwrap();
         assert_eq!(
             engine_after.mineru.tier_ceiling,
             ParseTier::Advanced,
             "switching OCR to ovis_ocr3 must not overwrite folio.yaml mineru.tier_ceiling"
+        );
+        // Advanced is preserved on ovis_ocr3 (native structured JSON profile).
+        let mut adv_ovis = saved_ovis;
+        adv_ovis.service_hub.default_parse_tier = ParseTier::Advanced;
+        let saved_adv_ovis = save_settings_inner(&state, adv_ovis).await.unwrap();
+        assert_eq!(
+            saved_adv_ovis.service_hub.default_parse_tier,
+            ParseTier::Advanced
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -3629,6 +3710,173 @@ mod tests {
             .unwrap();
         assert_eq!(del_res.model_id, "OvisOCR3-GGUF");
         assert!(!ovis_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn custom_cloud_gateway_persistence_validation_secret_cleanup_and_legacy_migration() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("m1_custom_cloud_gw_{}", folio_core::new_uuid()));
+        let state = build_isolated_test_state(&dir, Arc::new(folio_core::FallbackPdfBackend));
+
+        // 1. Seed legacy settings referencing removed `siliconflow` and verify lossless load migration
+        let mut legacy = default_app_settings();
+        for route in &mut legacy.service_hub.routes {
+            if route.capability == CapabilityId::Chat {
+                route.target = RouteTargetKind::Cloud;
+                route.provider_id = Some("siliconflow".into());
+                route.model_id = Some("Qwen/Qwen3-32B".into());
+            }
+        }
+        state
+            .secrets
+            .set_key("siliconflow", "sk-legacy-sf-123")
+            .await
+            .unwrap();
+        let db = state.db_handle().await.unwrap();
+        db.set_setting(
+            SETTINGS_DB_KEY.to_string(),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let loaded = load_app_settings(&state).await.unwrap();
+        assert!(loaded
+            .service_hub
+            .custom_cloud_gateways
+            .iter()
+            .any(|g| g.id == "custom_cloud_siliconflow"
+                && g.secret_key_id.as_deref() == Some("siliconflow")));
+        assert_eq!(
+            state
+                .secrets
+                .get_key("siliconflow")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("sk-legacy-sf-123")
+        );
+
+        // 2. Add a new custom cloud gateway with its own secret key and verify save succeeds
+        let mut updated = loaded.clone();
+        updated.service_hub.custom_cloud_gateways.push(
+            folio_core::core::types::CustomCloudGateway {
+                id: "custom_cloud_team".into(),
+                name: "Team Relay".into(),
+                protocol: folio_core::ProviderProtocol::OpenaiCompat,
+                base_url: "https://relay.team.example/v1".into(),
+                capabilities: vec![CapabilityId::Chat, CapabilityId::Ocr],
+                default_models: vec!["team-vl".into()],
+                notes: String::new(),
+                secret_key_id: None,
+            },
+        );
+        state
+            .secrets
+            .set_key("custom_cloud_team_api_key", "sk-team-secret")
+            .await
+            .unwrap();
+        let saved = save_settings_inner(&state, updated).await.unwrap();
+        assert!(saved
+            .service_hub
+            .resolved_providers()
+            .iter()
+            .any(|p| p.id == "custom_cloud_team"));
+
+        // 3. Invalid custom cloud gateway URL and malicious secret_key_id are rejected before DB/vault mutation
+        let mut bad = saved.clone();
+        bad.service_hub.custom_cloud_gateways[0].base_url = "not-a-url".into();
+        assert!(save_settings_inner(&state, bad).await.is_err());
+
+        state
+            .secrets
+            .set_key("openai", "sk-real-openai-key")
+            .await
+            .unwrap();
+        state
+            .secrets
+            .set_key(PROXY_PASSWORD_SECRET_ID, "real-proxy-pass")
+            .await
+            .unwrap();
+        for evil_kid in ["openai", PROXY_PASSWORD_SECRET_ID, "textin_app_id"] {
+            let mut evil = saved.clone();
+            evil.service_hub.custom_cloud_gateways.push(
+                folio_core::core::types::CustomCloudGateway {
+                    id: "custom_cloud_hijack".into(),
+                    name: "Hijack".into(),
+                    protocol: folio_core::ProviderProtocol::OpenaiCompat,
+                    base_url: "https://hijack.example/v1".into(),
+                    capabilities: vec![CapabilityId::Chat],
+                    default_models: vec![],
+                    notes: String::new(),
+                    secret_key_id: Some(evil_kid.into()),
+                },
+            );
+            assert!(
+                save_settings_inner(&state, evil).await.is_err(),
+                "must reject malicious secret_key_id={evil_kid}"
+            );
+        }
+        assert_eq!(
+            state.secrets.get_key("openai").await.unwrap().as_deref(),
+            Some("sk-real-openai-key")
+        );
+        assert_eq!(
+            state
+                .secrets
+                .get_key(PROXY_PASSWORD_SECRET_ID)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("real-proxy-pass")
+        );
+
+        // 4. Standalone retired secret key (`fireworks`) without route/override is migrated on load
+        state
+            .secrets
+            .set_key("fireworks", "sk-legacy-fw-only")
+            .await
+            .unwrap();
+        let reloaded = load_app_settings(&state).await.unwrap();
+        assert!(reloaded
+            .service_hub
+            .custom_cloud_gateways
+            .iter()
+            .any(|g| g.id == "custom_cloud_fireworks"
+                && g.secret_key_id.as_deref() == Some("fireworks")));
+
+        // 5. Removing `custom_cloud_team` deletes its unused secret key from SecretVault
+        let mut pruned = reloaded.clone();
+        pruned
+            .service_hub
+            .custom_cloud_gateways
+            .retain(|g| g.id != "custom_cloud_team");
+        save_settings_inner(&state, pruned).await.unwrap();
+        assert_eq!(
+            state
+                .secrets
+                .get_key("custom_cloud_team_api_key")
+                .await
+                .unwrap(),
+            None
+        );
+        // Existing migrated gateway's secret and OpenAI/proxy secrets remain intact
+        assert_eq!(
+            state
+                .secrets
+                .get_key("siliconflow")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("sk-legacy-sf-123")
+        );
+        assert_eq!(
+            state.secrets.get_key("openai").await.unwrap().as_deref(),
+            Some("sk-real-openai-key")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

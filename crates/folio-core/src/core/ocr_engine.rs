@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::core::presets::provider_presets;
-use crate::core::types::{CapabilityId, ParseMode, ParseTier};
+use crate::core::types::{CapabilityId, ParseMode, ParseTier, ProviderProfile};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OcrParseProfileOption {
@@ -110,13 +110,20 @@ fn ovis_ocr3_descriptor() -> OcrEngineDescriptor {
                 "markdown_fast",
                 "快速",
                 "快速 · Markdown 对齐",
-                "Markdown 快速识别并结合 PDF 原生文本行对齐坐标（扫描页自动回退结构化识别）。",
+                "Markdown 快速识别并结合 PDF 原生文本行或版面投影对齐坐标。",
             ),
             profile_option(
                 ParseTier::Standard,
-                "structured",
+                "standard_markdown",
                 "标准",
-                "标准 · 结构化识别",
+                "标准 · Markdown + 版面定位",
+                "高速 Markdown 识别并结合原生文本行 / 图像版面定位输出完整块级坐标、LaTeX 公式与表格。",
+            ),
+            profile_option(
+                ParseTier::Advanced,
+                "structured",
+                "高精",
+                "高精 · 原生结构化 JSON",
                 "端到端输出带归一化坐标的结构化 JSON、LaTeX 公式与 HTML 表格。",
             ),
         ],
@@ -129,7 +136,7 @@ fn ovis_ocr3_descriptor() -> OcrEngineDescriptor {
         supports_mineru_window_tuning: false,
         manages_local_process: true,
         runtime_summary:
-            "Folio 自动托管本机 llama-server（Metal 2 并发槽），空闲后自动卸载释放统一内存。".into(),
+            "Folio 自动托管本机 llama-server（Metal 3 并发槽），空闲后自动卸载释放统一内存。".into(),
     }
 }
 
@@ -154,7 +161,7 @@ fn mineru_cloud_descriptor() -> OcrEngineDescriptor {
 fn textin_descriptor() -> OcrEngineDescriptor {
     OcrEngineDescriptor {
         provider_id: "textin".into(),
-        display_name: "合合 TextIn xParse".into(),
+        display_name: "TextIn xParse（合合）".into(),
         supports_parse_tier: false,
         parse_profiles: vec![],
         default_tier: ParseTier::Standard,
@@ -215,42 +222,43 @@ fn vision_llm_ocr_descriptor(
     }
 }
 
-/// Complete declarative list of OCR engine capability descriptors, ordered with managed
-/// local runtimes first, followed by dedicated cloud OCR services and vision LLM providers.
-pub fn ocr_engine_descriptors() -> Vec<OcrEngineDescriptor> {
+/// Complete declarative list of OCR engine capability descriptors for a resolved provider
+/// list (built-in presets + user-defined custom cloud gateways), ordered with managed local
+/// runtimes first, followed by dedicated cloud OCR services (sorted A→Z) and vision LLM providers.
+pub fn ocr_engine_descriptors_for(providers: &[ProviderProfile]) -> Vec<OcrEngineDescriptor> {
     let mut descriptors = vec![
         mineru_local_descriptor(),
         ovis_ocr3_descriptor(),
-        mineru_cloud_descriptor(),
-        textin_descriptor(),
         structured_cloud_descriptor(
-            "paddleocr_vl",
-            "PaddleOCR-VL 1.8",
-            "云端或自建 PaddleOCR-VL /layout-parsing，由路由模型 ID 控制解析版本。",
+            "azure_doc_intel",
+            "Azure Document Intelligence v4",
+            "云端 Azure Document Intelligence v4，使用 prebuilt-layout 模型解析。",
         ),
         structured_cloud_descriptor(
             "llamaparse",
             "LlamaParse v2",
             "云端 LlamaParse v2，由路由模型 ID 指定 tier（如 agentic）。",
         ),
-        structured_cloud_descriptor(
-            "reducto",
-            "Reducto Parse",
-            "云端 Reducto Parse，返回归一化坐标与结构化内容块。",
-        ),
+        mineru_cloud_descriptor(),
         structured_cloud_descriptor(
             "mistral",
             "Mistral AI",
             "云端 Mistral OCR（如 mistral-ocr-4-1），由路由模型 ID 直接控制。",
         ),
         structured_cloud_descriptor(
-            "azure_doc_intel",
-            "Azure Document Intelligence v4",
-            "云端 Azure Document Intelligence v4，使用 prebuilt-layout 模型解析。",
+            "paddleocr_vl",
+            "PaddleOCR-VL 1.8",
+            "云端或自建 PaddleOCR-VL /layout-parsing，由路由模型 ID 控制解析版本。",
         ),
+        structured_cloud_descriptor(
+            "reducto",
+            "Reducto Parse",
+            "云端 Reducto Parse，返回归一化坐标与结构化内容块。",
+        ),
+        textin_descriptor(),
     ];
 
-    for profile in provider_presets() {
+    for profile in providers {
         if descriptors.iter().any(|d| d.provider_id == profile.id) {
             continue;
         }
@@ -271,6 +279,11 @@ pub fn ocr_engine_descriptors() -> Vec<OcrEngineDescriptor> {
     }
 
     descriptors
+}
+
+/// Complete declarative list of OCR engine capability descriptors for the built-in presets.
+pub fn ocr_engine_descriptors() -> Vec<OcrEngineDescriptor> {
+    ocr_engine_descriptors_for(&provider_presets())
 }
 
 /// Look up an OCR engine capability descriptor by provider ID (handles `mistral_ocr` alias).
@@ -306,7 +319,8 @@ pub fn normalize_tier_for_engine(provider_id: &str, tier: ParseTier) -> ParseTie
     if canon == "ovis_ocr3" {
         return match tier {
             ParseTier::Flash | ParseTier::Basic => ParseTier::Basic,
-            ParseTier::Standard | ParseTier::Advanced => ParseTier::Standard,
+            ParseTier::Standard => ParseTier::Standard,
+            ParseTier::Advanced => ParseTier::Advanced,
         };
     }
     desc.default_tier
@@ -352,10 +366,12 @@ mod tests {
 
         let ovis = ocr_engine_descriptor("ovis_ocr3");
         assert!(ovis.supports_parse_tier);
-        assert_eq!(ovis.parse_profiles.len(), 2);
+        assert_eq!(ovis.parse_profiles.len(), 3);
         assert_eq!(ovis.parse_profiles[0].tier, ParseTier::Basic);
         assert_eq!(ovis.parse_profiles[1].tier, ParseTier::Standard);
+        assert_eq!(ovis.parse_profiles[2].tier, ParseTier::Advanced);
         assert_eq!(ovis.default_tier, ParseTier::Standard);
+        assert!(ovis.runtime_summary.contains("Metal 3 并发槽"));
         assert!(!ovis.supports_parse_mode);
         assert!(ovis.supported_parse_modes.is_empty());
         assert!(!ovis.supports_image_analysis);
@@ -404,6 +420,40 @@ mod tests {
             assert!(!d.manages_local_process, "{id}");
         }
         assert_eq!(ocr_engine_descriptor("mistral_ocr").provider_id, "mistral");
+        assert_eq!(
+            ocr_engine_descriptor("textin").display_name,
+            "TextIn xParse（合合）"
+        );
+        assert_eq!(
+            ocr_engine_descriptor("dashscope").display_name,
+            "Alibaba DashScope（阿里云百炼 / Qwen）"
+        );
+        assert_eq!(
+            ocr_engine_descriptor("zhipu_glm").display_name,
+            "Zhipu GLM（智谱 Z.ai）"
+        );
+
+        // Custom cloud gateway tagged with OCR appears in ocr_engine_descriptors_for
+        let mut hub = crate::core::presets::default_service_hub_config();
+        hub.custom_cloud_gateways
+            .push(crate::core::types::CustomCloudGateway {
+                id: "custom_cloud_ocr_gw".into(),
+                name: "Lab Vision OCR".into(),
+                protocol: crate::core::types::ProviderProtocol::OpenaiCompat,
+                base_url: "https://ocr.example.com/v1".into(),
+                capabilities: vec![CapabilityId::Ocr],
+                default_models: vec!["vl-ocr".into()],
+                notes: String::new(),
+                secret_key_id: None,
+            });
+        let with_custom = ocr_engine_descriptors_for(&hub.resolved_providers());
+        let custom_desc = with_custom
+            .iter()
+            .find(|d| d.provider_id == "custom_cloud_ocr_gw")
+            .expect("custom cloud OCR gateway descriptor");
+        assert_eq!(custom_desc.display_name, "Lab Vision OCR");
+        assert!(custom_desc.supports_pdf_dpi);
+        assert!(!custom_desc.manages_local_process);
     }
 
     #[test]
@@ -431,7 +481,7 @@ mod tests {
         );
         assert_eq!(
             normalize_tier_for_engine("ovis_ocr3", ParseTier::Advanced),
-            ParseTier::Standard
+            ParseTier::Advanced
         );
 
         for engine in [

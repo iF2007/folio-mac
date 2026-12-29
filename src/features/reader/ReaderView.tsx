@@ -713,7 +713,7 @@ export function ReaderView({
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
       {/* Streamlined Reader Toolbar (fits 960px cleanly without overflow) */}
-      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-hairline bg-surface px-3">
+      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-hairline bg-surface px-3">
         {/* Left: Drawer + Book Title + Tier */}
         <div className="flex min-w-0 items-center gap-2">
           <Tooltip content="切换目录与摘录侧栏" side="bottom">
@@ -1111,7 +1111,7 @@ export function ReaderView({
 
       {/* Clickable Multi-tier / Multi-engine Snapshot Compare Strip */}
       {snapshots.length > 0 && (
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-hairline bg-surface-elevated/60 px-3 py-1 text-[11px] text-ink-secondary">
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-hairline bg-surface-elevated/60 px-3 py-0.5 text-[11px] text-ink-secondary">
           <span>本页快照（{snapshots.length}）：</span>
           {snapshots.map((s) => (
             <button

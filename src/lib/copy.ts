@@ -13,7 +13,9 @@ import {
   type ParseMode,
   type ParseTier,
   type PresetId,
+  type PurposeGroup,
   type PypiMirror,
+  type ReasoningLevel,
   type ViewMode,
 } from './ipc'
 
@@ -192,7 +194,55 @@ export const SERVICE_HUB_COPY = {
   translationTargetLangLabel: '默认翻译目标语言',
   translationTargetLangHint: '自动模式会自动探测源语言并默认执行中英互译；也可显式指定固定目标语言。',
   previewModeHint: PREVIEW_MODE_NOTICE,
+  addCustomCloudGateway: '添加自定义云端网关',
+  deleteCustomCloudGateway: '删除此网关',
+  reasoningLevelLabel: '推理强度（Reasoning Level）',
+  reasoningLevelDefault: '默认（不注入）',
+  reasoningLevelHint:
+    '控制发送给本地网关的 reasoning_effort 与 chat_template_kwargs.enable_thinking；选默认则完全不注入。',
 } as const
+
+export const CAPABILITY_SHORT_LABELS: Record<CapabilityId, string> = {
+  ocr: 'OCR',
+  chat: '问答',
+  vision_qa: '视觉',
+  translation: '翻译',
+  embedding: '向量',
+  reranker: '重排',
+  dictionary: '词典',
+  postprocess: '后处理',
+}
+
+export const PURPOSE_GROUP_META: ReadonlyArray<{
+  id: PurposeGroup
+  label: string
+  shortLabel: string
+  capabilities: ReadonlyArray<CapabilityId>
+}> = [
+  { id: 'ocr', label: '文档解析与 OCR', shortLabel: '文档解析', capabilities: ['ocr'] },
+  {
+    id: 'llm',
+    label: '问答、视觉与翻译',
+    shortLabel: '问答与翻译',
+    capabilities: ['chat', 'vision_qa', 'translation', 'postprocess'],
+  },
+  {
+    id: 'semantic',
+    label: '语义向量与重排',
+    shortLabel: '向量与重排',
+    capabilities: ['embedding', 'reranker'],
+  },
+  { id: 'dictionary', label: '离线词典', shortLabel: '词典', capabilities: ['dictionary'] },
+]
+
+export const REASONING_LEVEL_META: Record<ReasoningLevel, { label: string; note: string }> = {
+  off: { label: 'off · 关闭思考', note: '注入 reasoning_effort=none 与 enable_thinking=false' },
+  low: { label: 'low · 轻量推理', note: '注入 reasoning_effort=low 与 enable_thinking=true' },
+  medium: { label: 'medium · 均衡推理', note: '注入 reasoning_effort=medium 与 enable_thinking=true' },
+  high: { label: 'high · 深度推理', note: '注入 reasoning_effort=high 与 enable_thinking=true' },
+  xhigh: { label: 'xhigh · 超高推理', note: '注入 reasoning_effort=xhigh 与 enable_thinking=true' },
+  max: { label: 'max · 极限推理', note: '注入 reasoning_effort=max 与 enable_thinking=true' },
+}
 
 export const PRESET_META: ReadonlyArray<{
   id: PresetId
@@ -275,8 +325,8 @@ export const CAPABILITY_META: Record<CapabilityId, { label: string; note: string
 
 export const SERVICE_HUB_TABS: ReadonlyArray<{ id: ServiceHubTab; label: string }> = [
   { id: 'overview', label: '预设与概览' },
-  { id: 'routing', label: '能力路由' },
   { id: 'providers', label: '引擎与供应商' },
+  { id: 'routing', label: '能力路由' },
   { id: 'typography', label: '阅读与排版' },
   { id: 'advanced', label: '高级与工具' },
 ]

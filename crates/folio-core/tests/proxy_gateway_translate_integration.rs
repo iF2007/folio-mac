@@ -1961,3 +1961,184 @@ async fn google_translate_chunker_never_splits_latex_placeholder_and_normalizes_
 
     srv.abort();
 }
+
+// =============================================================================
+// 5. Reasoning Level Wire Mapping + Custom Cloud Gateway (OpenAI & Anthropic) + Migration
+// =============================================================================
+
+#[tokio::test]
+async fn custom_local_gateway_reasoning_level_wire_mapping_chat_and_responses() {
+    use folio_core::core::types::ReasoningLevel;
+    use folio_core::providers::llm::{resolve_effective_reasoning_level, ThinkingMode};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::<CapturedHttpRequest>::new()));
+    let cap_bg = Arc::clone(&captured);
+
+    let srv = tokio::spawn(async move {
+        for _ in 0..4 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut sock).await;
+            cap_bg.lock().unwrap().push(req.clone());
+            let body = if req.target.ends_with("/responses") {
+                r#"{"id":"r1","model":"qwen3-local","output_text":"resp-ok"}"#
+            } else {
+                r#"{"id":"c1","model":"qwen3-local","choices":[{"message":{"role":"assistant","content":"chat-ok"}}]}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
+    let profile = provider_presets()
+        .into_iter()
+        .find(|p| p.id == "custom_local")
+        .unwrap();
+
+    // 1. Chat Completions with ReasoningLevel::Xhigh
+    let ov_xhigh = ProviderOverride {
+        base_url: Some(format!("http://{addr}/v1")),
+        api_protocol: Some(CustomGatewayProtocol::ChatCompletions),
+        reasoning_level: Some(ReasoningLevel::Xhigh),
+        ..ProviderOverride::default()
+    };
+    let gw1 = build_llm_gateway_with_override(profile.clone(), None, Some(&ov_xhigh));
+    let mut req1 = ChatRequest::simple("qwen3-local", vec![ChatMessage::text(ChatRole::User, "q")]);
+    req1.reasoning_level =
+        resolve_effective_reasoning_level(ThinkingMode::Default, Some(&ov_xhigh));
+    gw1.complete(req1, &http, CancellationToken::new())
+        .await
+        .unwrap();
+
+    // 2. Chat Completions with ReasoningLevel::Off
+    let ov_off = ProviderOverride {
+        base_url: Some(format!("http://{addr}/v1")),
+        api_protocol: Some(CustomGatewayProtocol::ChatCompletions),
+        reasoning_level: Some(ReasoningLevel::Off),
+        ..ProviderOverride::default()
+    };
+    let gw2 = build_llm_gateway_with_override(profile.clone(), None, Some(&ov_off));
+    let mut req2 = ChatRequest::simple("qwen3-local", vec![ChatMessage::text(ChatRole::User, "q")]);
+    req2.reasoning_level = resolve_effective_reasoning_level(ThinkingMode::Default, Some(&ov_off));
+    gw2.complete(req2, &http, CancellationToken::new())
+        .await
+        .unwrap();
+
+    // 3. Responses API with ReasoningLevel::Max
+    let ov_resp = ProviderOverride {
+        base_url: Some(format!("http://{addr}/v1")),
+        api_protocol: Some(CustomGatewayProtocol::Responses),
+        reasoning_level: Some(ReasoningLevel::Max),
+        ..ProviderOverride::default()
+    };
+    let gw3 = build_llm_gateway_with_override(profile.clone(), None, Some(&ov_resp));
+    let mut req3 = ChatRequest::simple("qwen3-local", vec![ChatMessage::text(ChatRole::User, "q")]);
+    req3.reasoning_level = resolve_effective_reasoning_level(ThinkingMode::Default, Some(&ov_resp));
+    gw3.complete(req3, &http, CancellationToken::new())
+        .await
+        .unwrap();
+
+    // 4. Unconfigured reasoning_level (None) injects ZERO reasoning fields
+    let ov_none = ProviderOverride {
+        base_url: Some(format!("http://{addr}/v1")),
+        api_protocol: Some(CustomGatewayProtocol::ChatCompletions),
+        reasoning_level: None,
+        ..ProviderOverride::default()
+    };
+    let gw4 = build_llm_gateway_with_override(profile, None, Some(&ov_none));
+    let mut req4 = ChatRequest::simple("qwen3-local", vec![ChatMessage::text(ChatRole::User, "q")]);
+    req4.reasoning_level = resolve_effective_reasoning_level(ThinkingMode::Default, Some(&ov_none));
+    gw4.complete(req4, &http, CancellationToken::new())
+        .await
+        .unwrap();
+
+    srv.await.unwrap();
+    let reqs = captured.lock().unwrap();
+    assert_eq!(reqs.len(), 4);
+
+    let b1: serde_json::Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert_eq!(b1["reasoning_effort"], "xhigh");
+    assert_eq!(b1["chat_template_kwargs"]["enable_thinking"], true);
+
+    let b2: serde_json::Value = serde_json::from_str(&reqs[1].body).unwrap();
+    assert_eq!(b2["reasoning_effort"], "none");
+    assert_eq!(b2["chat_template_kwargs"]["enable_thinking"], false);
+
+    let b3: serde_json::Value = serde_json::from_str(&reqs[2].body).unwrap();
+    assert_eq!(b3["reasoning"]["effort"], "max");
+
+    let b4: serde_json::Value = serde_json::from_str(&reqs[3].body).unwrap();
+    assert!(b4.get("reasoning_effort").is_none());
+    assert!(b4.get("chat_template_kwargs").is_none());
+}
+
+#[tokio::test]
+async fn custom_cloud_gateway_offline_lock_and_anthropic_protocol_e2e() {
+    use folio_core::core::presets::{
+        default_service_hub_config, migrate_removed_providers, validate_custom_cloud_gateways,
+    };
+    use folio_core::core::types::{CapabilityId, CustomCloudGateway, ProviderProtocol};
+
+    // 1. Offline lock blocks remote custom cloud gateway
+    let mut hub = default_service_hub_config();
+    hub.custom_cloud_gateways.push(CustomCloudGateway {
+        id: "custom_cloud_remote".into(),
+        name: "Remote Anthropic Relay".into(),
+        protocol: ProviderProtocol::AnthropicMessages,
+        base_url: "https://relay.example.invalid".into(),
+        capabilities: vec![CapabilityId::Chat, CapabilityId::Translation],
+        default_models: vec!["claude-sonnet-5-6".into()],
+        notes: String::new(),
+        secret_key_id: None,
+    });
+    validate_custom_cloud_gateways(&hub.custom_cloud_gateways).unwrap();
+
+    let remote_profile = hub
+        .resolved_providers()
+        .into_iter()
+        .find(|p| p.id == "custom_cloud_remote")
+        .unwrap();
+    assert_eq!(
+        remote_profile.secret_key_id.as_deref(),
+        Some("custom_cloud_remote_api_key")
+    );
+    let locked_http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
+    let locked_gw = build_llm_gateway_with_override(remote_profile, Some("sk-ant".into()), None);
+    let err = locked_gw
+        .complete(
+            ChatRequest::simple(
+                "claude-sonnet-5-6",
+                vec![ChatMessage::text(ChatRole::User, "hi")],
+            ),
+            &locked_http,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        LlmError::Http(HttpError::BlockedByOfflineLock { .. })
+    ));
+
+    // 2. Legacy removed provider (together) migrates cleanly preserving secret_key_id
+    let mut legacy_hub = default_service_hub_config();
+    legacy_hub.provider_overrides.insert(
+        "together".into(),
+        ProviderOverride {
+            default_model: Some("meta-llama/Llama-4-Scout".into()),
+            ..ProviderOverride::default()
+        },
+    );
+    assert!(migrate_removed_providers(&mut legacy_hub));
+    let migrated = legacy_hub
+        .resolved_providers()
+        .into_iter()
+        .find(|p| p.id == "custom_cloud_together")
+        .unwrap();
+    assert_eq!(migrated.secret_key_id.as_deref(), Some("together"));
+}

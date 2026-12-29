@@ -209,7 +209,8 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     expect(iframe.getAttribute('sandbox')).not.toContain('allow-same-origin')
     const srcDoc = iframe.getAttribute('srcdoc') ?? ''
     expect(srcDoc).not.toContain('<script>alert(1)</script>')
-    expect(srcDoc).toContain('#faf8f4')
+    expect(srcDoc).toContain('#ffffff')
+    expect(srcDoc).not.toContain('#faf8f4')
   })
 
   it('DictPopover exposes manual companion fallback, uses theme-aware prose, and closes on Escape', () => {
@@ -1330,19 +1331,20 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
       expect(screen.queryByRole('option')).not.toBeInTheDocument()
     })
 
-    // Switch to OvisOCR 3.0 -> strictly 2 profiles, and advanced normalizes to standard
+    // Switch to OvisOCR 3.0 -> strictly 3 profiles (basic/standard/advanced)
     rerender(<ReaderView {...baseProps} ocrDescriptor={getOcrEngineDescriptor('ovis_ocr3')} />)
     expect(screen.getByTestId('reader-active-ocr-badge')).toHaveTextContent('OvisOCR 3.0（本地 Metal）')
     fireEvent.click(screen.getByTestId('reader-reparse-tier-select'))
     const ovisOptions = await screen.findAllByRole('option')
-    expect(ovisOptions).toHaveLength(2)
+    expect(ovisOptions).toHaveLength(3)
     expect(ovisOptions.map((o) => o.textContent)).toEqual([
       '快速 · Markdown 对齐',
-      '标准 · 结构化识别',
+      '标准 · 快速识别',
+      '高精 · 原生结构化 JSON',
     ])
     fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
     fireEvent.click(screen.getByRole('button', { name: '重排当前页' }))
-    expect(onReparse).toHaveBeenLastCalledWith('standard')
+    expect(onReparse).toHaveBeenLastCalledWith('advanced')
 
     // Switch to cloud structured OCR (paddleocr_vl) -> tier selector hidden, single action button shown
     rerender(<ReaderView {...baseProps} ocrDescriptor={getOcrEngineDescriptor('paddleocr_vl')} />)

@@ -526,7 +526,7 @@ export function SetupDialog({
         <DialogDescription>{SETUP_COPY.description}</DialogDescription>
 
         {/* Step 1: Python & uv */}
-        <section className="mt-4 space-y-1">
+        <section className="mt-3 space-y-1">
           <h3 className="text-xs font-medium text-ink">{SETUP_COPY.stepPython}</h3>
           <p className="break-words text-xs text-ink-secondary">
             {status.runtime.python_ok ? (
@@ -568,7 +568,7 @@ export function SetupDialog({
         </section>
 
         {/* Step 2: MinerU 4.5.6 */}
-        <section className="mt-3 space-y-2">
+        <section className="mt-2.5 space-y-1.5">
           <h3 className="text-xs font-medium text-ink">{SETUP_COPY.stepMineru}</h3>
           <p className="break-words text-xs text-ink-secondary">
             {status.runtime.mineru_api_found ? SETUP_COPY.mineruReady : SETUP_COPY.mineruMissing}
@@ -585,7 +585,7 @@ export function SetupDialog({
           )}
 
           {showInstallSection && (
-            <div className="space-y-2.5 rounded-md border border-hairline bg-surface px-3 py-2.5">
+            <div className="space-y-2 rounded-md border border-hairline bg-surface px-3 py-2">
               <PypiMirrorSelector
                 value={pypiMirror}
                 onChange={(m) => void handlePypiMirrorChange(m)}
@@ -676,7 +676,7 @@ export function SetupDialog({
         </section>
 
         {/* Step 3: Models */}
-        <section className="mt-3 space-y-2">
+        <section className="mt-2.5 space-y-1.5">
           <h3 className="text-xs font-medium text-ink">{SETUP_COPY.stepModels}</h3>
           <p className="break-words text-xs text-ink-secondary">
             {status.runtime.missing_models.length === 0
@@ -700,7 +700,7 @@ export function SetupDialog({
               {settings.service_hub.model_dir?.trim() || DEFAULT_MODEL_DIR}
             </code>
           </p>
-          <fieldset className="space-y-2">
+          <fieldset className="space-y-1.5">
             {(
               [
                 ['recommended', SETUP_COPY.recommended, SETUP_COPY.recommendedNote],
@@ -802,7 +802,7 @@ export function SetupDialog({
           </p>
         )}
 
-        <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+        <div className="mt-3 flex flex-wrap items-center justify-end gap-2">
           <Button
             type="button"
             variant="ghost"

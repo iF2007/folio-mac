@@ -280,12 +280,12 @@ describe('OCR engine descriptors module initialization', () => {
     const ovis = getOcrEngineDescriptor(OVIS_OCR3_PROVIDER_ID)
     expect(ovis.provider_id).toBe('ovis_ocr3')
     expect(ovis.supports_parse_tier).toBe(true)
-    expect(ovis.parse_profiles).toHaveLength(2)
-    expect(ovis.parse_profiles.map((p) => p.tier)).toEqual(['basic', 'standard'])
+    expect(ovis.parse_profiles).toHaveLength(3)
+    expect(ovis.parse_profiles.map((p) => p.tier)).toEqual(['basic', 'standard', 'advanced'])
 
     expect(FALLBACK_OCR_ENGINE_DESCRIPTORS.every((d) => typeof d.provider_id === 'string' && d.provider_id.length > 0)).toBe(true)
     expect(normalizeTierForEngine('ovis_ocr3', 'flash')).toBe('basic')
-    expect(normalizeTierForEngine('ovis_ocr3', 'advanced')).toBe('standard')
+    expect(normalizeTierForEngine('ovis_ocr3', 'advanced')).toBe('advanced')
     expect(normalizeDpiForEngine('textin', 168)).toBe(144)
 
     const previewDescriptors = await ipc.listOcrEngineDescriptors()

@@ -370,6 +370,8 @@ pub fn build_mineru_env(cfg: &MinerULaunchConfig) -> BTreeMap<String, String> {
             cfg.p_cores.clamp(1, 6).to_string(),
         ),
         ("MINERU_CPU_NUM_THREADS".into(), "4".into()),
+        ("MINERU_INTRA_OP_NUM_THREADS".into(), "4".into()),
+        ("MINERU_INTER_OP_NUM_THREADS".into(), "1".into()),
         (
             "MINERU_PDF_RENDER_DPI".into(),
             cfg.pdf_render_dpi.to_string(),
@@ -664,6 +666,8 @@ mod tests {
             ("MINERU_MAX_CONCURRENT_WINDOWS", "1"),
             ("MINERU_PDF_RENDER_THREADS", "6"),
             ("MINERU_CPU_NUM_THREADS", "4"),
+            ("MINERU_INTRA_OP_NUM_THREADS", "4"),
+            ("MINERU_INTER_OP_NUM_THREADS", "1"),
             ("MINERU_PDF_RENDER_DPI", "168"),
             ("MINERU_PDF_AUTO_UPSCALE", "1"),
             ("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.7"),

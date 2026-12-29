@@ -40,10 +40,12 @@ import {
   hasLocalOvisOcrRoute,
   ipc,
   ipcErrorMessage,
+  isCustomCloudGatewayId,
   isTauriRuntime,
   listenCompanionStream,
   listenParseJobUpdated,
   OVIS_OCR3_MODEL_HUB_ID,
+  resolveProvidersWithCustomGateways,
   type AppSettings,
   type BookRecord,
   type CapabilityId,
@@ -68,6 +70,7 @@ import {
 import {
   FALLBACK_OCR_ENGINE_DESCRIPTORS,
   getOcrEngineDescriptor,
+  mergeCustomCloudOcrDescriptors,
   normalizeTierForEngine,
   withSyncedOcrRoute,
 } from '@/lib/ocrEngines'
@@ -201,11 +204,15 @@ export function App() {
     FALLBACK_OCR_ENGINE_DESCRIPTORS,
   )
   const [quickRoutingSaving, setQuickRoutingSaving] = useState(false)
+  const [rerunningCapabilities, setRerunningCapabilities] = useState<
+    Partial<Record<CapabilityId, boolean>>
+  >({})
   const [translationTargetLang, setTranslationTargetLang] = useState<string>('auto')
   const translationTargetLangRef = useRef(translationTargetLang)
   translationTargetLangRef.current = translationTargetLang
   const [translationRouteVersion, setTranslationRouteVersion] = useState(0)
   const lastTranslationRouteKeyRef = useRef<string>('')
+  const inFlightTranslationKeysRef = useRef<Set<string>>(new Set())
   const [typography, setTypography] = useState<ReaderTypography>(DEFAULT_TYPOGRAPHY)
   const typographyRef = useRef(typography)
   typographyRef.current = typography
@@ -257,6 +264,14 @@ export function App() {
   const pageSeqRef = useRef(0)
   const setupRefreshSeqRef = useRef(0)
   const setupSyncKeyRef = useRef<string | null>(null)
+  const lastCompanionRequestRef = useRef<{
+    question: string
+    thinkingMode: 'default' | 'enabled' | 'disabled'
+    selectedText: string | null
+    imageBase64: string | null
+    imageMediaType: string | null
+    pageIndex: number
+  } | null>(null)
 
   useEffect(() => {
     setEffectiveTheme(applyTheme(theme))
@@ -318,7 +333,7 @@ export function App() {
         streamBufRef.current.raf = requestAnimationFrame(flush)
       }
     }).then((fn) => {
-      if (cancelled) fn()
+      if (cancelled) void Promise.resolve(fn()).catch(() => {})
       else unlisten = fn
     })
 
@@ -328,7 +343,9 @@ export function App() {
         cancelAnimationFrame(streamBufRef.current.raf)
         streamBufRef.current.raf = null
       }
-      unlisten?.()
+      if (unlisten) {
+        void Promise.resolve(unlisten()).catch(() => {})
+      }
     }
   }, [desktopConnected])
 
@@ -345,6 +362,11 @@ export function App() {
       setTranslationTargetLang(nextLang)
       setTranslations({})
     }
+    if (settings.service_hub.custom_cloud_gateways !== undefined) {
+      const customGateways = settings.service_hub.custom_cloud_gateways
+      setProviders((prev) => resolveProvidersWithCustomGateways(prev, customGateways))
+      setOcrDescriptors((prev) => mergeCustomCloudOcrDescriptors(prev, customGateways))
+    }
     const nextTrKey = computeTranslationRouteKey(settings)
     if (lastTranslationRouteKeyRef.current && lastTranslationRouteKeyRef.current !== nextTrKey) {
       setTranslations({})
@@ -354,17 +376,27 @@ export function App() {
 
     const chatRoute = settings.service_hub.routes.find((r) => r.capability === 'chat')
     setChatModelLabel(formatChatRouteLabel(settings))
-    const customLocalDefaultModel =
-      settings.service_hub.provider_overrides?.custom_local?.default_model?.trim()
+    const chatProviderId = chatRoute?.provider_id ?? null
+    const overrideDefaultModel = chatProviderId
+      ? settings.service_hub.provider_overrides?.[chatProviderId]?.default_model?.trim()
+      : null
+    const isCustomCloudChat = isCustomCloudGatewayId(chatProviderId)
+    const customCloudDefaultModels = isCustomCloudChat
+      ? (settings.service_hub.custom_cloud_gateways?.find((gw) => gw.id === chatProviderId)
+          ?.default_models ?? [])
+      : []
     const customGatewayNeedsModel =
-      chatRoute?.provider_id === 'custom_local' &&
-      !chatRoute.model_id?.trim() &&
-      !customLocalDefaultModel
+      Boolean(
+        (chatProviderId === 'custom_local' ||
+          (isCustomCloudChat && customCloudDefaultModels.length === 0)) &&
+          !chatRoute?.model_id?.trim() &&
+          !overrideDefaultModel,
+      )
     setChatModelConfigured(
       Boolean(
         chatRoute?.enabled &&
           chatRoute.target !== 'disabled' &&
-          chatRoute.provider_id &&
+          chatProviderId &&
           !customGatewayNeedsModel,
       ),
     )
@@ -453,7 +485,8 @@ export function App() {
     void ocrDescriptorsP
       .then((list) => {
         if (!cancelled && Array.isArray(list) && list.length > 0) {
-          setOcrDescriptors(list)
+          const customGateways = appSettingsRef.current?.service_hub.custom_cloud_gateways
+          setOcrDescriptors(mergeCustomCloudOcrDescriptors(list, customGateways))
         }
       })
       .catch(() => {
@@ -622,12 +655,14 @@ export function App() {
         toast.error(evt.error, { id: `parse-${evt.book_id}` })
       }
     }).then((fn) => {
-      if (cancelled) fn()
+      if (cancelled) void Promise.resolve(fn()).catch(() => {})
       else unlisten = fn
     })
     return () => {
       cancelled = true
-      unlisten?.()
+      if (unlisten) {
+        void Promise.resolve(unlisten()).catch(() => {})
+      }
     }
   }, [desktopConnected])
 
@@ -664,6 +699,7 @@ export function App() {
       setConversationId(null)
       setCompanionMessages([])
       setCompanionError(null)
+      lastCompanionRequestRef.current = null
       setTranslations({})
       setEpubHtml(undefined)
       if (book.file_format.toLowerCase() === 'epub') {
@@ -952,7 +988,10 @@ export function App() {
       void ipc
         .listProviders()
         .then((list) => {
-          if (list.length > 0) setProviders(list)
+          if (list.length > 0) {
+            const customGateways = appSettingsRef.current?.service_hub.custom_cloud_gateways
+            setProviders(resolveProvidersWithCustomGateways(list, customGateways))
+          }
         })
         .catch(() => {})
     },
@@ -1062,10 +1101,18 @@ export function App() {
       const targetBookId = targetBook.id
       const requestedTargetLang = translationTargetLangRef.current || 'auto'
       const requestedRouteKey = lastTranslationRouteKeyRef.current
+      const pendingKeyFor = (blockId: string) =>
+        `${targetBookId}::${requestedTargetLang}::${requestedRouteKey}::${blockId}`
+      const blocksToTranslate = visibleBlocks.filter(
+        (b) => !inFlightTranslationKeysRef.current.has(pendingKeyFor(b.id)),
+      )
+      if (blocksToTranslate.length === 0) return true
+      const claimedKeys = blocksToTranslate.map((b) => pendingKeyFor(b.id))
+      for (const k of claimedKeys) inFlightTranslationKeysRef.current.add(k)
       try {
         const res = await ipc.translateBlocks(
           targetBookId,
-          visibleBlocks.map((b) => ({ block_id: b.id, page_idx: b.page_idx, text: b.text })),
+          blocksToTranslate.map((b) => ({ block_id: b.id, page_idx: b.page_idx, text: b.text })),
           'auto',
           requestedTargetLang,
         )
@@ -1085,6 +1132,8 @@ export function App() {
       } catch (err: unknown) {
         toast.error(ipcErrorMessage(err, '翻译请求失败。'))
         return false
+      } finally {
+        for (const k of claimedKeys) inFlightTranslationKeysRef.current.delete(k)
       }
     },
     [desktopConnected],
@@ -1093,11 +1142,31 @@ export function App() {
   async function handleSendCompanion(
     question: string,
     thinkingMode: 'default' | 'enabled' | 'disabled',
-    opts?: { selectedText?: string | null },
+    opts?: {
+      selectedText?: string | null
+      imageBase64?: string | null
+      imageMediaType?: string | null
+    },
   ) {
     setCompanionError(null)
     const effectiveSelection =
       opts && 'selectedText' in opts ? opts.selectedText ?? null : attachedSelection
+    const effectiveImageBase64 =
+      opts && 'imageBase64' in opts ? opts.imageBase64 ?? null : attachedRegionImage
+    const effectiveImageMediaType =
+      opts && 'imageMediaType' in opts
+        ? opts.imageMediaType ?? null
+        : effectiveImageBase64
+          ? 'image/png'
+          : null
+    lastCompanionRequestRef.current = {
+      question,
+      thinkingMode,
+      selectedText: effectiveSelection,
+      imageBase64: effectiveImageBase64,
+      imageMediaType: effectiveImageMediaType,
+      pageIndex: pageIdxRef.current,
+    }
     const userMsg: CompanionMessage = {
       id: `u_${Date.now()}`,
       role: 'user',
@@ -1123,8 +1192,8 @@ export function App() {
         conversation_id: conversationId,
         question,
         selected_text: effectiveSelection,
-        image_base64: attachedRegionImage,
-        image_media_type: attachedRegionImage ? 'image/png' : null,
+        image_base64: effectiveImageBase64,
+        image_media_type: effectiveImageMediaType,
         thinking_mode: thinkingMode,
       })
       activeStreamMsgIdRef.current = null
@@ -1317,7 +1386,7 @@ export function App() {
     setActiveNav('reader')
   }
 
-  async function handleReparsePage(tier: ParseTier) {
+  async function handleReparsePage(tier: ParseTier, overrideProviderId?: string | null) {
     const book = activeBookRef.current
     const targetPage = pageIdxRef.current
     if (!book) {
@@ -1338,7 +1407,9 @@ export function App() {
       const settings = await ipc.getSettings()
       syncSettingsSummary(settings)
       const mode = settings.service_hub.default_parse_mode
-      const res = await ipc.reparsePage(targetBookId, targetPage, tier, mode)
+      const res = overrideProviderId
+        ? await ipc.reparsePage(targetBookId, targetPage, tier, mode, overrideProviderId)
+        : await ipc.reparsePage(targetBookId, targetPage, tier, mode)
       if (activeBookRef.current?.id === targetBookId) {
         setBlocks((prev) => {
           const staleIds = new Set(
@@ -1400,6 +1471,84 @@ export function App() {
       toast.success('已截取框选区域，可输入问题提问')
     }
   }
+
+  function canRerunQuickCapability(cap: CapabilityId): boolean {
+    if (activeNav !== 'reader' || !activeBook) return false
+    const isEpub = activeBook.file_format.toLowerCase() === 'epub'
+    switch (cap) {
+      case 'ocr':
+        return !isEpub
+      case 'translation':
+        return !isEpub && blocks.some((b) => b.page_idx === pageIdx)
+      case 'chat':
+      case 'vision_qa':
+      case 'embedding':
+      case 'reranker':
+        return Boolean(lastCompanionRequestRef.current)
+      case 'dictionary':
+        return Boolean(dictState.open && dictState.query.trim())
+      default:
+        return false
+    }
+  }
+
+  async function handleRerunQuickCapability(cap: CapabilityId, route: CapabilityRoute) {
+    if (rerunningCapabilities[cap]) return
+    setRerunningCapabilities((prev) => ({ ...prev, [cap]: true }))
+    try {
+      if (cap === 'ocr') {
+        const providerId = route.provider_id ?? activeOcrProviderId
+        const baseTier =
+          appSettingsRef.current?.service_hub.default_parse_tier ??
+          activeBookRef.current?.parse_tier ??
+          'standard'
+        const normalizedTier = normalizeTierForEngine(providerId, baseTier, ocrDescriptors)
+        await handleReparsePage(normalizedTier, providerId)
+        return
+      }
+      if (cap === 'translation') {
+        const currentPageBlocks = blocks.filter((b) => b.page_idx === pageIdxRef.current)
+        if (currentPageBlocks.length === 0) {
+          toast.info('当前页暂无可翻译文本块。')
+          return
+        }
+        const pageBlockIds = new Set(currentPageBlocks.map((b) => b.id))
+        setTranslations((prev) => {
+          const next = { ...prev }
+          for (const id of pageBlockIds) delete next[id]
+          return next
+        })
+        if (!bilingualEnabled) {
+          setBilingualEnabled(true)
+        }
+        await handleRequestTranslateVisible(currentPageBlocks)
+        return
+      }
+      if (cap === 'chat' || cap === 'vision_qa' || cap === 'embedding' || cap === 'reranker') {
+        const lastReq = lastCompanionRequestRef.current
+        if (!lastReq) {
+          toast.info('暂无可重新执行的伴读提问。')
+          return
+        }
+        setCompanionOpen(true)
+        await handleSendCompanion(lastReq.question, lastReq.thinkingMode, {
+          selectedText: lastReq.selectedText,
+          imageBase64: lastReq.imageBase64,
+          imageMediaType: lastReq.imageMediaType,
+        })
+        return
+      }
+      if (cap === 'dictionary') {
+        if (!dictState.query.trim()) return
+        await handleLookupWord(dictState.query)
+      }
+    } finally {
+      setRerunningCapabilities((prev) => ({ ...prev, [cap]: false }))
+    }
+  }
+
+  const autoRerunCapabilities: CapabilityId[] =
+    activeNav === 'reader' && activeBook && bilingualEnabled ? ['translation'] : []
 
   const section = SECTION_EMPTY_STATES[activeNav]
   const ThemeIcon = THEME_ICONS[theme]
@@ -1476,6 +1625,18 @@ export function App() {
               saving={quickRoutingSaving}
               onOpenChange={handleQuickRoutingOpenChange}
               onUpdateRoute={handleQuickRouteUpdate}
+              onRerunCapability={handleRerunQuickCapability}
+              canRerunCapability={canRerunQuickCapability}
+              rerunningCapabilities={{
+                ...rerunningCapabilities,
+                ocr: Boolean(rerunningCapabilities.ocr || reparsing),
+                chat: Boolean(rerunningCapabilities.chat || companionLoading),
+                vision_qa: Boolean(rerunningCapabilities.vision_qa || companionLoading),
+                embedding: Boolean(rerunningCapabilities.embedding || companionLoading),
+                reranker: Boolean(rerunningCapabilities.reranker || companionLoading),
+                dictionary: Boolean(rerunningCapabilities.dictionary || dictState.loading),
+              }}
+              autoRerunCapabilities={autoRerunCapabilities}
               onOpenDetailedSettings={() => {
                 setSettingsTab('routing')
                 setActiveNav('settings')
@@ -1569,7 +1730,7 @@ export function App() {
               'flex min-w-0 flex-1 flex-col',
               activeNav === 'reader'
                 ? 'overflow-hidden p-0'
-                : 'folio-scroll overflow-y-auto px-6 py-8 md:px-8',
+                : 'folio-scroll overflow-y-auto px-5 py-4 md:px-6',
             )}
           >
             {ipcNotice && (
@@ -1633,6 +1794,13 @@ export function App() {
                     onActiveCloudCountChange={setActiveCloudCount}
                     onTypographyChange={handleTypographyChange}
                     onSettingsLoaded={syncSettingsAndRefreshSetup}
+                    onSettingsChange={syncSettingsAndRefreshSetup}
+                    onProvidersChanged={(nextProviders, nextDescriptors) => {
+                      setProviders(nextProviders)
+                      if (nextDescriptors && nextDescriptors.length > 0) {
+                        setOcrDescriptors(nextDescriptors)
+                      }
+                    }}
                     onSecretsChanged={() => {
                       void refreshChatModelConfigured(appSettingsRef.current ?? undefined)
                     }}
@@ -1658,7 +1826,7 @@ export function App() {
                     epubHtml={epubHtml}
                     effectiveTheme={effectiveTheme}
                     ocrDescriptor={activeOcrDescriptor}
-                    defaultParseTier={appSettings?.service_hub.default_parse_tier}
+                    defaultParseTier={appSettings?.service_hub?.default_parse_tier}
                     packChoice={
                       activeOcrEngine === 'mineru_local'
                         ? (appSettings?.setup?.pack_choice ??
@@ -1733,6 +1901,7 @@ export function App() {
                               setConversationId(null)
                               setCompanionMessages([])
                               setCompanionError(null)
+                              lastCompanionRequestRef.current = null
                             }}
                             onSelectConversation={(id) => void handleSelectConversation(id)}
                             onDeleteConversation={(id) => void handleDeleteConversation(id)}

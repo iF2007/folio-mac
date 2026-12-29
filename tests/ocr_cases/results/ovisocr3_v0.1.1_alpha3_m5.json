@@ -1,0 +1,1053 @@
+{
+  "benchmark": "folio-mac OCR evaluation",
+  "engine": "ovis_ocr3",
+  "timestamp_utc": "2026-12-29T06:17:55Z",
+  "execution_mode": "local_vlm_llama_server_metal",
+  "llama_server_bin": "~/mineru-venv/lib/python3.12/site-packages/mineru_llama_cpp/bin/llama-server",
+  "model_file": "OvisOCR3.Q4_K_M.gguf",
+  "mmproj_file": "OvisOCR3.mmproj-bf16.gguf",
+  "dpi": 120,
+  "image_max_tokens": 1024,
+  "parallel": 3,
+  "cold_start_ms": 2072.47,
+  "server_rss_after_load_mb": 970.72,
+  "host": {
+    "os": "macOS 27.3.1 (26C91)",
+    "kernel": "27.3.0",
+    "arch": "arm64",
+    "cpu_model": "Apple M5",
+    "cpu_count": 10,
+    "memory_gib": 16.0,
+    "python": "3.12.12",
+    "packages": {
+      "mineru": "4.5.6",
+      "docvortex": "0.10.0",
+      "mineru-vl-utils": "2.1.2",
+      "mineru-llama-cpp": "0.2.4",
+      "onnxruntime": "1.32.0",
+      "pypdfium2": "5.16.1",
+      "pillow": "13.0.0",
+      "numpy": "2.5.5",
+      "reportlab": "5.2.0",
+      "pypdf": "7.2.0",
+      "loguru": "0.8.0",
+      "fastapi": "0.168.5",
+      "uvicorn": "0.58.0",
+      "pydantic": "2.14.4"
+    }
+  },
+  "dataset_total_input_bytes": 805804,
+  "modes": [
+    "markdown"
+  ],
+  "cases": [
+    "01_en_two_col_academic",
+    "02_zh_en_bilingual",
+    "03_scanned_en_zh_raster",
+    "04_multipage_reading_order",
+    "05_img_clean_printed",
+    "06_img_math_block",
+    "07_img_table_grid",
+    "08_img_bilingual_para",
+    "09_img_rotated_90",
+    "10_img_low_contrast_small"
+  ],
+  "aggregates": {
+    "markdown": {
+      "cases_ok": 10,
+      "cases_error": 0,
+      "total_pages": 12,
+      "total_wall_ms": 82961.52,
+      "total_completion_tokens": 2547,
+      "mean_decode_tok_s": 31.6,
+      "avg_ms_per_page_all": 6913.46,
+      "avg_ms_per_page_warm": 6122.64,
+      "pages_per_minute_warm": 9.8,
+      "mean_text_similarity": 0.9935,
+      "mean_cer": 0.0065,
+      "key_term_recall": "68/70",
+      "key_term_recall_ratio": 0.9714,
+      "mean_table_f1": 1.0,
+      "mean_formula_token_sim": 0.9719,
+      "total_order_inversions": 0,
+      "total_bbox_violations": 0,
+      "json_valid_pages": "12/12",
+      "max_peak_rss_mb": 122.88,
+      "max_server_peak_rss_mb": 1048.28,
+      "max_peak_tree_rss_mb": 1174.09,
+      "concurrent_batch": {
+        "parallel_workers": 3,
+        "pages": 12,
+        "pages_nonempty": 12,
+        "total_wall_ms": 31905.27,
+        "avg_ms_per_page": 2658.77,
+        "pages_per_minute": 22.57
+      }
+    }
+  },
+  "runs": [
+    {
+      "case_id": "01_en_two_col_academic",
+      "mode": "markdown",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/01_en_two_col_academic.pdf",
+      "input_bytes": 68977,
+      "category": "pdf_two_column",
+      "is_cold_tier_call": true,
+      "error": null,
+      "render_ms": 676.16,
+      "wall_ms": 15612.53,
+      "ms_per_page": 15612.53,
+      "pages_per_minute": 3.84,
+      "img_sizes": [
+        [
+          919,
+          1219
+        ]
+      ],
+      "img_bytes": [
+        156432
+      ],
+      "page_timings": [
+        {
+          "latency_ms": 14193.0,
+          "prompt_tokens": 1098,
+          "completion_tokens": 486,
+          "prompt_ms": 2153.8,
+          "predicted_ms": 11934.4,
+          "tok_per_s": 40.6,
+          "finish_reason": "stop"
+        }
+      ],
+      "json_valid_pages": "1/1",
+      "rss_mb": 31.73,
+      "rss_before_mb": 31.33,
+      "rss_after_mb": 31.73,
+      "peak_rss_mb": 98.36,
+      "server_peak_rss_mb": 1038.64,
+      "peak_tree_rss_mb": 1123.2,
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 17,
+        "block_types": {
+          "doc_title": 5,
+          "equation": 1,
+          "table": 1,
+          "text": 10
+        },
+        "ref_len": 1855,
+        "hyp_len": 1859,
+        "edit_distance": 4,
+        "cer": 0.0022,
+        "text_similarity": 0.9978,
+        "key_terms": {
+          "found": 8,
+          "total": 8,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 5,
+          "found_in_title_blocks": 5,
+          "found_in_full_text": 5
+        },
+        "table": {
+          "expected_cells": 15,
+          "predicted_cells": 15,
+          "matched_cells": 15,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "has_tbody": [
+            false
+          ]
+        },
+        "formula": {
+          "expected_count": 1,
+          "predicted_nonempty_count": 1,
+          "predicted_empty_count": 0,
+          "exact_matches": 1,
+          "mean_token_similarity": 1.0,
+          "items": [
+            {
+              "expected": "L(\\theta) = \\sum \\log p(y_i | x_i, c_i) + \\lambda \\|\\theta\\|^2",
+              "predicted": "L(\\theta)=\\sum \\log p(y_i|x_i,c_i)+\\lambda \\|\\theta\\|^2",
+              "token_similarity": 1.0,
+              "exact_match": true
+            }
+          ]
+        },
+        "reading_order": {
+          "anchors_found": 4,
+          "anchors_total": 4,
+          "pairs_compared": 6,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "ovisocr-3.0",
+        "mineru_ext": null
+      }
+    },
+    {
+      "case_id": "02_zh_en_bilingual",
+      "mode": "markdown",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/02_zh_en_bilingual.pdf",
+      "input_bytes": 386602,
+      "category": "pdf_bilingual",
+      "is_cold_tier_call": false,
+      "error": null,
+      "render_ms": 71.1,
+      "wall_ms": 11854.37,
+      "ms_per_page": 11854.37,
+      "pages_per_minute": 5.06,
+      "img_sizes": [
+        [
+          883,
+          1199
+        ]
+      ],
+      "img_bytes": [
+        120217
+      ],
+      "page_timings": [
+        {
+          "latency_ms": 10718.1,
+          "prompt_tokens": 1125,
+          "completion_tokens": 415,
+          "prompt_ms": 1964.3,
+          "predicted_ms": 8704.1,
+          "tok_per_s": 47.6,
+          "finish_reason": "stop"
+        }
+      ],
+      "json_valid_pages": "1/1",
+      "rss_mb": 33.88,
+      "rss_before_mb": 29.92,
+      "rss_after_mb": 33.88,
+      "peak_rss_mb": 98.36,
+      "server_peak_rss_mb": 961.52,
+      "peak_tree_rss_mb": 1049.14,
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 13,
+        "block_types": {
+          "paragraph_title": 3,
+          "text": 10
+        },
+        "ref_len": 621,
+        "hyp_len": 642,
+        "edit_distance": 26,
+        "cer": 0.0419,
+        "text_similarity": 0.9581,
+        "key_terms": {
+          "found": 11,
+          "total": 12,
+          "recall": 0.9167,
+          "missing": [
+            "「；」"
+          ]
+        },
+        "headings": {
+          "expected": 4,
+          "found_in_title_blocks": 3,
+          "found_in_full_text": 4
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "ovisocr-3.0",
+        "mineru_ext": null
+      }
+    },
+    {
+      "case_id": "03_scanned_en_zh_raster",
+      "mode": "markdown",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/03_scanned_en_zh_raster.pdf",
+      "input_bytes": 146687,
+      "category": "pdf_scanned_raster",
+      "is_cold_tier_call": false,
+      "error": null,
+      "render_ms": 617.96,
+      "wall_ms": 8587.93,
+      "ms_per_page": 8587.93,
+      "pages_per_minute": 6.99,
+      "img_sizes": [
+        [
+          886,
+          601
+        ]
+      ],
+      "img_bytes": [
+        76582
+      ],
+      "page_timings": [
+        {
+          "latency_ms": 7368.7,
+          "prompt_tokens": 658,
+          "completion_tokens": 282,
+          "prompt_ms": 764.5,
+          "predicted_ms": 6565.6,
+          "tok_per_s": 42.8,
+          "finish_reason": "stop"
+        }
+      ],
+      "json_valid_pages": "1/1",
+      "rss_mb": 31.17,
+      "rss_before_mb": 26.42,
+      "rss_after_mb": 31.17,
+      "peak_rss_mb": 98.36,
+      "server_peak_rss_mb": 927.39,
+      "peak_tree_rss_mb": 1014.69,
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 9,
+        "block_types": {
+          "doc_title": 3,
+          "table": 1,
+          "text": 5
+        },
+        "ref_len": 455,
+        "hyp_len": 459,
+        "edit_distance": 4,
+        "cer": 0.0088,
+        "text_similarity": 0.9912,
+        "key_terms": {
+          "found": 8,
+          "total": 8,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 4,
+          "found_in_title_blocks": 3,
+          "found_in_full_text": 4
+        },
+        "table": {
+          "expected_cells": 12,
+          "predicted_cells": 12,
+          "matched_cells": 12,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "has_tbody": [
+            false
+          ]
+        },
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "ovisocr-3.0",
+        "mineru_ext": null
+      }
+    },
+    {
+      "case_id": "04_multipage_reading_order",
+      "mode": "markdown",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/04_multipage_reading_order.pdf",
+      "input_bytes": 55701,
+      "category": "pdf_multipage",
+      "is_cold_tier_call": false,
+      "error": null,
+      "render_ms": 104.63,
+      "wall_ms": 18589.34,
+      "ms_per_page": 6196.45,
+      "pages_per_minute": 9.68,
+      "img_sizes": [
+        [
+          873,
+          1125
+        ],
+        [
+          890,
+          1126
+        ],
+        [
+          888,
+          1126
+        ]
+      ],
+      "img_bytes": [
+        81580,
+        76568,
+        55941
+      ],
+      "page_timings": [
+        {
+          "latency_ms": 16270.2,
+          "prompt_tokens": 1071,
+          "completion_tokens": 186,
+          "prompt_ms": 5380.9,
+          "predicted_ms": 10824.6,
+          "tok_per_s": 17.1,
+          "finish_reason": "stop"
+        },
+        {
+          "latency_ms": 18060.5,
+          "prompt_tokens": 1106,
+          "completion_tokens": 252,
+          "prompt_ms": 5374.1,
+          "predicted_ms": 12630.6,
+          "tok_per_s": 19.9,
+          "finish_reason": "stop"
+        },
+        {
+          "latency_ms": 14423.0,
+          "prompt_tokens": 1106,
+          "completion_tokens": 148,
+          "prompt_ms": 5383.6,
+          "predicted_ms": 8936.2,
+          "tok_per_s": 16.4,
+          "finish_reason": "stop"
+        }
+      ],
+      "json_valid_pages": "3/3",
+      "rss_mb": 26.05,
+      "rss_before_mb": 31.92,
+      "rss_after_mb": 26.05,
+      "peak_rss_mb": 122.88,
+      "server_peak_rss_mb": 1048.28,
+      "peak_tree_rss_mb": 1174.09,
+      "metrics": {
+        "pages_expected": 3,
+        "pages_returned": 3,
+        "page_indices": [
+          0,
+          1,
+          2
+        ],
+        "block_count": 23,
+        "block_types": {
+          "doc_title": 4,
+          "paragraph_title": 2,
+          "table": 1,
+          "text": 16
+        },
+        "ref_len": 2075,
+        "hyp_len": 2089,
+        "edit_distance": 14,
+        "cer": 0.0067,
+        "text_similarity": 0.9933,
+        "key_terms": {
+          "found": 6,
+          "total": 6,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 7,
+          "found_in_title_blocks": 6,
+          "found_in_full_text": 7
+        },
+        "table": {
+          "expected_cells": 15,
+          "predicted_cells": 15,
+          "matched_cells": 15,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "has_tbody": [
+            false
+          ]
+        },
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 6,
+          "anchors_total": 6,
+          "pairs_compared": 15,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "ovisocr-3.0",
+        "mineru_ext": null
+      }
+    },
+    {
+      "case_id": "05_img_clean_printed",
+      "mode": "markdown",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/05_img_clean_printed.png",
+      "input_bytes": 28280,
+      "category": "image_clean_en",
+      "is_cold_tier_call": false,
+      "error": null,
+      "render_ms": 13.96,
+      "wall_ms": 5273.34,
+      "ms_per_page": 5273.34,
+      "pages_per_minute": 11.38,
+      "img_sizes": [
+        [
+          939,
+          484
+        ]
+      ],
+      "img_bytes": [
+        75029
+      ],
+      "page_timings": [
+        {
+          "latency_ms": 4796.6,
+          "prompt_tokens": 561,
+          "completion_tokens": 141,
+          "prompt_ms": 464.5,
+          "predicted_ms": 4292.1,
+          "tok_per_s": 32.6,
+          "finish_reason": "stop"
+        }
+      ],
+      "json_valid_pages": "1/1",
+      "rss_mb": 26.0,
+      "rss_before_mb": 27.67,
+      "rss_after_mb": 26.0,
+      "peak_rss_mb": 122.88,
+      "server_peak_rss_mb": 975.14,
+      "peak_tree_rss_mb": 1022.98,
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 4,
+        "block_types": {
+          "text": 4
+        },
+        "ref_len": 477,
+        "hyp_len": 477,
+        "edit_distance": 0,
+        "cer": 0.0,
+        "text_similarity": 1.0,
+        "key_terms": {
+          "found": 8,
+          "total": 8,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 0,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "ovisocr-3.0",
+        "mineru_ext": null
+      }
+    },
+    {
+      "case_id": "06_img_math_block",
+      "mode": "markdown",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/06_img_math_block.png",
+      "input_bytes": 21568,
+      "category": "image_math_formulas",
+      "is_cold_tier_call": false,
+      "error": null,
+      "render_ms": 29.13,
+      "wall_ms": 4943.06,
+      "ms_per_page": 4943.06,
+      "pages_per_minute": 12.14,
+      "img_sizes": [
+        [
+          1113,
+          756
+        ]
+      ],
+      "img_bytes": [
+        69696
+      ],
+      "page_timings": [
+        {
+          "latency_ms": 4549.7,
+          "prompt_tokens": 966,
+          "completion_tokens": 146,
+          "prompt_ms": 1378.2,
+          "predicted_ms": 3121.1,
+          "tok_per_s": 46.5,
+          "finish_reason": "stop"
+        }
+      ],
+      "json_valid_pages": "1/1",
+      "rss_mb": 38.66,
+      "rss_before_mb": 26.66,
+      "rss_after_mb": 38.66,
+      "peak_rss_mb": 122.88,
+      "server_peak_rss_mb": 976.19,
+      "peak_tree_rss_mb": 1042.98,
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 9,
+        "block_types": {
+          "equation": 4,
+          "text": 5
+        },
+        "ref_len": 86,
+        "hyp_len": 86,
+        "edit_distance": 0,
+        "cer": 0.0,
+        "text_similarity": 1.0,
+        "key_terms": {
+          "found": 4,
+          "total": 4,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 0,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": {
+          "expected_count": 4,
+          "predicted_nonempty_count": 4,
+          "predicted_empty_count": 0,
+          "exact_matches": 2,
+          "mean_token_similarity": 0.9439,
+          "items": [
+            {
+              "expected": "x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}",
+              "predicted": "x=\\frac{-b\\pm\\sqrt{b^{2}-4ac}}{2a}",
+              "token_similarity": 0.9048,
+              "exact_match": false
+            },
+            {
+              "expected": "\\mathcal{L}(\\theta) = \\sum_{i=1}^{N} \\log p(y_i \\mid x_i) + \\lambda \\|\\theta\\|_2^2",
+              "predicted": "\\mathcal{L}(\\theta)=\\sum_{i=1}^{N}\\log p(y_i\\mid x_i)+\\lambda\\|\\theta\\|_2^2",
+              "token_similarity": 1.0,
+              "exact_match": true
+            },
+            {
+              "expected": "I = \\int_{0}^{\\infty} e^{-x^2} \\, dx = \\frac{\\sqrt{\\pi}}{2}",
+              "predicted": "I=\\int_0^\\infty e^{-x^2}\\,dx=\\frac{\\sqrt{\\pi}}{2}",
+              "token_similarity": 0.871,
+              "exact_match": false
+            },
+            {
+              "expected": "A = \\begin{bmatrix} 1 & 2 \\\\ 3 & 4 \\end{bmatrix}",
+              "predicted": "A=\\begin{bmatrix}1&2\\\\ 3&4\\end{bmatrix}",
+              "token_similarity": 1.0,
+              "exact_match": true
+            }
+          ]
+        },
+        "reading_order": {
+          "anchors_found": 4,
+          "anchors_total": 4,
+          "pairs_compared": 6,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "ovisocr-3.0",
+        "mineru_ext": null
+      }
+    },
+    {
+      "case_id": "07_img_table_grid",
+      "mode": "markdown",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/07_img_table_grid.png",
+      "input_bytes": 23602,
+      "category": "image_table",
+      "is_cold_tier_call": false,
+      "error": null,
+      "render_ms": 13.46,
+      "wall_ms": 8846.87,
+      "ms_per_page": 8846.87,
+      "pages_per_minute": 6.78,
+      "img_sizes": [
+        [
+          977,
+          543
+        ]
+      ],
+      "img_bytes": [
+        77423
+      ],
+      "page_timings": [
+        {
+          "latency_ms": 8061.6,
+          "prompt_tokens": 653,
+          "completion_tokens": 232,
+          "prompt_ms": 665.6,
+          "predicted_ms": 7366.7,
+          "tok_per_s": 31.4,
+          "finish_reason": "stop"
+        }
+      ],
+      "json_valid_pages": "1/1",
+      "rss_mb": 20.3,
+      "rss_before_mb": 39.0,
+      "rss_after_mb": 20.3,
+      "peak_rss_mb": 122.88,
+      "server_peak_rss_mb": 998.36,
+      "peak_tree_rss_mb": 1047.84,
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 3,
+        "block_types": {
+          "table": 1,
+          "text": 2
+        },
+        "ref_len": 338,
+        "hyp_len": 338,
+        "edit_distance": 0,
+        "cer": 0.0,
+        "text_similarity": 1.0,
+        "key_terms": {
+          "found": 7,
+          "total": 7,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 0,
+          "found_in_full_text": 1
+        },
+        "table": {
+          "expected_cells": 24,
+          "predicted_cells": 24,
+          "matched_cells": 24,
+          "precision": 1.0,
+          "recall": 1.0,
+          "f1": 1.0,
+          "has_tbody": [
+            false
+          ]
+        },
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 2,
+          "anchors_total": 2,
+          "pairs_compared": 1,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "ovisocr-3.0",
+        "mineru_ext": null
+      }
+    },
+    {
+      "case_id": "08_img_bilingual_para",
+      "mode": "markdown",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/08_img_bilingual_para.png",
+      "input_bytes": 30846,
+      "category": "image_bilingual",
+      "is_cold_tier_call": false,
+      "error": null,
+      "render_ms": 14.79,
+      "wall_ms": 4514.88,
+      "ms_per_page": 4514.88,
+      "pages_per_minute": 13.29,
+      "img_sizes": [
+        [
+          937,
+          318
+        ]
+      ],
+      "img_bytes": [
+        66292
+      ],
+      "page_timings": [
+        {
+          "latency_ms": 3823.5,
+          "prompt_tokens": 416,
+          "completion_tokens": 128,
+          "prompt_ms": 331.0,
+          "predicted_ms": 3449.1,
+          "tok_per_s": 36.8,
+          "finish_reason": "stop"
+        }
+      ],
+      "json_valid_pages": "1/1",
+      "rss_mb": 24.47,
+      "rss_before_mb": 22.25,
+      "rss_after_mb": 24.47,
+      "peak_rss_mb": 122.88,
+      "server_peak_rss_mb": 934.78,
+      "peak_tree_rss_mb": 984.14,
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 3,
+        "block_types": {
+          "doc_title": 1,
+          "text": 2
+        },
+        "ref_len": 193,
+        "hyp_len": 193,
+        "edit_distance": 1,
+        "cer": 0.0052,
+        "text_similarity": 0.9948,
+        "key_terms": {
+          "found": 8,
+          "total": 9,
+          "recall": 0.8889,
+          "missing": [
+            "「；」"
+          ]
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "ovisocr-3.0",
+        "mineru_ext": null
+      }
+    },
+    {
+      "case_id": "09_img_rotated_90",
+      "mode": "markdown",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/09_img_rotated_90.png",
+      "input_bytes": 24607,
+      "category": "image_rotated_stress",
+      "is_cold_tier_call": false,
+      "error": null,
+      "render_ms": 15.64,
+      "wall_ms": 1707.17,
+      "ms_per_page": 1707.17,
+      "pages_per_minute": 35.15,
+      "img_sizes": [
+        [
+          236,
+          862
+        ]
+      ],
+      "img_bytes": [
+        44419
+      ],
+      "page_timings": [
+        {
+          "latency_ms": 1289.6,
+          "prompt_tokens": 405,
+          "completion_tokens": 57,
+          "prompt_ms": 302.3,
+          "predicted_ms": 964.0,
+          "tok_per_s": 58.1,
+          "finish_reason": "stop"
+        }
+      ],
+      "json_valid_pages": "1/1",
+      "rss_mb": 44.22,
+      "rss_before_mb": 25.11,
+      "rss_after_mb": 44.22,
+      "peak_rss_mb": 122.88,
+      "server_peak_rss_mb": 933.8,
+      "peak_tree_rss_mb": 979.7,
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 3,
+        "block_types": {
+          "doc_title": 1,
+          "text": 2
+        },
+        "ref_len": 229,
+        "hyp_len": 229,
+        "edit_distance": 0,
+        "cer": 0.0,
+        "text_similarity": 1.0,
+        "key_terms": {
+          "found": 4,
+          "total": 4,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 1,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "ovisocr-3.0",
+        "mineru_ext": null
+      }
+    },
+    {
+      "case_id": "10_img_low_contrast_small",
+      "mode": "markdown",
+      "tier": "basic",
+      "parse_mode_requested": "ocr",
+      "input": "inputs/10_img_low_contrast_small.jpg",
+      "input_bytes": 18934,
+      "category": "image_low_contrast_stress",
+      "is_cold_tier_call": false,
+      "error": null,
+      "render_ms": 10.52,
+      "wall_ms": 3032.03,
+      "ms_per_page": 3032.03,
+      "pages_per_minute": 19.79,
+      "img_sizes": [
+        [
+          729,
+          177
+        ]
+      ],
+      "img_bytes": [
+        23535
+      ],
+      "page_timings": [
+        {
+          "latency_ms": 2356.4,
+          "prompt_tokens": 390,
+          "completion_tokens": 74,
+          "prompt_ms": 375.4,
+          "predicted_ms": 1864.2,
+          "tok_per_s": 39.2,
+          "finish_reason": "stop"
+        }
+      ],
+      "json_valid_pages": "1/1",
+      "rss_mb": 28.2,
+      "rss_before_mb": 44.28,
+      "rss_after_mb": 28.2,
+      "peak_rss_mb": 122.88,
+      "server_peak_rss_mb": 985.97,
+      "peak_tree_rss_mb": 1034.48,
+      "metrics": {
+        "pages_expected": 1,
+        "pages_returned": 1,
+        "page_indices": [
+          0
+        ],
+        "block_count": 3,
+        "block_types": {
+          "text": 3
+        },
+        "ref_len": 372,
+        "hyp_len": 372,
+        "edit_distance": 0,
+        "cer": 0.0,
+        "text_similarity": 1.0,
+        "key_terms": {
+          "found": 4,
+          "total": 4,
+          "recall": 1.0,
+          "missing": []
+        },
+        "headings": {
+          "expected": 1,
+          "found_in_title_blocks": 0,
+          "found_in_full_text": 1
+        },
+        "table": null,
+        "formula": null,
+        "reading_order": {
+          "anchors_found": 3,
+          "anchors_total": 3,
+          "pairs_compared": 3,
+          "inversions": 0,
+          "score": 1.0
+        },
+        "bbox_violations": 0,
+        "bbox_violation_samples": [],
+        "schema": "docvortex.middle",
+        "schema_version": "ovisocr-3.0",
+        "mineru_ext": null
+      }
+    }
+  ]
+}
