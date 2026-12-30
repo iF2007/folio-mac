@@ -6,23 +6,26 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Group, Panel, Separator } from 'react-resizable-panels'
 import { toast } from 'sonner'
-import { Badge } from '@/components/ui/badge'
+import { RouteTargetBadge } from '@/components/RouteTargetSelect'
+import { Badge, StatusBadge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { EmptyState } from '@/components/ui/empty-state'
+import { Input } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs'
 import { Tooltip } from '@/components/ui/tooltip'
+import { FontFamilySelect, TypographySliders } from '@/components/ui/typography-controls'
 import { extractBlockLatex, formatBlockCopy, formatPageBlocks, getBlockTranslation, type PageCopyFormat } from '@/lib/blockCopy'
-import { FONT_LABELS, getTierMeta, SECTION_EMPTY_STATES, TRANSLATION_TARGET_LANGS, VIEW_MODE_LABELS } from '@/lib/copy'
+import { getTierMeta, SECTION_EMPTY_STATES, TRANSLATION_TARGET_LANGS, VIEW_MODE_LABELS } from '@/lib/copy'
 import { writeClipboardText } from '@/lib/format'
 import {
   cleanLookupPhrase, ipc, ipcErrorMessage, isTauriRuntime, normalizeParseTier, OVIS_OCR3_PROVIDER_ID,
   type BookRecord, type ExcerptRecord, type MinerUPackChoice, type NormalizedRect, type OcrEngineDescriptor,
-  type ParsedBlockRow, type ParseTier, type PdfTocEntry, type ReaderTypography, type SnapshotMeta,
+  type ParsedBlockRow, type ParseTier, type PdfTocEntry, type ReaderTypography, type RouteTargetKind, type SnapshotMeta,
   type TranslateBlockResult, type ViewMode,
 } from '@/lib/ipc'
 import { getOcrEngineDescriptor, getParseProfileOption, normalizeTierForEngine } from '@/lib/ocrEngines'
@@ -36,6 +39,7 @@ interface ReaderViewProps {
   book: BookRecord | null; pageIdx: number; blocks: ParsedBlockRow[]; toc: PdfTocEntry[]; excerpts: ExcerptRecord[]
   snapshots: SnapshotMeta[]; nativePdfAvailable: boolean; fileUrl: string | null; epubHtml?: string
   effectiveTheme?: 'dark' | 'light'; packChoice?: MinerUPackChoice; ocrDescriptor?: OcrEngineDescriptor
+  ocrTarget?: RouteTargetKind
   defaultParseTier?: ParseTier; translations: Record<string, TranslateBlockResult>; bilingualEnabled: boolean
   translationTargetLang?: string; translationRouteKey?: string; typography: ReaderTypography; companionOpen: boolean
   reparsing?: boolean; activeBlockId: string | null; searchTrigger?: number
@@ -60,15 +64,15 @@ function TocTree({ items, depth = 0, onNavigate }: { items: ReadonlyArray<PdfToc
     <ul className="space-y-0.5">
       {items.map((item, i) => (
         <li key={`${depth}-${i}-${item.title}`}>
-          <button
-            type="button" disabled={typeof item.page_idx !== 'number'}
+          <Button
+            type="button" size="sm" variant="ghost" disabled={typeof item.page_idx !== 'number'}
             onClick={() => typeof item.page_idx === 'number' && onNavigate(item.page_idx)}
             style={{ paddingLeft: `${8 + Math.min(depth, 6) * 12}px` }}
-            className="flex w-full cursor-pointer items-center justify-between rounded py-1.5 pr-2 text-left text-ink-secondary hover:bg-surface-elevated hover:text-ink disabled:cursor-default disabled:opacity-60"
+            className="w-full justify-between text-left"
           >
             <span className="truncate">{item.title}</span>
-            {typeof item.page_idx === 'number' && <span className="ml-2 shrink-0 text-[10px] text-ink-muted tabular-nums">{item.page_idx + 1}</span>}
-          </button>
+            {typeof item.page_idx === 'number' && <Badge className="shrink-0 px-1.5">{item.page_idx + 1}</Badge>}
+          </Button>
           {item.children?.length ? <TocTree items={item.children} depth={depth + 1} onNavigate={onNavigate} /> : null}
         </li>
       ))}
@@ -76,14 +80,6 @@ function TocTree({ items, depth = 0, onNavigate }: { items: ReadonlyArray<PdfToc
   )
 }
 
-const activeToggleClass = (active: boolean, extra?: string) =>
-  cn('border', extra, active ? 'border-accent-blue-border bg-accent-blue-soft font-semibold text-accent-blue hover:bg-accent-blue-soft hover:text-accent-blue' : 'border-transparent')
-
-const TYPOGRAPHY_SLIDERS = [
-  { key: 'font_size_px', label: '字号', min: 13, max: 22, step: 1, format: (v: number) => `${v} px` },
-  { key: 'line_height', label: '行高', min: 1.4, max: 2.1, step: 0.05, format: (v: number) => v.toFixed(2) },
-  { key: 'measure_ch', label: '栏宽', min: 52, max: 88, step: 2, format: (v: number) => `${v} ch` },
-] as const
 const VIEW_MODES: ReadonlyArray<ViewMode> = ['original', 'split', 'pip', 'reflow']
 const PAGE_COPY_ITEMS: ReadonlyArray<{ format: PageCopyFormat; label: string; copyLabel: string }> = [
   { format: 'plain', label: '复制本页纯文本', copyLabel: '本页纯文本' },
@@ -97,7 +93,7 @@ function ToolbarTooltipButton({ tooltip, ariaLabel, pressed, disabled, active, o
 }) {
   return (
     <Tooltip content={tooltip} side="bottom">
-      <Button size="sm" variant="ghost" aria-label={ariaLabel} aria-pressed={pressed} disabled={disabled} onClick={onClick} className={active !== undefined ? activeToggleClass(active) : undefined}>
+      <Button size="sm" variant={active ? 'selected' : 'ghost'} aria-label={ariaLabel} aria-pressed={pressed} disabled={disabled} onClick={onClick} className={active === false ? 'border border-transparent' : undefined}>
         {children}
       </Button>
     </Tooltip>
@@ -172,7 +168,7 @@ export function resolveFormulaUpgradeTier(currentTier: ParseTier, packChoice: Mi
 
 export function ReaderView({
   book, pageIdx, blocks, toc, excerpts, snapshots, nativePdfAvailable, fileUrl, epubHtml,
-  effectiveTheme = 'dark', packChoice = 'recommended', ocrDescriptor, defaultParseTier,
+  effectiveTheme = 'dark', packChoice = 'recommended', ocrDescriptor, ocrTarget, defaultParseTier,
   translations, bilingualEnabled, translationTargetLang = 'auto', translationRouteKey = '',
   typography, companionOpen, reparsing = false, activeBlockId, searchTrigger = 0, searchStatus = 'ready', dictState,
   onChangePage, onSelectBlock, onPrepareSearch, onToggleBilingual, onTranslationTargetLangChange, onTypographyChange,
@@ -360,11 +356,9 @@ export function ReaderView({
   const normalizedTier = normalizeParseTier(book.parse_tier)
   const bookEngineId = book.engine_id || activeOcrDescriptor.provider_id
   const bookTierProfile = getParseProfileOption(bookEngineId, normalizedTier, [activeOcrDescriptor])
-  const toolbarTierBadge = isEpub
-    ? '已索引'
-    : bookEngineId === 'mineru_local' || bookEngineId.toLowerCase().startsWith('mineru-4.5') || bookEngineId.toLowerCase() === 'mineru'
-      ? normalizedTier
-      : bookTierProfile.short_label
+  const toolbarTierLabel = bookEngineId === 'mineru_local' || bookEngineId.toLowerCase().startsWith('mineru-4.5') || bookEngineId.toLowerCase() === 'mineru'
+    ? normalizedTier
+    : bookTierProfile.short_label
   const formulaUpgradeTier = resolveFormulaUpgradeTier(normalizedTier, packChoice, activeOcrDescriptor.provider_id)
 
   function jumpToSearchHit(delta: number) {
@@ -429,7 +423,7 @@ export function ReaderView({
       />
     ) : isImage ? (
       <div className="folio-scroll flex h-full w-full items-start justify-center overflow-auto bg-canvas p-5">
-        {fileUrl ? <img src={fileUrl} alt={book.title} className="max-h-full max-w-full rounded border border-hairline bg-surface shadow-lg" /> : <p className="text-xs text-ink-muted">无法载入图片原文。</p>}
+        {fileUrl ? <img src={fileUrl} alt={book.title} className="max-h-full max-w-full rounded border border-hairline bg-surface shadow-lg" /> : <StatusBadge state="warning" label="无法载入图片原文。" />}
       </div>
     ) : (
       <OriginalPdfPane
@@ -450,15 +444,17 @@ export function ReaderView({
           <Tooltip content={book.title} side="bottom">
             <span className="max-w-[120px] truncate text-xs font-medium text-ink lg:max-w-[200px]">{book.title}</span>
           </Tooltip>
-          <Badge tone={!isEpub && normalizedTier === 'flash' ? 'amber' : 'neutral'} className="hidden sm:inline-flex">{toolbarTierBadge}</Badge>
+          {isEpub
+            ? <StatusBadge state="success" label="已索引" className="hidden sm:inline-flex" />
+            : <Badge tone={normalizedTier === 'flash' ? 'amber' : 'neutral'} className="hidden sm:inline-flex">{toolbarTierLabel}</Badge>}
         </div>
 
         <div className="flex shrink-0 items-center gap-1 tabular-nums">
           <ToolbarTooltipButton tooltip={prevLabel} ariaLabel={prevLabel} disabled={pageIdx <= 0} onClick={() => onChangePage(Math.max(0, pageIdx - 1))}><ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" /></ToolbarTooltipButton>
-          <input
+          <Input
             type="text" inputMode="numeric" aria-label={isEpub ? '当前章节' : '当前页码'} value={pageInput} onChange={(e) => setPageInput(e.target.value)} onBlur={commitPageInput}
             onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitPageInput() } }}
-            className="h-6 w-10 rounded border border-hairline bg-canvas text-center text-xs text-ink focus:border-accent-blue focus:outline-none"
+            className="h-7 w-10 px-1 text-center"
           />
           <span className="text-xs text-ink-muted">/ {totalPages}{isEpub && ' 章'}</span>
           <ToolbarTooltipButton tooltip={nextLabel} ariaLabel={nextLabel} disabled={pageIdx >= totalPages - 1} onClick={() => onChangePage(Math.min(totalPages - 1, pageIdx + 1))}><ChevronRight className="h-3.5 w-3.5" aria-hidden="true" /></ToolbarTooltipButton>
@@ -475,7 +471,7 @@ export function ReaderView({
               <Popover open={pageCopyOpen} onOpenChange={setPageCopyOpen}>
                 <Tooltip content={pageBlocks.length === 0 ? '当前页尚未生成重排文本块，暂不可复制' : '复制本页识别内容'} side="bottom">
                   <PopoverTrigger render={
-                    <Button type="button" size="sm" variant="ghost" disabled={pageBlocks.length === 0} aria-label="复制本页" data-testid="page-copy-trigger" className={activeToggleClass(pageCopyOpen, 'px-2')}>
+                    <Button type="button" size="sm" variant={pageCopyOpen ? 'selected' : 'ghost'} disabled={pageBlocks.length === 0} aria-label="复制本页" data-testid="page-copy-trigger" className={cn('px-2', !pageCopyOpen && 'border border-transparent')}>
                       <Copy className="h-3.5 w-3.5" aria-hidden="true" /><span className="hidden xl:inline">复制本页</span>
                     </Button>
                   } />
@@ -483,9 +479,9 @@ export function ReaderView({
                 <PopoverContent align="end" sideOffset={6} data-testid="page-copy-popover" className="w-48 space-y-0.5 p-1.5">
                   <p className="px-2 py-1 text-[10px] font-semibold text-ink-muted">第 {pageIdx + 1} 页批量复制</p>
                   {PAGE_COPY_ITEMS.filter((it) => (it.format !== 'bilingual' || pageHasTranslations) && (it.format !== 'latex' || pageHasLatex)).map((it) => (
-                    <button key={it.format} type="button" data-testid={`page-copy-${it.format}`} onClick={() => { void copyTextToClipboard(formatPageBlocks(pageBlocks, translations, it.format), it.copyLabel); setPageCopyOpen(false) }} className="flex w-full cursor-pointer items-center rounded-md px-2 py-1.5 text-left text-xs text-ink hover:bg-accent-blue-soft hover:text-accent-blue">
+                    <Button key={it.format} type="button" size="sm" variant="ghost" data-testid={`page-copy-${it.format}`} onClick={() => { void copyTextToClipboard(formatPageBlocks(pageBlocks, translations, it.format), it.copyLabel); setPageCopyOpen(false) }} className="w-full justify-start">
                       {it.label}
-                    </button>
+                    </Button>
                   ))}
                 </PopoverContent>
               </Popover>
@@ -502,7 +498,10 @@ export function ReaderView({
                 <div className="space-y-2 border-b border-hairline pb-3">
                   <div className="flex items-center justify-between gap-2">
                     <p className="text-[11px] font-semibold text-ink">解析与重排</p>
-                    <Badge tone="neutral" data-testid="reader-active-ocr-badge" className="max-w-[164px] truncate" title={activeOcrDescriptor.display_name}><span className="truncate">{activeOcrDescriptor.display_name}</span></Badge>
+                    <RouteTargetBadge
+                      target={activeOcrDescriptor.provider_id === 'disabled' ? 'disabled' : ocrTarget} label={activeOcrDescriptor.display_name}
+                      data-testid="reader-active-ocr-badge" className="max-w-[164px] truncate" title={activeOcrDescriptor.display_name}
+                    />
                   </div>
                   {activeOcrDescriptor.supports_parse_tier && activeOcrDescriptor.parse_profiles.length > 0 ? (
                     <div className="flex items-center gap-1.5">
@@ -517,9 +516,9 @@ export function ReaderView({
                   <summary className="cursor-pointer select-none font-semibold text-ink">解析详情</summary>
                   <div className="folio-scroll mt-2 flex max-h-40 flex-wrap items-center gap-1.5 overflow-y-auto">
                     {snapshots.map((s) => (
-                      <button key={`${s.tier}-${s.engine_id}`} type="button" onClick={() => void handleInspectSnapshot(s)} className="cursor-pointer rounded-full border border-hairline bg-surface px-2 py-0.5 text-ink-secondary hover:border-accent-blue hover:text-accent-blue">
+                      <Button key={`${s.tier}-${s.engine_id}`} type="button" size="sm" variant="secondary" onClick={() => void handleInspectSnapshot(s)} className="h-auto max-w-full py-1 whitespace-normal wrap-anywhere">
                         {getTierMeta(s.tier).short} · {s.engine_id}
-                      </button>
+                      </Button>
                     ))}
                   </div>
                 </details>
@@ -537,7 +536,7 @@ export function ReaderView({
                   <div className="flex items-center justify-between text-[11px]">
                     <span className="text-ink-secondary">原版暗色反相</span>
                     <div className="flex items-center gap-2">
-                      <span className="text-[10px] text-ink-muted">{darkInvert ? '已开启' : '已关闭'}</span>
+                      <StatusBadge state={darkInvert ? 'enabled' : 'disabled'} />
                       <Switch aria-label="原版暗色反相" checked={darkInvert} onCheckedChange={(checked) => onTypographyChange({ original_dark_invert: checked })} />
                     </div>
                   </div>
@@ -549,14 +548,9 @@ export function ReaderView({
               <div className="space-y-2.5 text-[11px]">
                 <div className="flex items-center justify-between">
                   <span className="text-ink-secondary">重排字体</span>
-                  <SegmentedControl ariaLabel="重排字体" size="sm" value={fontFamily} options={(['sans', 'serif'] as const).map((f) => ({ value: f, label: FONT_LABELS[f] }))} onValueChange={(f) => onTypographyChange({ font_family: f })} />
+                  <FontFamilySelect ariaLabel="重排字体" value={fontFamily} onChange={(font_family) => onTypographyChange({ font_family })} />
                 </div>
-                {TYPOGRAPHY_SLIDERS.map((s) => (
-                  <label key={s.key} className="block space-y-1">
-                    <span className="flex justify-between text-ink-secondary tabular-nums"><span>{s.label}</span><span>{s.format(typography[s.key])}</span></span>
-                    <input type="range" min={s.min} max={s.max} step={s.step} value={typography[s.key]} onChange={(e) => onTypographyChange({ [s.key]: Number(e.target.value) })} className="w-full" />
-                  </label>
-                ))}
+                <TypographySliders typography={typography} onChange={onTypographyChange} />
               </div>
             </PopoverContent>
           </Popover>
@@ -565,19 +559,23 @@ export function ReaderView({
 
       {searchOpen && (
         <div className="flex shrink-0 items-center gap-2 border-b border-hairline bg-surface px-3 py-1.5 text-xs">
-          <input
+          <Input
             autoFocus type="search" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Escape') { setSearchOpen(false); setSearchQuery('') }
               else if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); jumpToSearchHit(e.shiftKey ? -1 : 1) }
             }}
             placeholder="搜索文档（Enter 下一处 / Shift+Enter 上一处）…" aria-label="文档内搜索"
-            className="h-7 flex-1 rounded border border-hairline bg-canvas px-2.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+            className="h-7 min-w-0 flex-1"
           />
           {searchQuery.trim() && (
             <div className="flex items-center gap-1 text-[11px] text-ink-muted tabular-nums">
               {(searchHits.length > 0 || searchStatus !== 'failed') && (
-                <span role="status">{searchHits.length > 0 ? `${searchHitIdx + 1} / ${searchHits.length}` : searchStatus === 'pending' ? '正在读取全文…' : '0 处匹配'}</span>
+                <span role="status">
+                  {searchHits.length === 0 && searchStatus === 'pending'
+                    ? <StatusBadge state="working" label="正在读取全文…" />
+                    : <Badge>{searchHits.length > 0 ? `${searchHitIdx + 1} / ${searchHits.length}` : '0 处匹配'}</Badge>}
+                </span>
               )}
               {searchStatus === 'failed' && onPrepareSearch && (
                 <Button size="sm" variant="ghost" aria-label="重试全文搜索" onClick={onPrepareSearch}>重试</Button>
@@ -587,7 +585,7 @@ export function ReaderView({
               ))}
             </div>
           )}
-          <button type="button" onClick={() => { setSearchOpen(false); setSearchQuery('') }} className="cursor-pointer text-[11px] text-ink-muted hover:text-ink">关闭</button>
+          <Button type="button" size="sm" variant="ghost" onClick={() => { setSearchOpen(false); setSearchQuery('') }}>关闭</Button>
         </div>
       )}
 
@@ -607,10 +605,10 @@ export function ReaderView({
                   <ul className="space-y-2">
                     {excerpts.map((exc) => (
                       <li key={exc.id}>
-                        <button type="button" onClick={() => onJumpToExcerpt(exc)} className="w-full cursor-pointer rounded border border-hairline bg-surface-elevated p-2 text-left hover:border-amber-highlight/60">
-                          <p className="line-clamp-3 text-ink">{exc.quote_text}</p>
-                          <p className="mt-1 text-[10px] text-ink-muted tabular-nums">第 {exc.page_idx + 1} {locationUnit}</p>
-                        </button>
+                        <Button type="button" variant="secondary" size="sm" onClick={() => onJumpToExcerpt(exc)} className="h-auto w-full flex-col items-start gap-1 p-2 text-left whitespace-normal">
+                          <span className="line-clamp-3">{exc.quote_text}</span>
+                          <Badge>第 {exc.page_idx + 1} {locationUnit}</Badge>
+                        </Button>
                       </li>
                     ))}
                   </ul>
@@ -631,17 +629,17 @@ export function ReaderView({
             <div className="relative h-full w-full">
               {renderReflow()}
               {viewMode === 'pip' && (
-                <div data-testid="pip-verify-window" className={cn('absolute bottom-4 right-4 z-20 max-w-[calc(100%-2rem)] overflow-hidden rounded-lg border border-hairline bg-surface shadow-2xl transition-all', pipExpanded ? 'h-[420px] w-[360px]' : 'h-72 w-64')}>
-                  <div className="flex items-center justify-between border-b border-hairline px-2.5 py-1 text-[10px] text-ink-secondary">
-                    <span>原版核对 · P{pageIdx + 1}</span>
+                <div data-testid="pip-verify-window" className={cn('absolute bottom-4 right-4 z-20 flex max-w-[calc(100%-2rem)] flex-col overflow-hidden rounded-lg border border-hairline bg-surface shadow-2xl transition-all', pipExpanded ? 'h-[420px] w-[360px]' : 'h-72 w-64')}>
+                  <div className="flex shrink-0 items-center justify-between border-b border-hairline px-2.5 py-1 text-[11px] text-ink-secondary">
+                    <span>原版核对 <Badge>P{pageIdx + 1}</Badge></span>
                     <div className="flex items-center gap-1.5">
-                      <button type="button" aria-label={pipExpanded ? '缩小画中画' : '放大画中画'} onClick={() => setPipExpanded((v) => !v)} className="cursor-pointer text-ink-muted hover:text-ink">
+                      <Button type="button" size="icon" variant="ghost" aria-label={pipExpanded ? '缩小画中画' : '放大画中画'} onClick={() => setPipExpanded((v) => !v)} className="size-6">
                         {pipExpanded ? <Minimize2 className="h-3 w-3" aria-hidden="true" /> : <Maximize2 className="h-3 w-3" aria-hidden="true" />}
-                      </button>
-                      <button type="button" onClick={() => onTypographyChange({ view_mode: 'split' })} className="cursor-pointer font-medium text-accent-blue">展开分屏</button>
+                      </Button>
+                      <Button type="button" size="sm" variant="ghost" onClick={() => onTypographyChange({ view_mode: 'split' })}>展开分屏</Button>
                     </div>
                   </div>
-                  <div className="h-[calc(100%-24px)] overflow-auto">{renderOriginal()}</div>
+                  <div className="min-h-0 flex-1 overflow-auto">{renderOriginal()}</div>
                 </div>
               )}
             </div>
@@ -711,7 +709,13 @@ export function ReaderView({
       <Dialog open={Boolean(snapshotPreview)} onOpenChange={(open) => { if (!open) setSnapshotPreview(null) }}>
         <DialogContent showClose className="max-w-2xl">
           <DialogTitle>解析快照 · 第 {(snapshotPreview?.meta.page_idx ?? 0) + 1} {locationUnit}</DialogTitle>
-          <DialogDescription>{snapshotPreview ? `${snapshotPreview.meta.tier} · ${snapshotPreview.meta.engine_id} · schema ${snapshotPreview.meta.schema_version}` : ''}</DialogDescription>
+          <DialogDescription className="flex flex-wrap gap-1.5">
+            {snapshotPreview && <>
+              <Badge>{snapshotPreview.meta.tier}</Badge>
+              <Badge className="max-w-full whitespace-normal wrap-anywhere">{snapshotPreview.meta.engine_id}</Badge>
+              <Badge>schema {snapshotPreview.meta.schema_version}</Badge>
+            </>}
+          </DialogDescription>
           <pre className="folio-scroll mt-3 max-h-[60vh] overflow-auto rounded-lg border border-hairline bg-canvas p-3 font-mono text-[11px] text-ink-secondary">{snapshotPreview?.payload}</pre>
           <div className="mt-3 flex justify-end">
             <Button size="sm" variant="secondary" onClick={() => snapshotPreview && void copyTextToClipboard(snapshotPreview.payload, '快照 JSON', false)}>复制 JSON</Button>

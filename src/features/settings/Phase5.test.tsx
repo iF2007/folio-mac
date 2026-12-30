@@ -130,6 +130,9 @@ describe('Phase 5 CommandPalette and SystemToolsSection', () => {
     expect(screen.getByTestId('app-update-status-badge')).toHaveTextContent('发现新版本 v0.1.2-alpha.1')
     expect(screen.getByTestId('app-update-progress')).toHaveTextContent('正在下载更新包')
     expect(screen.getByTestId('app-update-progress')).toHaveTextContent('50%')
+    const progress = screen.getByRole('progressbar', { name: '更新包下载进度' })
+    expect(progress).toHaveAttribute('aria-valuenow', '50')
+    expect(progress).toHaveAttribute('aria-valuemax', '100')
     expect(screen.getByRole('button', { name: '安装更新' })).toBeDisabled()
 
     fireEvent.click(screen.getByTestId('open-release-page-btn'))
@@ -153,6 +156,7 @@ describe('Phase 5 CommandPalette and SystemToolsSection', () => {
 
     rerender(<SystemToolsSection {...props} updateProgress={{ stage: 'completed', downloaded_bytes: 10_000_000 }} />)
     expect(screen.getByTestId('app-update-status-badge')).toHaveTextContent('更新包已准备好')
+    expect(screen.queryByRole('progressbar', { name: '更新包下载进度' })).not.toBeInTheDocument()
     expect(screen.getByText('请在访达中手动替换应用。')).toBeVisible()
 
     rerender(<SystemToolsSection {...props} />)

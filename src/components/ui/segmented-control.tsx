@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 
 export interface SegmentedControlOption<T extends string = string> {
@@ -43,28 +44,22 @@ export function SegmentedControl<T extends string = string>({
         const active = value === option.value
         const isDisabled = disabled || Boolean(option.disabled)
         return (
-          <button
+          <Button
             key={option.value}
             type="button"
+            size="sm"
+            variant={active ? 'default' : 'ghost'}
             aria-pressed={active}
             aria-label={option.ariaLabel}
             disabled={isDisabled}
             data-testid={
               option.testId ?? (testIdPrefix ? `${testIdPrefix}-${option.value}` : undefined)
             }
-            onClick={() => {
-              if (!isDisabled) onValueChange(option.value)
-            }}
-            className={cn(
-              'inline-flex items-center justify-center gap-1 rounded-[5px] font-medium whitespace-nowrap select-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue disabled:pointer-events-none disabled:opacity-50 cursor-pointer',
-              size === 'sm' ? 'h-6 px-2 text-xs' : 'h-7 px-2.5 text-xs',
-              active
-                ? 'bg-accent-blue-btn text-white shadow-xs ring-1 ring-accent-blue/60'
-                : 'text-ink-secondary hover:bg-surface-elevated hover:text-ink',
-            )}
+            onClick={() => onValueChange(option.value)}
+            className={cn('gap-1 rounded-[5px]', size === 'sm' && 'h-6 px-2')}
           >
             {option.label}
-          </button>
+          </Button>
         )
       })}
     </div>

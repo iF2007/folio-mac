@@ -226,15 +226,12 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
   it('DictPopover exposes manual companion fallback, uses theme-aware prose, and closes on Escape', () => {
     const onExplain = vi.fn()
     const onClose = vi.fn()
-    render(
-      <DictPopover
-        query="attention"
-        result={null}
-        loading={false}
-        onClose={onClose}
-        onExplainWithCompanion={onExplain}
-      />,
-    )
+    const props = { query: 'attention', result: null, onClose, onExplainWithCompanion: onExplain }
+    const { rerender } = render(<DictPopover {...props} loading />)
+    expect(screen.getByRole('status')).toHaveTextContent('正在查词…')
+    expect(screen.queryByRole('button', { name: '用伴读解释' })).not.toBeInTheDocument()
+
+    rerender(<DictPopover {...props} loading={false} />)
     expect(screen.getByText('本地词典未找到释义。')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '用伴读解释' }))
     expect(onExplain).toHaveBeenCalledWith('attention')
@@ -280,12 +277,46 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     expect(screen.getByText('BLEU')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: '手册' })).toHaveAttribute('href', 'https://example.com/manual')
     expect(screen.queryByTestId('citation-chip-9')).not.toBeInTheDocument()
-    fireEvent.click(screen.getByTestId('citation-chip-1'))
+    const citation = screen.getByRole('button', { name: '[1]' })
+    expect(citation).toBe(screen.getByTestId('citation-chip-1'))
+    fireEvent.click(citation)
     expect(onJump).toHaveBeenCalledWith(cite)
 
     const text = container.textContent ?? ''
     for (const banned of BANNED_COPY_WORDS) expect(text).not.toContain(banned)
     for (const excluded of EXCLUDED_SCOPE_TERMS) expect(text).not.toContain(excluded)
+  })
+
+  it('distinguishes an unread readiness result from disabled or offline chat', () => {
+    const props = { bookTitle: null, messages: [], loading: false, error: null, attachedSelection: null,
+      attachedRegionLabel: null, onClearSelection: vi.fn(), onSend: vi.fn(), onJumpToCitation: vi.fn() }
+    const route = { capability: 'chat', enabled: true, target: 'cloud', provider_id: 'anthropic', model_id: null, fallback_policy: 'never_escalate_to_cloud' } as const
+    const { rerender } = render(<CompanionPanel {...props} chatRoute={route} modelConfigured={null} />)
+    expect(screen.getByText('问答状态未检测')).toBeVisible()
+    rerender(<CompanionPanel {...props} chatRoute={route} modelConfigured={false} offlineLock />)
+    expect(screen.getByText('离线锁限制云端问答')).toBeVisible()
+    rerender(<CompanionPanel {...props} chatRoute={{ ...route, enabled: false }} modelConfigured={false} />)
+    expect(screen.getByText('问答路由已关闭')).toBeVisible()
+  })
+
+  it('keeps the companion draft on Shift+Enter and IME confirmation, then sends it once on Enter', () => {
+    const onSend = vi.fn()
+    render(
+      <CompanionPanel bookTitle={sampleBook.title} messages={[]} loading={false} error={null}
+        attachedSelection={null} attachedRegionLabel={null} onClearSelection={vi.fn()}
+        onSend={onSend} onJumpToCitation={vi.fn()} />,
+    )
+    const input = screen.getByRole('textbox', { name: '伴读提问输入' })
+    fireEvent.change(input, { target: { value: ' 请解释这段话 ' } })
+    for (const event of [{ shiftKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+      expect(fireEvent.keyDown(input, { key: 'Enter', ...event })).toBe(true)
+      expect(onSend).not.toHaveBeenCalled()
+      expect(input).toHaveValue(' 请解释这段话 ')
+    }
+    expect(fireEvent.keyDown(input, { key: 'Enter' })).toBe(false)
+    expect(onSend.mock.calls).toEqual([['请解释这段话', 'default']])
+    expect(input).toHaveValue('')
+    expect(screen.getByRole('button', { name: '发送问题' })).toBeDisabled()
   })
 
   it('ExcerptsView supports inline note editing, jump, and delete confirmation', () => {
@@ -604,6 +635,12 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     fireEvent.click(await screen.findByRole('button', { name: '重排当前页' }))
     expect(onReparse).toHaveBeenLastCalledWith('flash')
     expect(screen.getByText('原版缩放')).toBeInTheDocument()
+    expect(screen.getAllByRole('slider')).toHaveLength(3)
+    expect(screen.queryByRole('slider', { name: '预载页数' })).not.toBeInTheDocument()
+    fireEvent.change(screen.getByRole('slider', { name: '字号' }), { target: { value: '18' } })
+    expect(baseProps.onTypographyChange).toHaveBeenLastCalledWith({ font_size_px: 18 })
+    fireEvent.click(screen.getByRole('button', { name: '衬线' }))
+    expect(baseProps.onTypographyChange).toHaveBeenLastCalledWith({ font_family: 'serif' })
 
     rerender(<ReaderView {...baseProps} book={imgBook} />)
     await waitFor(() => {
@@ -1294,7 +1331,7 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     expect(document.body.style.userSelect).not.toBe('none')
   })
 
-  it('adapts ReaderView reparse tier options across mineru_local (4), ovis_ocr3 (2), and paddleocr_vl (0)', async () => {
+  it('adapts reparse profiles to the OCR engine and shows its configured route', async () => {
     const onReparse = vi.fn()
     const baseProps = {
       book: { ...sampleBook, parse_tier: 'advanced' },
@@ -1334,6 +1371,7 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     expect(await screen.findByTestId('reader-active-ocr-badge')).toHaveTextContent(
       'MinerU 4.5.6（本地 ONNX）',
     )
+    expect(screen.getByTestId('reader-active-ocr-badge')).toHaveAttribute('data-state', 'unknown')
     fireEvent.click(screen.getByTestId('reader-reparse-tier-select'))
     expect(await screen.findAllByRole('option')).toHaveLength(4)
     // Close Select popup before rerendering with OvisOCR 3.0
@@ -1343,8 +1381,9 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     })
 
     // Switch to OvisOCR 3.0 -> strictly 3 profiles (basic/standard/advanced)
-    rerender(<ReaderView {...baseProps} ocrDescriptor={getOcrEngineDescriptor('ovis_ocr3')} />)
+    rerender(<ReaderView {...baseProps} ocrTarget="local" ocrDescriptor={getOcrEngineDescriptor('ovis_ocr3')} />)
     expect(screen.getByTestId('reader-active-ocr-badge')).toHaveTextContent('OvisOCR 3.0（本地 Metal）')
+    expect(screen.getByTestId('reader-active-ocr-badge')).toHaveAttribute('data-state', 'local')
     fireEvent.click(screen.getByTestId('reader-reparse-tier-select'))
     const ovisOptions = await screen.findAllByRole('option')
     expect(ovisOptions).toHaveLength(3)
@@ -1358,12 +1397,20 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     expect(onReparse).toHaveBeenLastCalledWith('advanced')
 
     // Switch to cloud structured OCR (paddleocr_vl) -> tier selector hidden, single action button shown
-    rerender(<ReaderView {...baseProps} ocrDescriptor={getOcrEngineDescriptor('paddleocr_vl')} />)
+    rerender(<ReaderView {...baseProps} ocrTarget="cloud" ocrDescriptor={getOcrEngineDescriptor('paddleocr_vl')} />)
     expect(screen.getByTestId('reader-active-ocr-badge')).toHaveTextContent('PaddleOCR-VL 1.8')
+    expect(screen.getByTestId('reader-active-ocr-badge')).toHaveAttribute('data-state', 'cloud')
     expect(screen.queryByTestId('reader-reparse-tier-select')).not.toBeInTheDocument()
     const cloudReparseBtn = screen.getByRole('button', { name: '使用当前引擎重排当前页' })
     fireEvent.click(cloudReparseBtn)
     expect(onReparse).toHaveBeenLastCalledWith('standard')
+
+    const disabled = { ...getOcrEngineDescriptor('paddleocr_vl'), provider_id: 'disabled', display_name: '已关闭' }
+    rerender(<ReaderView {...baseProps} ocrTarget="cloud" ocrDescriptor={disabled} />)
+    const disabledBadge = screen.getByTestId('reader-active-ocr-badge')
+    expect(disabledBadge).toHaveTextContent('已关闭')
+    expect(disabledBadge).toHaveAttribute('data-state', 'disabled')
+    expect(disabledBadge).toHaveAttribute('title', '已关闭')
   })
 
   it('ReflowPane empty-page copy reflects active OCR engine instead of hardcoding MinerU', () => {

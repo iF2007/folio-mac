@@ -45,9 +45,9 @@
 
   /* Signature semantic tokens: Amber strictly for 5-way sync highlights; Crisp Blue for focus/selection/streaming */
   --folio-amber: #d99b43;
-  --folio-amber-text: #d99b43;
+  --folio-amber-text: #efb766;
   --folio-amber-soft: oklch(0.72 0.12 72 / 0.16);
-  --folio-blue: #4f8ef7;
+  --folio-blue: #a1c5ff;
   --folio-blue-btn: #2860c8;
   --folio-blue-soft: oklch(0.65 0.17 258 / 0.24);
   --folio-blue-border: oklch(0.68 0.16 258 / 0.60);
@@ -56,13 +56,13 @@
   --folio-local-text: #34d399;
   --folio-local-bg: rgba(16, 185, 129, 0.14);
   --folio-local-border: rgba(52, 211, 153, 0.38);
-  --folio-cloud-text: #818cf8;
+  --folio-cloud-text: #a3aaff;
   --folio-cloud-bg: rgba(99, 102, 241, 0.16);
   --folio-cloud-border: rgba(129, 140, 248, 0.42);
 
-  --folio-ok: #4cb782;
+  --folio-ok: #68d5a3;
   --folio-warn: #d99b43;
-  --folio-danger: #f28b92;
+  --folio-danger: #ffa0a5;
   --folio-danger-btn: #b8323c;
 
   --folio-scrollbar-track: #17181b;
@@ -86,26 +86,26 @@
 
   /* 5-way sync highlight: crisp golden-amber */
   --folio-amber: #d97706;
-  --folio-amber-text: #b45309;
+  --folio-amber-text: #92400e;
   --folio-amber-soft: rgba(245, 158, 11, 0.12);
 
   /* Primary interactive blue */
-  --folio-blue: #2563eb;
+  --folio-blue: #1d4eb8;
   --folio-blue-btn: #2563eb;
   --folio-blue-soft: rgba(37, 99, 235, 0.10);
   --folio-blue-border: rgba(37, 99, 235, 0.38);
 
   /* Semantic Local (Emerald) vs Cloud (Indigo) route tokens */
-  --folio-local-text: #047857;
+  --folio-local-text: #076749;
   --folio-local-bg: rgba(16, 185, 129, 0.10);
   --folio-local-border: rgba(16, 185, 129, 0.34);
   --folio-cloud-text: #4338ca;
   --folio-cloud-bg: rgba(99, 102, 241, 0.10);
   --folio-cloud-border: rgba(99, 102, 241, 0.34);
 
-  --folio-ok: #059669;
+  --folio-ok: #056343;
   --folio-warn: #b45309;
-  --folio-danger: #dc2626;
+  --folio-danger: #b4232c;
   --folio-danger-btn: #dc2626;
   --folio-scrollbar-track: #f1f5f9;
   --folio-scrollbar-thumb: #94a3b8;

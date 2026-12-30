@@ -1,10 +1,10 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { useState } from 'react'
 import { describe, expect, it, vi } from 'vitest'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { MODEL_SOURCE_META, SERVICE_HUB_COPY } from '@/lib/copy'
 import { BANNED_COPY_WORDS, EXCLUDED_SCOPE_TERMS } from '@/test/copyPolicies'
-import { PROXY_PASSWORD_SECRET_ID, type AppSettings } from '@/lib/ipc'
+import { PROXY_PASSWORD_SECRET_ID, type AppSettings, type MemoryBudgetReport, type MinerUHealthStatus } from '@/lib/ipc'
 import {
   createDefaultAppSettings,
   DEFAULT_MODEL_DIR,
@@ -211,6 +211,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(memoryValue).not.toBeVisible()
     fireEvent.click(screen.getByText('内存与运行状态'))
     expect(memoryValue).toBeVisible()
+    expect(screen.getByRole('progressbar', { name: '预估内存峰值' })).toHaveAttribute('aria-valuemax', '16384')
     // Default hybrid_fast uses OvisOCR 3.0 Q4 (1,260 MB) + omlx (256) + mdx (24) = 1.5 GB
     expect(screen.getByTestId('memory-budget-value')).toHaveTextContent('1.5 / 16.0 GB')
 
@@ -1103,7 +1104,8 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
 
     ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
     const mineruProvider = FALLBACK_PROVIDERS.find((p) => p.id === 'mineru_local')!
-    const ggufModel = FALLBACK_MODELS.find((m) => m.entry.id === 'MinerU2.5-Pro-2605-1.2B-GGUF')!
+    const gguf = FALLBACK_MODELS.find((m) => m.entry.id === 'MinerU2.5-Pro-2605-1.2B-GGUF')!
+    const ggufModel = { ...gguf, entry: { ...gguf.entry, default_files: gguf.entry.default_files.map((f, i) => i ? { ...f, size_bytes: null } : f) } }
 
     const resolvers: Array<() => void> = []
     const onDownloadModel = vi.fn(
@@ -1158,7 +1160,13 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
         expect(screen.getByTestId('cancel-model-MinerU2.5-Pro-2605-1.2B-GGUF')).toBeInTheDocument()
       })
 
-      for (const resolve of resolvers) resolve()
+      await act(async () => resolvers[0]())
+      const progress = screen.getByRole('progressbar', { name: `${gguf.entry.display_name}下载进度` })
+      expect(progress).toHaveAttribute('aria-valuenow', '1')
+      expect(progress).toHaveAttribute('aria-valuemax', '2')
+      expect(progress).toHaveAttribute('aria-valuetext', '已完成 1 / 2 个文件')
+      expect(screen.getByTestId(`model-progress-${gguf.entry.id}`)).not.toHaveTextContent('%')
+      for (const resolve of resolvers.slice(1)) resolve()
 
       await waitFor(() => {
         expect(screen.getByTestId('download-model-MinerU2.5-Pro-2605-1.2B-GGUF')).toBeInTheDocument()
@@ -1310,9 +1318,12 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(isOvisOcrModelId('MinerU-4.5-standard')).toBe(false)
 
     ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
-    const installedOvisCatalog = FALLBACK_MODELS.map((m) =>
-      m.entry.id === 'OvisOCR3-GGUF' ? { ...m, installed: true } : m,
-    )
+    const gguf = FALLBACK_MODELS.find((m) => m.entry.id === 'MinerU2.5-Pro-2605-1.2B-GGUF')!
+    const catalog = FALLBACK_MODELS.map((m) => {
+      if ([gguf.entry.id, 'OvisOCR3-GGUF'].includes(m.entry.id)) return { ...m, installed: true }
+      if (m.entry.id === 'MinerU-4.5_models_onnx') return { ...m, installed_size_bytes: 8192 }
+      return m
+    })
 
     const spyGetSettings = vi
       .spyOn(ipc, 'getSettings')
@@ -1326,8 +1337,8 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     const spyListModels = vi
       .spyOn(ipc, 'listModelCatalog')
       .mockResolvedValueOnce(structuredClone(FALLBACK_MODELS))
-      .mockResolvedValue(installedOvisCatalog)
-    const spyGetMemory = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({
+      .mockResolvedValue(catalog)
+    const budget: MemoryBudgetReport = {
       device_profile: 'M1 Pro 16GB',
       total_unified_memory_mb: 16384,
       app_safe_limit_mb: 8704,
@@ -1341,8 +1352,10 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       vlm_idle_unload_secs: 90,
       translator_idle_unload_secs: 180,
       summary: 'ok',
-    })
-    const spySecrets = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([
+    }
+    const spyGetMemory = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValueOnce(budget)
+      .mockResolvedValue({ ...budget, running_local_providers: ['ovis_ocr3', 'mdx_local', 'mineru_local'] })
+    const spySecrets = vi.spyOn(ipc, 'getSecretStatus').mockRejectedValueOnce(new Error('读取凭据状态失败')).mockResolvedValue([
       { key_id: 'openai', configured: true },
       { key_id: 'textin_secret', configured: true },
     ])
@@ -1357,25 +1370,26 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     const spyTestConn = vi
       .spyOn(ipc, 'testProviderConnection')
       .mockResolvedValue(['OvisOCR3-Q4_K_M'])
+    let finishDownload!: () => void
+    const download = new Promise<void>((resolve) => { finishDownload = resolve })
+    const spyDownload = vi.spyOn(ipc, 'downloadModel').mockImplementation(async () => {
+      await download
+      return { target_path: '/tmp/folio-test-model', bytes_written: 32, sha256: '' }
+    })
+    const spyStop = vi.spyOn(ipc, 'stopMineru').mockResolvedValue()
+    const spyStart = vi.spyOn(ipc, 'startMineru').mockResolvedValue({ reachable: true, status: 'ok', endpoint: 'http://127.0.0.1:8000/v1' })
+    const panel = (settings?: AppSettings) => (
+      <TooltipProvider><ServiceHub settings={settings} offlineLock={false} initialTab="providers" initialProviderId="ovis_ocr3" onOfflineLockChange={vi.fn()} /></TooltipProvider>
+    )
 
     try {
       // Uninstalled state: shows one-click download button (703 MB), no API Key / custom gateway clutter
-      const firstRender = render(
-        <TooltipProvider>
-          <ServiceHub
-            offlineLock={false}
-            initialTab="providers"
-            initialProviderId="ovis_ocr3"
-            onOfflineLockChange={vi.fn()}
-          />
-        </TooltipProvider>,
-      )
+      const firstRender = render(panel())
 
       await waitFor(() => {
-        expect(screen.getByTestId('provider-editor-ovis_ocr3')).toBeInTheDocument()
+        expect(screen.getByRole('tab', { name: 'OvisOCR 3.0（本地 Metal）' })).toHaveAccessibleDescription('路由已选用 未下载 运行未检测')
       })
       expect(screen.getByTestId('local-vlm-ocr-summary')).toBeInTheDocument()
-      expect(screen.getByTestId('provider-tab-ovis_ocr3')).toHaveTextContent('已选用 · 未下载')
       expect(screen.getByTestId('provider-tab-ovis_ocr3')).not.toHaveTextContent('运行中')
       expect(screen.queryByPlaceholderText(SERVICE_HUB_COPY.apiKeyPlaceholder)).not.toBeInTheDocument()
       expect(screen.queryByTestId('custom-gateway-config')).not.toBeInTheDocument()
@@ -1396,36 +1410,61 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
         expect(screen.getByTestId('connection-test-result')).toHaveTextContent(/OvisOCR3-Q4_K_M/)
       })
 
+      fireEvent.click(screen.getByTestId('provider-tab-openai'))
+      expect(screen.getByRole('alert')).toHaveTextContent('读取凭据状态失败')
+      expect(screen.getByLabelText('API Key')).toHaveAccessibleDescription('未检测')
+      expect(screen.getByTestId('provider-tab-openai')).toHaveAccessibleDescription('路由未选用 凭据未检测')
       firstRender.unmount()
 
-      // OvisOCR is now downloaded. Only MinerU reports a healthy local service.
-      render(
-        <TooltipProvider>
-          <ServiceHub
-            offlineLock={false}
-            initialTab="providers"
-            initialProviderId="ovis_ocr3"
-            onOfflineLockChange={vi.fn()}
-          />
-        </TooltipProvider>,
-      )
+      // The next desktop report also observes managed processes and a loaded dictionary.
+      const secondRender = render(panel())
 
       const revealBtn = await screen.findByTestId('reveal-model-OvisOCR3-GGUF')
       const ovisTab = screen.getByTestId('provider-tab-ovis_ocr3')
-      expect(ovisTab).toHaveTextContent('已选用 · 本地已有')
-      expect(ovisTab).not.toHaveTextContent('运行中')
+      expect(ovisTab).toHaveAccessibleDescription('路由已选用 本地已有 运行中')
+      const summary = within(screen.getByTestId('provider-editor-ovis_ocr3')).getByRole('status', { name: '供应商状态' })
+      for (const label of ['路由已选用 · OCR', '本地已有', '运行中']) expect(within(summary).getByText(label)).toBeVisible()
       await waitFor(() => {
-        expect(screen.getByTestId('provider-tab-mineru_local')).toHaveTextContent('运行中')
-        expect(screen.getByTestId('provider-tab-mineru_local')).not.toHaveTextContent('已选用')
-        expect(screen.getByTestId('provider-tab-openai')).toHaveTextContent('已配置')
-        expect(screen.getByTestId('provider-tab-textin')).toHaveTextContent('未配置')
+        expect(screen.getByTestId('provider-tab-mineru_local')).toHaveAccessibleDescription('路由未选用 部分已有 运行中')
+        expect(screen.getByTestId('provider-tab-mdx_local')).toHaveAccessibleDescription('路由已选用 已加载')
+        expect(screen.getByTestId('provider-tab-openai')).toHaveAccessibleDescription('路由未选用 已配置')
+        expect(screen.getByTestId('provider-tab-textin')).toHaveAccessibleDescription('路由未选用 凭据未检测')
       })
 
       fireEvent.click(revealBtn)
       await waitFor(() => {
         expect(spyReveal).toHaveBeenCalledWith('OvisOCR3-GGUF')
       })
+
+      fireEvent.click(screen.getByTestId('provider-tab-textin'))
+      expect(screen.getByLabelText('Secret Code')).toHaveAccessibleDescription('已保存')
+      expect(screen.getByLabelText('App ID')).toHaveAccessibleDescription('未检测')
+
+      const mineru = screen.getByTestId('provider-tab-mineru_local')
+      fireEvent.click(mineru)
+      expect(screen.getByTestId('model-card-MinerU-4.5_models_onnx')).toHaveTextContent('文件不完整')
+      fireEvent.click(screen.getByTestId(`redownload-model-${gguf.entry.id}`))
+      await waitFor(() => expect(spyDownload).toHaveBeenCalledTimes(gguf.entry.default_files.length))
+      expect(mineru).toHaveAccessibleDescription('路由未选用 部分已有 下载中 运行中')
+      const model = within(screen.getByTestId(`model-card-${gguf.entry.id}`))
+      expect(model.getByText('本地已有')).toBeVisible()
+      expect(model.getByText('下载中')).toBeVisible()
+      expect(model.getByRole('progressbar', { name: `${gguf.entry.display_name}下载进度` })).toHaveAttribute('aria-valuenow', '0')
+      await act(async () => finishDownload())
+      await waitFor(() => expect(mineru).toHaveAccessibleDescription('路由未选用 部分已有 运行中'))
+      fireEvent.click(within(screen.getByTestId('mineru-service-controls')).getByRole('button', { name: '停止' }))
+      await waitFor(() => expect(mineru).toHaveAccessibleDescription('路由未选用 部分已有 已停止'))
+      expect(screen.getByRole('status', { name: 'MinerU 服务状态' })).toHaveTextContent('已停止')
+      const settings = createDefaultAppSettings()
+      settings.service_hub.routes = settings.service_hub.routes.map((r) => r.capability === 'ocr' ? { ...r, provider_id: 'mineru_local' } : r)
+      secondRender.rerender(panel(settings))
+      expect(mineru).toHaveAccessibleDescription('路由已选用 部分已有 已停止')
+      expect(ovisTab).toHaveAccessibleDescription('路由未选用 本地已有 运行中')
     } finally {
+      finishDownload()
+      spyDownload.mockRestore()
+      spyStop.mockRestore()
+      spyStart.mockRestore()
       delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
       spyGetSettings.mockRestore()
       spyGetPresets.mockRestore()
@@ -1436,6 +1475,112 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       spyHealth.mockRestore()
       spyReveal.mockRestore()
       spyTestConn.mockRestore()
+    }
+  })
+
+  it('keeps cloud route choice, credential status, offline restrictions and keyboard tab selection independent', async () => {
+    const settings = createDefaultAppSettings('cloud_lite')
+    const panel = (offlineLock: boolean) => <TooltipProvider><ServiceHub settings={settings} initialTab="providers" initialProviderId="deepseek" offlineLock={offlineLock} onOfflineLockChange={vi.fn()} /></TooltipProvider>
+    const { rerender } = render(panel(false))
+    const tab = screen.getByRole('tab', { name: 'DeepSeek' })
+    const keyInput = screen.getByLabelText('API Key')
+    expect(tab).toHaveAccessibleDescription('路由已选用 凭据未检测')
+    expect(keyInput).toHaveAccessibleDescription('未检测')
+    expect(screen.queryByText('未配置')).not.toBeInTheDocument()
+    expect(screen.getByRole('status', { name: '供应商状态' })).toHaveTextContent('路由已选用 · 问答、视觉、翻译')
+
+    fireEvent.change(keyInput, { target: { value: 'preview-test-value' } })
+    fireEvent.keyDown(keyInput, { key: 'Enter' })
+    await waitFor(() => expect(keyInput).toHaveAccessibleDescription('已保存'))
+    expect(tab).toHaveAccessibleDescription('路由已选用 已配置')
+    rerender(panel(true))
+    expect(tab).toHaveAccessibleDescription('路由已选用 已配置 离线锁限制')
+    expect(screen.getByTestId('test-connection-btn')).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: SERVICE_HUB_COPY.deleteKey }))
+    await waitFor(() => expect(keyInput).toHaveAccessibleDescription('未配置'))
+    expect(tab).toHaveAccessibleDescription('路由已选用 未配置 离线锁限制')
+
+    fireEvent.keyDown(tab, { key: 'Home' })
+    const ovis = screen.getByRole('tab', { name: 'OvisOCR 3.0（本地 Metal）', selected: true })
+    expect(ovis).toHaveFocus()
+    expect(ovis).toHaveAccessibleDescription('路由未选用 文件未检测 运行未检测')
+    expect(tab).toHaveAttribute('aria-selected', 'false')
+    expect(tab).toHaveAccessibleDescription('路由已选用 未配置 离线锁限制')
+    expect(screen.getByTestId('test-connection-btn')).toBeEnabled()
+    expect(screen.getByTestId('download-model-OvisOCR3-GGUF')).toBeDisabled()
+
+    const search = screen.getByRole('searchbox', { name: '筛选供应商' })
+    fireEvent.change(search, { target: { value: 'ollama' } })
+    const external = screen.getByRole('tab', { name: 'Ollama', selected: true })
+    expect(external).toHaveAttribute('tabindex', '0')
+    expect(external).toHaveAccessibleDescription('路由未选用 外部服务')
+    expect(screen.getByRole('tabpanel', { name: 'Ollama' })).toBeVisible()
+    const endpoint = screen.getByLabelText(SERVICE_HUB_COPY.baseUrlLabel)
+    fireEvent.change(endpoint, { target: { value: 'https://models.example/api' } })
+    expect(screen.getByTestId('test-connection-btn')).toBeDisabled()
+    fireEvent.change(endpoint, { target: { value: 'http://[::1]:11434/v1' } })
+    expect(screen.getByTestId('test-connection-btn')).toBeEnabled()
+  })
+
+  it('polls visible runtime status without overlap and preserves independent observations on failure and manual stop', async () => {
+    const { ipc } = await import('@/lib/ipc')
+    const { FALLBACK_PRESETS } = await import('./defaults')
+    const budget: MemoryBudgetReport = {
+      device_profile: 'Test', total_unified_memory_mb: 16384, app_safe_limit_mb: 8704, naive_sum_mb: 1000, peak_active_mb: 1000, resident_mb: 64,
+      active_local_providers: [], running_local_providers: ['ovis_ocr3', 'mineru_local'], mutual_exclusion_groups: [], over_safe_limit: false,
+      pressure_level: 'normal', vlm_idle_unload_secs: 90, translator_idle_unload_secs: 180, summary: '',
+    }
+    const health: MinerUHealthStatus = { reachable: true, status: 'ok', endpoint: 'http://127.0.0.1:8000/v1' }
+    vi.useFakeTimers()
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
+    vi.spyOn(ipc, 'getSettings').mockResolvedValue(createDefaultAppSettings())
+    vi.spyOn(ipc, 'getPresets').mockResolvedValue(FALLBACK_PRESETS)
+    vi.spyOn(ipc, 'listProviders').mockResolvedValue(FALLBACK_PROVIDERS)
+    vi.spyOn(ipc, 'listModelCatalog').mockRejectedValue(new Error('模型目录读取失败'))
+    vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([{ key_id: 'openai', configured: true }])
+    vi.spyOn(ipc, 'stopMineru').mockResolvedValue()
+    const memory = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue(budget)
+    const check = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue(health)
+    const onHealth = vi.fn()
+    const view = render(<ServiceHub offlineLock={false} initialTab="providers" initialProviderId="mineru_local" onOfflineLockChange={vi.fn()} onMineruHealthChange={onHealth} />)
+    try {
+      await act(async () => {})
+      expect(screen.getByRole('alert')).toHaveTextContent('模型目录读取失败')
+      const mineru = screen.getByTestId('provider-tab-mineru_local')
+      const ovis = screen.getByTestId('provider-tab-ovis_ocr3')
+      expect(mineru).toHaveAccessibleDescription('路由未选用 文件未检测 运行中')
+      expect(ovis).toHaveAccessibleDescription('路由已选用 文件未检测 运行中')
+      expect(screen.getByTestId('provider-tab-openai')).toHaveAccessibleDescription('路由未选用 已配置')
+
+      let finishBudget!: (result: MemoryBudgetReport) => void, finishHealth!: (result: MinerUHealthStatus) => void
+      memory.mockImplementationOnce(() => new Promise((resolve) => { finishBudget = resolve }))
+      check.mockImplementationOnce(() => new Promise((resolve) => { finishHealth = resolve }))
+      await act(() => vi.advanceTimersByTimeAsync(20_000))
+      expect(memory).toHaveBeenCalledTimes(2)
+      expect(check).toHaveBeenCalledTimes(2)
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: '停止' })) })
+      await act(async () => { finishBudget(budget); finishHealth(health) })
+      expect(mineru).toHaveAccessibleDescription('路由未选用 文件未检测 已停止')
+      expect(onHealth).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'stopped' }))
+
+      memory.mockRejectedValueOnce(new Error('进程列表不可读'))
+      check.mockRejectedValueOnce(new Error('服务检查失败'))
+      await act(() => vi.advanceTimersByTimeAsync(5_000))
+      expect(mineru).toHaveAccessibleDescription('路由未选用 文件未检测 运行未检测')
+      expect(ovis).toHaveAccessibleDescription('路由已选用 文件未检测 运行未检测')
+      expect(onHealth).toHaveBeenLastCalledWith(null)
+
+      fireEvent.click(screen.getByTestId('settings-tab-typography'))
+      await act(() => vi.advanceTimersByTimeAsync(10_000))
+      expect(memory).toHaveBeenCalledTimes(3)
+      expect(check).toHaveBeenCalledTimes(3)
+      fireEvent.click(screen.getByTestId('settings-tab-overview'))
+      await act(() => vi.advanceTimersByTimeAsync(5_000))
+      expect(memory.mock.calls.length).toBeGreaterThan(3)
+      expect(check).toHaveBeenCalledTimes(3)
+    } finally {
+      view.unmount(); vi.useRealTimers(); vi.restoreAllMocks()
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
     }
   })
 

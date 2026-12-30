@@ -1,13 +1,14 @@
-import { Check, Globe, KeyRound, Trash2 } from 'lucide-react'
+import { Check, Globe, Trash2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { Badge } from '@/components/ui/badge'
+import { StatusBadge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { LabeledInput, SectionCard } from '@/components/ui/section'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { PROXY_PASSWORD_SECRET_ID, type CustomProxyProtocol, type ProxyConfig, type ProxyMode } from '@/lib/ipc'
 
 export interface ProxySettingsCardProps {
-  proxy: ProxyConfig; passwordConfigured: boolean; saving?: boolean
+  proxy: ProxyConfig; passwordConfigured: boolean | undefined; saving?: boolean
   onSaveProxy: (next: ProxyConfig) => void | Promise<void>
   onSaveProxyPassword: (password: string) => void | boolean | Promise<void | boolean>
   onDeleteProxyPassword: () => void | Promise<void>
@@ -22,6 +23,10 @@ const PROXY_PROTOCOL_OPTIONS: ReadonlyArray<{ value: CustomProxyProtocol; label:
   { value: 'http', label: 'HTTP' }, { value: 'socks5', label: 'SOCKS5' },
 ]
 const STRICT_DIGITS_RE = /^\d+$/
+
+const PASSWORD_STATUS_LABELS = {
+  saved: '已存密码', unconfigured: '未存密码', unknown: '密码状态未知', working: '正在保存密码', error: '密码保存失败',
+} as const
 
 function parseStrictPort(portRaw: string): number | null {
   const trimmed = portRaw.trim()
@@ -62,7 +67,7 @@ export function ProxySettingsCard({ proxy, passwordConfigured, saving = false, o
   const [portText, setPortText] = useState(String(proxy.port || 7890))
   const [username, setUsername] = useState(proxy.username ?? '')
   const [passwordDraft, setPasswordDraft] = useState('')
-  const [savingPassword, setSavingPassword] = useState(false)
+  const [passwordSave, setPasswordSave] = useState<'idle' | 'working' | 'error'>('idle')
   const [validationError, setValidationError] = useState<string | null>(null)
 
   useEffect(() => {
@@ -71,6 +76,8 @@ export function ProxySettingsCard({ proxy, passwordConfigured, saving = false, o
   }, [proxy.mode, proxy.protocol, proxy.host, proxy.port, proxy.username])
 
   const normalizedUsername = username.trim() || null
+  const passwordState = passwordSave !== 'idle' ? passwordSave
+    : passwordConfigured === undefined ? 'unknown' : passwordConfigured ? 'saved' : 'unconfigured'
   const isDirty = mode !== proxy.mode || protocol !== proxy.protocol || host.trim() !== proxy.host.trim()
     || (parseStrictPort(portText) ?? -1) !== proxy.port || normalizedUsername !== (proxy.username?.trim() || null)
 
@@ -88,9 +95,13 @@ export function ProxySettingsCard({ proxy, passwordConfigured, saving = false, o
   }
   const handleSavePassword = async () => {
     const trimmed = passwordDraft.trim()
-    if (!trimmed || savingPassword) return
-    setSavingPassword(true)
-    try { if ((await onSaveProxyPassword(trimmed)) !== false) setPasswordDraft('') } finally { setSavingPassword(false) }
+    if (!trimmed || saving || passwordSave === 'working') return
+    setPasswordSave('working')
+    try {
+      if ((await onSaveProxyPassword(trimmed)) === false) { setPasswordSave('error'); return }
+      setPasswordDraft((draft) => draft.trim() === trimmed ? '' : draft)
+      setPasswordSave('idle')
+    } catch { setPasswordSave('error') }
   }
 
   return (
@@ -118,10 +129,10 @@ export function ProxySettingsCard({ proxy, passwordConfigured, saving = false, o
               onChange={(v) => { setHost(v); if (validationError) setValidationError(null) }} />
             <div className="space-y-1.5 text-xs">
               <label htmlFor="proxy-port-input" className="flex h-5 items-center text-ink-secondary">端口</label>
-              <input id="proxy-port-input" type="text" inputMode="numeric" value={portText}
+              <Input id="proxy-port-input" type="text" inputMode="numeric" value={portText}
                 onChange={(e) => { setPortText(e.target.value); if (validationError) setValidationError(null) }}
                 placeholder="7890" data-testid="proxy-port-input"
-                className="h-8 w-full rounded-md border border-hairline bg-surface px-2.5 font-mono text-xs text-ink tabular-nums placeholder:text-ink-muted focus:border-accent-blue focus:outline-none" />
+                className="bg-surface font-mono tabular-nums" />
             </div>
           </div>
 
@@ -131,20 +142,20 @@ export function ProxySettingsCard({ proxy, passwordConfigured, saving = false, o
             <div className="space-y-1.5 text-xs">
               <div className="flex h-5 items-center justify-between gap-2">
                 <label htmlFor={`secret-${PROXY_PASSWORD_SECRET_ID}`} className="text-ink-secondary">密码（可选，加密存储）</label>
-                <Badge tone={passwordConfigured ? 'ok' : 'neutral'} data-testid="proxy-password-status">
-                  <KeyRound className="h-3 w-3" aria-hidden="true" /><span>{passwordConfigured ? '已存密码' : '未存密码'}</span>
-                </Badge>
+                <StatusBadge state={passwordState} label={PASSWORD_STATUS_LABELS[passwordState]} role="status" data-testid="proxy-password-status" />
               </div>
               <div className="flex items-center gap-1.5">
-                <input id={`secret-${PROXY_PASSWORD_SECRET_ID}`} type="password" value={passwordDraft} onChange={(e) => setPasswordDraft(e.target.value)}
+                <Input id={`secret-${PROXY_PASSWORD_SECRET_ID}`} type="password" value={passwordDraft}
+                  onChange={(e) => { setPasswordDraft(e.target.value); if (passwordSave === 'error') setPasswordSave('idle') }}
                   onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); if (!e.nativeEvent.isComposing && e.keyCode !== 229) void handleSavePassword() } }}
                   data-testid="proxy-password-input"
-                  className="h-8 min-w-0 flex-1 rounded-md border border-hairline bg-surface px-2.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none" />
-                <Button type="button" size="md" variant="secondary" disabled={!passwordDraft.trim() || saving || savingPassword} data-testid="proxy-password-save" onClick={() => void handleSavePassword()}>
+                  className="min-w-0 flex-1 bg-surface font-mono" />
+                <Button type="button" size="md" variant="secondary" disabled={!passwordDraft.trim() || saving || passwordSave === 'working'} data-testid="proxy-password-save" onClick={() => void handleSavePassword()}>
                   <Check className="h-3.5 w-3.5" aria-hidden="true" /><span>保存密码</span>
                 </Button>
                 {passwordConfigured && (
-                  <Button type="button" size="icon" variant="ghost" disabled={saving} data-testid="proxy-password-delete" aria-label="删除代理密码" onClick={() => void onDeleteProxyPassword()}>
+                  <Button type="button" size="icon" variant="ghost" disabled={saving || passwordSave === 'working'} data-testid="proxy-password-delete" aria-label="删除代理密码"
+                    onClick={() => { setPasswordSave('idle'); void onDeleteProxyPassword() }}>
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                   </Button>
                 )}
@@ -156,7 +167,8 @@ export function ProxySettingsCard({ proxy, passwordConfigured, saving = false, o
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-2.5">
             <span className="text-[11px] text-ink-muted">
-              {isDirty ? <span className="font-medium text-amber-text">有未保存的修改</span> : '本机回环地址始终直连。'}
+              {saving ? <StatusBadge state="working" label="正在保存代理" />
+                : isDirty ? <StatusBadge state="warning" label="有未保存的修改" /> : '本机回环地址始终直连。'}
             </span>
             <Button type="button" size="sm" variant={isDirty ? 'default' : 'secondary'} disabled={saving} data-testid="proxy-save-btn" onClick={handleApplyProxy}>保存代理</Button>
           </div>

@@ -603,6 +603,8 @@ describe('Quiet Atelier Shell', () => {
       fireEvent.click(screen.getByTestId('quick-routing-open-settings'))
       expect(await screen.findByRole('heading', { name: '服务与模型' })).toBeInTheDocument()
       expect(screen.getByTestId('settings-tab-routing')).toHaveAttribute('aria-selected', 'true')
+      expect(spyHealth).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByTestId('settings-tab-providers'))
       await waitFor(() => {
         expect(spyHealth).toHaveBeenCalled()
       })
@@ -1279,7 +1281,7 @@ describe('Quiet Atelier Shell', () => {
       await waitFor(() => {
         expect(screen.queryByTestId('ocr-readiness-pill')).not.toBeInTheDocument()
       })
-      expect(screen.queryByRole('button', { name: 'MinerU 未运行，去配置' })).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'MinerU 服务不可达，查看配置' })).not.toBeInTheDocument()
     } finally {
       unmountApp?.()
       delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
@@ -2298,7 +2300,7 @@ describe('Quiet Atelier Shell', () => {
 
       // F-H2: Go back to Library -> click MinerU readiness pill -> opens Settings -> providers -> mineru_local
       fireEvent.click(screen.getByRole('button', { name: '资源库' }))
-      const pill = await screen.findByRole('button', { name: 'MinerU 未运行，去配置' })
+      const pill = await screen.findByRole('button', { name: 'MinerU 服务不可达，查看配置' })
       fireEvent.click(pill)
       expect(await screen.findByTestId('settings-tab-providers')).toHaveAttribute(
         'aria-selected',

@@ -701,6 +701,7 @@ describe('Reader and settings async boundaries', () => {
     try {
       render(<App />)
       expect(await screen.findByTestId('nav-settings-update-dot')).toHaveAttribute('aria-label', '发现新版本 v0.1.2-alpha.1')
+      expect(screen.getByRole('button', { name: '设置' })).toHaveAccessibleDescription('发现新版本 v0.1.2-alpha.1')
       expect(screen.queryByText('发现新版本 v0.1.2-alpha.1')).not.toBeInTheDocument()
       expect(screen.queryByRole('button', { name: '查看更新' })).not.toBeInTheDocument()
       if (autoInstall) {

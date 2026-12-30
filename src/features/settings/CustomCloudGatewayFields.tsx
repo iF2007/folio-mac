@@ -1,3 +1,4 @@
+import { Badge } from '@/components/ui/badge'
 import { LabeledInput } from '@/components/ui/section'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { CAPABILITY_SHORT_LABELS } from '@/lib/copy'
@@ -55,22 +56,22 @@ export function CustomCloudGatewayFields({
         </div>
       </div>
 
-      <div className="space-y-1.5 text-xs">
-        <span className="block text-ink-secondary">支持的功能</span>
+      <fieldset className="text-xs">
+        <legend className="mb-1.5 text-ink-secondary">支持的功能</legend>
         <div className="flex flex-wrap gap-1.5">
           {CUSTOM_CLOUD_CAPABILITY_OPTIONS.map((cap) => {
             const checked = capabilities.includes(cap)
             return (
-              <label key={cap} data-testid={`${testIdPrefix}-cap-${cap}`}
-                className={cn('inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] transition-colors', checked ? 'border-cloud-border bg-cloud-bg font-medium text-cloud-text' : 'border-hairline bg-surface-elevated text-ink-secondary hover:text-ink')}
-              >
-                <input type="checkbox" checked={checked} onChange={() => onToggleCapability(cap)} className="h-3 w-3 accent-accent-blue" />
-                <span>{CAPABILITY_SHORT_LABELS[cap]}</span>
+              <label key={cap} data-testid={`${testIdPrefix}-cap-${cap}`} className="inline-flex cursor-pointer">
+                <Badge tone={checked ? 'cloud' : 'neutral'} className="rounded-md px-2 py-1 transition-colors">
+                  <input type="checkbox" checked={checked} onChange={() => onToggleCapability(cap)} className="h-3 w-3 accent-accent-blue" />
+                  {CAPABILITY_SHORT_LABELS[cap]}
+                </Badge>
               </label>
             )
           })}
         </div>
-      </div>
+      </fieldset>
 
       <div className="grid items-start gap-2.5 sm:grid-cols-2">
         <LabeledInput

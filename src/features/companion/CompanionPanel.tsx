@@ -1,15 +1,16 @@
-import { Check, History, Loader2, Plus, RefreshCw, Send, Settings2, Sparkles, Trash2, X } from 'lucide-react'
+import { History, Loader2, Plus, RefreshCw, Send, Settings2, Sparkles, Trash2, X } from 'lucide-react'
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { MarkdownContent } from '@/components/MarkdownContent'
-import { Badge } from '@/components/ui/badge'
+import { Badge, StatusBadge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ModelCombobox } from '@/components/ui/combobox'
+import { Textarea } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Select } from '@/components/ui/select'
 import { Tooltip } from '@/components/ui/tooltip'
 import { filterModelsForCapability } from '@/features/settings/defaults'
 import { compareProviderNames, type CapabilityRoute, type CitationCandidate, type ConversationRecord, type ProviderProfile } from '@/lib/ipc'
-import type { CompanionStreamStore } from './streamStore'
+import type { CompanionStreamSnapshot, CompanionStreamStore } from './streamStore'
 
 export { createCompanionStreamStore, type CompanionStreamSnapshot, type CompanionStreamStore } from './streamStore'
 
@@ -36,7 +37,7 @@ interface CompanionPanelProps {
   streamStore?: CompanionStreamStore
   conversations?: ConversationRecord[]
   activeConversationId?: string | null
-  modelConfigured?: boolean
+  modelConfigured?: boolean | null
   activeModelLabel?: string | null
   chatRoute?: CapabilityRoute | null
   providers?: ReadonlyArray<ProviderProfile>
@@ -66,41 +67,39 @@ function ReasoningBlock({ reasoning, streaming }: { reasoning?: string | null; s
   )
 }
 
-function StreamingAssistantBody({
-  msg,
-  streamStore,
-  onJumpToCitation,
-}: {
+interface MessageProps {
   msg: CompanionMessage
-  streamStore: CompanionStreamStore
-  onJumpToCitation: (citation: CitationCandidate) => void
-}) {
-  const snap = useSyncExternalStore(streamStore.subscribe, streamStore.getSnapshot, streamStore.getSnapshot)
-  const active = snap.msgId === msg.id
-  const content = active ? snap.content || msg.content : msg.content
-  const reasoning = active ? snap.reasoning || msg.reasoning_content : msg.reasoning_content
+  onJumpToCitation: CompanionPanelProps['onJumpToCitation']
+}
+
+function AssistantBody({ msg, snapshot, onJumpToCitation }: MessageProps & { snapshot?: CompanionStreamSnapshot }) {
+  const active = snapshot?.msgId === msg.id ? snapshot : undefined
+  const content = active?.content || msg.content
   return (
     <>
-      <ReasoningBlock reasoning={reasoning} streaming />
+      <ReasoningBlock reasoning={active?.reasoning || msg.reasoning_content} streaming={Boolean(snapshot)} />
       <div className="text-xs">
         {content ? (
-          <MarkdownContent content={content} citations={msg.citations ?? EMPTY_CITATIONS} onJumpToCitation={onJumpToCitation} streaming />
-        ) : <span className="text-ink-muted">正在生成…</span>}
-        <span className="ml-0.5 inline-block h-3 w-1.5 animate-pulse bg-accent-blue align-middle" aria-hidden="true" />
+          <>
+            <MarkdownContent content={content} citations={msg.citations ?? EMPTY_CITATIONS} onJumpToCitation={onJumpToCitation} streaming={Boolean(snapshot)} />
+            {msg.streaming && <span className="ml-0.5 inline-block h-3 w-1.5 bg-accent-blue align-middle motion-safe:animate-pulse" aria-hidden="true" />}
+          </>
+        ) : msg.streaming && <StatusBadge state="working" label="正在生成…" role="status" />}
       </div>
     </>
   )
+}
+
+function StreamingAssistantBody({ streamStore, ...props }: MessageProps & { streamStore: CompanionStreamStore }) {
+  const snapshot = useSyncExternalStore(streamStore.subscribe, streamStore.getSnapshot, streamStore.getSnapshot)
+  return <AssistantBody {...props} snapshot={snapshot} />
 }
 
 const MessageBubble = memo(function MessageBubble({
   msg,
   streamStore,
   onJumpToCitation,
-}: {
-  msg: CompanionMessage
-  streamStore?: CompanionStreamStore
-  onJumpToCitation: (citation: CitationCandidate) => void
-}) {
+}: MessageProps & { streamStore?: CompanionStreamStore }) {
   const bubbleCls = msg.role === 'user'
     ? 'ml-6 rounded-lg bg-accent-blue-soft px-2.5 py-2 text-ink'
     : 'rounded-lg border border-hairline bg-surface-elevated px-2.5 py-2 text-ink-secondary'
@@ -110,15 +109,7 @@ const MessageBubble = memo(function MessageBubble({
         msg.streaming && streamStore ? (
           <StreamingAssistantBody msg={msg} streamStore={streamStore} onJumpToCitation={onJumpToCitation} />
         ) : (
-          <>
-            <ReasoningBlock reasoning={msg.reasoning_content} />
-            <div className="text-xs">
-              {msg.content ? (
-                <MarkdownContent content={msg.content} citations={msg.citations ?? EMPTY_CITATIONS} onJumpToCitation={onJumpToCitation} />
-              ) : msg.streaming ? <span className="text-ink-muted">正在生成…</span> : null}
-              {msg.streaming && <span className="ml-0.5 inline-block h-3 w-1.5 animate-pulse bg-accent-blue align-middle" aria-hidden="true" />}
-            </div>
-          </>
+          <AssistantBody msg={msg} onJumpToCitation={onJumpToCitation} />
         )
       ) : (
         <div className="space-y-1.5">
@@ -131,22 +122,23 @@ const MessageBubble = memo(function MessageBubble({
             </blockquote>
           )}
           {msg.region_label && (
-            <div data-testid="companion-message-region" className="text-[10px] font-medium text-accent-blue">
+            <Badge tone="blue" data-testid="companion-message-region" className="max-w-full whitespace-normal wrap-anywhere">
               框选区域：{msg.region_label}
-            </div>
+            </Badge>
           )}
           <div className="whitespace-pre-wrap leading-relaxed">{msg.content}</div>
         </div>
       )}
       {msg.invalid_refs && msg.invalid_refs.length > 0 && (
-        <p className="mt-1.5 text-[10px] text-amber-text">已过滤无效引用编号：{msg.invalid_refs.join(', ')}</p>
+        <p className="mt-1.5 text-[11px] text-amber-text">
+          <StatusBadge state="warning" iconOnly aria-hidden="true" className="mr-1.5 align-text-bottom" />
+          已过滤无效引用编号：{msg.invalid_refs.join(', ')}
+        </p>
       )}
-      {msg.model && !msg.streaming && <p className="mt-1 text-[10px] font-mono text-ink-muted">{msg.model}</p>}
+      {msg.model && !msg.streaming && <Badge className="mt-1 max-w-full" title={msg.model}><span className="truncate font-mono">{msg.model}</span></Badge>}
     </div>
   )
 })
-
-const ICON_BTN_CLS = 'shrink-0 rounded p-1 text-ink-muted hover:bg-surface-elevated hover:text-ink cursor-pointer'
 
 export function CompanionPanel({
   bookTitle, messages, loading, error, attachedSelection, attachedRegionLabel, streamStore,
@@ -251,15 +243,15 @@ export function CompanionPanel({
         <div className="flex shrink-0 items-center gap-1">
           {onNewConversation && (
             <Tooltip content="新对话" side="bottom">
-              <button type="button" onClick={onNewConversation} aria-label="新对话" className={ICON_BTN_CLS}>
+              <Button type="button" size="icon" variant="ghost" onClick={onNewConversation} aria-label="新对话" className="size-7">
                 <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
+              </Button>
             </Tooltip>
           )}
           {onSelectConversation && (
             <Popover open={historyOpen} onOpenChange={setHistoryOpen}>
               <Tooltip content="历史对话" side="bottom">
-                <PopoverTrigger render={<button type="button" aria-label="历史对话" className={ICON_BTN_CLS}><History className="h-3.5 w-3.5" aria-hidden="true" /></button>} />
+                <PopoverTrigger render={<Button type="button" size="icon" variant="ghost" aria-label="历史对话" className="size-7"><History className="h-3.5 w-3.5" aria-hidden="true" /></Button>} />
               </Tooltip>
               <PopoverContent className="w-64 p-2">
                 <p className="px-2 pb-1.5 text-[11px] font-semibold text-ink">历史对话</p>
@@ -268,14 +260,14 @@ export function CompanionPanel({
                 ) : (
                   <ul className="folio-scroll max-h-60 space-y-1 overflow-y-auto">
                     {conversations.map((conv) => (
-                      <li key={conv.id} className={`flex items-center justify-between gap-1 rounded-md px-2 py-1.5 text-[11px] ${conv.id === activeConversationId ? 'bg-accent-blue-soft text-accent-blue' : 'text-ink-secondary hover:bg-surface'}`}>
-                        <button type="button" onClick={() => { onSelectConversation(conv.id); setHistoryOpen(false) }} className="min-w-0 flex-1 truncate text-left cursor-pointer">
-                          {conv.title || '未命名对话'}
-                        </button>
+                      <li key={conv.id} className="flex items-center gap-1">
+                        <Button type="button" size="sm" variant="ghost" aria-current={conv.id === activeConversationId ? 'true' : undefined} onClick={() => { onSelectConversation(conv.id); setHistoryOpen(false) }} className="min-w-0 flex-1 justify-start aria-[current=true]:bg-accent-blue-soft aria-[current=true]:text-accent-blue">
+                          <span className="truncate">{conv.title || '未命名对话'}</span>
+                        </Button>
                         {onDeleteConversation && (
-                          <button type="button" aria-label={`删除对话 ${conv.title}`} onClick={() => onDeleteConversation(conv.id)} className="shrink-0 p-0.5 text-ink-muted hover:text-ink cursor-pointer">
+                          <Button type="button" size="icon" variant="ghost" aria-label={`删除对话 ${conv.title}`} onClick={() => onDeleteConversation(conv.id)} className="size-7 shrink-0">
                             <Trash2 className="h-3 w-3" aria-hidden="true" />
-                          </button>
+                          </Button>
                         )}
                       </li>
                     ))}
@@ -291,25 +283,25 @@ export function CompanionPanel({
           />
           {onClose && (
             <Tooltip content="关闭伴读面板" side="bottom">
-              <button type="button" onClick={onClose} aria-label="关闭伴读面板" className={ICON_BTN_CLS}>
+              <Button type="button" size="icon" variant="ghost" onClick={onClose} aria-label="关闭伴读面板" className="size-7">
                 <X className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
+              </Button>
             </Tooltip>
           )}
         </div>
       </div>
 
       {onSwitchChatModel && chatProviders.length > 0 && (
-        <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-hairline bg-surface-elevated/45 px-2.5 py-1 text-[11px]">
+        <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-hairline bg-surface-elevated/45 px-2.5 py-1 text-[11px] [&>span]:min-w-0">
           <Popover open={modelPopoverOpen} onOpenChange={(next) => { setModelPopoverOpen(next); if (!next) setFetchError(null) }}>
             <Tooltip content="切换伴读模型" side="bottom">
               <PopoverTrigger render={
-                <button
-                  type="button" data-testid="companion-model-trigger" disabled={modelSwitching}
-                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded px-1.5 py-0.5 text-left text-[11px] text-ink-secondary transition-colors hover:bg-surface-elevated hover:text-ink"
+                <Button
+                  type="button" size="sm" variant="ghost" data-testid="companion-model-trigger" disabled={modelSwitching}
+                  className="min-w-0 justify-start px-1.5"
                 >
                   <span className="truncate font-mono">{activeModelLabel || '选择对话模型'}</span>
-                </button>
+                </Button>
               } />
             </Tooltip>
             <PopoverContent align="start" sideOffset={6} data-testid="companion-model-popover" className="w-72 space-y-2.5 p-3">
@@ -347,26 +339,28 @@ export function CompanionPanel({
                   }}
                 />
               </div>
-              {fetchError && <p role="alert" data-testid="companion-fetch-models-error" className="text-[11px] text-danger">{fetchError}</p>}
+              {fetchError && (
+                <p role="alert" data-testid="companion-fetch-models-error" className="text-[11px] text-danger wrap-anywhere">
+                  <StatusBadge state="error" iconOnly aria-hidden="true" className="mr-1.5 align-text-bottom" />{fetchError}
+                </p>
+              )}
               <p className="text-[10px] text-ink-muted">也会更新设置中的主问答路由。</p>
             </PopoverContent>
           </Popover>
           <div className="flex shrink-0 items-center gap-1">
             {modelSavedHint && (
-              <span data-testid="companion-model-saved-badge" className="inline-flex items-center gap-0.5 text-[10px] font-medium text-status-ok">
-                <Check className="h-3 w-3" aria-hidden="true" />已生效
-              </span>
+              <StatusBadge state="saved" label="已生效" role="status" data-testid="companion-model-saved-badge" />
             )}
             {onFetchProviderModels && (
               <Tooltip content="重新拉取当前供应商可用模型" side="bottom">
-                <button
-                  type="button" aria-label="重新拉取伴读模型" data-testid="companion-refresh-models-btn"
+                <Button
+                  type="button" size="icon" variant="ghost" aria-label="重新拉取伴读模型" data-testid="companion-refresh-models-btn"
                   disabled={fetchingModels || !selectedProvider}
                   onClick={() => { setModelPopoverOpen(true); void handleRefreshModels() }}
-                  className={ICON_BTN_CLS}
+                  className="size-7"
                 >
                   {fetchingModels ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /> : <RefreshCw className="h-3 w-3" aria-hidden="true" />}
-                </button>
+                </Button>
               </Tooltip>
             )}
           </div>
@@ -374,8 +368,11 @@ export function CompanionPanel({
       )}
 
       {!modelConfigured && (
-        <div className="mx-3 mt-2.5 flex items-center justify-between gap-2 rounded-md border border-amber-highlight/35 bg-amber-soft px-2.5 py-2 text-[11px] text-ink" data-testid="companion-unconfigured-banner">
-          <span>尚未配置对话模型或密钥。</span>
+        <div className="mx-2.5 mt-2.5 flex flex-wrap items-center justify-between gap-1.5" data-testid="companion-unconfigured-banner">
+          {chatRoute && (!chatRoute.enabled || chatRoute.target === 'disabled') ? <StatusBadge state="disabled" label="问答路由已关闭" />
+            : offlineLock && chatRoute?.target === 'cloud' ? <StatusBadge state="blocked" label="离线锁限制云端问答" />
+            : modelConfigured === null ? <StatusBadge state="unknown" label="问答状态未检测" />
+            : <StatusBadge state="warning" label="问答模型未就绪" />}
           {onOpenSettings && <Button size="sm" variant="secondary" onClick={onOpenSettings}><Settings2 className="h-3 w-3" aria-hidden="true" />去配置</Button>}
         </div>
       )}
@@ -390,31 +387,35 @@ export function CompanionPanel({
         ) : messages.map((msg) => <MessageBubble key={msg.id} msg={msg} streamStore={streamStore} onJumpToCitation={onJumpToCitation} />)}
 
         {loading && !messages.some((m) => m.streaming) && (
-          <div className="rounded-lg border border-hairline bg-surface-elevated px-3 py-2 text-ink-muted">正在检索原文并生成回答…</div>
+          <StatusBadge state="working" label="正在检索原文并生成回答…" role="status" />
         )}
-        {error && <div role="alert" className="rounded-md border border-amber-highlight/40 bg-amber-soft px-3 py-2 text-ink">{error}</div>}
+        {error && (
+          <div role="alert" className="rounded-md border border-danger/35 bg-danger/10 px-3 py-2 text-ink wrap-anywhere">
+            <StatusBadge state="error" iconOnly aria-hidden="true" className="mr-1.5 align-text-bottom" />{error}
+          </div>
+        )}
       </div>
 
       <div className="shrink-0 space-y-2 border-t border-hairline p-2.5">
         {(attachedSelection || attachedRegionLabel) && (
           <div data-testid="companion-attached-context" className="flex items-start justify-between gap-2 rounded-md border border-accent-blue-border/50 bg-surface-elevated px-2.5 py-1.5 text-[11px] text-ink-secondary">
             <div className="min-w-0 flex-1 space-y-0.5">
-              <div className="text-[10px] font-medium text-accent-blue">{attachedRegionLabel ? `已附框选 · ${attachedRegionLabel}` : '已附选中原文'}</div>
+              <Badge tone="blue" className="max-w-full whitespace-normal wrap-anywhere">{attachedRegionLabel ? `已附框选 · ${attachedRegionLabel}` : '已附选中原文'}</Badge>
               {attachedSelection && <p className="line-clamp-3 whitespace-pre-wrap leading-snug text-ink">{attachedSelection}</p>}
             </div>
-            <button type="button" onClick={onClearSelection} aria-label="移除引用上下文" className="shrink-0 text-ink-muted hover:text-ink cursor-pointer">
+            <Button type="button" size="icon" variant="ghost" onClick={onClearSelection} aria-label="移除引用上下文" className="size-6 shrink-0">
               <X className="h-3 w-3" aria-hidden="true" />
-            </button>
+            </Button>
           </div>
         )}
         <div className="flex items-end gap-1.5">
-          <textarea
+          <Textarea
             rows={2} value={input} onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); submit() }
             }}
             placeholder="针对文档内容提问…" aria-label="伴读提问输入"
-            className="flex-1 resize-none rounded-md border border-hairline bg-canvas px-2.5 py-1.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
+            className="min-w-0 flex-1 resize-none"
           />
           <Button size="sm" variant="default" onClick={submit} disabled={loading || !input.trim()} aria-label="发送问题">
             <Send className="h-3.5 w-3.5" aria-hidden="true" />

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { StatusBadge } from '@/components/ui/badge'
 import { parseBbox } from '@/lib/bbox'
 import type { NormalizedRect, ParsedBlockRow } from '@/lib/ipc'
 import { cn } from '@/lib/utils'
@@ -137,9 +138,7 @@ export function OriginalPdfPane({
   return (
     <div className="folio-scroll relative flex h-full w-full items-start justify-center overflow-auto bg-canvas p-5">
       {crosshairActive && (
-        <div role="status" className="pointer-events-none fixed bottom-6 left-1/2 z-30 -translate-x-1/2 rounded-full border border-accent-blue/40 bg-surface-elevated px-3 py-1 text-[11px] font-medium text-accent-blue shadow-lg">
-          拖曳框选区域提问，Esc 取消
-        </div>
+        <StatusBadge state="enabled" label="拖曳框选区域提问，Esc 取消" role="status" className="pointer-events-none fixed bottom-6 left-1/2 z-30 -translate-x-1/2 bg-surface-elevated shadow-lg" />
       )}
       <div
         ref={containerRef} data-testid="original-pdf-surface"
@@ -153,7 +152,7 @@ export function OriginalPdfPane({
       >
         {nativePdfAvailable ? (
           tileError ? (
-            <div className="flex h-96 w-72 items-center justify-center p-4 text-center text-xs text-amber-text">{tileError}</div>
+            <div className="flex h-96 w-72 items-center justify-center p-4"><StatusBadge state="error" label={tileError} role="alert" /></div>
           ) : (
             <img
               key={`${bookId}-${pageIdx}-${scale}-${tileNonce}`}
@@ -169,7 +168,7 @@ export function OriginalPdfPane({
           )
         ) : (
           <div className="flex h-[520px] w-[390px] items-center justify-center p-6 text-xs text-ink-muted" aria-label={`第 ${pageIdx + 1} 页占位`}>
-            <p>第 {pageIdx + 1} 页原版暂不可用</p>
+            <StatusBadge state="warning" label={`第 ${pageIdx + 1} 页原版暂不可用`} />
           </div>
         )}
 

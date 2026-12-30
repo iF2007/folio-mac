@@ -1,19 +1,23 @@
-import { ArrowRight, Check, Cpu, Loader2, Lock, LockOpen, Plus, Search, SlidersHorizontal, X } from 'lucide-react'
+import { ArrowRight, Check, Cpu, Plus, Search, SlidersHorizontal, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { ModelSourceSelector, PypiMirrorSelector } from '@/components/NetworkSourceControls'
 import { ProxySettingsCard } from '@/components/ProxySettingsCard'
-import { Badge } from '@/components/ui/badge'
+import { RouteTargetBadge, RouteTargetSelect, routeStripe } from '@/components/RouteTargetSelect'
+import { StatusBadge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ModelCombobox } from '@/components/ui/combobox'
 import { InfoHint } from '@/components/ui/info-hint'
+import { Input } from '@/components/ui/input'
+import { ProgressBar } from '@/components/ui/progress-bar'
 import { LabeledSelect, SectionCard, SettingSwitchRow } from '@/components/ui/section'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs'
+import { FontFamilySelect, TypographySliders } from '@/components/ui/typography-controls'
 import {
-  CAPABILITY_META, FONT_LABELS, MODE_META, MODEL_SOURCE_META, MODEL_VARIANT_HINTS,
+  CAPABILITY_META, MODE_META, MODEL_SOURCE_META, MODEL_VARIANT_HINTS,
   PRESET_META, PURPOSE_GROUP_META, SERVICE_HUB_COPY, SERVICE_HUB_TABS, SETUP_COPY, STATUS_COPY,
   TRANSLATION_TARGET_LANGS, VIEW_MODE_LABELS, type ServiceHubTab,
 } from '@/lib/copy'
@@ -37,9 +41,10 @@ import { CustomCloudGatewayFields, type CustomCloudWireProtocol } from './Custom
 import {
   buildRouteProviderPatch, buildRouteTargetOptions, buildRouteTargetPatch,
   computeDynamicMemoryMb, createDefaultAppSettings, DEFAULT_MODEL_DIR, DEFAULT_PROXY_CONFIG, FALLBACK_MODELS, FALLBACK_PRESETS,
-  FALLBACK_PROVIDERS, filterModelsForCapability, filterModelsForProvider, mergeRouteUpdate, pickModelForCapability,
+  FALLBACK_PROVIDERS, filterModelsForCapability, filterModelsForProvider, isModelDownloading, mergeRouteUpdate,
+  modelFileStatus, pickModelForCapability, providerRouteCapabilities, providerStatus,
 } from './defaults'
-import { canDownloadModel, ProviderEditor, validateHttpBaseUrl, type ConnectionTestResult, type SaveProviderConfigPayload, type TestConnectionDraftOptions } from './ProviderEditor'
+import { ProviderEditor, ProviderStatusBadges, validateHttpBaseUrl, type ConnectionTestResult, type SaveProviderConfigPayload, type TestConnectionDraftOptions } from './ProviderEditor'
 import { SystemToolsSection, type SystemToolsSectionProps } from './SystemToolsSection'
 import { useModelBatchDownload } from './useModelBatchDownload'
 
@@ -68,7 +73,7 @@ export interface ServiceHubProps extends Pick<SystemToolsSectionProps, 'updateEr
   settings?: AppSettings | null; onSaveSettings?: SaveSettings
   onProvidersChanged?: (providers: ProviderProfile[], descriptors?: OcrEngineDescriptor[]) => void
   onSecretsChanged?: () => void; onLibraryRestored?: () => void
-  onMineruHealthChange?: (health: MinerUHealthStatus) => void; onModelsChanged?: () => void
+  onMineruHealthChange?: (health: MinerUHealthStatus | null) => void; onModelsChanged?: () => void
   setupNeeded?: boolean; onOpenSetup?: () => void
 }
 
@@ -107,7 +112,7 @@ function BudgetNumberField({ spec, value, draft, onDraftChange, onCommit }: {
   return (
     <div className="space-y-1.5">
       <label htmlFor={`budget-${spec.key}`} className="flex h-5 items-center text-ink-secondary">{spec.label}</label>
-      <input
+      <Input
         id={`budget-${spec.key}`} type="number" min={spec.min} max={spec.max} value={draft ?? String(value)}
         onChange={(e) => onDraftChange(spec.key, e.target.value)}
         onBlur={(e) => {
@@ -116,7 +121,7 @@ function BudgetNumberField({ spec, value, draft, onDraftChange, onCommit }: {
           if (clamped !== value) onCommit(spec.key, clamped)
         }}
         onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) e.currentTarget.blur() }}
-        className="h-8 w-full rounded-md border border-hairline bg-canvas px-2.5 font-mono text-ink focus:border-accent-blue focus:outline-none"
+        className="bg-canvas font-mono"
       />
     </div>
   )
@@ -163,12 +168,6 @@ function generateCustomCloudId(name: string, existingIds: ReadonlySet<string>): 
 
 const DEFAULT_NEW_GW = { name: '', protocol: 'openai_compat' as CustomCloudWireProtocol, baseUrl: '', caps: ['chat', 'vision_qa', 'translation'] as CapabilityId[], models: '', notes: '' }
 const disableRoute = (r: CapabilityRoute): CapabilityRoute => ({ ...r, enabled: false, target: 'disabled', provider_id: null, model_id: null })
-const TYPOGRAPHY_RANGES = [
-  { key: 'font_size_px', label: '字号', min: 13, max: 22, step: 1, format: (v: number) => `${v} px` },
-  { key: 'line_height', label: '行高', min: 1.4, max: 2.1, step: 0.05, format: (v: number) => v.toFixed(2) },
-  { key: 'measure_ch', label: '栏宽', min: 52, max: 88, step: 2, format: (v: number) => `${v} ch` },
-  { key: 'preload_pages', label: '预载页数', min: 0, max: 5, step: 1, format: (v: number) => `前后 ${v} 页` },
-] as const
 const PANEL_SCROLL = 'folio-scroll min-h-0 flex-1 space-y-3 overflow-y-auto pb-6'
 
 export function ServiceHub({
@@ -183,17 +182,21 @@ export function ServiceHub({
   const [activeTab, setActiveTab] = useState<ServiceHubTab>(initialTab)
   const [presets, setPresets] = useState<PresetBundle>(FALLBACK_PRESETS)
   const [providers, setProviders] = useState<ProviderProfile[]>(FALLBACK_PROVIDERS)
-  const [config, setConfig] = useState<ServiceHubConfig>(() => ({ ...FALLBACK_PRESETS.hybrid_fast, offline_lock: offlineLock }))
+  const [config, setConfig] = useState<ServiceHubConfig>(() => settingsProp ? normalizeServiceHubConfig(settingsProp.service_hub) : { ...FALLBACK_PRESETS.hybrid_fast, offline_lock: offlineLock })
   const [proxyConfig, setProxyConfig] = useState<ProxyConfig>(() => ({ ...DEFAULT_PROXY_CONFIG }))
   const [proxySaving, setProxySaving] = useState(false)
   const [localSettings, setLocalSettings] = useState<AppSettings | null>(null)
   const appSettings = settingsProp ?? localSettings
   const [localTypography, setLocalTypography] = useState<ReaderTypography>(typographyProp ?? DEFAULT_TYPOGRAPHY)
-  const [models, setModels] = useState<ModelCatalogStatus[]>(FALLBACK_MODELS)
-  const [keyStatusMap, setKeyStatusMap] = useState<Record<string, boolean>>({})
+  const [catalog, setModels] = useState<ModelCatalogStatus[] | null>(null)
+  const models = catalog ?? FALLBACK_MODELS
+  const [keyStatusMap, setKeyStatusMap] = useState<Partial<Record<string, boolean>>>({})
   const [memoryReport, setMemoryReport] = useState<MemoryBudgetReport | null>(null)
   const [mineruHealth, setMineruHealth] = useState<MinerUHealthStatus | null>(null)
   const [mineruBusy, setMineruBusy] = useState(false)
+  const mineruOperation = useRef({ pending: false })
+  const runtimePoll = useRef<Promise<unknown> | null>(null)
+  const [budgetRevision, setBudgetRevision] = useState(0)
   const [selectedProviderId, setSelectedProviderId] = useState(initialProviderId)
   const [purposeFilter, setPurposeFilter] = useState<PurposeFilter>('all')
   const [providerQuery, setProviderQuery] = useState('')
@@ -207,7 +210,10 @@ export function ServiceHub({
   const [budgetDrafts, setBudgetDrafts] = useState<Partial<Record<BudgetNumericKey, string>>>({})
   const [saveBadge, setSaveBadge] = useState<'idle' | 'saving' | 'saved'>('idle')
   const saveBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  useEffect(() => () => { if (saveBadgeTimerRef.current) clearTimeout(saveBadgeTimerRef.current) }, [])
+  useEffect(() => () => {
+    if (saveBadgeTimerRef.current) clearTimeout(saveBadgeTimerRef.current)
+    mineruOperation.current = { pending: false }
+  }, [])
 
   const flashSavedBadge = () => {
     setSaveBadge('saved')
@@ -236,11 +242,34 @@ export function ServiceHub({
     return true
   }
 
-  async function restartMineruAfterDownload() {
+  function recordHealth(health: MinerUHealthStatus | null) {
+    setMineruHealth(health)
+    onMineruHealthChange?.(health)
+  }
+
+  async function observeMineru<T extends MinerUHealthStatus | null>(read: () => Promise<T>): Promise<T> {
+    const operation = { pending: true }
+    mineruOperation.current = operation
+    setMineruBusy(true)
     try {
-      const health = await restartMineruIfRunning()
-      if (health) { setMineruHealth(health); onMineruHealthChange?.(health) }
-    } catch (err: unknown) { notify(ipcErrorMessage(err, '模型已下载，但重启 MinerU 失败，请手动重启。'), 'error') }
+      const health = await read()
+      if (mineruOperation.current === operation) {
+        if (health?.status === 'stopped') setMemoryReport((report) => report && ({ ...report, running_local_providers: report.running_local_providers?.filter((id) => id !== 'mineru_local') }))
+        recordHealth(health)
+      }
+      return health
+    } catch (err) {
+      if (mineruOperation.current === operation) recordHealth(null)
+      throw err
+    } finally {
+      operation.pending = false
+      if (mineruOperation.current === operation) setMineruBusy(false)
+    }
+  }
+
+  async function restartMineruAfterDownload() {
+    try { await observeMineru(restartMineruIfRunning) }
+    catch (err: unknown) { notify(ipcErrorMessage(err, '模型已下载，但重启 MinerU 失败，请手动重启。'), 'error') }
   }
 
   const downloader = useModelBatchDownload({
@@ -254,7 +283,7 @@ export function ServiceHub({
     cancelFile: async (modelId, filename) => { if (desktopConnected) await ipc.cancelModelDownload(modelId, filename) },
     onCanceled: () => notify('已取消模型下载。', 'info'),
     onBatchFinished: async ({ modelId, completedAll }) => {
-      try { setModels(await ipc.listModelCatalog()) } catch { /* non-fatal */ }
+      try { setModels(await ipc.listModelCatalog()) } catch { setModels(null) }
       onModelsChanged?.()
       if (isMineruModelId(modelId)) await restartMineruAfterDownload()
       if (completedAll) notify(`模型下载完成：${modelsRef.current.find((m) => m.entry.id === modelId)?.entry.display_name ?? modelId}。`, 'ok')
@@ -276,38 +305,70 @@ export function ServiceHub({
   useEffect(() => {
     if (!desktopConnected) return
     let cancelled = false
-    Promise.all([onSaveSettings ? Promise.resolve(null) : ipc.getSettings(), ipc.getPresets(), ipc.listProviders(), ipc.listModelCatalog(), ipc.getMemoryBudget()])
-      .then(async ([settings, presetBundle, providerList, catalog, budget]) => {
-        if (cancelled) return
-        if (settings) {
-          const normalized = applyNormalizedSettings(settings, 'load')
-          setLocalTypography(normalized.typography); onOfflineLockSync?.(normalized.service_hub.offline_lock)
-        }
-        setPresets({
-          local_offline: normalizeServiceHubConfig(presetBundle.local_offline),
-          hybrid_fast: normalizeServiceHubConfig(presetBundle.hybrid_fast),
-          cloud_lite: normalizeServiceHubConfig(presetBundle.cloud_lite),
-        })
-        const resolved = resolveProvidersWithCustomGateways(providerList, configRef.current.custom_cloud_gateways)
-        providersRef.current = resolved; setProviders(resolved); setModels(catalog); setMemoryReport(budget)
-        const keyIds = Array.from(new Set([...resolved.map((p) => p.secret_key_id).filter((id): id is string => Boolean(id)), PROXY_PASSWORD_SECRET_ID, TEXTIN_APP_ID_SECRET_ID]))
-        const [statusesRes, healthRes] = await Promise.allSettled([keyIds.length ? ipc.getSecretStatus(keyIds) : Promise.resolve([]), ipc.checkMineruHealth()])
-        if (cancelled) return
-        if (statusesRes.status === 'fulfilled' && statusesRes.value.length) setKeyStatusMap(Object.fromEntries(statusesRes.value.map((st) => [st.key_id, st.configured])))
-        if (healthRes.status === 'fulfilled') { setMineruHealth(healthRes.value); onMineruHealthChange?.(healthRes.value) }
+    const reportError = (err: unknown) => { if (!cancelled) setLoadError(ipcErrorMessage(err, '读取服务配置失败。')) }
+    const load = async <T,>(request: Promise<T>, apply: (data: T) => void) => {
+      try { const data = await request; if (!cancelled) apply(data) } catch (err) { reportError(err) }
+    }
+    void load(ipc.listModelCatalog(), setModels)
+    void load(ipc.getPresets(), (bundle) => setPresets({
+      local_offline: normalizeServiceHubConfig(bundle.local_offline), hybrid_fast: normalizeServiceHubConfig(bundle.hybrid_fast),
+      cloud_lite: normalizeServiceHubConfig(bundle.cloud_lite),
+    }))
+    const settingsReady = onSaveSettings ? Promise.resolve() : load(ipc.getSettings(), (settings) => {
+      const normalized = applyNormalizedSettings(settings, 'load')
+      setLocalTypography(normalized.typography); onOfflineLockSync?.(normalized.service_hub.offline_lock)
+    })
+    const providerList = ipc.listProviders().catch((err) => { reportError(err); return FALLBACK_PROVIDERS })
+    void load(Promise.all([providerList, settingsReady]), ([list]) => {
+      const resolved = appSettingsRef.current ? resolveProvidersWithCustomGateways(list, configRef.current.custom_cloud_gateways) : list
+      providersRef.current = resolved; setProviders(resolved)
+      const keyIds = Array.from(new Set([...resolved.map((p) => p.secret_key_id).filter((id): id is string => Boolean(id)), PROXY_PASSWORD_SECRET_ID, TEXTIN_APP_ID_SECRET_ID]))
+      void load(ipc.getSecretStatus(keyIds), (statuses) => {
+        const initial = Object.fromEntries(statuses.map((st) => [st.key_id, st.configured]))
+        setKeyStatusMap((current) => ({ ...initial, ...current }))
       })
-      .catch((err: unknown) => { if (!cancelled) setLoadError(ipcErrorMessage(err, '读取服务配置失败。')) })
+    })
     return () => { cancelled = true }
   }, [desktopConnected])
 
   useEffect(() => {
-    if (!desktopConnected || (activeTab !== 'overview' && activeTab !== 'providers')) return
+    if (!desktopConnected) return
+    if (activeTab !== 'providers') setMineruHealth(null)
+    if (activeTab !== 'overview' && activeTab !== 'providers') return
     let cancelled = false
-    const timer = window.setInterval(() => {
-      void ipc.getMemoryBudget().then((budget) => { if (!cancelled) setMemoryReport(budget) }).catch(() => {})
-    }, 5_000)
-    return () => { cancelled = true; window.clearInterval(timer) }
-  }, [desktopConnected, activeTab])
+    let refreshing = false
+    let visibilityRevision = 0
+    let timer: number | undefined
+    const visible = () => !cancelled && !document.hidden
+    async function refresh() {
+      if (!visible() || refreshing) return
+      refreshing = true
+      const revision = visibilityRevision
+      // A tab switch can leave the previous view's IPC requests in flight.
+      if (runtimePoll.current) await runtimePoll.current
+      const operation = mineruOperation.current
+      if (visible() && !operation.pending) {
+        const current = () => visible() && revision === visibilityRevision && mineruOperation.current === operation
+        const poll = Promise.all([
+          ipc.getMemoryBudget().catch(() => null).then((budget) => { if (current()) setMemoryReport(budget) }),
+          activeTab === 'providers' && ipc.checkMineruHealth().catch(() => null).then((health) => { if (current()) recordHealth(health) }),
+        ])
+        runtimePoll.current = poll
+        await poll
+        if (runtimePoll.current === poll) runtimePoll.current = null
+      }
+      refreshing = false
+      if (visible()) timer = window.setTimeout(refresh, revision === visibilityRevision ? 5_000 : 0)
+    }
+    const onVisibility = () => {
+      visibilityRevision += 1
+      window.clearTimeout(timer)
+      if (document.hidden) { setMemoryReport(null); setMineruHealth(null) } else void refresh()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    void refresh()
+    return () => { cancelled = true; window.clearTimeout(timer); document.removeEventListener('visibilitychange', onVisibility) }
+  }, [desktopConnected, activeTab, budgetRevision])
 
   const persistSettings: SaveSettings = onSaveSettings ?? ((update, write = ipc.saveSettings) => {
     const saved = persistQueueRef.current.then(async () => applyNormalizedSettings(await write(update(appSettingsRef.current ?? await ipc.getSettings())), 'change'))
@@ -362,7 +423,7 @@ export function ServiceHub({
         if (onOfflineLockSync) onOfflineLockSync(saved.service_hub.offline_lock)
         else await onOfflineLockChange(saved.service_hub.offline_lock)
       }
-      if (desktopConnected && opts?.refreshBudget !== false && patch.service_hub) setMemoryReport(await ipc.getMemoryBudget())
+      if (desktopConnected && opts?.refreshBudget !== false && patch.service_hub) setBudgetRevision((value) => value + 1)
       flashSavedBadge()
     } catch (err: unknown) {
       if (patch.service_hub && appSettingsRef.current?.service_hub) {
@@ -437,11 +498,11 @@ export function ServiceHub({
   }
 
   async function handleDeleteKey(keyId: string) {
-    const prev = keyStatusMap[keyId] ?? false
-    setKeyStatusMap((p) => ({ ...p, [keyId]: false }))
-    if (!desktopConnected) return
-    try { await ipc.deleteSecret(keyId); onSecretsChanged?.() }
-    catch (err: unknown) { setKeyStatusMap((p) => ({ ...p, [keyId]: prev })); notify(ipcErrorMessage(err, '删除密钥失败。'), 'error') }
+    try {
+      if (desktopConnected) await ipc.deleteSecret(keyId)
+      setKeyStatusMap((p) => ({ ...p, [keyId]: false }))
+      if (desktopConnected) onSecretsChanged?.()
+    } catch (err: unknown) { notify(ipcErrorMessage(err, '删除密钥失败。'), 'error') }
   }
 
   async function handleDownloadModel(modelId: string, filename: string, options?: { skipRestart?: boolean; force?: boolean }): Promise<boolean> {
@@ -465,17 +526,17 @@ export function ServiceHub({
     const modelId = model.entry.id
     if (deletingModels[modelId]) return
     if (!desktopConnected) {
-      setModels((prev) => prev.map((m) => (m.entry.id === modelId ? { ...m, installed: false, deletable: false, installed_size_bytes: null } : m)))
+      setModels((prev) => prev?.map((m) => (m.entry.id === modelId ? { ...m, installed: false, deletable: false, installed_size_bytes: null } : m)) ?? null)
       notify(`已删除模型：${model.entry.display_name}（预览模式）。`, 'ok'); onModelsChanged?.(); return
     }
     setDeletingModels((prev) => ({ ...prev, [modelId]: true }))
     try {
       const outcome = await ipc.deleteModel(modelId)
       try { setModels(await ipc.listModelCatalog()) } catch {
-        setModels((prev) => prev.map((m) => (m.entry.id === modelId ? { ...m, installed: outcome.external_copy_present, deletable: false, installed_size_bytes: outcome.external_copy_present ? m.installed_size_bytes : null } : m)))
+        setModels((prev) => prev?.map((m) => (m.entry.id === modelId ? { ...m, installed: outcome.external_copy_present, deletable: false, installed_size_bytes: null } : m)) ?? null)
       }
       onModelsChanged?.()
-      if (isMineruModelId(modelId)) { try { const h = await ipc.checkMineruHealth(); setMineruHealth(h); onMineruHealthChange?.(h) } catch { /* non-fatal */ } }
+      if (isMineruModelId(modelId)) { try { await observeMineru(ipc.checkMineruHealth) } catch { /* model deletion succeeded */ } }
       notify(outcome.external_copy_present ? SERVICE_HUB_COPY.deleteModelExternalCopyNotice : `已删除模型：${model.entry.display_name}${outcome.freed_bytes > 0 ? `，已释放 ${formatModelBytes(outcome.freed_bytes)}` : ''}。`, outcome.external_copy_present ? 'info' : 'ok')
     } catch (err: unknown) { notify(ipcErrorMessage(err, '删除模型失败。'), 'error') }
     finally { setDeletingModels((prev) => { const next = { ...prev }; delete next[modelId]; return next }) }
@@ -490,8 +551,7 @@ export function ServiceHub({
     setTestingProviderId(providerId)
     try {
       if (providerId === 'mineru_local' && desktopConnected) {
-        const health = await ipc.checkMineruHealth()
-        setMineruHealth(health); onMineruHealthChange?.(health)
+        const health = await observeMineru(ipc.checkMineruHealth)
         recordTest(providerId, { ok: health.reachable, text: health.reachable ? 'MinerU 正在运行。' : health.status })
         return
       }
@@ -558,7 +618,7 @@ export function ServiceHub({
     const id = generateCustomCloudId(name, new Set([...providers.map((p) => p.id), ...(current.custom_cloud_gateways ?? []).map((g) => g.id)]))
     const gw: CustomCloudGateway = { id, name, protocol: newGw.protocol as ProviderProtocol, base_url: newGw.baseUrl.trim(), capabilities: [...newGw.caps], default_models: newGw.models.split(/[\n,，]/).map((s) => s.trim()).filter(Boolean), notes: newGw.notes.trim() || '用户自定义云端网关。' }
     await commitHub((latest) => ({ ...latest, custom_cloud_gateways: [...(latest.custom_cloud_gateways ?? []), gw] }), { syncProviders: true })
-    setAddingCloudGateway(false); setNewGw(DEFAULT_NEW_GW); setPurposeFilter('all'); setSelectedProviderId(id)
+    setAddingCloudGateway(false); setNewGw(DEFAULT_NEW_GW); openProvider(id)
   }
 
   async function handleDeleteCustomCloudGateway(gatewayId: string) {
@@ -577,15 +637,14 @@ export function ServiceHub({
 
   async function handleMineruAction(action: 'check' | 'start' | 'stop') {
     if (!desktopConnected) { notify(SERVICE_HUB_COPY.previewModeHint, 'info'); return }
-    setMineruBusy(true)
     try {
-      const health: MinerUHealthStatus = action === 'check'
-        ? await ipc.checkMineruHealth()
-        : action === 'start' ? await ipc.startMineru()
-          : (await ipc.stopMineru(), { reachable: false, status: 'stopped', endpoint: 'http://127.0.0.1:8000/v1' })
-      setMineruHealth(health); onMineruHealthChange?.(health)
+      await observeMineru(async () => {
+        if (action === 'check') return ipc.checkMineruHealth()
+        if (action === 'start') return ipc.startMineru()
+        await ipc.stopMineru()
+        return { reachable: false, status: 'stopped', endpoint: mineruHealth?.endpoint ?? providers.find((p) => p.id === 'mineru_local')?.base_url ?? '' }
+      })
     } catch (err: unknown) { notify(ipcErrorMessage(err, '操作 MinerU 失败。'), 'error') }
-    finally { setMineruBusy(false) }
   }
 
   const providerById = useMemo(() => new Map(providers.map((p) => [p.id, p])), [providers])
@@ -599,22 +658,20 @@ export function ServiceHub({
     return { flatFilteredIds: ids, flatIdxById: new Map(ids.map((id, i) => [id, i])) }
   }, [groupedProviders])
   const localModelsByProvider = useMemo(() => new Map(providers.filter((p) => p.kind === 'local').map((p) => [p.id, filterModelsForProvider(p.id, models)])), [providers, models])
-  const routedProviderIds = useMemo(() => {
-    const chat = config.routes.find((r) => r.capability === 'chat')
-    const chatPid = chat?.enabled && (chat.target === 'local' || chat.target === 'cloud') ? chat.provider_id : null
-    const set = new Set<string>()
-    for (const r of config.routes) {
-      if (!r.enabled || r.target === 'disabled') continue
-      const pid = r.target === 'follow_chat' ? chatPid : r.provider_id
-      if (pid) set.add(pid)
-    }
-    return set
-  }, [config.routes])
-  const runningLocalProviderIds = useMemo(() => {
-    const set = new Set<string>(memoryReport?.running_local_providers ?? [])
-    if (mineruHealth?.reachable) set.add('mineru_local')
-    return set
-  }, [memoryReport?.running_local_providers, mineruHealth?.reachable])
+  const routesLoaded = !desktopConnected || Boolean(appSettings)
+  const providerStatuses = useMemo(() => {
+    const selected = providerRouteCapabilities(config.routes)
+    return new Map(providers.map((provider) => {
+      const packs = localModelsByProvider.get(provider.id) ?? []
+      const downloading = packs.some((m) => isModelDownloading(m, downloader.batchDownloading, downloader.activeDownloads))
+      return [provider.id, providerStatus(provider, {
+        capabilities: routesLoaded ? selected.get(provider.id) ?? [] : undefined,
+        files: modelFileStatus(packs, catalog !== null, downloading), downloading,
+        keys: keyStatusMap, override: config.provider_overrides?.[provider.id], offlineLock,
+        running: memoryReport?.running_local_providers, health: mineruHealth,
+      })]
+    }))
+  }, [providers, config.routes, config.provider_overrides, routesLoaded, localModelsByProvider, catalog, downloader.batchDownloading, downloader.activeDownloads, keyStatusMap, offlineLock, memoryReport?.running_local_providers, mineruHealth])
 
   const dynamicMem = useMemo(() => computeDynamicMemoryMb(config, providers), [config, providers])
   const totalMb = memoryReport?.total_unified_memory_mb ?? config.memory_budget.total_unified_memory_mb
@@ -623,7 +680,6 @@ export function ServiceHub({
   const residentMb = desktopConnected && memoryReport ? memoryReport.resident_mb : 0
   const overLimit = peakMb > safeMb, totalGb = (totalMb / 1024).toFixed(1)
   const safePct = Math.min(100, Math.round((safeMb / Math.max(1, totalMb)) * 100))
-  const usedPct = Math.min(100, Math.round((peakMb / Math.max(1, totalMb)) * 100))
   const residentPct = Math.min(100, Math.round((residentMb / Math.max(1, totalMb)) * 100))
 
   const activeOcrRoute = useMemo(() => config.routes.find((r) => r.capability === 'ocr'), [config.routes])
@@ -636,9 +692,12 @@ export function ServiceHub({
   const normalizedActiveParseTier = useMemo(() => normalizeTierForEngine(activeOcrProviderId, config.default_parse_tier, ocrDescriptors), [activeOcrProviderId, config.default_parse_tier, ocrDescriptors])
   const normalizedActiveDpi = useMemo(() => normalizeDpiForEngine(activeOcrProviderId, config.memory_budget.pdf_render_dpi, ocrDescriptors), [activeOcrProviderId, config.memory_budget.pdf_render_dpi, ocrDescriptors])
   const hasEngineSpecificParseControls = Boolean(activeOcrDescriptor && (activeOcrDescriptor.supports_parse_tier || activeOcrDescriptor.supports_parse_mode || activeOcrDescriptor.supports_image_analysis || activeOcrDescriptor.allowed_dpi_values.length > 0))
-  const selectedProvider = providerById.get(selectedProviderId) ?? providers[0]
-  const selectedCustomGateway = useMemo(() => (config.custom_cloud_gateways ?? []).find((g) => g.id === selectedProvider.id), [config.custom_cloud_gateways, selectedProvider.id])
-  const scopedModels = localModelsByProvider.get(selectedProvider.id) ?? []
+  const selectedProvider = providerById.get(flatIdxById.has(selectedProviderId) ? selectedProviderId : flatFilteredIds[0])
+  const selectedCustomGateway = config.custom_cloud_gateways?.find((g) => g.id === selectedProvider?.id)
+
+  function openProvider(id: string) {
+    setPurposeFilter('all'); setProviderQuery(''); setSelectedProviderId(id); setActiveTab('providers')
+  }
 
   function handleProviderKeyDown(e: React.KeyboardEvent, idx: number) {
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key) || !flatFilteredIds.length) return
@@ -659,12 +718,7 @@ export function ServiceHub({
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5">
         <h1 className="text-base font-semibold tracking-tight text-ink">{SERVICE_HUB_COPY.heading}</h1>
         {saveBadge !== 'idle' && (
-          <Badge tone={saveBadge === 'saved' ? 'ok' : 'neutral'} role="status" aria-live="polite" data-testid="settings-autosave-status">
-            {saveBadge === 'saving'
-              ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-              : <Check className="h-3 w-3" aria-hidden="true" />}
-            <span>{saveBadge === 'saving' ? '正在保存…' : desktopConnected ? '已保存' : '已更新预览'}</span>
-          </Badge>
+          <StatusBadge state={saveBadge === 'saving' ? 'working' : 'saved'} label={saveBadge === 'saving' ? '正在保存…' : desktopConnected ? '已保存' : '已更新预览'} role="status" aria-live="polite" data-testid="settings-autosave-status" />
         )}
       </div>
       {loadError && <div role="alert" className="shrink-0 rounded-md border border-amber-highlight/40 bg-amber-soft px-3 py-1.5 text-xs text-ink">{loadError}</div>}
@@ -680,8 +734,7 @@ export function ServiceHub({
             <div className="flex flex-wrap items-center justify-between gap-3">
               <h2 className="text-xs font-semibold text-ink">{SERVICE_HUB_COPY.presetsTitle}</h2>
               <div className="flex items-center gap-2 rounded-md border border-hairline bg-surface-elevated px-2.5 py-1">
-                {offlineLock ? <Lock className="h-3.5 w-3.5 text-status-ok" aria-hidden="true" /> : <LockOpen className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />}
-                <span className="text-xs font-medium text-ink">{offlineLock ? STATUS_COPY.offlineLockOn : STATUS_COPY.offlineLockOff}</span>
+                <StatusBadge state={offlineLock ? 'offline' : 'online'} label={offlineLock ? STATUS_COPY.offlineLockOn : STATUS_COPY.offlineLockOff} />
                 <Switch aria-label={STATUS_COPY.offlineLockToggle} checked={offlineLock} data-testid="hub-offline-lock" onCheckedChange={(checked) => void commitHub((current) => ({ ...current, offline_lock: checked }), { syncOfflineLock: true })} />
               </div>
             </div>
@@ -689,16 +742,16 @@ export function ServiceHub({
               {PRESET_META.map((preset) => {
                 const active = config.preset === preset.id
                 return (
-                  <button
-                    key={preset.id} type="button" aria-pressed={active} onClick={() => void handleSelectPreset(preset.id)} data-testid={`preset-${preset.id}`}
-                    className={cn('flex min-w-0 cursor-pointer flex-col items-start rounded-lg border p-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue', active ? 'border-accent-blue bg-accent-blue-soft ring-1 ring-accent-blue/40' : 'border-hairline bg-surface-elevated hover:border-ink-muted')}
+                  <Button
+                    key={preset.id} type="button" variant={active ? 'selected' : 'secondary'} aria-pressed={active} onClick={() => void handleSelectPreset(preset.id)} data-testid={`preset-${preset.id}`}
+                    className="h-auto min-w-0 flex-col items-start justify-start gap-0 whitespace-normal rounded-lg p-2.5 text-left"
                   >
                     <span className="flex w-full items-center justify-between gap-2">
                       <span className={cn('text-xs font-semibold', active ? 'text-accent-blue' : 'text-ink')}>{preset.label}</span>
                       {active && <Check className="h-3.5 w-3.5 shrink-0 text-accent-blue" aria-hidden="true" />}
                     </span>
                     <span className="mt-1 block w-full break-words text-[11px] leading-snug text-ink-secondary">{preset.description}</span>
-                  </button>
+                  </Button>
                 )
               })}
             </div>
@@ -717,11 +770,10 @@ export function ServiceHub({
                 {residentMb > 0 && `当前占用 ${residentMb >= 1024 ? `${(residentMb / 1024).toFixed(1)} GB` : `${residentMb} MB`} · `}
                 预估峰值 {(peakMb / 1024).toFixed(1)} / {totalGb} GB
               </p>
-              <div className="relative h-2 w-full overflow-hidden rounded-full border border-hairline bg-surface-elevated" role="progressbar" aria-valuenow={peakMb} aria-valuemin={0} aria-valuemax={totalMb} aria-label="预估内存峰值">
-                <div className={cn('h-full transition-all', overLimit ? 'bg-amber-highlight/70' : 'bg-accent-blue/35')} style={{ width: `${usedPct}%` }} />
-                {residentMb > 0 && <div className="absolute bottom-0 left-0 top-0 bg-accent-blue transition-all" style={{ width: `${residentPct}%` }} title={`当前占用 ${residentMb} MB`} />}
-                <div className="absolute bottom-0 top-0 w-px bg-amber-highlight/80" style={{ left: `${safePct}%` }} title={`${(safeMb / 1024).toFixed(1)} GB 安全线`} />
-              </div>
+              <ProgressBar label="预估内存峰值" value={peakMb} max={totalMb} tone={overLimit ? 'amber' : 'blue'} className="h-2 border border-hairline [&>div:first-child]:opacity-45">
+                {residentMb > 0 && <span className="absolute inset-y-0 left-0 bg-accent-blue motion-safe:transition-[width]" style={{ width: `${residentPct}%` }} title={`当前占用 ${residentMb} MB`} />}
+                <span className="absolute inset-y-0 w-px bg-amber-highlight/80" style={{ left: `${safePct}%` }} title={`${(safeMb / 1024).toFixed(1)} GB 安全线`} />
+              </ProgressBar>
               <p className="text-[11px] text-ink-muted">安全线 {(safeMb / 1024).toFixed(1)} GB</p>
             </div>
           </details>
@@ -731,7 +783,7 @@ export function ServiceHub({
               <h2 className="text-xs font-semibold text-ink">{isMineruOcrActive ? '本地解析准备' : '本地下载源与镜像'}</h2>
               {isMineruOcrActive && setupNeeded && onOpenSetup && <Button size="sm" variant="default" onClick={onOpenSetup} data-testid="open-setup">{SETUP_COPY.title}</Button>}
               {isOvisOcrActive && !ovisModelStatus?.installed && (
-                <Button size="sm" variant="default" data-testid="overview-open-ovis-download" onClick={() => { setSelectedProviderId(OVIS_OCR3_PROVIDER_ID); setActiveTab('providers') }}>去下载 OvisOCR 3.0</Button>
+                <Button size="sm" variant="default" data-testid="overview-open-ovis-download" onClick={() => openProvider(OVIS_OCR3_PROVIDER_ID)}>{catalog && ovisModelStatus ? '去下载 OvisOCR 3.0' : '查看 OvisOCR 3.0 模型'}</Button>
               )}
             </div>
             <div className="space-y-1.5">
@@ -741,7 +793,7 @@ export function ServiceHub({
           </SectionCard>
 
           <ProxySettingsCard
-            proxy={proxyConfig} passwordConfigured={Boolean(keyStatusMap[PROXY_PASSWORD_SECRET_ID])} saving={proxySaving}
+            proxy={proxyConfig} passwordConfigured={keyStatusMap[PROXY_PASSWORD_SECRET_ID]} saving={proxySaving}
             onSaveProxy={handleSaveProxy} onSaveProxyPassword={(pwd) => handleSaveKey(PROXY_PASSWORD_SECRET_ID, pwd)}
             onDeleteProxyPassword={() => handleDeleteKey(PROXY_PASSWORD_SECRET_ID)}
           />
@@ -749,14 +801,11 @@ export function ServiceHub({
 
         {/* Tab 2: Providers */}
         <TabsPanel value="providers" className="flex min-h-0 flex-1 flex-col gap-3 pb-4">
-          <div role="group" aria-label="按功能目的筛选引擎与供应商" data-testid="purpose-filter-bar" className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-hairline bg-surface px-3 py-2">
+          <div data-testid="purpose-filter-bar" className="flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-lg border border-hairline bg-surface px-3 py-2">
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="mr-1 text-[11px] font-medium text-ink-muted">功能目的</span>
-              {[{ id: 'all' as const, label: '全部' }, ...PURPOSE_GROUP_META.map((p) => ({ id: p.id, label: p.shortLabel }))].map((pill) => (
-                <button key={pill.id} type="button" aria-pressed={purposeFilter === pill.id} data-testid={`purpose-filter-${pill.id}`} onClick={() => setPurposeFilter(pill.id)}
-                  className={cn('cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors', purposeFilter === pill.id ? 'border-accent-blue-border bg-accent-blue-soft text-accent-blue' : 'border-hairline bg-surface-elevated text-ink-secondary hover:text-ink')}
-                >{pill.label}</button>
-              ))}
+              <SegmentedControl<PurposeFilter> value={purposeFilter} onValueChange={setPurposeFilter} ariaLabel="按功能目的筛选引擎与供应商" testIdPrefix="purpose-filter"
+                options={[{ value: 'all', label: '全部' }, ...PURPOSE_GROUP_META.map((p) => ({ value: p.id, label: p.shortLabel }))]} />
             </div>
             <Button type="button" size="sm" variant="secondary" data-testid="add-custom-cloud-gateway-btn" onClick={() => { setNewGwError(null); setAddingCloudGateway((v) => !v) }}>
               <Plus className="h-3.5 w-3.5" aria-hidden="true" /><span>{SERVICE_HUB_COPY.addCustomCloudGateway}</span>
@@ -789,7 +838,7 @@ export function ServiceHub({
             <aside className="flex min-h-0 flex-col gap-2 rounded-lg border border-hairline bg-surface p-2.5">
               <div className="relative shrink-0">
                 <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" aria-hidden="true" />
-                <input type="search" value={providerQuery} onChange={(e) => setProviderQuery(e.target.value)} placeholder="筛选引擎、供应商或模型" aria-label="筛选供应商" className="h-8 w-full rounded-md border border-hairline bg-canvas pl-8 pr-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none" />
+                <Input type="search" value={providerQuery} onChange={(e) => setProviderQuery(e.target.value)} placeholder="筛选引擎、供应商或模型" aria-label="筛选供应商" className="bg-canvas pl-8 pr-2" />
               </div>
               <div ref={providerListRef} role="tablist" aria-label={SERVICE_HUB_COPY.poolTitle} aria-orientation="vertical" className="folio-scroll max-h-56 min-h-0 flex-1 space-y-3 overflow-y-auto pr-0.5 md:max-h-none">
                 {groupedProviders.map((group) => (
@@ -797,27 +846,18 @@ export function ServiceHub({
                     <div className={cn('px-1 text-[11px] font-semibold tracking-wide', group.kind === 'local' ? 'text-local-text' : 'text-cloud-text')}>{group.label}</div>
                     <div className="ml-2.5 space-y-0.5 border-l border-hairline/80 pl-2.5" data-testid={`provider-group-items-${group.id}`}>
                       {group.items.map((p) => {
-                        const active = p.id === selectedProvider.id
-                        const override = config.provider_overrides?.[p.id]
-                        const providerModels = localModelsByProvider.get(p.id)
-                        const hasKey = p.secret_key_id && keyStatusMap[p.secret_key_id] && (p.id !== 'textin' || keyStatusMap[TEXTIN_APP_ID_SECRET_ID])
-                        const hasCustomHeaders = isCustomCloudGatewayId(p.id) && Object.keys(override?.custom_headers ?? {}).length > 0
-                        const running = runningLocalProviderIds.has(p.id)
-                        const setupLabel = p.requires_api_key ? (hasKey || hasCustomHeaders ? '已配置' : '未配置')
-                          : providerModels?.some((m) => m.installed) ? SERVICE_HUB_COPY.installed
-                            : providerModels?.some(canDownloadModel) ? SERVICE_HUB_COPY.notInstalled : override?.base_url?.trim() ? '已配置' : ''
-                        const stateLabel = [routedProviderIds.has(p.id) ? '已选用' : '', running ? (p.id === 'mdx_local' ? '已加载' : '运行中') : setupLabel]
-                          .filter(Boolean).join(' · ')
+                        const active = p.id === selectedProvider?.id
+                        const status = providerStatuses.get(p.id)!
                         return (
-                          <button
-                            key={p.id} id={`provider-tab-${p.id}`} type="button" role="tab" aria-selected={active} aria-controls={`provider-panel-${p.id}`} tabIndex={active ? 0 : -1}
-                            aria-labelledby={`provider-name-${p.id}`} aria-describedby={stateLabel ? `provider-status-${p.id}` : undefined}
+                          <Button
+                            key={p.id} id={`provider-tab-${p.id}`} type="button" variant={active ? 'selected' : 'ghost'} role="tab" aria-selected={active} aria-controls={active ? `provider-panel-${p.id}` : undefined} tabIndex={active ? 0 : -1}
+                            aria-labelledby={`provider-name-${p.id}`} aria-describedby={`provider-status-${p.id}`}
                             onClick={() => setSelectedProviderId(p.id)} onKeyDown={(e) => handleProviderKeyDown(e, flatIdxById.get(p.id) ?? 0)} data-testid={`provider-tab-${p.id}`}
-                            className={cn('flex w-full cursor-pointer flex-col gap-0.5 rounded-md border px-2 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue', active ? 'border-accent-blue-border bg-accent-blue-soft font-semibold text-accent-blue shadow-xs' : 'border-transparent text-ink-secondary hover:bg-surface-elevated hover:text-ink')}
+                            className={cn('h-auto w-full flex-col items-start gap-0.5 whitespace-normal px-2 py-1.5 text-left', active ? 'font-semibold shadow-xs' : 'border border-transparent')}
                           >
                             <span id={`provider-name-${p.id}`} className="max-w-full truncate">{p.name}</span>
-                            {stateLabel && <span id={`provider-status-${p.id}`} className={cn('text-[10px] font-normal', running ? 'text-status-ok' : 'text-ink-muted')}>{stateLabel}</span>}
-                          </button>
+                            <ProviderStatusBadges status={status} id={`provider-status-${p.id}`} compact />
+                          </Button>
                         )
                       })}
                     </div>
@@ -827,12 +867,13 @@ export function ServiceHub({
               </div>
             </aside>
 
-            <div role="tabpanel" id={`provider-panel-${selectedProvider.id}`} aria-labelledby={`provider-tab-${selectedProvider.id}`} tabIndex={0} className="folio-scroll min-h-0 min-w-0 overflow-y-auto pr-0.5">
+            {selectedProvider && <div role="tabpanel" id={`provider-panel-${selectedProvider.id}`} aria-labelledby={`provider-name-${selectedProvider.id}`} tabIndex={0} className="folio-scroll min-h-0 min-w-0 overflow-y-auto pr-0.5">
               <ProviderEditor
                 key={selectedProvider.id} provider={selectedProvider} override={config.provider_overrides?.[selectedProvider.id]}
-                customCloudGateway={selectedCustomGateway} keyConfigured={Boolean(selectedProvider.secret_key_id && keyStatusMap[selectedProvider.secret_key_id])}
-                textInAppIdConfigured={Boolean(keyStatusMap[TEXTIN_APP_ID_SECRET_ID])}
-                modelDir={config.model_dir} modelSource={config.model_source} models={scopedModels} offlineLock={offlineLock}
+                customCloudGateway={selectedCustomGateway} keyConfigured={keyStatusMap[selectedProvider.secret_key_id ?? selectedProvider.id]}
+                textInAppIdConfigured={keyStatusMap[TEXTIN_APP_ID_SECRET_ID]}
+                modelDir={config.model_dir} modelSource={config.model_source} models={localModelsByProvider.get(selectedProvider.id) ?? []} offlineLock={offlineLock}
+                status={providerStatuses.get(selectedProvider.id)} catalogChecked={catalog !== null}
                 activeDownloads={downloader.activeDownloads} downloadProgress={downloader.downloadProgress}
                 downloadingAllModels={downloader.batchDownloading} batchDownloadProgress={downloader.batchProgress}
                 connectionTestResult={testResults[selectedProvider.id] ?? null} testingConnection={testingProviderId === selectedProvider.id}
@@ -849,7 +890,7 @@ export function ServiceHub({
                 onCancelDownload={handleCancelDownload} onCancelModelBatchDownload={(modelId) => downloader.cancelBatch(modelId)}
                 onTestConnection={handleTestConnection}
               />
-            </div>
+            </div>}
           </div>
         </TabsPanel>
 
@@ -874,14 +915,14 @@ export function ServiceHub({
                         const { hasCloud, options: targetOptions } = buildRouteTargetOptions(providers, r.capability, r.target, offlineLock, { followChat: SERVICE_HUB_COPY.followChat, disabled: SERVICE_HUB_COPY.disabled }, true)
                         return (
                           <div key={r.capability} data-testid={`route-row-${r.capability}`}
-                            className={cn('grid items-center gap-2 border-l-2 px-3.5 py-2 md:grid-cols-[minmax(156px,1.15fr)_136px_minmax(156px,1.05fr)_minmax(144px,1fr)_76px]', r.target === 'local' ? 'border-l-local-text' : r.target === 'cloud' ? 'border-l-cloud-text' : 'border-l-transparent')}
+                            className={cn('grid items-center gap-2 border-l-2 px-3.5 py-2 md:grid-cols-[minmax(156px,1.15fr)_136px_minmax(156px,1.05fr)_minmax(144px,1fr)_76px]', routeStripe(r.enabled ? r.target : 'disabled'))}
                           >
                             <div className="min-w-0">
                               <span className="text-xs font-medium text-ink">{meta.label}</span>
                               {meta.note && <p className="mt-0.5 text-[11px] text-ink-muted">{meta.note}</p>}
                             </div>
                             <div className="flex min-w-0 items-center gap-1">
-                              <Select ariaLabel={`${meta.label}运行位置`} size="sm" className="min-w-0 flex-1" value={r.target} options={targetOptions} onValueChange={(next) => handleTargetChange(r.capability, next)} />
+                              <RouteTargetSelect ariaLabel={`${meta.label}运行位置`} size="sm" className="min-w-0 flex-1" value={r.target} options={targetOptions} onValueChange={(next) => handleTargetChange(r.capability, next)} />
                               {offlineLock && hasCloud && <InfoHint content="严格离线锁已开启，禁止切换云端路由" ariaLabel={`${meta.label}云端路由受限说明`} testId={`route-offline-hint-${r.capability}`} />}
                             </div>
                             <div className="min-w-0">
@@ -906,7 +947,7 @@ export function ServiceHub({
                               ) : <span className="text-[11px] text-ink-muted">—</span>}
                             </div>
                             <div className="flex justify-end">
-                              {activeProvider && <Button size="sm" variant="ghost" onClick={() => { setPurposeFilter('all'); setSelectedProviderId(activeProvider.id); setActiveTab('providers') }}>去配置<ArrowRight className="h-3 w-3" aria-hidden="true" /></Button>}
+                              {activeProvider && <Button size="sm" variant="ghost" onClick={() => openProvider(activeProvider.id)}>去配置<ArrowRight className="h-3 w-3" aria-hidden="true" /></Button>}
                             </div>
                           </div>
                         )
@@ -927,18 +968,11 @@ export function ServiceHub({
               <div className="space-y-1.5 text-xs">
                 <span className="flex h-5 items-center text-ink-secondary">默认字体</span>
                 <div className="flex h-8 items-center">
-                  <SegmentedControl value={typography.font_family} onValueChange={(font_family) => handleTypographyPatch({ font_family })} ariaLabel="默认字体" size="sm" options={(['sans', 'serif'] as const).map((f) => ({ value: f, label: FONT_LABELS[f] }))} />
+                  <FontFamilySelect value={typography.font_family} onChange={(font_family) => handleTypographyPatch({ font_family })} ariaLabel="默认字体" />
                 </div>
               </div>
               <LabeledSelect label="默认视图" ariaLabel="默认阅读视图" value={typography.view_mode} options={(['original', 'split', 'pip', 'reflow'] as ViewMode[]).map((m) => ({ value: m, label: VIEW_MODE_LABELS[m] }))} onValueChange={(view_mode) => handleTypographyPatch({ view_mode })} />
-              {TYPOGRAPHY_RANGES.map((s) => (
-                <div key={s.key} className="space-y-1.5 text-xs">
-                  <label htmlFor={`typo-${s.key}`} className="flex h-5 items-center justify-between text-ink-secondary tabular-nums"><span>{s.label}</span><span>{s.format(typography[s.key])}</span></label>
-                  <div className="flex h-8 items-center">
-                    <input id={`typo-${s.key}`} type="range" min={s.min} max={s.max} step={s.step} value={typography[s.key]} onChange={(e) => handleTypographyPatch({ [s.key]: Number(e.target.value) })} className="w-full" />
-                  </div>
-                </div>
-              ))}
+              <TypographySliders typography={typography} onChange={handleTypographyPatch} includePreload idPrefix="typo" />
             </div>
             <SettingSwitchRow className="border-t border-hairline pt-3" label="原版暗色反相" checked={typography.original_dark_invert} onCheckedChange={(original_dark_invert) => handleTypographyPatch({ original_dark_invert })} />
           </SectionCard>
@@ -947,9 +981,8 @@ export function ServiceHub({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-sm font-semibold text-ink">当前解析引擎配置</h2>
-                <Badge tone={isOcrDisabled || !activeOcrDescriptor ? 'neutral' : activeOcrDescriptor.manages_local_process ? 'ok' : 'amber'} data-testid="active-ocr-engine-badge">
-                  {isOcrDisabled || !activeOcrDescriptor ? SERVICE_HUB_COPY.disabled : activeOcrDescriptor.display_name}
-                </Badge>
+                <RouteTargetBadge target={isOcrDisabled || !activeOcrDescriptor ? 'disabled' : activeOcrRoute?.target}
+                  label={isOcrDisabled || !activeOcrDescriptor ? SERVICE_HUB_COPY.disabled : activeOcrDescriptor.display_name} data-testid="active-ocr-engine-badge" />
               </div>
               <Button type="button" size="sm" variant="ghost" data-testid="switch-ocr-engine-btn" onClick={() => setActiveTab('routing')}>{isOcrDisabled ? '去能力路由启用' : '切换引擎'}<ArrowRight className="h-3 w-3" aria-hidden="true" /></Button>
             </div>

@@ -3,6 +3,7 @@ import ReactMarkdown, { type Components } from 'react-markdown'
 import rehypeKatex from 'rehype-katex'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
+import { Button } from '@/components/ui/button'
 import type { CitationCandidate } from '@/lib/ipc'
 import { prepareMarkdownWithCitations } from '@/lib/markdown'
 import { cn } from '@/lib/utils'
@@ -120,17 +121,18 @@ export function MarkdownContent({
         if (match) {
           const refId = Number.parseInt(match[1], 10)
           return (
-            <button
-              type="button"
+            <Button
+              type="button" size="sm" variant="ghost"
+              title="定位到引用原文"
               data-testid={`citation-chip-${refId}`}
               onClick={() => {
                 const cite = byRefRef.current.get(refId)
                 if (cite) onJumpRef.current?.(cite)
               }}
-              className="mx-0.5 inline-flex items-center rounded bg-amber-soft px-1 py-0.5 align-baseline text-[10px] font-semibold text-amber-text hover:bg-amber-highlight/25 tabular-nums cursor-pointer"
+              className="mx-0.5 h-auto bg-amber-soft px-1 py-0.5 align-baseline text-[10px] font-semibold text-amber-text tabular-nums hover:bg-amber-highlight/25 hover:text-amber-text"
             >
               [{refId}]
-            </button>
+            </Button>
           )
         }
         if (!href) return <span>{children}</span>

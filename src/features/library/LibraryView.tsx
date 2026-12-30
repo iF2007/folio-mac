@@ -1,9 +1,12 @@
-import { BookOpen, FileUp, Loader2, Search, Trash2, X } from 'lucide-react'
+import { BookOpen, FileUp, Search, Trash2, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Badge } from '@/components/ui/badge'
+import { Badge, StatusBadge, type StatusKind } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/dialog'
 import { EmptyState } from '@/components/ui/empty-state'
+import { Input } from '@/components/ui/input'
+import { ProgressBar } from '@/components/ui/progress-bar'
+import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Select } from '@/components/ui/select'
 import { PREVIEW_MODE_NOTICE, SECTION_EMPTY_STATES, type ServiceHubTab } from '@/lib/copy'
 import { ipc, normalizeParseTier, OVIS_OCR3_PROVIDER_ID, type BookRecord, type JobSnapshot } from '@/lib/ipc'
@@ -13,9 +16,9 @@ type FormatFilter = 'all' | 'pdf' | 'epub' | 'image' | 'flash'
 type SortOrder = 'updated' | 'title'
 export type ActiveOcrEngine = 'mineru_local' | 'ovis_ocr3' | 'other'
 
-const FORMAT_FILTER_OPTIONS: ReadonlyArray<{ id: FormatFilter; label: string }> = [
-  { id: 'all', label: '全部' }, { id: 'pdf', label: 'PDF' }, { id: 'epub', label: 'EPUB' },
-  { id: 'image', label: '图片' }, { id: 'flash', label: '预览档' },
+const FORMAT_FILTER_OPTIONS: ReadonlyArray<{ value: FormatFilter; label: string }> = [
+  { value: 'all', label: '全部' }, { value: 'pdf', label: 'PDF' }, { value: 'epub', label: 'EPUB' },
+  { value: 'image', label: '图片' }, { value: 'flash', label: '预览档' },
 ]
 const IMPORTABLE_EXT = /\.(pdf|epub|png|jpe?g|webp)$/i
 
@@ -104,12 +107,12 @@ export function LibraryView({
   }
 
   const emptyMeta = SECTION_EMPTY_STATES.library
-  const ocrAction = activeOcrEngine === 'ovis_ocr3' && ovisOcr3Installed === false
-    ? { label: '缺少 OCR 模型', open: () => onOpenSettings('providers', OVIS_OCR3_PROVIDER_ID) }
+  const ocrAction: { state: StatusKind; label: string; open: () => void } | null = activeOcrEngine === 'ovis_ocr3' && ovisOcr3Installed === false
+    ? { state: 'missing', label: '缺少 OCR 模型', open: () => onOpenSettings('providers', OVIS_OCR3_PROVIDER_ID) }
     : activeOcrEngine === 'mineru_local' && setupNeeded && onOpenSetup
-      ? { label: '配置 MinerU', open: onOpenSetup }
+      ? { state: 'unconfigured', label: '配置 MinerU', open: onOpenSetup }
       : activeOcrEngine === 'mineru_local' && mineruReachable === false
-        ? { label: 'MinerU 未运行，去配置', open: () => onOpenSettings('providers', 'mineru_local') }
+        ? { state: 'warning', label: 'MinerU 服务不可达，查看配置', open: () => onOpenSettings('providers', 'mineru_local') }
         : null
 
   return (
@@ -130,31 +133,31 @@ export function LibraryView({
         {books.length > 0 && <div className="flex flex-wrap items-center gap-2">
           <div className="relative">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" aria-hidden="true" />
-            <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索名称或格式" aria-label="搜索资源库"
-              className="h-8 w-48 rounded-md border border-hairline bg-surface pl-8 pr-2.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none" />
+            <Input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索名称或格式" aria-label="搜索资源库"
+              className="w-48 bg-surface pl-8" />
           </div>
           <Button variant="default" onClick={onImport}><FileUp className="h-3.5 w-3.5" aria-hidden="true" />导入文档</Button>
         </div>}
       </div>
 
       {ocrAction && <div className="flex" data-testid="readiness-strip">
-        <Button size="sm" variant="secondary" data-testid="ocr-readiness-pill" onClick={ocrAction.open}>{ocrAction.label}</Button>
+        <Button size="sm" variant="secondary" data-testid="ocr-readiness-pill" onClick={ocrAction.open}>
+          <StatusBadge state={ocrAction.state} label={ocrAction.label} className="border-0 bg-transparent p-0 text-xs" />
+        </Button>
       </div>}
 
       {jobs.length > 0 && (
         <div className="rounded-lg border border-accent-blue/30 bg-accent-blue-soft px-3.5 py-2.5 text-xs" data-testid="parse-jobs-banner">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 font-medium text-accent-blue">
-              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /><span>解析任务（{jobs.length} 项）</span>
-            </div>
+            <StatusBadge state="working" label={`解析任务（${jobs.length} 项）`} role="status" />
             <div className="flex flex-wrap items-center gap-2">
               {jobs.slice(0, 3).map((job) => (
-                <span key={job.id} className="inline-flex items-center gap-1.5 rounded bg-surface-elevated px-2 py-0.5 text-[11px] text-ink">
+                <Badge key={job.id}>
                   <span className="max-w-[160px] truncate">{job.label}</span>
-                  <button type="button" aria-label={`取消任务 ${job.label}`} onClick={() => void handleCancelJob(job.id)} className="text-ink-muted hover:text-ink cursor-pointer">
+                  <Button type="button" size="icon" variant="ghost" aria-label={`取消任务 ${job.label}`} onClick={() => void handleCancelJob(job.id)} className="size-5">
                     <X className="h-3 w-3" aria-hidden="true" />
-                  </button>
-                </span>
+                  </Button>
+                </Badge>
               ))}
             </div>
           </div>
@@ -163,18 +166,8 @@ export function LibraryView({
 
       {books.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1" role="group" aria-label="文档筛选">
-            {FORMAT_FILTER_OPTIONS.map((chip) => {
-              const active = formatFilter === chip.id
-              return (
-                <button key={chip.id} type="button" aria-pressed={active} data-testid={`library-filter-${chip.id}`} onClick={() => setFormatFilter(chip.id)}
-                  className={cn('inline-flex h-7 items-center rounded-md border px-2.5 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue cursor-pointer',
-                    active ? 'border-accent-blue-border bg-accent-blue-soft font-semibold text-accent-blue shadow-xs' : 'border-transparent text-ink-secondary hover:bg-surface-elevated hover:text-ink')}>
-                  {chip.label}
-                </button>
-              )
-            })}
-          </div>
+          <SegmentedControl ariaLabel="文档筛选" size="md" value={formatFilter} onValueChange={setFormatFilter}
+            options={FORMAT_FILTER_OPTIONS} testIdPrefix="library-filter" />
           <Select ariaLabel="文档排序" size="sm" value={sortOrder} options={[{ value: 'updated', label: '最近更新' }, { value: 'title', label: '按名称' }]} onValueChange={setSortOrder} />
         </div>
       )}
@@ -207,7 +200,7 @@ export function LibraryView({
                     <span>{hasPages ? `第 ${book.last_page_idx + 1} / ${book.page_count} ${isEpub ? '章' : '页'}` : '—'}</span>
                     <span>{hasPages ? `${progress}%` : '—'}</span>
                   </div>
-                  <div className="h-1 w-full overflow-hidden rounded-full bg-surface-elevated"><div className="h-full bg-accent-blue transition-all" style={{ width: `${progress}%` }} /></div>
+                  {hasPages && <ProgressBar value={progress} size="sm" label={`《${book.title}》阅读进度`} />}
                   <div className="flex items-center justify-between gap-2 pt-1">
                     <Button size="sm" onClick={() => onOpenBook(book)} className="flex-1"><BookOpen className="h-3.5 w-3.5" aria-hidden="true" />打开阅读</Button>
                     <Button size="sm" variant="ghost" aria-label={`移除 ${book.title}`} onClick={() => setPendingDeleteBook(book)}><Trash2 className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" /></Button>

@@ -1,30 +1,13 @@
 import { useCallback, useRef, useState } from 'react'
-import { mapPool, SETUP_DOWNLOAD_CONCURRENCY } from '@/lib/downloadPool'
+import {
+  completeDownloadFile, mapPool, SETUP_DOWNLOAD_CONCURRENCY, summarizeDownloadProgress, updateDownloadFile,
+  type FileDownloadProgress, type ModelBatchProgress,
+} from '@/lib/downloadPool'
 import type { ModelCatalogStatus, ModelDownloadProgressEvent } from '@/lib/ipc'
 
-export interface FileDownloadProgress {
-  downloaded: number
-  total?: number | null
-}
+export type { FileDownloadProgress, ModelBatchProgress } from '@/lib/downloadPool'
 
-export interface ModelBatchProgress {
-  doneFiles: number
-  totalFiles: number
-  downloadedBytes: number
-  totalBytes: number
-}
-
-type FileByteMap = Map<string, { downloaded: number; total: number }>
-
-function sumFileBytes(fileMap: FileByteMap): { downloadedBytes: number; totalBytes: number } {
-  let downloadedBytes = 0
-  let totalBytes = 0
-  for (const entry of fileMap.values()) {
-    downloadedBytes += entry.downloaded
-    totalBytes += entry.total
-  }
-  return { downloadedBytes, totalBytes }
-}
+type FileByteMap = Map<string, FileDownloadProgress>
 
 export interface UseModelBatchDownloadOptions {
   beforeStart?: () => boolean
@@ -52,39 +35,26 @@ export function useModelBatchDownload(options: UseModelBatchDownloadOptions) {
   const [batchDownloading, setBatchDownloading] = useState<Record<string, boolean>>({})
   const [batchProgress, setBatchProgress] = useState<Record<string, ModelBatchProgress>>({})
 
-  const batchDownloadingRef = useRef(batchDownloading)
-  batchDownloadingRef.current = batchDownloading
   const cancelFlagsRef = useRef<Record<string, boolean>>({})
   const activeFilesRef = useRef<Record<string, Set<string>>>({})
   const fileBytesRef = useRef<Record<string, FileByteMap>>({})
-  const metaRef = useRef<
-    Record<string, { doneFiles: number; totalFiles: number; expectedTotalBytes: number }>
-  >({})
+  const publishBatchProgress = useCallback((modelId: string, files: FileByteMap) => {
+    const progress = summarizeDownloadProgress(files.values())
+    setBatchProgress((prev) => ({ ...prev, [modelId]: progress }))
+  }, [])
 
   const recordProgressEvent = useCallback((evt: ModelDownloadProgressEvent) => {
     const key = `${evt.model_id}::${evt.filename}`
     setDownloadProgress((prev) => ({
       ...prev,
-      [key]: { downloaded: evt.downloaded_bytes, total: evt.total_bytes ?? prev[key]?.total ?? null },
+      [key]: updateDownloadFile(prev[key] ?? { downloaded: 0 }, evt.downloaded_bytes, evt.total_bytes),
     }))
     const fileMap = fileBytesRef.current[evt.model_id]
-    const meta = metaRef.current[evt.model_id]
-    if (!fileMap || !meta) return
-    const prevEntry = fileMap.get(evt.filename)
-    const nextDownloaded = Math.max(prevEntry?.downloaded ?? 0, evt.downloaded_bytes)
-    const nextTotal = Math.max(prevEntry?.total ?? 0, evt.total_bytes ?? 0, nextDownloaded)
-    fileMap.set(evt.filename, { downloaded: nextDownloaded, total: nextTotal })
-    const { downloadedBytes, totalBytes } = sumFileBytes(fileMap)
-    setBatchProgress((prev) => ({
-      ...prev,
-      [evt.model_id]: {
-        doneFiles: meta.doneFiles,
-        totalFiles: meta.totalFiles,
-        downloadedBytes,
-        totalBytes: Math.max(meta.expectedTotalBytes, totalBytes),
-      },
-    }))
-  }, [])
+    const file = fileMap?.get(evt.filename)
+    if (!file || file.done) return
+    fileMap.set(evt.filename, updateDownloadFile(file, evt.downloaded_bytes, evt.total_bytes))
+    publishBatchProgress(evt.model_id, fileMap)
+  }, [publishBatchProgress])
 
   const trackFile = useCallback(
     async (
@@ -119,25 +89,20 @@ export function useModelBatchDownload(options: UseModelBatchDownloadOptions) {
       files: ModelCatalogStatus['entry']['default_files'],
       opts?: { force?: boolean },
     ) => {
-      if (batchDownloadingRef.current[modelId]) return
+      if (fileBytesRef.current[modelId]) return
       if (optionsRef.current.beforeStart && !optionsRef.current.beforeStart()) return
 
       const force = Boolean(opts?.force)
       cancelFlagsRef.current[modelId] = false
       const activeFiles = new Set<string>()
       activeFilesRef.current[modelId] = activeFiles
-      const expectedTotalBytes = files.reduce((sum, f) => sum + (f.size_bytes ?? 0), 0)
       const fileMap: FileByteMap = new Map(
         files.map((f) => [f.filename, { downloaded: 0, total: f.size_bytes ?? 0 }]),
       )
       fileBytesRef.current[modelId] = fileMap
-      metaRef.current[modelId] = { doneFiles: 0, totalFiles: files.length, expectedTotalBytes }
 
       setBatchDownloading((prev) => ({ ...prev, [modelId]: true }))
-      setBatchProgress((prev) => ({
-        ...prev,
-        [modelId]: { doneFiles: 0, totalFiles: files.length, downloadedBytes: 0, totalBytes: expectedTotalBytes },
-      }))
+      publishBatchProgress(modelId, fileMap)
 
       let anySucceeded = false
       let completedAll = false
@@ -151,26 +116,8 @@ export function useModelBatchDownload(options: UseModelBatchDownloadOptions) {
             )
             if (!result.ok) throw new Error(`下载失败：${file.filename}`)
             anySucceeded = true
-            const prevEntry = fileMap.get(file.filename)
-            const doneSize = Math.max(prevEntry?.downloaded ?? 0, result.bytesWritten || file.size_bytes || 0)
-            fileMap.set(file.filename, {
-              downloaded: doneSize,
-              total: Math.max(prevEntry?.total ?? 0, file.size_bytes ?? 0, doneSize),
-            })
-            const meta = metaRef.current[modelId]
-            if (meta) {
-              meta.doneFiles += 1
-              const { downloadedBytes, totalBytes } = sumFileBytes(fileMap)
-              setBatchProgress((prev) => ({
-                ...prev,
-                [modelId]: {
-                  doneFiles: meta.doneFiles,
-                  totalFiles: meta.totalFiles,
-                  downloadedBytes,
-                  totalBytes: Math.max(meta.expectedTotalBytes, totalBytes),
-                },
-              }))
-            }
+            fileMap.set(file.filename, completeDownloadFile(fileMap.get(file.filename)!, result.bytesWritten))
+            publishBatchProgress(modelId, fileMap)
           } finally {
             activeFiles.delete(file.filename)
           }
@@ -179,25 +126,26 @@ export function useModelBatchDownload(options: UseModelBatchDownloadOptions) {
       } catch {
         // Individual errors are surfaced by downloadFile or cancellation notice.
       } finally {
-        if (anySucceeded) {
-          await optionsRef.current.onBatchFinished?.({ modelId, completedAll, anySucceeded })
+        try {
+          if (anySucceeded) await optionsRef.current.onBatchFinished?.({ modelId, completedAll, anySucceeded })
+        } finally {
+          delete activeFilesRef.current[modelId]
+          delete fileBytesRef.current[modelId]
+          delete cancelFlagsRef.current[modelId]
+          setBatchDownloading((prev) => {
+            const next = { ...prev }
+            delete next[modelId]
+            return next
+          })
+          setBatchProgress((prev) => {
+            const next = { ...prev }
+            delete next[modelId]
+            return next
+          })
         }
-        delete activeFilesRef.current[modelId]
-        delete fileBytesRef.current[modelId]
-        delete metaRef.current[modelId]
-        setBatchDownloading((prev) => {
-          const next = { ...prev }
-          delete next[modelId]
-          return next
-        })
-        setBatchProgress((prev) => {
-          const next = { ...prev }
-          delete next[modelId]
-          return next
-        })
       }
     },
-    [trackFile],
+    [publishBatchProgress, trackFile],
   )
 
   const cancelBatch = useCallback(async (modelId: string) => {

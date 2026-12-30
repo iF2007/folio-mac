@@ -5,6 +5,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/dialog'
 import { EmptyState } from '@/components/ui/empty-state'
+import { Input, Textarea } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
 import { Tooltip } from '@/components/ui/tooltip'
 import { SECTION_EMPTY_STATES } from '@/lib/copy'
@@ -60,8 +61,8 @@ export function ExcerptsView({ excerpts, books, onJumpToExcerpt, onSaveNote, onD
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" aria-hidden="true" />
-            <input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索摘录或备注" aria-label="搜索摘录"
-              className="h-8 w-44 rounded-md border border-hairline bg-surface pl-8 pr-2.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none" />
+            <Input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索摘录或备注" aria-label="搜索摘录"
+              className="w-44 bg-surface pl-8" />
           </div>
           <Select ariaLabel="按文档筛选摘录" className="max-w-[200px]" value={bookFilter}
             options={[{ value: 'all', label: '全部文档' }, ...books.map((b) => ({ value: b.id, label: b.title }))]} onValueChange={setBookFilter} />
@@ -101,8 +102,8 @@ export function ExcerptsView({ excerpts, books, onJumpToExcerpt, onSaveNote, onD
               <blockquote className="break-words border-l-2 border-amber-highlight pl-3 text-sm leading-relaxed text-ink">{exc.quote_text}</blockquote>
               {editingId === exc.id ? (
                 <div className="mt-3 space-y-2">
-                  <textarea rows={2} autoFocus value={noteDraft} onChange={(e) => setNoteDraft(e.target.value)} placeholder="填写阅读备注…" aria-label="摘录备注输入"
-                    className="w-full rounded-md border border-hairline bg-canvas p-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none" />
+                  <Textarea rows={2} autoFocus value={noteDraft} onChange={(e) => setNoteDraft(e.target.value)} placeholder="填写阅读备注…" aria-label="摘录备注输入"
+                    className="bg-canvas" />
                   <div className="flex justify-end gap-1.5">
                     <Button size="sm" variant="ghost" onClick={() => setEditingId(null)}>取消</Button>
                     <Button size="sm" variant="default" onClick={() => { void onSaveNote?.(exc, noteDraft.trim()); setEditingId(null) }}>保存备注</Button>

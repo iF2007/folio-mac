@@ -1,5 +1,6 @@
 import { BookText, Sparkles, X } from 'lucide-react'
 import { useEffect, useRef } from 'react'
+import { Badge, StatusBadge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { sanitizeHtml } from '@/lib/markdown'
 
@@ -68,24 +69,26 @@ export function DictPopover({
           <BookText className="h-3.5 w-3.5 shrink-0 text-accent-blue" aria-hidden="true" />
           <span className="truncate text-xs font-semibold text-ink">{query}</span>
           {result && (
-            <span className="shrink-0 text-[10px] text-ink-muted">{result.dict_name}</span>
+            <Badge className="max-w-32" title={result.dict_name}><span className="truncate">{result.dict_name}</span></Badge>
           )}
         </div>
-        <button
-          type="button"
+        <Button
+          type="button" size="icon" variant="ghost"
           onClick={onClose}
           aria-label="关闭词典"
-          className="rounded p-0.5 text-ink-muted hover:text-ink cursor-pointer"
+          className="size-7 shrink-0"
         >
           <X className="h-3.5 w-3.5" aria-hidden="true" />
-        </button>
+        </Button>
       </div>
 
       <div className="folio-scroll mt-2.5 max-h-56 overflow-y-auto text-xs leading-relaxed text-ink-secondary">
         {loading ? (
-          <p className="text-ink-muted">正在查词…</p>
+          <StatusBadge state="working" label="正在查词…" role="status" />
         ) : error ? (
-          <p role="alert" className="text-amber-text">{error}</p>
+          <p role="alert" className="text-danger wrap-anywhere">
+            <StatusBadge state="error" iconOnly aria-hidden="true" className="mr-1.5 align-text-bottom" />{error}
+          </p>
         ) : result ? (
           <div
             className="folio-prose max-w-none text-xs"
