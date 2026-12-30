@@ -87,7 +87,7 @@ Keep the version string (without leading `v`) identical across these files befor
 | `package.json` | `"version"` |
 | `package-lock.json` | `"version"` and `packages[""].version` |
 | `src-tauri/tauri.conf.json` | `"version"` |
-| `PROJECT.md`, `README.md`, `docs/RELEASE.md`, `.github/workflows/release.yml` | Version references and `workflow_dispatch` example |
+| `PROJECT.md`, `README.md`, `README.zh-CN.md`, `docs/RELEASE.md`, `.github/workflows/release.yml` | Version references and `workflow_dispatch` example |
 
 ## Automated workflow (`.github/workflows/release.yml`)
 
