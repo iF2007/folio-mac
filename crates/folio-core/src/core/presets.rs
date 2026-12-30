@@ -26,7 +26,7 @@ pub fn default_memory_budget_m1_pro_16gb() -> MemoryBudget {
         device_profile: "M1 Pro 16GB".into(),
         total_unified_memory_mb: 16_384,
         app_safe_limit_mb: 8_704,
-        estimated_active_mb: 1_540,
+        estimated_active_mb: 4_180,
         vlm_idle_unload_secs: 90,
         processing_window_size: 8,
         max_concurrent_windows: 1,
@@ -51,9 +51,9 @@ macro_rules! preset_routes_tbl {
 
 fn preset_routes(preset: PresetId) -> Vec<CapabilityRoute> {
     preset_routes_tbl! { preset;
-        PresetId::LocalOffline => (Local, Some("ovis_ocr3"), Some("OvisOCR3-Q4_K_M")), (Local, Some("omlx"), None), (Local, Some("llama_cpp"), Some("Hy-MT3-1.8B-Q8_0")), (Local, Some("omlx"), Some("embeddinggemma-2"));
+        PresetId::LocalOffline => (Local, Some("mineru_local"), Some("MinerU-4.5-standard")), (Local, Some("omlx"), None), (Local, Some("llama_cpp"), Some("Hy-MT3-1.8B-Q8_0")), (Local, Some("omlx"), Some("embeddinggemma-2"));
         PresetId::CloudLite => (Cloud, Some("mineru_cloud"), Some("vlm")), (Cloud, Some("deepseek"), Some("deepseek-v4-pro")), (Cloud, Some("deepseek"), Some("deepseek-flash")), (Cloud, Some("openai"), Some("text-embedding-3-small"));
-        _ => (Local, Some("ovis_ocr3"), Some("OvisOCR3-Q4_K_M")), (Local, Some("omlx"), None), (FollowChat, None, None), (Local, Some("omlx"), Some("embeddinggemma-2"));
+        _ => (Local, Some("mineru_local"), Some("MinerU-4.5-standard")), (Local, Some("omlx"), None), (FollowChat, None, None), (Local, Some("omlx"), Some("embeddinggemma-2"));
     }
 }
 
@@ -66,9 +66,9 @@ pub fn scene_preset_config(preset: PresetId) -> ServiceHubConfig {
         cfg.offline_lock = preset == PresetId::LocalOffline;
         cfg.routes = preset_routes(preset);
         cfg.memory_budget.estimated_active_mb = match preset {
-            PresetId::LocalOffline => 3_440,
+            PresetId::LocalOffline => 6_080,
             PresetId::CloudLite => 24,
-            _ => 1_540,
+            _ => 4_180,
         };
     }
     cfg
@@ -452,8 +452,8 @@ mod tests {
             .iter()
             .find(|r| r.capability == CapabilityId::Ocr)
             .unwrap();
-        assert_eq!(ocr.provider_id.as_deref(), Some("ovis_ocr3"));
-        assert_eq!(ocr.model_id.as_deref(), Some("OvisOCR3-Q4_K_M"));
+        assert_eq!(ocr.provider_id.as_deref(), Some("mineru_local"));
+        assert_eq!(ocr.model_id.as_deref(), Some("MinerU-4.5-standard"));
 
         // Postprocess and reranker must default OFF
         let rerank = hub

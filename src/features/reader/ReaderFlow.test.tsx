@@ -632,7 +632,7 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
 
     const { rerender } = render(<ReaderView {...baseProps} book={{ ...sampleBook, parse_tier: 'flash' }} />)
     fireEvent.click(screen.getByTestId('reader-more-trigger'))
-    fireEvent.click(await screen.findByRole('button', { name: '重排当前页' }))
+    fireEvent.click(await screen.findByRole('button', { name: '重新解析' }))
     expect(onReparse).toHaveBeenLastCalledWith('flash')
     expect(screen.getByText('原版缩放')).toBeInTheDocument()
     expect(screen.getAllByRole('slider')).toHaveLength(3)
@@ -646,7 +646,7 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     await waitFor(() => {
       expect(screen.queryByText('原版缩放')).not.toBeInTheDocument()
     })
-    fireEvent.click(screen.getByRole('button', { name: '重排当前页' }))
+    fireEvent.click(screen.getByRole('button', { name: '重新解析' }))
     expect(onReparse).toHaveBeenLastCalledWith('basic')
   })
 
@@ -1393,7 +1393,7 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
       '高精 · 原生结构化 JSON',
     ])
     fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })
-    fireEvent.click(screen.getByRole('button', { name: '重排当前页' }))
+    fireEvent.click(screen.getByRole('button', { name: '重新解析' }))
     expect(onReparse).toHaveBeenLastCalledWith('advanced')
 
     // Switch to cloud structured OCR (paddleocr_vl) -> tier selector hidden, single action button shown
@@ -1401,7 +1401,7 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     expect(screen.getByTestId('reader-active-ocr-badge')).toHaveTextContent('PaddleOCR-VL 1.8')
     expect(screen.getByTestId('reader-active-ocr-badge')).toHaveAttribute('data-state', 'cloud')
     expect(screen.queryByTestId('reader-reparse-tier-select')).not.toBeInTheDocument()
-    const cloudReparseBtn = screen.getByRole('button', { name: '使用当前引擎重排当前页' })
+    const cloudReparseBtn = screen.getByRole('button', { name: '使用当前引擎重新解析' })
     fireEvent.click(cloudReparseBtn)
     expect(onReparse).toHaveBeenLastCalledWith('standard')
 

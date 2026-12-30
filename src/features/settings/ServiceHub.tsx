@@ -162,8 +162,8 @@ const localGroupFor = (p: ProviderProfile) => p.capabilities.includes('dictionar
 const cloudGroupFor = (p: ProviderProfile) => isCustomCloudGatewayId(p.id) || p.region === 'custom' ? 'custom_cloud' : DEDICATED_OCR_IDS.has(p.id) ? 'ocr' : p.region === 'cn' ? 'cn' : 'us'
 
 const PROVIDER_SORT_PRIORITY: Record<string, number> = {
-  ovis_ocr3: 0,
-  mineru_local: 1,
+  mineru_local: 0,
+  ovis_ocr3: 1,
   mlx_vlm: 2,
 }
 const compareSidebarProviders = (a: ProviderProfile, b: ProviderProfile): number => {
@@ -232,7 +232,7 @@ const disableRoute = (r: CapabilityRoute): CapabilityRoute => ({ ...r, enabled: 
 const PANEL_SCROLL = 'folio-scroll min-h-0 flex-1 space-y-3 overflow-y-auto pb-6'
 
 export function ServiceHub({
-  offlineLock, initialTab = 'overview', initialProviderId = 'ovis_ocr3', typography: typographyProp,
+  offlineLock, initialTab = 'overview', initialProviderId = 'mineru_local', typography: typographyProp,
   ocrDescriptors: ocrDescriptorsProp, appVersion, updateInfo, updateProgress, updateChecking, updateInstalling, updateError, updateErrorStage,
   onCheckUpdate, onInstallUpdate, onOpenReleasePage, onOfflineLockChange, onOfflineLockSync,
   onTypographyChange, onSettingsLoaded, onSettingsChange, settings: settingsProp, onSaveSettings, onProvidersChanged, onSecretsChanged, onLibraryRestored,
@@ -815,7 +815,7 @@ export function ServiceHub({
     )
     if (keyStatusMap[secretId]) await handleDeleteKey(secretId)
     else if (desktopConnected) await ipc.deleteSecret(secretId).catch(() => {})
-    if (selectedProviderId === gatewayId) setSelectedProviderId(OVIS_OCR3_PROVIDER_ID)
+    if (selectedProviderId === gatewayId) setSelectedProviderId('mineru_local')
   }
 
   async function handleMineruAction(action: 'check' | 'start' | 'stop') {
@@ -1237,65 +1237,69 @@ export function ServiceHub({
           <section className="overflow-hidden rounded-lg border border-hairline bg-surface">
             <h2 className="border-b border-hairline px-3.5 py-2.5 text-xs font-semibold text-ink">{sh.routingTitle}</h2>
             <div className="divide-y divide-hairline">
-              {purposeGroupOrder.map((pgId) => {
-                const groupRoutes = purposeGroupCaps[pgId].map((cap) => config.routes.find((r) => r.capability === cap)).filter((r): r is CapabilityRoute => Boolean(r))
-                if (!groupRoutes.length) return null
-                return (
-                  <div key={pgId} data-testid={`routing-purpose-${pgId}`}>
-                    <div className="bg-canvas/40 px-3.5 py-1.5 text-[11px] font-semibold text-ink-secondary">{t.purposeGroups[pgId].label}</div>
-                    <div className="divide-y divide-hairline/70">
-                      {groupRoutes.map((r) => {
-                        const meta = t.capabilityMeta[r.capability]
-                        const eligible = providers.filter((p) => (r.target === 'local' || r.target === 'cloud') && p.kind === r.target && p.capabilities.includes(r.capability)).sort(compareSidebarProviders)
-                        const activeProvider = r.provider_id ? providerById.get(r.provider_id) : undefined
-                        const modelOpts = activeProvider ? filterModelsForCapability(activeProvider.default_models, r.capability) : []
-                        const allowCustom = activeProvider ? !FIXED_MODEL_PROVIDER_IDS.has(activeProvider.id) : true
-                        const { hasCloud, options: targetOptions } = buildRouteTargetOptions(providers, r.capability, r.target, offlineLock, { followChat: sh.followChat, disabled: sh.disabled }, true, locale)
-                        return (
-                          <div key={r.capability} data-testid={`route-row-${r.capability}`}
-                            className={cn('grid items-center gap-2 border-l-2 px-3.5 py-2 md:grid-cols-[minmax(136px,0.9fr)_138px_minmax(196px,1.25fr)_minmax(196px,1.25fr)_auto]', routeStripe(r.enabled ? r.target : 'disabled'))}
-                          >
-                            <div className="min-w-0">
-                              <span className="text-xs font-medium text-ink">{meta.label}</span>
-                              {r.target === 'follow_chat' ? (
-                                <p className="mt-0.5 text-[11px] text-ink-muted">{sh.followChatNote}</p>
-                              ) : meta.note && <p className="mt-0.5 text-[11px] text-ink-muted">{meta.note}</p>}
+              {(() => {
+                const chatRoute = config.routes.find((rt) => rt.capability === 'chat')
+                const chatKind = chatRoute?.enabled && (chatRoute.target === 'local' || chatRoute.target === 'cloud') ? chatRoute.target : null
+                return purposeGroupOrder.map((pgId) => {
+                  const groupRoutes = purposeGroupCaps[pgId].map((cap) => config.routes.find((r) => r.capability === cap)).filter((r): r is CapabilityRoute => Boolean(r))
+                  if (!groupRoutes.length) return null
+                  return (
+                    <div key={pgId} data-testid={`routing-purpose-${pgId}`}>
+                      <div className="bg-canvas/40 px-3.5 py-1.5 text-[11px] font-semibold text-ink-secondary">{t.purposeGroups[pgId].label}</div>
+                      <div className="divide-y divide-hairline/70">
+                        {groupRoutes.map((r) => {
+                          const meta = t.capabilityMeta[r.capability]
+                          const eligible = providers.filter((p) => (r.target === 'local' || r.target === 'cloud') && p.kind === r.target && p.capabilities.includes(r.capability)).sort(compareSidebarProviders)
+                          const activeProvider = r.provider_id ? providerById.get(r.provider_id) : undefined
+                          const modelOpts = activeProvider ? filterModelsForCapability(activeProvider.default_models, r.capability) : []
+                          const allowCustom = activeProvider ? !FIXED_MODEL_PROVIDER_IDS.has(activeProvider.id) : true
+                          const { hasCloud, options: targetOptions } = buildRouteTargetOptions(providers, r.capability, r.target, offlineLock, { followChat: sh.followChat, disabled: sh.disabled }, true, locale)
+                          return (
+                            <div key={r.capability} data-testid={`route-row-${r.capability}`}
+                              className={cn('grid items-center gap-2 border-l-2 px-3.5 py-2 md:grid-cols-[minmax(136px,0.9fr)_138px_minmax(196px,1.25fr)_minmax(196px,1.25fr)_auto]', routeStripe(r.enabled ? r.target : 'disabled', chatKind))}
+                            >
+                              <div className="min-w-0">
+                                <span className="text-xs font-medium text-ink">{meta.label}</span>
+                                {r.target === 'follow_chat' ? (
+                                  <p className="mt-0.5 text-[11px] text-ink-muted">{sh.followChatNote}</p>
+                                ) : meta.note && <p className="mt-0.5 text-[11px] text-ink-muted">{meta.note}</p>}
+                              </div>
+                              <div className="flex min-w-0 items-center gap-1">
+                                <RouteTargetSelect ariaLabel={sh.routeTargetAria(meta.label)} size="sm" className="min-w-0 flex-1" value={r.target} followTarget={chatKind} options={targetOptions} onValueChange={(next) => handleTargetChange(r.capability, next)} />
+                                {offlineLock && hasCloud && <InfoHint content={sh.offlineLockStrictHint} ariaLabel={sh.routeOfflineHintAria(meta.label)} testId={`route-offline-hint-${r.capability}`} />}
+                              </div>
+                              <div className="min-w-0">
+                                {(r.target === 'local' || r.target === 'cloud') && (
+                                    <Select ariaLabel={sh.routeProviderAria(meta.label)} size="sm" value={r.provider_id ?? ''} className="w-full"
+                                      options={eligible.length ? eligible.map((p) => ({ value: p.id, label: localizeProviderName(p, locale) })) : [{ value: '', label: sh.noMatchingProviderOpt, disabled: true }]}
+                                      onValueChange={(pid) => handleUpdateRoute(r.capability, buildRouteProviderPatch(providers, r.capability, pid, configRef.current, true))}
+                                    />
+                                  )}
+                              </div>
+                              <div className="flex min-w-0 items-center gap-1">
+                                {r.enabled && activeProvider && activeProvider.id !== 'mdx_local' ? (
+                                  <>
+                                    <ModelCombobox
+                                      ariaLabel={sh.routeModelAria(meta.label)} size="sm" className="min-w-0 flex-1" value={r.model_id ?? ''}
+                                      options={modelOpts} allowCustom={allowCustom} placeholder={allowCustom ? sh.modelIdPlaceholder : sh.selectModelPlaceholder}
+                                      inputTestId={`route-model-input-${r.capability}`} triggerTestId={`route-model-trigger-${r.capability}`}
+                                      onValueChange={(val) => { const trimmed = val.trim(); if ((r.model_id ?? '') !== trimmed) handleUpdateRoute(r.capability, { model_id: trimmed || null }) }}
+                                    />
+                                    {r.capability === 'ocr' && activeProvider.id === OVIS_OCR3_PROVIDER_ID && <InfoHint content={sh.modelVariantHints.ovisQuant} ariaLabel={sh.ovisQuantHintAria} testId="route-ovis-quant-hint" />}
+                                  </>
+                                ) : <span className="text-[11px] text-ink-muted">—</span>}
+                              </div>
+                              <div className="flex min-w-[68px] justify-end">
+                                {activeProvider && <Button size="sm" variant="ghost" onClick={() => openProvider(activeProvider.id)}>{sh.configureAction}<ArrowRight className="h-3 w-3" aria-hidden="true" /></Button>}
+                              </div>
                             </div>
-                            <div className="flex min-w-0 items-center gap-1">
-                              <RouteTargetSelect ariaLabel={sh.routeTargetAria(meta.label)} size="sm" className="min-w-0 flex-1" value={r.target} options={targetOptions} onValueChange={(next) => handleTargetChange(r.capability, next)} />
-                              {offlineLock && hasCloud && <InfoHint content={sh.offlineLockStrictHint} ariaLabel={sh.routeOfflineHintAria(meta.label)} testId={`route-offline-hint-${r.capability}`} />}
-                            </div>
-                            <div className="min-w-0">
-                              {(r.target === 'local' || r.target === 'cloud') && (
-                                  <Select ariaLabel={sh.routeProviderAria(meta.label)} size="sm" value={r.provider_id ?? ''} className="w-full"
-                                    options={eligible.length ? eligible.map((p) => ({ value: p.id, label: localizeProviderName(p, locale) })) : [{ value: '', label: sh.noMatchingProviderOpt, disabled: true }]}
-                                    onValueChange={(pid) => handleUpdateRoute(r.capability, buildRouteProviderPatch(providers, r.capability, pid, configRef.current, true))}
-                                  />
-                                )}
-                            </div>
-                            <div className="flex min-w-0 items-center gap-1">
-                              {r.enabled && activeProvider && activeProvider.id !== 'mdx_local' ? (
-                                <>
-                                  <ModelCombobox
-                                    ariaLabel={sh.routeModelAria(meta.label)} size="sm" className="min-w-0 flex-1" value={r.model_id ?? ''}
-                                    options={modelOpts} allowCustom={allowCustom} placeholder={allowCustom ? sh.modelIdPlaceholder : sh.selectModelPlaceholder}
-                                    inputTestId={`route-model-input-${r.capability}`} triggerTestId={`route-model-trigger-${r.capability}`}
-                                    onValueChange={(val) => { const trimmed = val.trim(); if ((r.model_id ?? '') !== trimmed) handleUpdateRoute(r.capability, { model_id: trimmed || null }) }}
-                                  />
-                                  {r.capability === 'ocr' && activeProvider.id === OVIS_OCR3_PROVIDER_ID && <InfoHint content={sh.modelVariantHints.ovisQuant} ariaLabel={sh.ovisQuantHintAria} testId="route-ovis-quant-hint" />}
-                                </>
-                              ) : <span className="text-[11px] text-ink-muted">—</span>}
-                            </div>
-                            <div className="flex min-w-[68px] justify-end">
-                              {activeProvider && <Button size="sm" variant="ghost" onClick={() => openProvider(activeProvider.id)}>{sh.configureAction}<ArrowRight className="h-3 w-3" aria-hidden="true" /></Button>}
-                            </div>
-                          </div>
-                        )
-                      })}
+                          )
+                        })}
+                      </div>
                     </div>
-                  </div>
-                )
-              })}
+                  )
+                })
+              })()}
             </div>
           </section>
         </TabsPanel>

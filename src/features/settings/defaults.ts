@@ -36,7 +36,7 @@ const route = (capability: CapabilityId, enabled: boolean, target: RouteTargetKi
   ({ capability, enabled, target, provider_id, model_id, fallback_policy: 'never_escalate_to_cloud' })
 
 const BASE_ROUTES: ReadonlyArray<CapabilityRoute> = [
-  route('ocr', true, 'local', 'ovis_ocr3', 'OvisOCR3-Q4_K_M'),
+  route('ocr', true, 'local', 'mineru_local', 'MinerU-4.5-standard'),
   route('chat', true, 'local', 'omlx', null),
   route('vision_qa', true, 'follow_chat'),
   route('translation', true, 'follow_chat'),
@@ -47,7 +47,7 @@ const BASE_ROUTES: ReadonlyArray<CapabilityRoute> = [
 ]
 
 const PRESET_OVERRIDES: Partial<Record<PresetId, { mem: number; routes: CapabilityRoute[] }>> = {
-  local_offline: { mem: 3_440, routes: [route('translation', true, 'local', 'llama_cpp', 'Hy-MT3-1.8B-Q8_0')] },
+  local_offline: { mem: 6_080, routes: [route('translation', true, 'local', 'llama_cpp', 'Hy-MT3-1.8B-Q8_0')] },
   cloud_lite: {
     mem: 24,
     routes: [
@@ -70,7 +70,7 @@ export function createDefaultServiceHubConfig(preset: PresetId = 'hybrid_fast'):
     fallback_policy: 'never_escalate_to_cloud',
     memory_budget: {
       device_profile: 'M1 Pro 16GB', total_unified_memory_mb: 16_384, app_safe_limit_mb: 8_704,
-      estimated_active_mb: ov?.mem ?? 1_540, vlm_idle_unload_secs: 90, processing_window_size: 8,
+      estimated_active_mb: ov?.mem ?? 4_180, vlm_idle_unload_secs: 90, processing_window_size: 8,
       max_concurrent_windows: 1, llama_parallel: 6, pdf_render_dpi: 168, auto_upscale: true,
     },
     routes: BASE_ROUTES.map((r) => ({ ...(ovMap.get(r.capability) ?? r) })),
@@ -370,7 +370,7 @@ export function buildRouteTargetPatch(
     return { enabled: target === 'follow_chat', target, provider_id: null, model_id: null }
   }
   const candidates = providers.filter((p) => p.kind === target && p.capabilities.includes(capability)).sort(compareProviderNames)
-  const defaultLocalOcr = capability === 'ocr' && target === 'local' ? candidates.find((p) => p.id === 'ovis_ocr3') : undefined
+  const defaultLocalOcr = capability === 'ocr' && target === 'local' ? candidates.find((p) => p.id === 'mineru_local') : undefined
   const chosen = (preferredProviderId ? candidates.find((p) => p.id === preferredProviderId) : undefined) ?? defaultLocalOcr ?? candidates[0]
   return { enabled: true, target, provider_id: chosen?.id ?? null, model_id: pickModelForCapability(chosen, capability, chosen ? config.provider_overrides?.[chosen.id] : undefined) }
 }

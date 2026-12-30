@@ -11,12 +11,18 @@ const routes = {
   follow_chat: { stripe: 'border-l-transparent', control: 'text-ink-secondary' },
 } as const
 
-export const routeStripe = (target: RouteTargetKind) => routes[target].stripe
+const resolveVisualTarget = (target: RouteTargetKind, followTarget?: 'local' | 'cloud' | null): RouteTargetKind =>
+  target === 'follow_chat' && (followTarget === 'local' || followTarget === 'cloud') ? followTarget : target
 
-export function RouteTargetBadge({ target, ...props }: Omit<ComponentProps<typeof StatusBadge>, 'state'> & { target?: RouteTargetKind }) {
-  return <StatusBadge state={target === 'follow_chat' ? 'follow' : target ?? 'unknown'} {...props} />
+export const routeStripe = (target: RouteTargetKind, followTarget?: 'local' | 'cloud' | null) =>
+  routes[resolveVisualTarget(target, followTarget)].stripe
+
+export function RouteTargetBadge({ target, followTarget, ...props }: Omit<ComponentProps<typeof StatusBadge>, 'state'> & { target?: RouteTargetKind; followTarget?: 'local' | 'cloud' | null }) {
+  const effective = target ? resolveVisualTarget(target, followTarget) : undefined
+  return <StatusBadge state={effective === 'follow_chat' ? 'follow' : effective ?? 'unknown'} {...props} />
 }
 
-export function RouteTargetSelect({ className, value, ...props }: SelectProps<RouteTargetKind>) {
-  return <Select {...props} value={value} className={cn(routes[value].control, className)} />
+export function RouteTargetSelect({ className, value, followTarget, ...props }: SelectProps<RouteTargetKind> & { followTarget?: 'local' | 'cloud' | null }) {
+  const effective = resolveVisualTarget(value, followTarget)
+  return <Select {...props} value={value} className={cn(routes[effective].control, className)} />
 }

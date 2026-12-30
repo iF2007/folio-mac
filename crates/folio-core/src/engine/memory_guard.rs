@@ -883,13 +883,13 @@ mod tests {
 
         let local_cfg = scene_preset_config(PresetId::LocalOffline);
         let report = guard.calculate_budget_report(&local_cfg, &providers);
-        // ovis_ocr3 (1260) + omlx (256) + llama_cpp (1900) + mdx_local (24) = 3440 MB
-        assert_eq!(report.naive_sum_mb, 3_440);
-        assert_eq!(report.peak_active_mb, 3_440);
+        // mineru_local (3900) + omlx (256) + llama_cpp (1900) + mdx_local (24) = 6080 MB
+        assert_eq!(report.naive_sum_mb, 6_080);
+        assert_eq!(report.peak_active_mb, 6_080);
         assert!(!report.over_safe_limit);
         assert!(report
             .active_local_providers
-            .contains(&"ovis_ocr3".to_string()));
+            .contains(&"mineru_local".to_string()));
         assert!(report
             .active_local_providers
             .contains(&"llama_cpp".to_string()));

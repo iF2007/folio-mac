@@ -1941,12 +1941,12 @@ describe('Quiet Atelier Shell', () => {
     const spyConvs = vi.spyOn(ipc, 'listConversations').mockResolvedValue([])
     const spyViewport = vi.spyOn(ipc, 'updateViewportPriority').mockResolvedValue()
     const spyCatalog = vi.spyOn(ipc, 'listModelCatalog').mockResolvedValue([])
-    const spyReparse = vi.spyOn(ipc, 'reparsePage').mockResolvedValue({
-      blocks: [pageBlock],
+    const spyReparse = vi.spyOn(ipc, 'reparsePage').mockImplementation(async (_bid, pIdx) => ({
+      blocks: [{ ...pageBlock, id: `blk_rerun_${pIdx}`, page_idx: pIdx }],
       snapshots: [],
       engine_id: 'ovis_ocr3',
       tier: 'standard',
-    })
+    }))
     const spyTranslate = vi.spyOn(ipc, 'translateBlocks').mockResolvedValue([
       {
         block_id: 'blk_rerun_0',
@@ -2038,7 +2038,8 @@ describe('Quiet Atelier Shell', () => {
       expect(spyReparse).not.toHaveBeenCalled()
       fireEvent.click(screen.getByTestId('quick-route-rerun-ocr'))
       await waitFor(() => {
-        expect(spyReparse).toHaveBeenCalledWith('bk_rerun', 0, 'basic', 'auto', 'ovis_ocr3')
+        expect(spyReparse).toHaveBeenNthCalledWith(1, 'bk_rerun', 0, 'basic', 'auto', 'ovis_ocr3')
+        expect(spyReparse).toHaveBeenNthCalledWith(2, 'bk_rerun', 1, 'basic', 'auto', 'ovis_ocr3')
       })
       await waitFor(() => {
         expect(screen.getByTestId('quick-route-rerun-ocr')).not.toBeDisabled()

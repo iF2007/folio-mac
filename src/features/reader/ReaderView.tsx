@@ -51,7 +51,7 @@ interface ReaderViewProps {
   onPrepareSearch?: () => void
   onToggleBilingual: () => void; onTranslationTargetLangChange?: (lang: string) => void
   onTypographyChange: (patch: Partial<ReaderTypography>) => void; onToggleCompanion: () => void
-  onReparsePage: (tier: ParseTier) => void
+  onReparsePage: (tier: ParseTier, options?: { pageOnly?: boolean; targetPage?: number }) => void
   onRequestTranslateVisible: (blocks: ParsedBlockRow[]) => void | Promise<boolean | void>
   onAskSelection: (text: string, block?: ParsedBlockRow) => void
   onSaveExcerptSelection: (text: string, block: ParsedBlockRow) => void
@@ -410,7 +410,7 @@ export function ReaderView({
       activeOcrEngineName={activeOcrDescriptor.display_name} activeOcrProviderId={activeOcrDescriptor.provider_id}
       canUpgradeFormula={formulaUpgradeTier !== null} fontFamily={fontFamily} fontSizePx={typography.font_size_px}
       lineHeight={typography.line_height} measureCh={typography.measure_ch} onSelectBlock={onSelectBlock}
-      onUpgradeAdvanced={(p) => { if (formulaUpgradeTier) { onChangePage(p); onReparsePage(formulaUpgradeTier) } }}
+      onUpgradeAdvanced={(p) => { if (formulaUpgradeTier) { onChangePage(p); onReparsePage(formulaUpgradeTier, { pageOnly: true, targetPage: p }) } }}
       onTextSelection={(text, block, anchor) => setSelectionBar({ text, block, anchor })} onRequestTranslateVisible={onRequestTranslateVisible}
     />
   )

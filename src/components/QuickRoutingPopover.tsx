@@ -116,12 +116,12 @@ export function QuickRoutingPopover({
                   const showOcrHint = isSwitched && cap === 'ocr' && canRerun
                   return (
                     <div key={cap} data-testid={`quick-route-row-${cap}`} data-route-kind={currentTarget} data-effective-kind={effectiveKind}
-                      className={cn('rounded-md border border-l-2 border-hairline/75 bg-surface px-2.5 py-1.5 transition-colors', routeStripe(currentTarget))}
+                      className={cn('rounded-md border border-l-2 border-hairline/75 bg-surface px-2.5 py-1.5 transition-colors', routeStripe(currentTarget, chatKind))}
                     >
                       <div className={cn('grid items-center gap-2', anyCanRerun ? 'grid-cols-[minmax(136px,0.9fr)_132px_minmax(228px,1.5fr)_auto]' : 'grid-cols-[minmax(144px,0.95fr)_134px_minmax(248px,1.6fr)]')}>
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
-                            <RouteTargetBadge target={currentTarget} iconOnly />
+                            <RouteTargetBadge target={currentTarget} followTarget={chatKind} iconOnly />
                             <span className="truncate text-[11px] font-medium text-ink">{meta.label}</span>
                           </div>
                           {route.model_id && showProviderSelect && (
@@ -131,7 +131,7 @@ export function QuickRoutingPopover({
                           )}
                         </div>
                         <div className="flex items-center gap-1">
-                          <RouteTargetSelect ariaLabel={qr.targetAria(meta.label)} testId={`quick-route-target-${cap}`} size="sm" disabled={saving} value={currentTarget}
+                          <RouteTargetSelect ariaLabel={qr.targetAria(meta.label)} testId={`quick-route-target-${cap}`} size="sm" disabled={saving} value={currentTarget} followTarget={chatKind}
                             className="min-w-0 flex-1"
                             options={targetOptions}
                             onValueChange={(nextTarget) => emitPatch(cap, buildRouteTargetPatch(providers, cap, nextTarget, config, route.provider_id))}
