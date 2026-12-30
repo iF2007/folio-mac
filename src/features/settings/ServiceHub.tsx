@@ -158,20 +158,49 @@ const compareSidebarProviders = (a: ProviderProfile, b: ProviderProfile): number
   return pa !== pb ? pa - pb : compareProviderNames(a, b)
 }
 
-const SIDEBAR_LEGEND_ITEMS: ReadonlyArray<ProviderDotState> = ['running', 'enabled', 'ready', 'warning', 'inactive']
+const SIDEBAR_LEGEND_ITEMS: ReadonlyArray<ProviderDotState> = ['running', 'enabled', 'ready', 'warning', 'missing', 'inactive']
 
-function buildSidebarGroups(items: ReadonlyArray<ProviderProfile>, purpose: PurposeFilter, locale: Locale) {
+const DOT_SORT_PRIORITY: Record<ProviderDotState, number> = {
+  running: 0,
+  working: 1,
+  enabled: 2,
+  warning: 3,
+  blocked: 4,
+  error: 5,
+  ready: 6,
+  partial: 7,
+  missing: 8,
+  inactive: 9,
+}
+
+function buildSidebarGroups(
+  items: ReadonlyArray<ProviderProfile>,
+  purpose: PurposeFilter,
+  locale: Locale,
+  statuses?: ReadonlyMap<string, ReturnType<typeof providerStatus>>,
+) {
   const labels = getMessages(locale).serviceHub.sidebarGroups
+  const sortItems = (list: ProviderProfile[]) =>
+    list.sort((a, b) => {
+      if (statuses) {
+        const sa = statuses.get(a.id)
+        const sb = statuses.get(b.id)
+        const pa = sa ? DOT_SORT_PRIORITY[resolveProviderDotState(sa)] : 99
+        const pb = sb ? DOT_SORT_PRIORITY[resolveProviderDotState(sb)] : 99
+        if (pa !== pb) return pa - pb
+      }
+      return compareSidebarProviders(a, b)
+    })
   const local = items.filter((p) => p.kind === 'local'), cloud = items.filter((p) => p.kind === 'cloud')
   const groups: Array<{ id: SidebarGroupId; label: string; kind: 'local' | 'cloud'; items: ProviderProfile[] }> = []
   if (purpose === 'all') {
     for (const id of ['local_ocr', 'local_llm', 'local_dictionary'] as const) {
-      const bucket = local.filter((p) => localGroupFor(p) === id).sort(compareSidebarProviders)
+      const bucket = sortItems(local.filter((p) => localGroupFor(p) === id))
       if (bucket.length) groups.push({ id, label: labels[id], kind: 'local', items: bucket })
     }
-  } else if (local.length) groups.push({ id: 'local_filtered', label: labels.local_filtered, kind: 'local', items: [...local].sort(compareSidebarProviders) })
+  } else if (local.length) groups.push({ id: 'local_filtered', label: labels.local_filtered, kind: 'local', items: sortItems([...local]) })
   for (const id of ['cn', 'us', 'ocr', 'custom_cloud'] as const) {
-    const bucket = cloud.filter((p) => cloudGroupFor(p) === id).sort(compareProviderNames)
+    const bucket = sortItems(cloud.filter((p) => cloudGroupFor(p) === id))
     if (bucket.length) groups.push({ id, label: labels[id], kind: 'cloud', items: bucket })
   }
   return groups
@@ -726,11 +755,6 @@ export function ServiceHub({
     const q = providerQuery.trim().toLowerCase()
     return providers.filter((p) => (purposeFilter === 'all' || p.capabilities.some((c) => PURPOSE_CAP_SET[purposeFilter].has(c))) && (!q || p.name.toLowerCase().includes(q) || localizeProviderName(p, locale).toLowerCase().includes(q) || p.id.toLowerCase().includes(q) || p.protocol.toLowerCase().includes(q) || p.default_models.some((m) => m.toLowerCase().includes(q))))
   }, [providers, purposeFilter, providerQuery, locale])
-  const groupedProviders = useMemo(() => buildSidebarGroups(filteredProviders, purposeFilter, locale), [filteredProviders, purposeFilter, locale])
-  const { flatFilteredIds, flatIdxById } = useMemo(() => {
-    const ids = groupedProviders.flatMap((g) => g.items.map((p) => p.id))
-    return { flatFilteredIds: ids, flatIdxById: new Map(ids.map((id, i) => [id, i])) }
-  }, [groupedProviders])
   const localModelsByProvider = useMemo(() => new Map(providers.filter((p) => p.kind === 'local').map((p) => [p.id, filterModelsForProvider(p.id, models)])), [providers, models])
   const routesLoaded = !desktopConnected || Boolean(appSettings)
   const providerStatuses = useMemo(() => {
@@ -746,6 +770,11 @@ export function ServiceHub({
       })]
     }))
   }, [providers, config.routes, config.provider_overrides, routesLoaded, localModelsByProvider, catalog, downloader.batchDownloading, downloader.activeDownloads, keyStatusMap, offlineLock, memoryReport?.running_local_providers, mineruHealth, locale])
+  const groupedProviders = useMemo(() => buildSidebarGroups(filteredProviders, purposeFilter, locale, providerStatuses), [filteredProviders, purposeFilter, locale, providerStatuses])
+  const { flatFilteredIds, flatIdxById } = useMemo(() => {
+    const ids = groupedProviders.flatMap((g) => g.items.map((p) => p.id))
+    return { flatFilteredIds: ids, flatIdxById: new Map(ids.map((id, i) => [id, i])) }
+  }, [groupedProviders])
 
   const dynamicMem = useMemo(() => computeDynamicMemoryMb(config, providers), [config, providers])
   const totalMb = memoryReport?.total_unified_memory_mb ?? config.memory_budget.total_unified_memory_mb
@@ -802,13 +831,13 @@ export function ServiceHub({
   ]
   const purposeGroupOrder = ['ocr', 'llm', 'semantic', 'dictionary'] as const
   const purposeGroupCaps: Record<PurposeGroup, ReadonlyArray<CapabilityId>> = {
-    ocr: ['ocr'], llm: ['chat', 'vision_qa', 'translation', 'postprocess'], semantic: ['embedding', 'reranker'], dictionary: ['dictionary'],
+    ocr: ['ocr'], llm: ['chat', 'vision_qa', 'translation'], semantic: ['embedding', 'reranker'], dictionary: ['dictionary'],
   }
   const presetIds: ReadonlyArray<PresetId> = ['local_offline', 'hybrid_fast', 'cloud_lite', 'custom']
   const translationLangOptions = TRANSLATION_TARGET_LANGS.map((l) => ({ value: l.code, label: l.code === 'auto' ? t.translationTargetAuto : l.label }))
 
   return (
-    <div className="mx-auto flex min-h-0 w-full max-w-5xl flex-1 flex-col gap-3.5" data-testid="service-hub">
+    <div className="mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col gap-3.5" data-testid="service-hub">
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5">
         <h1 className="text-base font-semibold tracking-tight text-ink">{sh.heading}</h1>
         {saveBadge !== 'idle' && (
@@ -1097,11 +1126,13 @@ export function ServiceHub({
                         const { hasCloud, options: targetOptions } = buildRouteTargetOptions(providers, r.capability, r.target, offlineLock, { followChat: sh.followChat, disabled: sh.disabled }, true, locale)
                         return (
                           <div key={r.capability} data-testid={`route-row-${r.capability}`}
-                            className={cn('grid items-center gap-2 border-l-2 px-3.5 py-2 md:grid-cols-[minmax(156px,1.15fr)_136px_minmax(156px,1.05fr)_minmax(144px,1fr)_76px]', routeStripe(r.enabled ? r.target : 'disabled'))}
+                            className={cn('grid items-center gap-2 border-l-2 px-3.5 py-2 md:grid-cols-[minmax(136px,0.9fr)_138px_minmax(196px,1.25fr)_minmax(196px,1.25fr)_auto]', routeStripe(r.enabled ? r.target : 'disabled'))}
                           >
                             <div className="min-w-0">
                               <span className="text-xs font-medium text-ink">{meta.label}</span>
-                              {meta.note && <p className="mt-0.5 text-[11px] text-ink-muted">{meta.note}</p>}
+                              {r.target === 'follow_chat' ? (
+                                <p className="mt-0.5 text-[11px] text-ink-muted">{sh.followChatNote}</p>
+                              ) : meta.note && <p className="mt-0.5 text-[11px] text-ink-muted">{meta.note}</p>}
                             </div>
                             <div className="flex min-w-0 items-center gap-1">
                               <RouteTargetSelect ariaLabel={sh.routeTargetAria(meta.label)} size="sm" className="min-w-0 flex-1" value={r.target} options={targetOptions} onValueChange={(next) => handleTargetChange(r.capability, next)} />
@@ -1128,7 +1159,7 @@ export function ServiceHub({
                                 </>
                               ) : <span className="text-[11px] text-ink-muted">—</span>}
                             </div>
-                            <div className="flex justify-end">
+                            <div className="flex min-w-[68px] justify-end">
                               {activeProvider && <Button size="sm" variant="ghost" onClick={() => openProvider(activeProvider.id)}>{sh.configureAction}<ArrowRight className="h-3 w-3" aria-hidden="true" /></Button>}
                             </div>
                           </div>

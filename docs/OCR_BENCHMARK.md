@@ -35,7 +35,7 @@ The 6-slot Ovis run used a pre-rendered batch after sequential evaluation. It re
 | `ch_PP-OCRv6_small_rec_infer` `(1,3,48,320)` | **`4.8 ms`** (`22 ms`) | `17.4 ms` (`1,221 ms`) | `14.0 ms` (`1,147 ms`) | **`0.28x` to `0.34x`** (CoreML 2.9x to 3.6x slower) |
 | `ch_PP-OCRv6_tiny_det_infer` `(1,3,640,640)` | **`17.8 ms`** (`6 ms`) | `36.3 ms` (`571 ms`) | `33.3 ms` (`517 ms`) | **`0.49x` to `0.53x`** (CoreML ~2x slower) |
 
-- **Routing decision**: MinerU keeps ONNX CPU with contiguous-page batching (`processing_window_size = 16`) and `15 ms` poll backoff; Folio routes fast paths directly to native PDFKit and Apple Vision ANE.
+- **Routing decision**. MinerU keeps ONNX CPU with contiguous-page batching (`processing_window_size = 16` during this `alpha.5` run; `v0.2.0` defaults to `8`) and `15 ms` poll backoff. Folio routes eligible fast paths to PDFKit and Apple Vision ANE.
 
 ## 2. `v0.1.1-alpha.5` end-to-end OCR, non-OCR, size, and LOC
 
@@ -53,14 +53,16 @@ The 6-slot Ovis run used a pre-rendered batch after sequential evaluation. It re
 - **`Auto` breakdown**: Layer 1 + 1A+ handles `02` (`34.8 ms`) and `04` 3p (`4.0 ms`); Layer 1 + VLM crop handles `01` (`1,515.8 ms`); Layer 2 ANE handles `03`, `05`, `07` to `10` (`83.4 to 582.4 ms`, `241.1 ms/p` mean); Layer 3 Metal VLM handles `06` (`2,032.3 ms`).
 - **Primary limiter**: Residual wall time is bounded by Metal VLM decoding on dense or formula pages escalating to Layer 3 and fanless thermal headroom.
 
-### Installer bundle size (`v0.1.1-alpha.4` -> `v0.1.1-alpha.5`)
+### Installer bundle size and `v0.2.0` release profile
 
-| Artifact | `v0.1.1-alpha.4` | `v0.1.1-alpha.5` | Delta | Levers |
+`v0.2.0` changed `[profile.release]` from `opt-level = "z"`, `lto = "fat"`, `codegen-units = 1` to `opt-level = 3`, `lto = "thin"`, `codegen-units = 16` to prioritize runtime speed first, then compile speed and bundle size. On Apple M5, touching `src-tauri/src/lib.rs` dropped from `188.18 s` to `115.46 s` (`-38.6%`), and a full cold `npx tauri build --bundles app` took `187.57 s`.
+
+| Artifact | `v0.1.1-alpha.4` | `v0.1.1-alpha.5` | `v0.2.0` (`opt-level=3`, `thin` LTO) | Notes |
 | :--- | ---: | ---: | ---: | :--- |
-| `Folio.app` | `21.58 MiB` | **`9.54 MiB`** | **`-55.8%`** | System `libsqlite3.dylib`, `CFStringTokenizer`, zero `jieba-rs`/`serde_yaml`/`sonic-rs`/`reqwest` `charset`+`zstd`, `opt-level="z"`, `lto="fat"` |
-| Mach-O binary (`folio-mac`) | `21.56 MiB` | **`9.52 MiB`** | **`-55.8%`** | Same binary slimming levers above |
-| `.app.tar.gz` | `10.84 MiB` | **`5.27 MiB`** | **`-51.4%`** | Gzipped slim `.app` (preserved for updater) |
-| `.dmg` | `11.61 MiB` (`UDZO`) | **`4.31 MiB`** (`ULMO`) | **`-62.8%`** | Switched DMG codec from zlib `UDZO` to LZMA `ULMO` (macOS 10.15+) |
+| `Folio.app` | `21.58 MiB` | `9.54 MiB` | `21.55 MiB` | `alpha.5` minimized size; `v0.2.0` optimizes for runtime speed |
+| Mach-O binary (`folio-mac`) | `21.56 MiB` | `9.52 MiB` | `21.53 MiB` | Same profile shift; `strip = "symbols"` stays enabled |
+| `.app.tar.gz` | `10.84 MiB` | `5.27 MiB` | `8.84 MiB` | Gzipped `.app` for the in-app updater |
+| `.dmg` | `11.61 MiB` (`UDZO`) | `4.31 MiB` (`ULMO`) | `6.60 MiB` (`ULMO`) | LZMA `ULMO` codec (macOS 10.15+) |
 
 ### Non-OCR core throughput, codebase LOC, and docs
 

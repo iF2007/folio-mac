@@ -171,11 +171,12 @@ cd "$REPO_ROOT"
 section "Rust Format Check"
 cargo fmt --all -- --check
 
-section "Rust Core Clippy (-D warnings)"
-cargo clippy -p folio-core --all-targets -- -D warnings
+section "Workspace Clippy (-D warnings)"
+cargo clippy --workspace --all-targets -- -D warnings
 
-section "Rust Core Unit & Golden OCR Integration Tests"
+section "Rust Unit & Golden OCR Integration Tests"
 cargo test -p folio-core
+cargo test -p folio-mac --lib
 
 section "Frontend Typecheck & Tests"
 npm run typecheck
@@ -183,8 +184,13 @@ npm run test
 
 if [[ "$BUILD_APP" -eq 1 ]]; then
   section "Tauri App Bundle Build & Codesign Verification"
-  TARGET_ARGS=(--target aarch64-apple-darwin)
+  TARGET_ARGS=()
+  if [[ "$ARCH_NAME" != "arm64" ]]; then
+    TARGET_ARGS=(--target aarch64-apple-darwin)
+  fi
   APP_CANDIDATES=(
+    "$REPO_ROOT/target/release/bundle/macos/Folio.app"
+    "$REPO_ROOT/src-tauri/target/release/bundle/macos/Folio.app"
     "$REPO_ROOT/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Folio.app"
     "$REPO_ROOT/target/aarch64-apple-darwin/release/bundle/macos/Folio.app"
   )
@@ -217,10 +223,6 @@ else
   section "Frontend Production Build"
   npm run build
 fi
-
-section "Tauri Shell Clippy & Unit Tests"
-cargo clippy -p folio-mac --all-targets -- -D warnings
-cargo test -p folio-mac --lib
 
 if [[ "$BENCH_MINERU" -eq 1 ]]; then
   section "MinerU OCR Benchmark (MINERU_PROFILE_STAGES=1)"

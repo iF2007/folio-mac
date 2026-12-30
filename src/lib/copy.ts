@@ -85,7 +85,7 @@ export const SERVICE_HUB_COPY = {
   checkLocalVlmReady: '检查就绪',
   fetchModels: '拉取模型列表',
   switchPreset: '切换预设',
-  followChat: '跟随主问答',
+  followChat: '跟随伴读问答',
   disabled: '已关闭',
   neverEscalate: '绝不静默上传云端',
   localVlmOcrSummaryTitle: '本地 OCR',
@@ -158,7 +158,7 @@ export const PYPI_MIRROR_META: ReadonlyArray<{ id: PypiMirror; label: string; ho
 ]
 export const CAPABILITY_META: Record<CapabilityId, { label: string; note: string }> = {
   ocr: { label: 'OCR / 文档解析', note: '' },
-  chat: { label: '伴读主问答', note: '' },
+  chat: { label: '伴读问答', note: '' },
   vision_qa: { label: '视觉框选问答', note: '需使用支持图片的模型。' },
   translation: { label: '交错双语翻译', note: '' },
   embedding: { label: '语义向量', note: '用于检索已有向量索引。' },

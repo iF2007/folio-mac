@@ -685,7 +685,9 @@ pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, 
     out.extend_from_slice(&13u32.to_be_bytes());
     out.extend_from_slice(b"IHDR");
     out.extend_from_slice(&ihdr);
-    out.extend_from_slice(&crc32fast::hash(&out[12..]).to_be_bytes());
+    let mut ihdr_crc = flate2::Crc::new();
+    ihdr_crc.update(&out[12..]);
+    out.extend_from_slice(&ihdr_crc.sum().to_be_bytes());
     let idat_len_pos = out.len();
     out.extend_from_slice(b"\0\0\0\0IDAT");
     let idat_start = out.len();
@@ -700,7 +702,9 @@ pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, 
         .map_err(|e| err(&format!("PNG 结束失败: {e}")))?;
     let idat_len = u32::try_from(out.len() - idat_start).map_err(|_| err("PNG IDAT 长度溢出"))?;
     out[idat_len_pos..idat_len_pos + 4].copy_from_slice(&idat_len.to_be_bytes());
-    out.extend_from_slice(&crc32fast::hash(&out[idat_len_pos + 4..]).to_be_bytes());
+    let mut idat_crc = flate2::Crc::new();
+    idat_crc.update(&out[idat_len_pos + 4..]);
+    out.extend_from_slice(&idat_crc.sum().to_be_bytes());
     out.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]);
     Ok(out)
 }

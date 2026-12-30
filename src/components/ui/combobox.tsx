@@ -1,6 +1,7 @@
 import { Popover as BasePopover } from '@base-ui/react/popover'
 import { Check, ChevronDown } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useHoverTooltip } from '@/components/ui/tooltip'
 import { useI18n } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
 
@@ -57,6 +58,7 @@ export function ModelCombobox({
   emptyText,
 }: ModelComboboxProps) {
   const { locale, t } = useI18n()
+  const hover = useHoverTooltip()
   const resolvedPlaceholder = placeholder ?? t.serviceHub.modelIdPlaceholder
   const resolvedEmptyText = emptyText ?? (locale === 'en' ? 'No preset models; enter a model ID manually' : '无预置模型，可直接输入模型 ID')
   const [open, setOpen] = useState(false)
@@ -102,6 +104,7 @@ export function ModelCombobox({
   }, [open, filteredOptions, value])
 
   const selectedOption = normalizedOptions.find((opt) => opt.value === value)
+  const hoverLabel = (allowCustom ? draft : selectedOption?.label ?? value).trim() || resolvedPlaceholder
 
   function commitCustomValue(raw: string) {
     const trimmed = raw.trim()
@@ -140,19 +143,11 @@ export function ModelCombobox({
 
   const heightCls = size === 'sm' ? 'h-7 text-[11px]' : 'h-8 text-xs'
 
-  return (
-    <BasePopover.Root
-      open={disabled ? false : open}
-      onOpenChange={(nextOpen) => {
-        if (disabled) return
-        setOpen(nextOpen)
-        if (!nextOpen) {
-          setIsFiltering(false)
-        }
-      }}
-    >
+  const anchorNode = (
       <div
         ref={anchorRef}
+        onPointerEnter={(e) => hover.show(e.currentTarget, hoverLabel, 'top')}
+        onPointerLeave={hover.hide}
         className={cn(
           'relative inline-flex min-w-0 max-w-full items-center overflow-hidden rounded-md border border-hairline bg-surface-elevated text-ink transition-colors hover:border-ink-muted focus-within:border-accent-blue focus-within:ring-2 focus-within:ring-accent-blue',
           disabled && 'cursor-not-allowed opacity-50',
@@ -323,64 +318,89 @@ export function ModelCombobox({
           </button>
         )}
       </div>
+  )
 
-      <BasePopover.Portal>
-        <BasePopover.Positioner
-          anchor={anchorRef}
-          side="bottom"
-          align="start"
-          sideOffset={4}
-          className="z-50"
-        >
-          <BasePopover.Popup
-            initialFocus={false}
-            finalFocus={false}
-            className="max-h-64 min-w-[var(--anchor-width)] max-w-[360px] overflow-y-auto rounded-lg border border-hairline bg-surface-elevated p-1 text-xs text-ink shadow-xl folio-scroll focus:outline-none"
+  return (
+    <>
+      <BasePopover.Root
+        open={disabled ? false : open}
+        onOpenChange={(nextOpen) => {
+          if (disabled) return
+          hover.hide()
+          setOpen(nextOpen)
+          if (!nextOpen) {
+            setIsFiltering(false)
+          }
+        }}
+      >
+        {anchorNode}
+
+        <BasePopover.Portal>
+          <BasePopover.Positioner
+            anchor={anchorRef}
+            side="bottom"
+            align="start"
+            sideOffset={4}
+            className="z-50"
           >
-            <div id={listboxId} role="listbox" aria-label={locale === 'en' ? `${ariaLabel} options` : `${ariaLabel}选项`}>
-              {filteredOptions.length > 0 ? (
-                filteredOptions.map((opt, idx) => {
-                  const selected = opt.value === value
-                  const highlighted = idx === highlightedIdx
-                  return (
-                    <div
-                      key={opt.value}
-                      id={`${listboxId}-opt-${idx}`}
-                      role="option"
-                      aria-selected={selected}
-                      aria-disabled={opt.disabled || undefined}
-                      onMouseDown={(e) => {
-                        // Prevent input blur before option selection commits
-                        e.preventDefault()
-                      }}
-                      onMouseEnter={() => {
-                        if (!opt.disabled) setHighlightedIdx(idx)
-                      }}
-                      onClick={() => handleSelectOption(opt)}
-                      className={cn(
-                        'flex cursor-pointer items-center justify-between gap-3 rounded-md px-2.5 py-1.5 font-mono text-xs text-ink outline-none select-none',
-                        selected && 'bg-accent-blue-soft/80 font-semibold text-accent-blue',
-                        highlighted && !opt.disabled && 'bg-accent-blue-soft text-accent-blue',
-                        opt.disabled && 'cursor-not-allowed opacity-50',
-                      )}
-                    >
-                      <span className="min-w-0 flex-1 truncate">{opt.label ?? opt.value}</span>
-                      {selected && (
-                        <Check
-                          className="h-3.5 w-3.5 shrink-0 text-accent-blue"
-                          aria-hidden="true"
-                        />
-                      )}
-                    </div>
-                  )
-                })
-              ) : (
-                <div className="px-2.5 py-2 text-[11px] text-ink-muted">{resolvedEmptyText}</div>
-              )}
-            </div>
-          </BasePopover.Popup>
-        </BasePopover.Positioner>
-      </BasePopover.Portal>
-    </BasePopover.Root>
+            <BasePopover.Popup
+              initialFocus={false}
+              finalFocus={false}
+              onPointerLeave={hover.hide}
+              className="max-h-64 min-w-[var(--anchor-width)] max-w-[min(460px,90vw)] overflow-y-auto rounded-lg border border-hairline bg-surface-elevated p-1 text-xs text-ink shadow-xl folio-scroll focus:outline-none"
+            >
+              <div id={listboxId} role="listbox" aria-label={locale === 'en' ? `${ariaLabel} options` : `${ariaLabel}选项`}>
+                {filteredOptions.length > 0 ? (
+                  filteredOptions.map((opt, idx) => {
+                    const selected = opt.value === value
+                    const highlighted = idx === highlightedIdx
+                    const optLabel = opt.label ?? opt.value
+                    return (
+                      <div
+                        key={opt.value}
+                        id={`${listboxId}-opt-${idx}`}
+                        role="option"
+                        aria-selected={selected}
+                        aria-disabled={opt.disabled || undefined}
+                        onMouseDown={(e) => {
+                          // Prevent input blur before option selection commits
+                          e.preventDefault()
+                        }}
+                        onMouseEnter={(e) => {
+                          if (!opt.disabled) setHighlightedIdx(idx)
+                          hover.show(e.currentTarget, optLabel, 'right')
+                        }}
+                        onMouseLeave={hover.hide}
+                        onClick={() => {
+                          hover.hide()
+                          handleSelectOption(opt)
+                        }}
+                        className={cn(
+                          'flex cursor-pointer items-center justify-between gap-3 rounded-md px-2.5 py-1.5 font-mono text-xs text-ink outline-none select-none',
+                          selected && 'bg-accent-blue-soft/80 font-semibold text-accent-blue',
+                          highlighted && !opt.disabled && 'bg-accent-blue-soft text-accent-blue',
+                          opt.disabled && 'cursor-not-allowed opacity-50',
+                        )}
+                      >
+                        <span className="min-w-0 flex-1 truncate">{optLabel}</span>
+                        {selected && (
+                          <Check
+                            className="h-3.5 w-3.5 shrink-0 text-accent-blue"
+                            aria-hidden="true"
+                          />
+                        )}
+                      </div>
+                    )
+                  })
+                ) : (
+                  <div className="px-2.5 py-2 text-[11px] text-ink-muted">{resolvedEmptyText}</div>
+                )}
+              </div>
+            </BasePopover.Popup>
+          </BasePopover.Positioner>
+        </BasePopover.Portal>
+      </BasePopover.Root>
+      {hover.overlay}
+    </>
   )
 }
