@@ -1,5 +1,6 @@
 import { SegmentedControl, type SegmentedControlOption } from '@/components/ui/segmented-control'
-import { MODEL_SOURCE_META, PYPI_MIRROR_META, SERVICE_HUB_COPY } from '@/lib/copy'
+import { MODEL_SOURCE_META, PYPI_MIRROR_META } from '@/lib/copy'
+import { useI18n } from '@/lib/i18n'
 import type { ModelSource, PypiMirror } from '@/lib/ipc'
 
 interface SourceSelectorProps<T extends string> {
@@ -30,14 +31,15 @@ export interface ModelSourceSelectorProps extends SourceSelectorProps<ModelSourc
 }
 
 export function ModelSourceSelector({
-  value, includeLocal = true, label = SERVICE_HUB_COPY.modelSourceTitle, showHint = false, ...props
+  value, includeLocal = true, label, showHint = false, ...props
 }: ModelSourceSelectorProps) {
+  const { t } = useI18n()
   const sources = includeLocal ? MODEL_SOURCE_META : MODEL_SOURCE_META.filter((src) => src.id !== 'local')
   return (
     <div className="space-y-1.5">
-      <SourceSelectorRow {...props} value={value} label={label} options={sources.map((src) => ({ value: src.id, label: src.label }))} />
+      <SourceSelectorRow {...props} value={value} label={label ?? t.serviceHub.modelSourceTitle} options={sources.map((src) => ({ value: src.id, label: t.modelSources[src.id] }))} />
       {showHint && value === 'local' && (
-        <p className="text-[11px] text-ink-secondary">{SERVICE_HUB_COPY.localModeNoRemote}</p>
+        <p className="text-[11px] text-ink-secondary">{t.serviceHub.localModeNoRemote}</p>
       )}
     </div>
   )
@@ -45,7 +47,8 @@ export function ModelSourceSelector({
 
 export type PypiMirrorSelectorProps = SourceSelectorProps<PypiMirror>
 
-export function PypiMirrorSelector({ label = SERVICE_HUB_COPY.pypiMirrorTitle, ...props }: PypiMirrorSelectorProps) {
-  const options = PYPI_MIRROR_META.map((mirror) => ({ value: mirror.id, label: mirror.label }))
-  return <SourceSelectorRow {...props} label={label} options={options} />
+export function PypiMirrorSelector({ label, ...props }: PypiMirrorSelectorProps) {
+  const { t } = useI18n()
+  const options = PYPI_MIRROR_META.map((mirror) => ({ value: mirror.id, label: t.pypiMirrors[mirror.id] }))
+  return <SourceSelectorRow {...props} label={label ?? t.serviceHub.pypiMirrorTitle} options={options} />
 }

@@ -1,6 +1,7 @@
 import { Dialog as BaseDialog } from '@base-ui/react/dialog'
 import { X } from 'lucide-react'
 import type { ComponentProps, ReactNode } from 'react'
+import { useI18n } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
 import { Button } from './button'
 
@@ -14,6 +15,7 @@ export function DialogContent({
   showClose = false,
   ...props
 }: ComponentProps<typeof BaseDialog.Popup> & { showClose?: boolean }) {
+  const { t } = useI18n()
   return (
     <BaseDialog.Portal>
       <BaseDialog.Backdrop className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[1px]" />
@@ -27,7 +29,7 @@ export function DialogContent({
         {children}
         {showClose && (
           <BaseDialog.Close
-            aria-label="关闭对话框"
+            aria-label={t.common.closeDialog}
             className="absolute right-3 top-3 rounded-md p-1 text-ink-muted hover:bg-surface hover:text-ink cursor-pointer"
           >
             <X className="h-4 w-4" aria-hidden="true" />
@@ -67,8 +69,8 @@ export function ConfirmDialog({
   onOpenChange,
   title,
   description,
-  confirmLabel = '确认删除',
-  cancelLabel = '保留',
+  confirmLabel,
+  cancelLabel,
   destructive = true,
   onConfirm,
 }: {
@@ -81,6 +83,7 @@ export function ConfirmDialog({
   destructive?: boolean
   onConfirm: () => void
 }) {
+  const { t } = useI18n()
   return (
     <Dialog open={open} onOpenChange={(next) => onOpenChange(next)}>
       <DialogContent className="max-w-sm">
@@ -94,7 +97,7 @@ export function ConfirmDialog({
             autoFocus
             onClick={() => onOpenChange(false)}
           >
-            {cancelLabel}
+            {cancelLabel ?? t.common.keep}
           </Button>
           <Button
             type="button"
@@ -105,7 +108,7 @@ export function ConfirmDialog({
               onOpenChange(false)
             }}
           >
-            {confirmLabel}
+            {confirmLabel ?? t.serviceHub.confirmDelete}
           </Button>
         </div>
       </DialogContent>

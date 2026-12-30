@@ -1,3 +1,4 @@
+import { getMessages, type Locale } from './i18n'
 import type { NormalizedRect } from './ipc'
 
 const DEFAULT_RECT: NormalizedRect = { x0: 0.06, y0: 0.06, x1: 0.94, y1: 0.14 }
@@ -26,6 +27,7 @@ export function parseBboxOrDefault(raw: string): NormalizedRect {
 }
 
 /** Format a cropped region reference cleanly for display in Companion context chips. */
-export function formatRegionLabel(rect: NormalizedRect, pageIdx: number): string {
-  return `第 ${pageIdx + 1} 页 (${rect.x0.toFixed(2)}, ${rect.y0.toFixed(2)})–(${rect.x1.toFixed(2)}, ${rect.y1.toFixed(2)})`
+export function formatRegionLabel(rect: NormalizedRect, pageIdx: number, locale: Locale = 'zh-CN'): string {
+  const coords = `(${rect.x0.toFixed(2)}, ${rect.y0.toFixed(2)})–(${rect.x1.toFixed(2)}, ${rect.y1.toFixed(2)})`
+  return getMessages(locale).reader.regionLabel(pageIdx + 1, coords)
 }

@@ -9,6 +9,7 @@ import { Tooltip } from '@/components/ui/tooltip'
 import { parseBboxOrDefault } from '@/lib/bbox'
 import { formatBlockCopy, getBlockCopyOptions, getBlockTranslation, getPrimaryBlockCopyOption, type BlockCopyFormat } from '@/lib/blockCopy'
 import { writeClipboardText } from '@/lib/format'
+import { useI18n } from '@/lib/i18n'
 import type { ParsedBlockRow, TranslateBlockResult } from '@/lib/ipc'
 import { estimateBlockHeightPx, renderLatexCached, sanitizeHtml, tokenizeInlineMath } from '@/lib/markdown'
 import { cn } from '@/lib/utils'
@@ -69,6 +70,8 @@ function FormulaBlock({
   bookId: string; latex?: string | null; pageIdx: number; imagePath?: string | null
   canUpgrade?: boolean; onUpgradeAdvanced: (pageIdx: number) => void
 }) {
+  const { t } = useI18n()
+  const rf = t.reflow
   const normalizedLatex = latex?.trim() ?? ''
   const rendered = useMemo(() => (normalizedLatex ? renderLatexCached(normalizedLatex, true) : null), [normalizedLatex])
   const [showOriginalImage, setShowOriginalImage] = useState(false)
@@ -76,15 +79,15 @@ function FormulaBlock({
   if (!normalizedLatex || !rendered?.ok || showOriginalImage) {
     return (
       <div data-testid={!normalizedLatex ? 'formula-image-only' : undefined} className="space-y-2 rounded-md border border-amber-highlight/40 bg-amber-soft px-3 py-2.5 text-xs">
-        {normalizedLatex && !rendered?.ok ? <StatusBadge state="warning" label="公式无法显示" /> : <Badge>公式原图</Badge>}
+        {normalizedLatex && !rendered?.ok ? <StatusBadge state="warning" label={rf.formulaError} /> : <Badge>{rf.formulaImageBadge}</Badge>}
         {imagePath ? (
-          <img src={resolveBlockImageUrl(bookId, imagePath)} alt={`第 ${pageIdx + 1} 页公式原图`} className="max-h-40 max-w-full rounded border border-hairline bg-white object-contain p-1" />
+          <img src={resolveBlockImageUrl(bookId, imagePath)} alt={rf.formulaImageAlt(pageIdx + 1)} className="max-h-40 max-w-full rounded border border-hairline bg-white object-contain p-1" />
         ) : normalizedLatex ? (
           <pre className="overflow-x-auto rounded bg-canvas/80 p-2 font-mono text-[11px] text-ink-secondary">{normalizedLatex}</pre>
         ) : null}
         <div className="flex items-center gap-2">
-          {canUpgrade && <Button size="sm" variant="secondary" onClick={() => onUpgradeAdvanced(pageIdx)}><Sparkles className="h-3 w-3" aria-hidden="true" />升档重排</Button>}
-          {normalizedLatex && rendered?.ok && <Button size="sm" variant="ghost" onClick={() => setShowOriginalImage(false)}>返回公式</Button>}
+          {canUpgrade && <Button size="sm" variant="secondary" onClick={() => onUpgradeAdvanced(pageIdx)}><Sparkles className="h-3 w-3" aria-hidden="true" />{rf.upgradeReparse}</Button>}
+          {normalizedLatex && rendered?.ok && <Button size="sm" variant="ghost" onClick={() => setShowOriginalImage(false)}>{rf.backToFormula}</Button>}
         </div>
       </div>
     )
@@ -95,7 +98,7 @@ function FormulaBlock({
       <div dangerouslySetInnerHTML={{ __html: rendered.html }} />
       {imagePath && (
         <Button type="button" size="sm" variant="secondary" onClick={() => setShowOriginalImage(true)} className="absolute bottom-1 right-1 h-6 px-1.5 opacity-0 group-hover/eq:opacity-100 focus-visible:opacity-100">
-          <ImageIcon className="h-3 w-3" aria-hidden="true" />用原图查看
+          <ImageIcon className="h-3 w-3" aria-hidden="true" />{rf.viewOriginalImage}
         </Button>
       )}
     </div>
@@ -107,25 +110,27 @@ const stopBlockEvent = (e: React.SyntheticEvent) => e.stopPropagation()
 function BlockCopyToolbar({ block, bilingualEnabled, translation, isActive }: {
   block: ParsedBlockRow; bilingualEnabled: boolean; translation?: TranslateBlockResult; isActive: boolean
 }) {
+  const { locale, t } = useI18n()
+  const rf = t.reflow
   const [menuOpen, setMenuOpen] = useState(false)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => () => { if (resetTimerRef.current) clearTimeout(resetTimerRef.current) }, [])
 
-  const primary = useMemo(() => getPrimaryBlockCopyOption(block, { bilingualEnabled, translation }), [block, bilingualEnabled, translation])
-  const options = useMemo(() => getBlockCopyOptions(block, translation), [block, translation])
-  const primaryShort = primary.label.replace(/^复制\s*/, '')
+  const primary = useMemo(() => getPrimaryBlockCopyOption(block, { bilingualEnabled, translation }, locale), [block, bilingualEnabled, translation, locale])
+  const options = useMemo(() => getBlockCopyOptions(block, translation, locale), [block, translation, locale])
+  const primaryShort = locale === 'en' ? primary.label.replace(/^Copy\s+/i, '') : primary.label.replace(/^复制\s*/, '')
 
   const handleCopy = async (format: BlockCopyFormat, label: string) => {
     const payload = formatBlockCopy(block, format, translation)
-    if (!payload) { toast.info('当前内容块暂无可复制文本。'); return }
+    if (!payload) { toast.info(rf.emptyCopyToast); return }
     if (await writeClipboardText(payload)) {
       setCopiedKey(format)
       if (resetTimerRef.current) clearTimeout(resetTimerRef.current)
       resetTimerRef.current = setTimeout(() => setCopiedKey(null), 1500)
-      toast.success(`已复制：${label}`)
+      toast.success(t.reader.copiedToast(label))
       setMenuOpen(false)
-    } else toast.error('无法访问剪贴板。')
+    } else toast.error(t.common.clipboardError)
   }
 
   return (
@@ -143,16 +148,16 @@ function BlockCopyToolbar({ block, bilingualEnabled, translation, isActive }: {
           onMouseUp={stopBlockEvent} onPointerDown={stopBlockEvent}
           className="h-6 rounded-none px-2 text-[11px] focus-visible:ring-inset"
         >
-          {copiedKey === primary.format ? <StatusBadge state="success" label="已复制" iconOnly aria-hidden="true" /> : <Copy className="h-3 w-3" aria-hidden="true" />}
+          {copiedKey === primary.format ? <StatusBadge state="success" label={t.common.copied} iconOnly aria-hidden="true" /> : <Copy className="h-3 w-3" aria-hidden="true" />}
           <span className="hidden sm:inline">{primaryShort}</span>
         </Button>
       </Tooltip>
 
       <Popover open={menuOpen} onOpenChange={setMenuOpen}>
-        <Tooltip content="更多复制格式" side="top">
+        <Tooltip content={rf.moreCopyFormats} side="top">
           <PopoverTrigger render={
             <Button
-              type="button" size="sm" variant="ghost" data-testid={`copy-menu-${block.id}`} aria-label="选择复制格式"
+              type="button" size="sm" variant="ghost" data-testid={`copy-menu-${block.id}`} aria-label={rf.selectCopyFormatAria}
               onClick={stopBlockEvent} onMouseUp={stopBlockEvent} onPointerDown={stopBlockEvent}
               className="h-6 rounded-none border-l border-hairline px-1.5 focus-visible:ring-inset aria-expanded:bg-accent-blue-soft aria-expanded:text-accent-blue"
             >
@@ -161,7 +166,7 @@ function BlockCopyToolbar({ block, bilingualEnabled, translation, isActive }: {
           } />
         </Tooltip>
         <PopoverContent align="end" side="bottom" sideOffset={4} onClick={stopBlockEvent} onMouseUp={stopBlockEvent} onPointerDown={stopBlockEvent} data-testid={`copy-menu-popover-${block.id}`} className="w-44 space-y-0.5 p-1.5">
-          <p className="px-2 py-1 text-[10px] font-semibold text-ink-muted">复制此块为</p>
+          <p className="px-2 py-1 text-[10px] font-semibold text-ink-muted">{rf.copyBlockMenuTitle}</p>
           {options.map((opt) => (
             <Button
               key={opt.format} type="button" size="sm" variant="ghost" data-testid={`copy-option-${block.id}-${opt.format}`}
@@ -170,7 +175,7 @@ function BlockCopyToolbar({ block, bilingualEnabled, translation, isActive }: {
               className="w-full justify-between"
             >
               <span>{opt.label}</span>
-              {copiedKey === opt.format && <StatusBadge state="success" label="已复制" iconOnly aria-hidden="true" />}
+              {copiedKey === opt.format && <StatusBadge state="success" label={t.common.copied} iconOnly aria-hidden="true" />}
             </Button>
           ))}
         </PopoverContent>
@@ -185,6 +190,8 @@ export function ReflowPane({
   fontFamily, fontSizePx, lineHeight, measureCh, onSelectBlock, onUpgradeAdvanced,
   onTextSelection, onRequestTranslateVisible,
 }: ReflowPaneProps) {
+  const { t } = useI18n()
+  const rf = t.reflow
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const requestedTranslateRef = useRef(new Map<string, string>())
   const pageIdx = blocks[0]?.page_idx
@@ -228,12 +235,11 @@ export function ReflowPane({
   }, [activeBlockId, blockIndexById, virtualizer])
 
   if (blocks.length === 0) {
-    const engineHint = activeOcrEngineName?.trim() ? `确认当前解析引擎（${activeOcrEngineName.trim()}）状态` : '确认当前解析引擎状态'
     return (
       <div className="flex h-full items-center justify-center p-8 text-center" data-testid="reflow-empty-page" data-ocr-provider={activeOcrProviderId ?? undefined}>
         <div className="max-w-sm space-y-2">
-          <p className="text-sm font-medium text-ink">当前页尚未生成重排内容</p>
-          <p className="text-xs text-ink-secondary">可在工具栏「⋯」中点击「重排当前页」，或前往「设置 → 引擎与供应商」{engineHint}。</p>
+          <p className="text-sm font-medium text-ink">{rf.emptyTitle}</p>
+          <p className="text-xs text-ink-secondary">{rf.emptyHint(activeOcrEngineName?.trim() || undefined)}</p>
         </div>
       </div>
     )
@@ -288,7 +294,7 @@ export function ReflowPane({
                   <SanitizedTableBlock html={block.content_html} />
                 ) : block.block_type === 'image' && block.image_path ? (
                   <figure className="space-y-1.5">
-                    <img src={resolveBlockImageUrl(bookId, block.image_path)} alt={block.text || `第 ${block.page_idx + 1} 页插图`} className="max-h-96 max-w-full rounded border border-hairline object-contain" />
+                    <img src={resolveBlockImageUrl(bookId, block.image_path)} alt={block.text || rf.imageAlt(block.page_idx + 1)} className="max-h-96 max-w-full rounded border border-hairline object-contain" />
                     {block.text && <figcaption className="text-xs text-ink-muted">{block.text}</figcaption>}
                   </figure>
                 ) : (
@@ -298,8 +304,8 @@ export function ReflowPane({
                 {tr && (
                   <div data-testid={`translation-block-${block.id}`} className={cn('mt-2 rounded border-l-2 py-1 pl-3 text-[0.94em] transition-colors', isActive ? 'border-amber-highlight bg-amber-soft/70 text-ink' : 'border-accent-blue/60 bg-surface/60 text-ink-secondary')}>
                     <div className="mb-0.5 flex flex-wrap items-center gap-1.5">
-                      <Badge tone="blue"><Languages className="h-3 w-3" aria-hidden="true" />译文</Badge>
-                      {tr.shield_fallback && <StatusBadge state="warning" label="公式保留原文" />}
+                      <Badge tone="blue"><Languages className="h-3 w-3" aria-hidden="true" />{rf.translationBadge}</Badge>
+                      {tr.shield_fallback && <StatusBadge state="warning" label={rf.shieldFallback} />}
                     </div>
                     <p className="whitespace-pre-wrap">{tr.translated_text}</p>
                   </div>

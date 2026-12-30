@@ -8,7 +8,8 @@ import { Input } from '@/components/ui/input'
 import { ProgressBar } from '@/components/ui/progress-bar'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Select } from '@/components/ui/select'
-import { PREVIEW_MODE_NOTICE, SECTION_EMPTY_STATES, type ServiceHubTab } from '@/lib/copy'
+import { type ServiceHubTab } from '@/lib/copy'
+import { useI18n } from '@/lib/i18n'
 import { ipc, normalizeParseTier, OVIS_OCR3_PROVIDER_ID, type BookRecord, type JobSnapshot } from '@/lib/ipc'
 import { cn } from '@/lib/utils'
 
@@ -16,10 +17,6 @@ type FormatFilter = 'all' | 'pdf' | 'epub' | 'image' | 'flash'
 type SortOrder = 'updated' | 'title'
 export type ActiveOcrEngine = 'mineru_local' | 'ovis_ocr3' | 'other'
 
-const FORMAT_FILTER_OPTIONS: ReadonlyArray<{ value: FormatFilter; label: string }> = [
-  { value: 'all', label: '全部' }, { value: 'pdf', label: 'PDF' }, { value: 'epub', label: 'EPUB' },
-  { value: 'image', label: '图片' }, { value: 'flash', label: '预览档' },
-]
 const IMPORTABLE_EXT = /\.(pdf|epub|png|jpe?g|webp)$/i
 
 interface LibraryViewProps {
@@ -36,6 +33,12 @@ export function LibraryView({
   mineruReachable = null, ovisOcr3Installed = null, setupNeeded = false,
   onImport, onImportPath, onOpenBook, onDeleteBook, onOpenSettings, onOpenSetup, onDragDropNotice,
 }: LibraryViewProps) {
+  const { locale, t } = useI18n()
+  const lib = t.library
+  const formatFilterOptions: ReadonlyArray<{ value: FormatFilter; label: string }> = [
+    { value: 'all', label: lib.filters.all }, { value: 'pdf', label: lib.filters.pdf }, { value: 'epub', label: lib.filters.epub },
+    { value: 'image', label: lib.filters.image }, { value: 'flash', label: lib.filters.flash },
+  ]
   const [query, setQuery] = useState('')
   const [formatFilter, setFormatFilter] = useState<FormatFilter>('all')
   const [sortOrder, setSortOrder] = useState<SortOrder>('updated')
@@ -77,7 +80,7 @@ export function LibraryView({
             setDraggingOver(false)
             for (const p of event.payload.paths) {
               if (IMPORTABLE_EXT.test(p)) onImportPathRef.current?.(p)
-              else onDragDropNoticeRef.current?.('仅支持导入 PDF、EPUB、PNG、JPG 或 WEBP。')
+              else onDragDropNoticeRef.current?.(lib.dragDropInvalid)
             }
           }
         }),
@@ -98,21 +101,21 @@ export function LibraryView({
       if (formatFilter === 'flash' && (tier !== 'flash' || fmt === 'epub')) return false
       return !q || b.title.toLowerCase().includes(q) || fmt.includes(q) || tier.includes(q)
     })
-    return list.sort((a, b) => sortOrder === 'title' ? a.title.localeCompare(b.title, 'zh-CN') : b.updated_at - a.updated_at)
-  }, [books, query, formatFilter, sortOrder])
+    return list.sort((a, b) => sortOrder === 'title' ? a.title.localeCompare(b.title, locale) : b.updated_at - a.updated_at)
+  }, [books, query, formatFilter, sortOrder, locale])
 
   const handleCancelJob = async (jobId: string) => {
     if (!desktopConnected) return
     try { await ipc.cancelParseJob(jobId); setJobs((prev) => prev.filter((j) => j.id !== jobId)) } catch { /* ignore */ }
   }
 
-  const emptyMeta = SECTION_EMPTY_STATES.library
+  const emptyMeta = t.emptyStates.library
   const ocrAction: { state: StatusKind; label: string; open: () => void } | null = activeOcrEngine === 'ovis_ocr3' && ovisOcr3Installed === false
-    ? { state: 'missing', label: '缺少 OCR 模型', open: () => onOpenSettings('providers', OVIS_OCR3_PROVIDER_ID) }
+    ? { state: 'missing', label: lib.missingOcrModel, open: () => onOpenSettings('providers', OVIS_OCR3_PROVIDER_ID) }
     : activeOcrEngine === 'mineru_local' && setupNeeded && onOpenSetup
-      ? { state: 'unconfigured', label: '配置 MinerU', open: onOpenSetup }
+      ? { state: 'unconfigured', label: lib.setupMineru, open: onOpenSetup }
       : activeOcrEngine === 'mineru_local' && mineruReachable === false
-        ? { state: 'warning', label: 'MinerU 服务不可达，查看配置', open: () => onOpenSettings('providers', 'mineru_local') }
+        ? { state: 'warning', label: lib.mineruUnreachable, open: () => onOpenSettings('providers', 'mineru_local') }
         : null
 
   return (
@@ -122,21 +125,21 @@ export function LibraryView({
       onDragLeave={(e) => { if (e.currentTarget === e.target) setDraggingOver(false) }}
       onDrop={(e) => {
         e.preventDefault(); setDraggingOver(false)
-        if (!desktopConnected) onDragDropNotice?.('请在桌面版导入文档。')
+        if (!desktopConnected) onDragDropNotice?.(lib.dragDropPreview)
       }}
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="space-y-1">
-          <h1 className="text-lg font-semibold tracking-tight text-ink">资源库</h1>
-          {books.length > 0 && <p className="text-xs text-ink-secondary tabular-nums">共 {books.length} 项</p>}
+          <h1 className="text-lg font-semibold tracking-tight text-ink">{lib.heading}</h1>
+          {books.length > 0 && <p className="text-xs text-ink-secondary tabular-nums">{lib.count(books.length)}</p>}
         </div>
         {books.length > 0 && <div className="flex flex-wrap items-center gap-2">
           <div className="relative">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" aria-hidden="true" />
-            <Input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索名称或格式" aria-label="搜索资源库"
+            <Input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder={lib.searchPlaceholder} aria-label={lib.searchAria}
               className="w-48 bg-surface pl-8" />
           </div>
-          <Button variant="default" onClick={onImport}><FileUp className="h-3.5 w-3.5" aria-hidden="true" />导入文档</Button>
+          <Button variant="default" onClick={onImport}><FileUp className="h-3.5 w-3.5" aria-hidden="true" />{lib.importDoc}</Button>
         </div>}
       </div>
 
@@ -149,12 +152,12 @@ export function LibraryView({
       {jobs.length > 0 && (
         <div className="rounded-lg border border-accent-blue/30 bg-accent-blue-soft px-3.5 py-2.5 text-xs" data-testid="parse-jobs-banner">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <StatusBadge state="working" label={`解析任务（${jobs.length} 项）`} role="status" />
+            <StatusBadge state="working" label={lib.parseJobs(jobs.length)} role="status" />
             <div className="flex flex-wrap items-center gap-2">
               {jobs.slice(0, 3).map((job) => (
                 <Badge key={job.id}>
                   <span className="max-w-[160px] truncate">{job.label}</span>
-                  <Button type="button" size="icon" variant="ghost" aria-label={`取消任务 ${job.label}`} onClick={() => void handleCancelJob(job.id)} className="size-5">
+                  <Button type="button" size="icon" variant="ghost" aria-label={lib.cancelJobAria(job.label)} onClick={() => void handleCancelJob(job.id)} className="size-5">
                     <X className="h-3 w-3" aria-hidden="true" />
                   </Button>
                 </Badge>
@@ -166,9 +169,9 @@ export function LibraryView({
 
       {books.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <SegmentedControl ariaLabel="文档筛选" size="md" value={formatFilter} onValueChange={setFormatFilter}
-            options={FORMAT_FILTER_OPTIONS} testIdPrefix="library-filter" />
-          <Select ariaLabel="文档排序" size="sm" value={sortOrder} options={[{ value: 'updated', label: '最近更新' }, { value: 'title', label: '按名称' }]} onValueChange={setSortOrder} />
+          <SegmentedControl ariaLabel={lib.filterAria} size="md" value={formatFilter} onValueChange={setFormatFilter}
+            options={formatFilterOptions} testIdPrefix="library-filter" />
+          <Select ariaLabel={lib.sortAria} size="sm" value={sortOrder} options={[{ value: 'updated', label: lib.sortUpdated }, { value: 'title', label: lib.sortTitle }]} onValueChange={setSortOrder} />
         </div>
       )}
 
@@ -176,10 +179,10 @@ export function LibraryView({
         <EmptyState
           className={cn('border-dashed', draggingOver ? 'border-accent-blue bg-accent-blue-soft' : 'border-hairline')}
           icon={<FileUp className="h-5 w-5" aria-hidden="true" />}
-          heading={books.length === 0 ? '尚未导入文档' : '无匹配文档'}
-          description={books.length === 0 ? emptyMeta.description : '清除搜索或更换筛选。'}
+          heading={books.length === 0 ? lib.emptyHeading : lib.noMatchHeading}
+          description={books.length === 0 ? emptyMeta.description : lib.noMatchDesc}
           actions={books.length === 0 ? <Button variant="default" onClick={onImport}>{emptyMeta.actionLabel}</Button> : undefined}
-          footer={!desktopConnected ? PREVIEW_MODE_NOTICE : undefined}
+          footer={!desktopConnected ? t.common.previewModeNotice : undefined}
         />
       ) : (
         <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 lg:grid-cols-3">
@@ -197,13 +200,13 @@ export function LibraryView({
                 </div>
                 <div className="mt-2.5 space-y-1.5">
                   <div className="flex items-center justify-between text-[11px] text-ink-muted tabular-nums">
-                    <span>{hasPages ? `第 ${book.last_page_idx + 1} / ${book.page_count} ${isEpub ? '章' : '页'}` : '—'}</span>
+                    <span>{hasPages ? lib.progressLabel(book.last_page_idx + 1, book.page_count, isEpub) : '—'}</span>
                     <span>{hasPages ? `${progress}%` : '—'}</span>
                   </div>
-                  {hasPages && <ProgressBar value={progress} size="sm" label={`《${book.title}》阅读进度`} />}
+                  {hasPages && <ProgressBar value={progress} size="sm" label={lib.progressAria(book.title)} />}
                   <div className="flex items-center justify-between gap-2 pt-1">
-                    <Button size="sm" onClick={() => onOpenBook(book)} className="flex-1"><BookOpen className="h-3.5 w-3.5" aria-hidden="true" />打开阅读</Button>
-                    <Button size="sm" variant="ghost" aria-label={`移除 ${book.title}`} onClick={() => setPendingDeleteBook(book)}><Trash2 className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" /></Button>
+                    <Button size="sm" onClick={() => onOpenBook(book)} className="flex-1"><BookOpen className="h-3.5 w-3.5" aria-hidden="true" />{lib.openReader}</Button>
+                    <Button size="sm" variant="ghost" aria-label={lib.removeAria(book.title)} onClick={() => setPendingDeleteBook(book)}><Trash2 className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" /></Button>
                   </div>
                 </div>
               </article>
@@ -213,9 +216,9 @@ export function LibraryView({
       )}
 
       <ConfirmDialog open={Boolean(pendingDeleteBook)} onOpenChange={(open) => { if (!open) setPendingDeleteBook(null) }}
-        title="确认移除文档？"
-        description={pendingDeleteBook ? `移除《${pendingDeleteBook.title}》，并删除保存在 Folio 中的文档副本及其摘录。` : ''}
-        confirmLabel="移除文档" cancelLabel="保留"
+        title={lib.removeTitle}
+        description={pendingDeleteBook ? lib.removeDesc(pendingDeleteBook.title) : ''}
+        confirmLabel={lib.removeConfirm} cancelLabel={t.common.keep}
         onConfirm={() => { if (pendingDeleteBook) onDeleteBook(pendingDeleteBook.id) }} />
     </section>
   )

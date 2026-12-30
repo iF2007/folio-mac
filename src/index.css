@@ -26,6 +26,7 @@
   --color-cloud-bg: var(--folio-cloud-bg);
   --color-cloud-border: var(--folio-cloud-border);
   --color-status-ok: var(--folio-ok);
+  --color-status-ready: var(--folio-ready);
   --color-status-warn: var(--folio-warn);
   --color-danger: var(--folio-danger);
   --color-danger-btn: var(--folio-danger-btn);
@@ -61,6 +62,7 @@
   --folio-cloud-border: rgba(129, 140, 248, 0.42);
 
   --folio-ok: #68d5a3;
+  --folio-ready: #5eead4;
   --folio-warn: #d99b43;
   --folio-danger: #ffa0a5;
   --folio-danger-btn: #b8323c;
@@ -104,6 +106,7 @@
   --folio-cloud-border: rgba(99, 102, 241, 0.34);
 
   --folio-ok: #056343;
+  --folio-ready: #0f766e;
   --folio-warn: #b45309;
   --folio-danger: #b4232c;
   --folio-danger-btn: #dc2626;

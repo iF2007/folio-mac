@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.1-alpha.6). Leave empty to build artifacts only.'
+        description: 'Release tag name (e.g. v0.1.1-alpha.7). Leave empty to build artifacts only.'
         required: false
         type: string
       create_release:

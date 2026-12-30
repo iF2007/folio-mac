@@ -1,5 +1,6 @@
 import { Select as BaseSelect } from '@base-ui/react/select'
 import { Check, ChevronDown } from 'lucide-react'
+import { useI18n } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
 
 export interface SelectOption<T extends string = string> {
@@ -25,12 +26,14 @@ export function Select<T extends string = string>({
   onValueChange,
   options,
   ariaLabel,
-  placeholder = '请选择',
+  placeholder,
   disabled,
   size = 'md',
   className,
   testId,
 }: SelectProps<T>) {
+  const { t } = useI18n()
+  const resolvedPlaceholder = placeholder ?? t.common.placeholderSelect
   const selectedLabel = options.find((opt) => opt.value === value)?.label
 
   return (
@@ -51,10 +54,10 @@ export function Select<T extends string = string>({
         )}
       >
         <BaseSelect.Value
-          placeholder={placeholder}
+          placeholder={resolvedPlaceholder}
           className="min-w-0 flex-1 truncate text-left whitespace-nowrap"
         >
-          {selectedLabel ?? placeholder}
+          {selectedLabel ?? resolvedPlaceholder}
         </BaseSelect.Value>
         <BaseSelect.Icon className="shrink-0 text-ink-muted">
           <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />

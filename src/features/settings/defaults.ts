@@ -1,5 +1,5 @@
-import type { StatusKind } from '@/components/ui/badge'
-import { CAPABILITY_SHORT_LABELS, SERVICE_HUB_COPY, STATUS_COPY } from '@/lib/copy'
+import type { ProviderDotState, StatusKind } from '@/components/ui/badge'
+import { getMessages, type Locale } from '@/lib/i18n'
 import {
   compareProviderNames,
   DEFAULT_TYPOGRAPHY,
@@ -202,17 +202,38 @@ export interface ProviderStatus {
   restriction?: StatusIndicator
 }
 export const MODEL_DOWNLOADING: StatusIndicator = { state: 'working', label: '下载中' }
+export const modelDownloadingStatus = (locale: Locale = 'zh-CN'): StatusIndicator => ({
+  state: 'working',
+  label: getMessages(locale).serviceHub.downloading,
+})
 
-export function modelFileStatus(models: ReadonlyArray<ModelCatalogStatus>, checked: boolean, downloading: boolean): StatusIndicator | undefined {
+export function resolveProviderDotState(status: ProviderStatus): ProviderDotState {
+  if (status.download?.state === 'working') return 'working'
+  if (status.restriction?.state === 'blocked') return 'blocked'
+  if (status.runtime?.state === 'error') return 'error'
+  if (status.runtime?.state === 'running') return 'running'
+  if (status.route.state === 'enabled') {
+    const prep = status.preparation?.state
+    if (prep === 'missing' || prep === 'unconfigured' || prep === 'partial') return 'warning'
+    return 'enabled'
+  }
+  const prep = status.preparation?.state
+  if (prep === 'available' || prep === 'configured') return 'ready'
+  if (prep === 'partial') return 'partial'
+  return 'inactive'
+}
+
+export function modelFileStatus(models: ReadonlyArray<ModelCatalogStatus>, checked: boolean, downloading: boolean, locale: Locale = 'zh-CN'): StatusIndicator | undefined {
+  const s = getMessages(locale).serviceHub
   const tracked = models.filter((m) => canDownloadModel(m) || m.installed || (m.installed_size_bytes ?? 0) > 0)
   if (!tracked.length) return undefined
-  if (!checked) return { state: 'unknown', label: '文件未检测' }
+  if (!checked) return { state: 'unknown', label: s.filesUnchecked }
   const complete = tracked.filter((m) => m.installed).length
-  if (complete === tracked.length) return { state: 'available', label: SERVICE_HUB_COPY.installed }
+  if (complete === tracked.length) return { state: 'available', label: s.installed }
   if (complete || tracked.some((m) => (m.installed_size_bytes ?? 0) > 0)) {
-    return { state: 'partial', label: tracked.length === 1 ? '文件不完整' : '部分已有', title: `本地完整模型包 ${complete} / ${tracked.length}` }
+    return { state: 'partial', label: tracked.length === 1 ? s.fileIncomplete : getMessages(locale).status.partial, title: s.partialModelsTitle(complete, tracked.length) }
   }
-  if (!downloading) return { state: 'missing', label: SERVICE_HUB_COPY.notInstalled }
+  if (!downloading) return { state: 'missing', label: s.notInstalled }
 }
 
 export function providerRouteCapabilities(routes: ReadonlyArray<CapabilityRoute>): Map<string, CapabilityId[]> {
@@ -228,66 +249,74 @@ export function providerRouteCapabilities(routes: ReadonlyArray<CapabilityRoute>
   return selected
 }
 
-function providerConfigStatus(provider: ProviderProfile, keys: Partial<Record<string, boolean>>, override?: ProviderOverride): StatusIndicator | undefined {
+function providerConfigStatus(provider: ProviderProfile, keys: Partial<Record<string, boolean>>, override?: ProviderOverride, locale: Locale = 'zh-CN'): StatusIndicator | undefined {
+  const msg = getMessages(locale)
+  const s = msg.serviceHub
   if (isCustomCloudGatewayId(provider.id) && Object.keys(override?.custom_headers ?? {}).length) {
-    return { state: 'configured', label: '已配置', title: '已保存自定义请求头' }
+    return { state: 'configured', label: msg.status.configured, title: s.customHeadersSaved }
   }
   if (provider.requires_api_key) {
     const required = [provider.secret_key_id ?? provider.id]
     if (provider.id === 'textin') required.push(TEXTIN_APP_ID_SECRET_ID)
-    if (required.some((id) => keys[id] === false)) return { state: 'unconfigured', label: '未配置', title: '尚未填齐所需凭据' }
-    if (required.every((id) => keys[id] === true)) return { state: 'configured', label: '已配置', title: '所需凭据已保存' }
-    return { state: 'unknown', label: '凭据未检测' }
+    if (required.some((id) => keys[id] === false)) return { state: 'unconfigured', label: msg.status.unconfigured, title: s.credsMissingTitle }
+    if (required.every((id) => keys[id] === true)) return { state: 'configured', label: msg.status.configured, title: s.credsSavedTitle }
+    return { state: 'unknown', label: s.credsUnchecked }
   }
-  if (override?.base_url?.trim()) return { state: 'configured', label: '已配置', title: '已保存接口地址' }
+  if (override?.base_url?.trim()) return { state: 'configured', label: msg.status.configured, title: s.baseUrlSavedTitle }
 }
 
-export function providerRuntimeStatus(provider: ProviderProfile, running?: ReadonlyArray<string>, health?: MinerUHealthStatus | null, endpoint?: string | null): StatusIndicator | undefined {
+export function providerRuntimeStatus(provider: ProviderProfile, running?: ReadonlyArray<string>, health?: MinerUHealthStatus | null, endpoint?: string | null, locale: Locale = 'zh-CN'): StatusIndicator | undefined {
   if (provider.kind !== 'local') return undefined
+  const msg = getMessages(locale)
+  const s = msg.serviceHub
   const dictionary = provider.id === 'mdx_local'
   if (provider.id === 'mineru_local') {
-    if (health?.reachable) return { state: 'running', label: '运行中', title: '最近一次服务检查成功' }
-    if (running?.includes(provider.id)) return { state: 'running', label: '进程运行中' }
-    if (health?.status === 'stopped') return { state: 'stopped', label: '已停止' }
-    if (health) return { state: 'error', label: '服务不可用' }
-    return { state: 'unknown', label: '运行未检测' }
+    if (health?.reachable) return { state: 'running', label: msg.status.running, title: s.runtimeCheckOkTitle }
+    if (running?.includes(provider.id)) return { state: 'running', label: s.processRunning }
+    if (health?.status === 'stopped') return { state: 'stopped', label: msg.status.stopped }
+    if (health) return { state: 'error', label: s.serviceUnavailable }
+    return { state: 'unknown', label: s.runtimeUnchecked }
   }
-  const external: StatusIndicator = { state: 'external', label: '外部服务', title: '由外部程序启动，可测试连接' }
+  const external: StatusIndicator = { state: 'external', label: msg.status.external, title: s.externalServiceTitle }
   if (provider.id === OVIS_OCR3_PROVIDER_ID && endpoint?.trim() && endpoint.trim().replace(/\/+$/, '').toLowerCase() !== provider.base_url.toLowerCase()) return external
-  if (running?.includes(provider.id)) return { state: 'running', label: dictionary ? '已加载' : '运行中' }
+  if (running?.includes(provider.id)) return { state: 'running', label: dictionary ? s.dictLoaded : msg.status.running }
   // Only the desktop-managed Ovis process and dictionary cache have negative observations in this report.
   if (provider.id === OVIS_OCR3_PROVIDER_ID || dictionary) {
-    if (!running) return { state: 'unknown', label: dictionary ? '加载未检测' : '运行未检测' }
-    return { state: 'stopped', label: dictionary ? '未加载' : '托管进程未运行' }
+    if (!running) return { state: 'unknown', label: dictionary ? s.dictUnchecked : s.runtimeUnchecked }
+    return { state: 'stopped', label: dictionary ? s.dictUnloaded : s.managedNotRunning }
   }
   return external
 }
 
-export function providerRestriction(provider: ProviderProfile, offlineLock: boolean, endpoint?: string | null): StatusIndicator | undefined {
+export function providerRestriction(provider: ProviderProfile, offlineLock: boolean, endpoint?: string | null, locale: Locale = 'zh-CN'): StatusIndicator | undefined {
   if (!offlineLock || provider.id === 'mineru_local' || provider.protocol === 'local_mdx') return undefined
-  if (provider.kind === 'cloud') return { state: 'blocked', label: '离线锁限制', title: '离线锁已开启，云端请求被阻止。' }
+  const msg = getMessages(locale)
+  if (provider.kind === 'cloud') return { state: 'blocked', label: msg.serviceHub.offlineLockRestricted, title: msg.serviceHub.offlineLockCloudTitle }
   try {
     const url = new URL(endpoint?.trim() || provider.base_url)
     if (!['http:', 'https:'].includes(url.protocol)) return undefined
     // The desktop HTTP client allows only these loopback hosts under the offline lock.
     if (['localhost', 'localhost.', '[::1]'].includes(url.hostname) || /^127\.\d+\.\d+\.\d+$/.test(url.hostname)) return undefined
-    return { state: 'blocked', label: '离线锁限制', title: STATUS_COPY.offlineBlocked(url.host) }
+    return { state: 'blocked', label: msg.serviceHub.offlineLockRestricted, title: msg.status.offlineBlocked(url.host) }
   } catch { return undefined }
 }
 
 export function providerStatus(provider: ProviderProfile, options: {
   capabilities: ReadonlyArray<CapabilityId> | undefined; files?: StatusIndicator; downloading: boolean; keys: Partial<Record<string, boolean>>; override?: ProviderOverride
-  offlineLock: boolean; running?: ReadonlyArray<string>; health?: MinerUHealthStatus | null
+  offlineLock: boolean; running?: ReadonlyArray<string>; health?: MinerUHealthStatus | null; locale?: Locale
 }): ProviderStatus {
+  const locale = options.locale ?? 'zh-CN'
+  const msg = getMessages(locale)
+  const s = msg.serviceHub
   const caps = options.capabilities
   return {
-    route: !caps ? { state: 'unknown', label: '路由未读取' } : caps.length
-      ? { state: 'enabled', label: '路由已选用', title: caps.map((c) => CAPABILITY_SHORT_LABELS[c]).join('、') }
-      : { state: 'disabled', label: '路由未选用', title: '当前能力路由未选用此供应商' },
-    preparation: options.files ?? providerConfigStatus(provider, options.keys, options.override),
-    download: options.downloading ? MODEL_DOWNLOADING : undefined,
-    runtime: providerRuntimeStatus(provider, options.running, options.health, options.override?.base_url),
-    restriction: providerRestriction(provider, options.offlineLock, options.override?.base_url),
+    route: !caps ? { state: 'unknown', label: s.routeUnloaded } : caps.length
+      ? { state: 'enabled', label: s.routeSelected, title: caps.map((c) => msg.capabilityShort[c]).join(locale === 'en' ? ', ' : '、') }
+      : { state: 'disabled', label: s.routeUnselected, title: s.routeUnselectedTitle },
+    preparation: options.files ?? providerConfigStatus(provider, options.keys, options.override, locale),
+    download: options.downloading ? modelDownloadingStatus(locale) : undefined,
+    runtime: providerRuntimeStatus(provider, options.running, options.health, options.override?.base_url, locale),
+    restriction: providerRestriction(provider, options.offlineLock, options.override?.base_url, locale),
   }
 }
 
@@ -366,15 +395,16 @@ export function buildRouteProviderPatch(
 
 export function buildRouteTargetOptions(
   providers: ReadonlyArray<ProviderProfile>, capability: CapabilityId, currentTarget: RouteTargetKind,
-  offlineLock: boolean, labels: { followChat: string; disabled: string }, includeCurrentMissing = false,
+  offlineLock: boolean, labels: { followChat: string; disabled: string }, includeCurrentMissing = false, locale: Locale = 'zh-CN',
 ): { hasLocal: boolean; hasCloud: boolean; cloudDisabled: boolean; options: Array<{ value: RouteTargetKind; label: string; disabled?: boolean }> } {
+  const c = getMessages(locale).common
   const hasLocal = providers.some((p) => p.kind === 'local' && p.capabilities.includes(capability))
   const hasCloud = providers.some((p) => p.kind === 'cloud' && p.capabilities.includes(capability))
   const canFollowChat = capability !== 'ocr' && capability !== 'chat' && capability !== 'dictionary'
   const cloudDisabled = offlineLock && currentTarget !== 'cloud'
   const options: Array<{ value: RouteTargetKind; label: string; disabled?: boolean }> = []
-  if (hasLocal || (includeCurrentMissing && currentTarget === 'local')) options.push({ value: 'local', label: '本地' })
-  if (hasCloud || (includeCurrentMissing && currentTarget === 'cloud')) options.push({ value: 'cloud', label: '云端', disabled: cloudDisabled })
+  if (hasLocal || (includeCurrentMissing && currentTarget === 'local')) options.push({ value: 'local', label: c.local })
+  if (hasCloud || (includeCurrentMissing && currentTarget === 'cloud')) options.push({ value: 'cloud', label: c.cloud, disabled: cloudDisabled })
   if (canFollowChat || (includeCurrentMissing && currentTarget === 'follow_chat')) options.push({ value: 'follow_chat', label: labels.followChat })
   options.push({ value: 'disabled', label: labels.disabled })
   return { hasLocal, hasCloud, cloudDisabled, options }
