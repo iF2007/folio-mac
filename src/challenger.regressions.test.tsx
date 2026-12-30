@@ -2068,7 +2068,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
 
       // Trigger reparse on Book A
       fireEvent.click(screen.getByTestId('reader-more-trigger'))
-      fireEvent.click(await screen.findByRole('button', { name: '重排当前页' }))
+      fireEvent.click(await screen.findByRole('button', { name: '重新解析' }))
       await waitFor(() => {
         expect(spyReparse).toHaveBeenCalledTimes(1)
       })
@@ -2498,7 +2498,7 @@ describe('Challenger Suite 3: ExcerptsView, ReaderView & CommandPalette boundary
       expect(await screen.findByTestId('command-palette')).toBeInTheDocument()
       expect(screen.queryByText('切换分屏/画中画')).not.toBeInTheDocument()
       expect(screen.queryByText('切换交错双语')).not.toBeInTheDocument()
-      expect(screen.queryByText('重排当前页')).not.toBeInTheDocument()
+      expect(screen.queryByText('重新解析文档')).not.toBeInTheDocument()
     } finally {
       cleanup()
       spyListBooks.mockRestore()

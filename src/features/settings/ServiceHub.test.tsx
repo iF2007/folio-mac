@@ -188,7 +188,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
   it('renders all 4 scene presets with descriptions and switches routes, offline lock, and memory bar dynamically', async () => {
     render(<Harness />)
 
-    expect(screen.getByText('本地下载源与镜像')).toBeInTheDocument()
+    expect(screen.getByText('本地解析准备')).toBeInTheDocument()
     expect(screen.getByTestId('overview-model-source-huggingface')).toBeInTheDocument()
     expect(screen.getByTestId('overview-model-source-hf_mirror')).toBeInTheDocument()
     expect(screen.getByTestId('overview-model-source-modelscope')).toBeInTheDocument()
@@ -220,14 +220,14 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     fireEvent.click(screen.getByTestId('memory-auto-refresh-toggle'))
     expect(window.localStorage.getItem('folio-memory-poll-enabled')).toBe('true')
     expect(screen.getByRole('progressbar', { name: '预估内存峰值' })).toHaveAttribute('aria-valuemax', '16384')
-    // Default hybrid_fast uses OvisOCR 3.0 Q4 (1,260 MB) + omlx (256) + mdx (24) = 1.5 GB
-    expect(screen.getByTestId('memory-budget-value')).toHaveTextContent('1.5 / 16.0 GB')
+    // Default hybrid_fast uses MinerU (3,900 MB) + omlx (256) + mdx (24) = 4.1 GB
+    expect(screen.getByTestId('memory-budget-value')).toHaveTextContent('4.1 / 16.0 GB')
 
     fireEvent.click(screen.getByTestId('preset-local_offline'))
     await waitFor(() => {
       expect(screen.getByTestId('harness-lock')).toHaveTextContent('locked')
       expect(screen.getByRole('switch', { name: '切换离线锁' })).toHaveAttribute('aria-checked', 'true')
-      expect(screen.getByTestId('memory-budget-value')).toHaveTextContent('3.4 / 16.0 GB')
+      expect(screen.getByTestId('memory-budget-value')).toHaveTextContent('5.9 / 16.0 GB')
     })
 
     fireEvent.click(screen.getByTestId('preset-cloud_lite'))
@@ -311,16 +311,15 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(screen.queryByTestId('provider-tab-mineru_local')).not.toBeInTheDocument()
     expect(screen.queryByTestId('provider-tab-deepseek')).not.toBeInTheDocument()
 
-    // Back to all: local OCR sidebar orders OvisOCR 3.0 first, MinerU 4.5.6 second (fallback)
+    // Back to all: local OCR sidebar orders MinerU 4.5.6 first, OvisOCR 3.0 second
     fireEvent.click(screen.getByTestId('purpose-filter-all'))
     const localOcrTabs = Array.from(
       screen.getByTestId('provider-group-items-local_ocr').querySelectorAll('[role="tab"]'),
     ).map((el) => el.getAttribute('data-testid'))
-    expect(localOcrTabs.slice(0, 2)).toEqual(['provider-tab-ovis_ocr3', 'provider-tab-mineru_local'])
+    expect(localOcrTabs.slice(0, 2)).toEqual(['provider-tab-mineru_local', 'provider-tab-ovis_ocr3'])
 
-    // Default selected provider is ovis_ocr3; select optional mineru_local to inspect MinerU controls
-    expect(screen.getByTestId('provider-editor-ovis_ocr3')).toBeInTheDocument()
-    fireEvent.click(screen.getByTestId('provider-tab-mineru_local'))
+    // Default selected provider is mineru_local
+    expect(screen.getByTestId('provider-editor-mineru_local')).toBeInTheDocument()
     const readOnlyDir = screen.getByTestId('readonly-model-dir')
     expect(readOnlyDir).toHaveTextContent(DEFAULT_MODEL_DIR)
     expect(readOnlyDir.tagName).toBe('CODE')
@@ -1028,7 +1027,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       username: null,
     })
 
-    expect(hasLocalMineruOcrRoute(FALLBACK_PRESETS.hybrid_fast)).toBe(false)
+    expect(hasLocalMineruOcrRoute(FALLBACK_PRESETS.hybrid_fast)).toBe(true)
     expect(hasLocalMineruOcrRoute(FALLBACK_PRESETS.cloud_lite)).toBe(false)
 
     const mineruHub = {
@@ -1332,9 +1331,18 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       return m
     })
 
+    const ovisRoutedSettings: AppSettings = {
+      ...createDefaultAppSettings('hybrid_fast'),
+      service_hub: {
+        ...createDefaultAppSettings('hybrid_fast').service_hub,
+        routes: createDefaultAppSettings('hybrid_fast').service_hub.routes.map((r) =>
+          r.capability === 'ocr' ? { ...r, provider_id: 'ovis_ocr3', model_id: 'OvisOCR3-Q4_K_M' } : r,
+        ),
+      },
+    }
     const spyGetSettings = vi
       .spyOn(ipc, 'getSettings')
-      .mockResolvedValue(createDefaultAppSettings('hybrid_fast'))
+      .mockResolvedValue(ovisRoutedSettings)
     const spyGetPresets = vi
       .spyOn(ipc, 'getPresets')
       .mockResolvedValue(structuredClone(FALLBACK_PRESETS))
@@ -1385,7 +1393,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     })
     const spyStop = vi.spyOn(ipc, 'stopMineru').mockResolvedValue()
     const spyStart = vi.spyOn(ipc, 'startMineru').mockResolvedValue({ reachable: true, status: 'ok', endpoint: 'http://127.0.0.1:8000/v1' })
-    const panel = (settings?: AppSettings) => (
+    const panel = (settings: AppSettings = ovisRoutedSettings) => (
       <TooltipProvider><ServiceHub settings={settings} offlineLock={false} initialTab="providers" initialProviderId="ovis_ocr3" onOfflineLockChange={vi.fn()} /></TooltipProvider>
     )
 
@@ -1508,11 +1516,14 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(tab).toHaveAccessibleDescription('路由已选用 未配置 离线锁限制')
 
     fireEvent.keyDown(tab, { key: 'Home' })
-    const ovis = screen.getByRole('tab', { name: 'OvisOCR 3.0（本地 Metal）', selected: true })
-    expect(ovis).toHaveFocus()
-    expect(ovis).toHaveAccessibleDescription('路由未选用 文件未检测 运行未检测')
+    const firstLocalOcr = screen.getByRole('tab', { name: 'MinerU 4.5.6（本地 ONNX）', selected: true })
+    expect(firstLocalOcr).toHaveFocus()
+    expect(firstLocalOcr).toHaveAccessibleDescription('路由未选用 文件未检测 运行未检测')
     expect(tab).toHaveAttribute('aria-selected', 'false')
     expect(tab).toHaveAccessibleDescription('路由已选用 未配置 离线锁限制')
+    fireEvent.keyDown(firstLocalOcr, { key: 'ArrowDown' })
+    const ovis = screen.getByRole('tab', { name: 'OvisOCR 3.0（本地 Metal）', selected: true })
+    expect(ovis).toHaveAccessibleDescription('路由未选用 文件未检测 运行未检测')
     expect(screen.getByTestId('test-connection-btn')).toBeEnabled()
     expect(screen.getByTestId('download-model-OvisOCR3-GGUF')).toBeDisabled()
 
@@ -1556,8 +1567,8 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       expect(screen.getByRole('alert')).toHaveTextContent('模型目录读取失败')
       const mineru = screen.getByTestId('provider-tab-mineru_local')
       const ovis = screen.getByTestId('provider-tab-ovis_ocr3')
-      expect(mineru).toHaveAccessibleDescription('路由未选用 文件未检测 运行中')
-      expect(ovis).toHaveAccessibleDescription('路由已选用 文件未检测 运行中')
+      expect(mineru).toHaveAccessibleDescription('路由已选用 文件未检测 运行中')
+      expect(ovis).toHaveAccessibleDescription('路由未选用 文件未检测 运行中')
       expect(screen.getByTestId('provider-tab-openai')).toHaveAccessibleDescription('路由未选用 已配置')
 
       let finishBudget!: (result: MemoryBudgetReport) => void, finishHealth!: (result: MinerUHealthStatus) => void
@@ -1568,14 +1579,14 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       expect(check).toHaveBeenCalledTimes(2)
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: '停止' })) })
       await act(async () => { finishBudget(budget); finishHealth(health) })
-      expect(mineru).toHaveAccessibleDescription('路由未选用 文件未检测 已停止')
+      expect(mineru).toHaveAccessibleDescription('路由已选用 文件未检测 已停止')
       expect(onHealth).toHaveBeenLastCalledWith(expect.objectContaining({ status: 'stopped' }))
 
       memory.mockRejectedValueOnce(new Error('进程列表不可读'))
       check.mockRejectedValueOnce(new Error('服务检查失败'))
       await act(() => vi.advanceTimersByTimeAsync(5_000))
-      expect(mineru).toHaveAccessibleDescription('路由未选用 文件未检测 运行未检测')
-      expect(ovis).toHaveAccessibleDescription('路由已选用 文件未检测 运行未检测')
+      expect(mineru).toHaveAccessibleDescription('路由已选用 文件未检测 运行未检测')
+      expect(ovis).toHaveAccessibleDescription('路由未选用 文件未检测 运行未检测')
       expect(onHealth).toHaveBeenLastCalledWith(null)
 
       fireEvent.click(screen.getByTestId('settings-tab-typography'))
@@ -1887,9 +1898,18 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
         : m,
     )
 
+    const ovisRoutedSettings: AppSettings = {
+      ...createDefaultAppSettings('hybrid_fast'),
+      service_hub: {
+        ...createDefaultAppSettings('hybrid_fast').service_hub,
+        routes: createDefaultAppSettings('hybrid_fast').service_hub.routes.map((r) =>
+          r.capability === 'ocr' ? { ...r, provider_id: 'ovis_ocr3', model_id: 'OvisOCR3-Q4_K_M' } : r,
+        ),
+      },
+    }
     const spyGetSettings = vi
       .spyOn(ipc, 'getSettings')
-      .mockResolvedValue(createDefaultAppSettings('hybrid_fast'))
+      .mockResolvedValue(ovisRoutedSettings)
     const spyGetPresets = vi
       .spyOn(ipc, 'getPresets')
       .mockResolvedValue(structuredClone(FALLBACK_PRESETS))
@@ -2313,16 +2333,16 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(providerList.className).not.toContain('md:max-h-[500px]')
     expect(providerList.className).not.toContain('lg:max-h-[580px]')
 
-    // Default selected provider is OvisOCR 3.0 -> prep hint + quant hint
-    expect(screen.getByTestId('local-model-prep-hint-ovis_ocr3')).toBeInTheDocument()
-    expect(screen.getByTestId('model-variant-hint-OvisOCR3-GGUF')).toBeInTheDocument()
-
-    // Switch to MinerU -> prep hint + small model & pack variant hints exist
-    fireEvent.click(screen.getByTestId('provider-tab-mineru_local'))
+    // Default selected provider is MinerU 4.5.6 -> prep hint + small model & pack variant hints exist
     expect(screen.getByTestId('local-model-prep-hint-mineru_local')).toBeInTheDocument()
     expect(screen.getByTestId('model-variant-hint-MinerU-4.5_models_onnx')).toBeInTheDocument()
     expect(screen.getByTestId('model-variant-hint-MinerU-4.5_models_torch')).toBeInTheDocument()
     expect(screen.getByTestId('model-variant-hint-MinerU2.5-Pro-2605-1.2B-GGUF')).toBeInTheDocument()
+
+    // Switch to OvisOCR 3.0 -> prep hint + quant hint
+    fireEvent.click(screen.getByTestId('provider-tab-ovis_ocr3'))
+    expect(screen.getByTestId('local-model-prep-hint-ovis_ocr3')).toBeInTheDocument()
+    expect(screen.getByTestId('model-variant-hint-OvisOCR3-GGUF')).toBeInTheDocument()
 
     // Switch to llama.cpp -> prep hint + Hy-MT3 hint
     fireEvent.click(screen.getByTestId('provider-tab-llama_cpp'))

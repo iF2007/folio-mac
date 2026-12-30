@@ -1018,27 +1018,54 @@ function AppShell({ onLocaleStateSync }: { onLocaleStateSync: (next: Locale) => 
     if (forceReaderNav) setActiveNav('reader')
   }
 
-  async function handleReparsePage(tier: ParseTier, overrideProviderId?: string | null) {
-    const book = activeBookRef.current, targetPage = pageIdxRef.current
+  async function handleReparsePage(
+    tier: ParseTier,
+    options?: { providerId?: string | null; pageOnly?: boolean; targetPage?: number },
+  ) {
+    const book = activeBookRef.current, targetPage = options?.targetPage ?? pageIdxRef.current
     if (!book) { toast.info(a.openDocFirst); return }
     if (isEpubBook(book)) { toast.info(a.epubNoReparse); return }
     if (!desktopConnected) { toast.info(a.reparsePreview(targetPage + 1, tier)); return }
     const targetBookId = book.id, owner = bookBlocksRef.current
+    const overrideProviderId = options?.providerId
+    const totalPages = Math.max(1, book.page_count)
+    const pages = options?.pageOnly || totalPages <= 1
+      ? [targetPage]
+      : [targetPage, ...Array.from({ length: totalPages }, (_, i) => i).filter((p) => p !== targetPage)]
+    const progressToastId = pages.length > 1 ? toast.loading(a.reparseDocProgress(1, pages.length)) : undefined
     setReparsing(true)
     try {
       const mode = appSettingsRef.current?.service_hub.default_parse_mode ?? 'auto'
-      const res = overrideProviderId
-        ? await ipc.reparsePage(targetBookId, targetPage, tier, mode, overrideProviderId)
-        : await ipc.reparsePage(targetBookId, targetPage, tier, mode)
-      if (owner === bookBlocksRef.current) {
-        publishBookBlocks(owner, ++owner.version, new Map([[targetPage, res.blocks]]))
-        if (pageIdxRef.current === targetPage) setSnapshots(res.snapshots)
+      let lastPatch: { parse_tier: ParseTier; engine_id: string } | null = null
+      for (let i = 0; i < pages.length; i++) {
+        if (owner !== bookBlocksRef.current || activeBookRef.current?.id !== targetBookId) {
+          if (progressToastId !== undefined) toast.dismiss(progressToastId)
+          return
+        }
+        const page = pages[i]
+        if (progressToastId !== undefined && i > 0) {
+          toast.loading(a.reparseDocProgress(i + 1, pages.length), { id: progressToastId })
+        }
+        const res = overrideProviderId
+          ? await ipc.reparsePage(targetBookId, page, tier, mode, overrideProviderId)
+          : await ipc.reparsePage(targetBookId, page, tier, mode)
+        if (owner === bookBlocksRef.current) {
+          publishBookBlocks(owner, ++owner.version, new Map([[page, res.blocks]]))
+          if (pageIdxRef.current === page) setSnapshots(res.snapshots)
+        }
+        lastPatch = { parse_tier: res.tier, engine_id: res.engine_id }
       }
-      const patch = { parse_tier: res.tier, engine_id: res.engine_id }
-      setActiveBook((prev) => (prev && prev.id === targetBookId ? { ...prev, ...patch } : prev))
-      setBooks((prev) => prev.map((item) => (item.id === targetBookId ? { ...item, ...patch } : item)))
-    } catch (err: unknown) { toast.error(ipcErrorMessage(err, a.reparseError)) }
-    finally { if (owner === bookBlocksRef.current) setReparsing(false) }
+      if (progressToastId !== undefined) toast.success(a.reparseDocDone(pages.length), { id: progressToastId })
+      if (lastPatch) {
+        const patch = lastPatch
+        setActiveBook((prev) => (prev && prev.id === targetBookId ? { ...prev, ...patch } : prev))
+        setBooks((prev) => prev.map((item) => (item.id === targetBookId ? { ...item, ...patch } : item)))
+      }
+    } catch (err: unknown) {
+      const msg = ipcErrorMessage(err, a.reparseError)
+      if (progressToastId !== undefined) toast.error(msg, { id: progressToastId })
+      else toast.error(msg)
+    } finally { if (owner === bookBlocksRef.current) setReparsing(false) }
   }
 
   const regionPage = pageSeqRef.current
@@ -1063,7 +1090,7 @@ function AppShell({ onLocaleStateSync }: { onLocaleStateSync: (next: Locale) => 
       if (cap === 'ocr') {
         const providerId = route.provider_id ?? activeOcrProviderId
         const baseTier = appSettingsRef.current?.service_hub.default_parse_tier ?? activeBookRef.current?.parse_tier ?? 'standard'
-        await handleReparsePage(normalizeTierForEngine(providerId, baseTier, ocrDescriptors), providerId)
+        await handleReparsePage(normalizeTierForEngine(providerId, baseTier, ocrDescriptors), { providerId })
       } else if (cap === 'translation') {
         const pageBlocks = blocks.filter((b) => b.page_idx === pageIdxRef.current)
         if (!pageBlocks.length) { toast.info(a.noTranslatableOnPage); return }
@@ -1274,7 +1301,7 @@ function AppShell({ onLocaleStateSync }: { onLocaleStateSync: (next: Locale) => 
                     searchStatus={desktopConnected ? bookSearchStatus : 'ready'} onPrepareSearch={prepareBookSearch}
                     onToggleBilingual={handleToggleBilingual} onTranslationTargetLangChange={(lang) => void handleTranslationTargetLangChange(lang)}
                     onTypographyChange={handleTypographyChange} onToggleCompanion={() => setCompanionOpen((v) => !v)}
-                    onReparsePage={(tier) => void handleReparsePage(tier)} onRequestTranslateVisible={handleRequestTranslateVisible}
+                    onReparsePage={(tier, opts) => void handleReparsePage(tier, opts)} onRequestTranslateVisible={handleRequestTranslateVisible}
                     onAskSelection={(text, block) => { setAttachedSelection(text); if (block) setActiveBlockId(block.id); setCompanionOpen(true) }}
                     onSaveExcerptSelection={(text, block) => void handleSaveExcerptSelection(text, block)}
                     onLookupWord={(w) => void handleLookupWord(w)} onCloseDict={() => setDictState((s) => ({ ...s, open: false }))}

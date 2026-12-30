@@ -94,6 +94,7 @@ describe('i18n & LanguageSwitcher', () => {
     expect(screen.getByTestId('provider-status-legend')).toHaveTextContent('Ready')
     expect(screen.getByTestId('provider-group-local_ocr')).toHaveTextContent('Local · OCR Engines')
     expect(screen.getByTestId('provider-tab-ovis_ocr3')).toHaveTextContent('OvisOCR 3.0 (Local Metal)')
+    fireEvent.click(screen.getByTestId('provider-tab-ovis_ocr3'))
     expect(screen.getByTestId('model-note-OvisOCR3-GGUF')).toHaveTextContent('Local vision OCR weights (main + projector)')
   })
 })
@@ -165,8 +166,8 @@ describe('Provider status dots & unified badge tones', () => {
     expect(legend).toHaveTextContent('已就绪未启用')
     expect(legend).toHaveTextContent('有缺项')
     expect(legend).toHaveTextContent('未下载')
-    const ovisDot = screen.getByTestId('provider-tab-ovis_ocr3').querySelector('[data-status-dot]')
-    // In preview mode catalog files are unchecked (`unknown`), so routed OvisOCR shows `enabled` rather than a false warning.
-    expect(ovisDot).toHaveAttribute('data-status-dot', 'enabled')
+    const mineruDot = screen.getByTestId('provider-tab-mineru_local').querySelector('[data-status-dot]')
+    // In preview mode catalog files are unchecked (`unknown`), so routed MinerU shows `enabled` rather than a false warning.
+    expect(mineruDot).toHaveAttribute('data-status-dot', 'enabled')
   })
 })
