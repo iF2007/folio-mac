@@ -1130,7 +1130,7 @@ function AppShell({ onLocaleStateSync }: { onLocaleStateSync: (next: Locale) => 
             data-collapsed={sidebarCollapsed ? 'true' : 'false'}
             className={cn(
               'flex shrink-0 flex-col justify-between border-r border-hairline bg-surface py-2 motion-safe:transition-[width] motion-safe:duration-150',
-              sidebarCollapsed ? 'w-12 items-center' : 'w-[132px] px-2',
+              sidebarCollapsed ? 'w-12 items-center' : 'w-[108px] px-1.5',
             )}
           >
             <div className={cn('flex flex-col gap-1', sidebarCollapsed ? 'items-center' : 'w-full')}>
@@ -1150,17 +1150,14 @@ function AppShell({ onLocaleStateSync }: { onLocaleStateSync: (next: Locale) => 
                     aria-current={isActive ? 'page' : undefined}
                     className={cn(
                       'relative',
-                      sidebarCollapsed ? 'size-9 justify-center' : 'h-9 w-full justify-start gap-2.5 px-2.5 text-xs',
+                      sidebarCollapsed ? 'size-9 justify-center' : 'h-9 w-full justify-start gap-2 px-2 text-xs',
                       !isActive && 'border border-transparent text-ink-muted hover:text-ink',
                     )}
                   >
                     {isActive && (
                       <span
                         aria-hidden="true"
-                        className={cn(
-                          'absolute bottom-1.5 top-1.5 w-0.5 rounded-full bg-accent-blue',
-                          sidebarCollapsed ? '-left-1.5' : '-left-2',
-                        )}
+                        className="absolute -left-1.5 bottom-1.5 top-1.5 w-0.5 rounded-full bg-accent-blue"
                       />
                     )}
                     <Icon className="h-4 w-4 shrink-0" strokeWidth={isActive ? 2.1 : 1.75} aria-hidden="true" />
@@ -1195,7 +1192,7 @@ function AppShell({ onLocaleStateSync }: { onLocaleStateSync: (next: Locale) => 
                     aria-expanded={!sidebarCollapsed}
                     data-testid="sidebar-toggle"
                     className={cn(
-                      sidebarCollapsed ? 'size-8 justify-center text-ink-muted hover:text-ink' : 'h-8 w-full justify-start gap-2.5 px-2.5 text-xs text-ink-muted hover:text-ink',
+                      sidebarCollapsed ? 'size-8 justify-center text-ink-muted hover:text-ink' : 'h-8 w-full justify-start gap-2 px-2 text-xs text-ink-muted hover:text-ink',
                     )}
                   >
                     {sidebarCollapsed ? (

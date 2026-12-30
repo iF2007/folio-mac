@@ -8,7 +8,7 @@ The workspace version is `0.2.0`. Folio targets Apple Silicon macOS (`aarch64-ap
 | :--- | :--- | :--- |
 | Domain core | `crates/folio-core/` | Pure Rust core without Tauri: SQLite v4 WAL with `rowid` FTS5 and trigram indexes, `CFStringTokenizer`, scheduler, 28 built-in and `custom_cloud_*` providers, 4-layer OCR drivers, `local_server.rs`, `model_hub.rs`, LLM and reranker clients, RAG, fast EPUB TOC, `.mdx`, `ByteLruCache`, native macOS memory guard, `SecretVault`, backup, updater, and read-only MCP |
 | Desktop shell | `src-tauri/` | Tauri 2.13.1 (`crate-type = ["rlib"]`), 64 IPC commands, 5 events (`parse-job-updated`, `companion-stream`, `app-update-progress`, `model-download-progress`, `mineru-install-progress`), async `folio://`, per-engine semaphores (`mineru_local = 1`, `ovis_ocr3 = recommended_vlm_parallel`), `ocr_accel.rs`, `FolioPdfBridge.swift` |
-| Frontend | `src/` | React 19.3.1, Vite 8.4.6 (`target: 'safari17'`, `.woff2`-only KaTeX), Tailwind CSS v4, `src/lib/i18n/`, `HeaderOptionMenu.tsx`, `useHoverTooltip`, collapsible `132px`/`48px` sidebar (`localStorage`), `streamStore.ts`, memoized `MarkdownContent.tsx`, LRU `sanitizeHtml` |
+| Frontend | `src/` | React 19.3.1, Vite 8.4.6 (`target: 'safari17'`, `.woff2`-only KaTeX), Tailwind CSS v4, `src/lib/i18n/`, `HeaderOptionMenu.tsx`, `useHoverTooltip`, collapsible `108px`/`48px` sidebar (`localStorage`), resizable `316px` (`240px` to `480px`) provider sidebar, `streamStore.ts`, memoized `MarkdownContent.tsx`, LRU `sanitizeHtml` |
 
 ## Runtime contracts
 
