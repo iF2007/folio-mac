@@ -200,17 +200,25 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(screen.getByTestId('preset-hybrid_fast')).toBeInTheDocument()
     expect(screen.getByTestId('preset-cloud_lite')).toBeInTheDocument()
     expect(screen.getByTestId('preset-custom')).toBeInTheDocument()
-    expect(screen.getByTestId('preset-local_offline')).toHaveTextContent('开启离线锁')
-    expect(screen.getByTestId('preset-hybrid_fast')).toHaveTextContent('关闭离线锁')
-    expect(screen.getByTestId('preset-cloud_lite')).toHaveTextContent('关闭离线锁')
+    expect(screen.getByTestId('preset-local_offline')).toHaveTextContent('断网锁定')
+    expect(screen.getByTestId('preset-hybrid_fast')).toHaveTextContent('允许联网')
+    expect(screen.getByTestId('preset-cloud_lite')).toHaveTextContent('云端主力')
 
     expect(screen.getByTestId('harness-lock')).toHaveTextContent('unlocked')
     expect(screen.getByRole('switch', { name: '切换离线锁' })).toHaveAttribute('aria-checked', 'false')
     const memoryValue = screen.getByTestId('memory-budget-value')
-    expect(memoryValue.closest('details')).not.toHaveAttribute('open')
-    expect(memoryValue).not.toBeVisible()
-    fireEvent.click(screen.getByText('内存与运行状态'))
+    expect(memoryValue.closest('details')).toHaveAttribute('open')
     expect(memoryValue).toBeVisible()
+    expect(screen.getByTestId('memory-safe-limit-marker')).toBeInTheDocument()
+    expect(screen.getByTestId('memory-refresh-now')).toBeInTheDocument()
+    expect(screen.getByTestId('memory-auto-refresh-toggle')).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByTestId('memory-refresh-interval')).toHaveTextContent('2s')
+    fireEvent.click(screen.getByTestId('memory-auto-refresh-toggle'))
+    expect(screen.getByTestId('memory-auto-refresh-toggle')).toHaveAttribute('aria-pressed', 'false')
+    expect(window.localStorage.getItem('folio-memory-poll-enabled')).toBe('false')
+    expect(screen.getByTestId('memory-refresh-interval')).toBeDisabled()
+    fireEvent.click(screen.getByTestId('memory-auto-refresh-toggle'))
+    expect(window.localStorage.getItem('folio-memory-poll-enabled')).toBe('true')
     expect(screen.getByRole('progressbar', { name: '预估内存峰值' })).toHaveAttribute('aria-valuemax', '16384')
     // Default hybrid_fast uses OvisOCR 3.0 Q4 (1,260 MB) + omlx (256) + mdx (24) = 1.5 GB
     expect(screen.getByTestId('memory-budget-value')).toHaveTextContent('1.5 / 16.0 GB')
@@ -249,7 +257,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(screen.getByLabelText('OCR / 文档解析模型')).toBeInTheDocument()
   })
 
-  it('orders tabs with 引擎与供应商 LEFT of 能力路由 and renders zero content below ProxySettingsCard in overview', () => {
+  it('orders tabs with 引擎与供应商 LEFT of 模型分配 and renders zero content below ProxySettingsCard in overview', () => {
     render(<Harness />)
 
     // Tab order: overview -> providers -> routing -> typography -> advanced
@@ -258,7 +266,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(tabLabels).toEqual([
       '预设与概览',
       '引擎与供应商',
-      '能力路由',
+      '模型分配',
       '阅读与排版',
       '高级与工具',
     ])
@@ -328,10 +336,11 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     // Pack-level download button exists for MinerU packs
     expect(screen.getByTestId('download-model-MinerU2.5-Pro-2605-1.2B-GGUF')).toBeInTheDocument()
 
-    // Switch to omlx: capability map clearly separates MLX Chat/VLM vs MLX Embedding models
+    // Switch to omlx: capability map remains in details; unsupported models are hidden from download list
     fireEvent.click(screen.getByTestId('provider-tab-omlx'))
     expect(screen.getByTestId('engine-capability-map-omlx')).toHaveTextContent('embeddinggemma-2')
-    expect(screen.getByTestId('model-unsupported-hint-google/embeddinggemma-2')).toBeInTheDocument()
+    expect(screen.queryByTestId('model-card-google/embeddinggemma-2')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('model-card-Qwen/Qwen3-Embedding-0.6B')).not.toBeInTheDocument()
     expect(
       screen.queryByTestId('download-model-google/embeddinggemma-2'),
     ).not.toBeInTheDocument()
@@ -886,9 +895,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     fireEvent.click(screen.getByTestId('settings-tab-advanced'))
 
     const concurrentInput = screen.getByLabelText('并发窗口数') as HTMLInputElement
-    expect(concurrentInput.closest('details')).not.toHaveAttribute('open')
-    expect(concurrentInput).not.toBeVisible()
-    fireEvent.click(screen.getByText('本地性能调参'))
+    expect(concurrentInput.closest('details')).toHaveAttribute('open')
     expect(concurrentInput).toBeVisible()
     expect(concurrentInput.min).toBe('1')
     expect(concurrentInput.max).toBe('2')
@@ -908,6 +915,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(dpiInput.value).toBe('72')
 
     const windowInput = screen.getByLabelText('滑动窗口页数') as HTMLInputElement
+    expect(windowInput.value).toBe('8')
     expect(windowInput.min).toBe('4')
     expect(windowInput.max).toBe('64')
     fireEvent.change(windowInput, { target: { value: '128' } })
@@ -985,11 +993,10 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
         expect(spyOpenModelDir).toHaveBeenCalledTimes(1)
       })
 
-      // U2: Advanced tuning keeps the global and MinerU controls available behind the disclosure.
+      // U2: Advanced tuning expands by default showing global and MinerU controls.
       fireEvent.click(screen.getByTestId('settings-tab-advanced'))
-      fireEvent.click(screen.getByText('本地性能调参'))
-      expect(screen.getByTestId('global-memory-tuning')).toBeInTheDocument()
-      expect(screen.getByTestId('mineru-scoped-tuning')).toBeInTheDocument()
+      expect(screen.getByTestId('global-memory-tuning')).toBeVisible()
+      expect(screen.getByTestId('mineru-scoped-tuning')).toBeVisible()
     } finally {
       delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
       spyGetSettings.mockRestore()
@@ -1532,6 +1539,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     }
     const health: MinerUHealthStatus = { reachable: true, status: 'ok', endpoint: 'http://127.0.0.1:8000/v1' }
     vi.useFakeTimers()
+    window.localStorage.setItem('folio-memory-poll-interval-ms', '5000')
     ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
     vi.spyOn(ipc, 'getSettings').mockResolvedValue(createDefaultAppSettings())
     vi.spyOn(ipc, 'getPresets').mockResolvedValue(FALLBACK_PRESETS)
@@ -1580,6 +1588,44 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       expect(check).toHaveBeenCalledTimes(3)
     } finally {
       view.unmount(); vi.useRealTimers(); vi.restoreAllMocks()
+      window.localStorage.removeItem('folio-memory-poll-interval-ms')
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
+    }
+  })
+
+  it('polls memory every 2s by default, pauses when toggled off, and supports manual refresh', async () => {
+    const { ipc } = await import('@/lib/ipc')
+    const { FALLBACK_PRESETS } = await import('./defaults')
+    const budget: MemoryBudgetReport = {
+      device_profile: 'Test', total_unified_memory_mb: 16384, app_safe_limit_mb: 8704, naive_sum_mb: 1000, peak_active_mb: 1000, resident_mb: 128,
+      active_local_providers: [], running_local_providers: [], mutual_exclusion_groups: [], over_safe_limit: false,
+      pressure_level: 'normal', vlm_idle_unload_secs: 90, translator_idle_unload_secs: 180, summary: '',
+    }
+    vi.useFakeTimers()
+    window.localStorage.removeItem('folio-memory-poll-enabled')
+    window.localStorage.removeItem('folio-memory-poll-interval-ms')
+    ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
+    vi.spyOn(ipc, 'getSettings').mockResolvedValue(createDefaultAppSettings())
+    vi.spyOn(ipc, 'getPresets').mockResolvedValue(FALLBACK_PRESETS)
+    vi.spyOn(ipc, 'listProviders').mockResolvedValue(FALLBACK_PROVIDERS)
+    vi.spyOn(ipc, 'listModelCatalog').mockResolvedValue([])
+    vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+    const memory = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue(budget)
+    const view = render(<TooltipProvider><ServiceHub offlineLock={false} initialTab="overview" onOfflineLockChange={vi.fn()} /></TooltipProvider>)
+    try {
+      await act(async () => {})
+      expect(memory).toHaveBeenCalledTimes(1)
+      await act(() => vi.advanceTimersByTimeAsync(2_000))
+      expect(memory).toHaveBeenCalledTimes(2)
+      await act(async () => { fireEvent.click(screen.getByTestId('memory-auto-refresh-toggle')) })
+      await act(() => vi.advanceTimersByTimeAsync(10_000))
+      expect(memory).toHaveBeenCalledTimes(2)
+      await act(async () => { fireEvent.click(screen.getByTestId('memory-refresh-now')) })
+      expect(memory).toHaveBeenCalledTimes(3)
+    } finally {
+      view.unmount(); vi.useRealTimers(); vi.restoreAllMocks()
+      window.localStorage.removeItem('folio-memory-poll-enabled')
+      window.localStorage.removeItem('folio-memory-poll-interval-ms')
       delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
     }
   })
@@ -1935,11 +1981,13 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
         expect(spyDownload).toHaveBeenCalledWith('OvisOCR3-GGUF', 'OvisOCR3.mmproj-bf16.gguf')
       })
 
-      // 4. llama_cpp shows Hy-MT3 downloadable with external-runtime InfoHint & GLM-OCR unsupported InfoHint
+      // 4. llama_cpp shows Hy-MT3 downloadable with purpose note & external-runtime InfoHint; hides unsupported GLM-OCR & Qwen3-Reranker
       fireEvent.click(screen.getByTestId('provider-tab-llama_cpp'))
       expect(screen.getByTestId('download-model-tencent/Hy-MT3-1.8B-GGUF')).toBeInTheDocument()
       expect(screen.getByTestId('model-external-hint-tencent/Hy-MT3-1.8B-GGUF')).toBeInTheDocument()
-      expect(screen.getByTestId('model-unsupported-hint-ggml-org/GLM-OCR-GGUF')).toBeInTheDocument()
+      expect(screen.getByTestId('model-note-tencent/Hy-MT3-1.8B-GGUF')).toHaveTextContent('本地双语翻译权重（Q8_0），供外部 llama-server 加载用于交错翻译。')
+      expect(screen.queryByTestId('model-card-ggml-org/GLM-OCR-GGUF')).not.toBeInTheDocument()
+      expect(screen.queryByTestId('model-card-Qwen/Qwen3-Reranker-0.6B')).not.toBeInTheDocument()
       expect(
         screen.queryByTestId('download-model-ggml-org/GLM-OCR-GGUF'),
       ).not.toBeInTheDocument()

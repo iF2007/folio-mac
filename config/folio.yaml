@@ -19,5 +19,5 @@ mineru:
   image_analysis: true
   pdf_render_dpi: 168
   auto_upscale: true
-  processing_window_size: 16
+  processing_window_size: 8
   max_concurrent_windows: 1

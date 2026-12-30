@@ -70,7 +70,7 @@ export function createDefaultServiceHubConfig(preset: PresetId = 'hybrid_fast'):
     fallback_policy: 'never_escalate_to_cloud',
     memory_budget: {
       device_profile: 'M1 Pro 16GB', total_unified_memory_mb: 16_384, app_safe_limit_mb: 8_704,
-      estimated_active_mb: ov?.mem ?? 1_540, vlm_idle_unload_secs: 90, processing_window_size: 16,
+      estimated_active_mb: ov?.mem ?? 1_540, vlm_idle_unload_secs: 90, processing_window_size: 8,
       max_concurrent_windows: 1, llama_parallel: 6, pdf_render_dpi: 168, auto_upscale: true,
     },
     routes: BASE_ROUTES.map((r) => ({ ...(ovMap.get(r.capability) ?? r) })),

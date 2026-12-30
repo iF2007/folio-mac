@@ -29,7 +29,7 @@ function assertCleanCopy(text: string, label: string) {
 }
 
 describe('Quiet Atelier Shell', () => {
-  it('renders exactly the four rail navigation items (资源库 / 阅读 / 摘录 / 设置)', () => {
+  it('renders the four rail navigation items plus the sidebar collapse toggle', () => {
     render(<App />)
     const nav = screen.getByRole('navigation', { name: '主导航' })
     const buttons = within(nav).getAllByRole('button')
@@ -38,6 +38,7 @@ describe('Quiet Atelier Shell', () => {
       '阅读',
       '摘录',
       '设置',
+      '收起主导航栏',
     ])
   })
 
@@ -50,13 +51,15 @@ describe('Quiet Atelier Shell', () => {
     expect(await screen.findByRole('heading', { name: '摘录' })).toBeInTheDocument()
   })
 
-  it('defaults to dark theme and cycles dark -> light -> system', () => {
+  it('defaults to dark theme and switches via the unified theme dropdown menu', async () => {
     render(<App />)
     expect(document.documentElement.dataset.theme).toBe('dark')
     const toggle = screen.getByTestId('theme-toggle')
     expect(toggle).toHaveTextContent('深色')
 
     fireEvent.click(toggle)
+    const lightMenu = await screen.findByTestId('theme-menu')
+    fireEvent.click(within(lightMenu).getByTestId('theme-option-light'))
     expect(document.documentElement.dataset.theme).toBe('light')
     expect(toggle).toHaveTextContent('浅色')
     expect(
@@ -64,10 +67,31 @@ describe('Quiet Atelier Shell', () => {
     ).toBe('light')
 
     fireEvent.click(toggle)
+    const sysMenu = await screen.findByTestId('theme-menu')
+    fireEvent.click(within(sysMenu).getByTestId('theme-option-system'))
     expect(toggle).toHaveTextContent('跟随系统')
     expect(
       document.querySelector('meta[name="color-scheme"]')?.getAttribute('content'),
     ).toBe('light dark')
+  })
+
+  it('defaults main sidebar to expanded, toggles collapse, and persists state in localStorage', () => {
+    window.localStorage.removeItem('folio-sidebar-collapsed')
+    const { unmount } = render(<App />)
+    const sidebar = screen.getByTestId('main-sidebar')
+    expect(sidebar).toHaveAttribute('data-collapsed', 'false')
+    expect(screen.getByTestId('sidebar-toggle')).toHaveAttribute('aria-expanded', 'true')
+
+    fireEvent.click(screen.getByTestId('sidebar-toggle'))
+    expect(sidebar).toHaveAttribute('data-collapsed', 'true')
+    expect(window.localStorage.getItem('folio-sidebar-collapsed')).toBe('true')
+
+    unmount()
+    render(<App />)
+    expect(screen.getByTestId('main-sidebar')).toHaveAttribute('data-collapsed', 'true')
+    fireEvent.click(screen.getByTestId('sidebar-toggle'))
+    expect(screen.getByTestId('main-sidebar')).toHaveAttribute('data-collapsed', 'false')
+    expect(window.localStorage.getItem('folio-sidebar-collapsed')).toBe('false')
   })
 
   it('updates the top-bar offline lock without showing a cloud count', async () => {
@@ -599,7 +623,7 @@ describe('Quiet Atelier Shell', () => {
         expect(chatRoute?.model_id).toBeNull()
       })
 
-      // Footer link jumps directly to Settings -> 能力路由 tab
+      // Footer link jumps directly to Settings -> 模型分配 tab
       fireEvent.click(screen.getByTestId('quick-routing-open-settings'))
       expect(await screen.findByRole('heading', { name: '服务与模型' })).toBeInTheDocument()
       expect(screen.getByTestId('settings-tab-routing')).toHaveAttribute('aria-selected', 'true')

@@ -280,7 +280,7 @@ impl MinerULaunchConfig {
             p_cores: 6,
             pdf_render_dpi: 168,
             auto_upscale: true,
-            processing_window_size: 16,
+            processing_window_size: 8,
             max_concurrent_windows: 1,
             tier_ceiling: MinerUTierCeiling::Standard,
             small_backend: MinerUSmallBackend::Onnx,
@@ -666,7 +666,7 @@ mod tests {
         let env = build_mineru_env(&cfg);
         for (k, v) in [
             ("MINERU_TELEMETRY_DISABLED", "1"),
-            ("MINERU_PROCESSING_WINDOW_SIZE", "16"),
+            ("MINERU_PROCESSING_WINDOW_SIZE", "8"),
             ("MINERU_MAX_CONCURRENT_WINDOWS", "1"),
             ("MINERU_PDF_RENDER_THREADS", "6"),
             ("MINERU_CPU_NUM_THREADS", "4"),

@@ -46,6 +46,8 @@ describe('i18n & LanguageSwitcher', () => {
     const menu = await screen.findByTestId('language-menu')
     expect(within(menu).getByTestId('language-option-zh-CN')).toHaveTextContent('简体中文')
     expect(within(menu).getByTestId('language-option-en')).toHaveTextContent('English')
+    expect(menu.querySelector('[data-flag="zh-CN"]')).toBeInTheDocument()
+    expect(menu.querySelector('[data-flag="en"]')).toBeInTheDocument()
 
     fireEvent.click(within(menu).getByTestId('language-option-en'))
     expect(onSelectLocale).toHaveBeenCalledWith('en')
@@ -92,6 +94,7 @@ describe('i18n & LanguageSwitcher', () => {
     expect(screen.getByTestId('provider-status-legend')).toHaveTextContent('Ready')
     expect(screen.getByTestId('provider-group-local_ocr')).toHaveTextContent('Local · OCR Engines')
     expect(screen.getByTestId('provider-tab-ovis_ocr3')).toHaveTextContent('OvisOCR 3.0 (Local Metal)')
+    expect(screen.getByTestId('model-note-OvisOCR3-GGUF')).toHaveTextContent('Local vision OCR weights (main + projector)')
   })
 })
 
@@ -155,6 +158,7 @@ describe('Provider status dots & unified badge tones', () => {
     )
     const legend = screen.getByTestId('provider-status-legend')
     expect(legend.querySelectorAll('[data-status-dot]')).toHaveLength(5)
+    expect(legend).toHaveTextContent('有缺项')
     const ovisDot = screen.getByTestId('provider-tab-ovis_ocr3').querySelector('[data-status-dot]')
     // In preview mode catalog files are unchecked (`unknown`), so routed OvisOCR shows `enabled` rather than a false warning.
     expect(ovisDot).toHaveAttribute('data-status-dot', 'enabled')

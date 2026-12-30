@@ -8,7 +8,7 @@
 
 <p>
   <a href="https://github.com/iF2007/folio-mac/releases">
-    <img alt="Version" src="https://img.shields.io/badge/release-v0.1.1--alpha.7-2563EB?style=for-the-badge&logo=github&logoColor=white" />
+    <img alt="Version" src="https://img.shields.io/badge/release-v0.2.0-2563EB?style=for-the-badge&logo=github&logoColor=white" />
   </a>
   <img alt="macOS Apple Silicon" src="https://img.shields.io/badge/macOS_14%2B-Apple_Silicon_%28arm64%29-111827?style=for-the-badge&logo=apple&logoColor=white" />
   <img alt="UI Languages" src="https://img.shields.io/badge/i18n-%E7%AE%80%E4%BD%93%E4%B8%AD%E6%96%87_%7C_English-0F766E?style=for-the-badge&logo=googletranslate&logoColor=white" />
@@ -63,7 +63,7 @@ Folio 是 Apple 芯片 Mac 上的 PDF、EPUB 和扫描件阅读器，支持**简
 2. Set `asset` to the exact downloaded filename and verify its SHA-256 digest.
 
    ```bash
-   asset='Folio_v0.1.1-alpha.7_aarch64.dmg'
+   asset='Folio_v0.2.0_aarch64.dmg'
    awk -v asset="$asset" '$2 == asset' SHA256SUMS.txt | shasum -a 256 -c
    ```
 
@@ -98,7 +98,7 @@ In **引擎与供应商 / Engines & Providers**, each entry displays a priority 
 | ![Running](https://img.shields.io/badge/%E2%97%8F_Running-059669?style=flat-square) | Live local service or loaded `.mdx` dictionary process detected. |
 | ![Enabled](https://img.shields.io/badge/%E2%97%8F_Enabled-1D4EB8?style=flat-square) | Selected by one or more active capability routes and ready to use. |
 | ![Ready](https://img.shields.io/badge/%E2%97%8F_Ready-0F766E?style=flat-square) | Weights downloaded locally (`本地已有` / `Downloaded`) or credentials saved (`已配置` / `Configured`), currently on standby. |
-| ![Attention](https://img.shields.io/badge/%E2%97%8F_Needs_Setup-B45309?style=flat-square) | Route is enabled with missing weights/keys, partial download, or blocked by the offline lock. |
+| ![Attention](https://img.shields.io/badge/%E2%97%8F_Incomplete-B45309?style=flat-square) | Route is enabled with missing weights/keys, partial download, or blocked by the offline lock (`有缺项` / `Incomplete`). |
 | ![Inactive](https://img.shields.io/badge/%E2%97%8B_Inactive-64748B?style=flat-square) | Not selected, not downloaded/configured, stopped, or managed externally (hollow dot + dashed badge for incomplete states). |
 
 > [!IMPORTANT]
@@ -106,7 +106,7 @@ In **引擎与供应商 / Engines & Providers**, each entry displays a priority 
 
 ## Interface language & shortcuts
 
-Switch between **简体中文** (default) and **English** from the globe button in the top-right header bar (always visible on every screen) or via <kbd>⌘</kbd>+<kbd>K</kbd>. Both endonyms (`简体中文` / `English`) are always shown so anyone can switch regardless of the active language.
+Switch between **简体中文** (default) and **English** from the globe button in the top-right header bar (always visible on every screen, with flag indicators matching the unified theme dropdown) or via <kbd>⌘</kbd>+<kbd>K</kbd>. The left navigation sidebar defaults to expanded and remembers its collapsed state across restarts. Both endonyms (`简体中文` / `English`) are always shown so anyone can switch regardless of the active language.
 
 | Shortcut | Action |
 | :--- | :--- |

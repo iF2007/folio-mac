@@ -1,4 +1,4 @@
-import { ArrowRight, Check, Cpu, Plus, Search, SlidersHorizontal, X } from 'lucide-react'
+import { ArrowRight, Check, Cpu, Pause, Play, Plus, RefreshCw, Search, SlidersHorizontal, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { ModelSourceSelector, PypiMirrorSelector } from '@/components/NetworkSourceControls'
@@ -15,6 +15,7 @@ import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs'
+import { Tooltip } from '@/components/ui/tooltip'
 import { FontFamilySelect, TypographySliders } from '@/components/ui/typography-controls'
 import { MODEL_SOURCE_META, TRANSLATION_TARGET_LANGS, type ServiceHubTab } from '@/lib/copy'
 import { formatModelBytes } from '@/lib/format'
@@ -99,9 +100,25 @@ const GLOBAL_MEMORY_FIELDS: ReadonlyArray<BudgetFieldSpec> = [
   { key: 'pdf_render_dpi', min: 72, max: 300, fallback: 168 },
 ]
 const MINERU_TUNING_FIELDS: ReadonlyArray<BudgetFieldSpec> = [
-  { key: 'processing_window_size', min: 4, max: 64, fallback: 16 },
+  { key: 'processing_window_size', min: 4, max: 64, fallback: 8 },
   { key: 'max_concurrent_windows', min: 1, max: 2, fallback: 1 },
 ]
+const MEMORY_POLL_ENABLED_KEY = 'folio-memory-poll-enabled'
+const MEMORY_POLL_INTERVAL_KEY = 'folio-memory-poll-interval-ms'
+const MEMORY_REFRESH_INTERVALS = [1000, 2000, 5000, 10000, 30000] as const
+type MemoryRefreshIntervalMs = (typeof MEMORY_REFRESH_INTERVALS)[number]
+const DEFAULT_MEMORY_POLL_INTERVAL_MS: MemoryRefreshIntervalMs = 2000
+const MEMORY_REFRESH_OPTIONS = MEMORY_REFRESH_INTERVALS.map((ms) => ({ value: String(ms), label: `${ms / 1000}s` }))
+const loadMemoryPollEnabled = (): boolean => {
+  try { return window.localStorage.getItem(MEMORY_POLL_ENABLED_KEY) !== 'false' } catch { return true }
+}
+const loadMemoryPollInterval = (): MemoryRefreshIntervalMs => {
+  try {
+    const parsed = Number.parseInt(window.localStorage.getItem(MEMORY_POLL_INTERVAL_KEY) ?? '', 10)
+    if ((MEMORY_REFRESH_INTERVALS as readonly number[]).includes(parsed)) return parsed as MemoryRefreshIntervalMs
+  } catch { /* ignore */ }
+  return DEFAULT_MEMORY_POLL_INTERVAL_MS
+}
 
 function BudgetNumberField({ spec, label, value, draft, onDraftChange, onCommit }: {
   spec: BudgetFieldSpec; label: string; value: number; draft?: string
@@ -195,6 +212,12 @@ export function ServiceHub({
   const models = catalog ?? FALLBACK_MODELS
   const [keyStatusMap, setKeyStatusMap] = useState<Partial<Record<string, boolean>>>({})
   const [memoryReport, setMemoryReport] = useState<MemoryBudgetReport | null>(null)
+  const [memoryPollEnabled, setMemoryPollEnabled] = useState<boolean>(loadMemoryPollEnabled)
+  const [memoryPollIntervalMs, setMemoryPollIntervalMs] = useState<MemoryRefreshIntervalMs>(loadMemoryPollInterval)
+  const [memoryRefreshing, setMemoryRefreshing] = useState(false)
+  const [manualRefreshTick, setManualRefreshTick] = useState(0)
+  const lastHealthCheckAtRef = useRef(0)
+  const prevPollTriggerRef = useRef<{ activeTab: ServiceHubTab; budgetRevision: number; manualRefreshTick: number } | null>(null)
   const [mineruHealth, setMineruHealth] = useState<MinerUHealthStatus | null>(null)
   const [mineruBusy, setMineruBusy] = useState(false)
   const mineruOperation = useRef({ pending: false })
@@ -337,14 +360,17 @@ export function ServiceHub({
 
   useEffect(() => {
     if (!desktopConnected) return
-    if (activeTab !== 'providers') setMineruHealth(null)
+    if (activeTab !== 'providers') {
+      setMineruHealth(null)
+      lastHealthCheckAtRef.current = 0
+    }
     if (activeTab !== 'overview' && activeTab !== 'providers') return
     let cancelled = false
     let refreshing = false
     let visibilityRevision = 0
     let timer: number | undefined
     const visible = () => !cancelled && !document.hidden
-    async function refresh() {
+    async function refresh(forceHealth = false) {
       if (!visible() || refreshing) return
       refreshing = true
       const revision = visibilityRevision
@@ -353,26 +379,69 @@ export function ServiceHub({
       const operation = mineruOperation.current
       if (visible() && !operation.pending) {
         const current = () => visible() && revision === visibilityRevision && mineruOperation.current === operation
+        const now = Date.now()
+        const shouldCheckHealth = activeTab === 'providers' && (forceHealth || now - lastHealthCheckAtRef.current >= 5_000)
+        if (shouldCheckHealth) lastHealthCheckAtRef.current = now
+        setMemoryRefreshing(true)
         const poll = Promise.all([
           ipc.getMemoryBudget().catch(() => null).then((budget) => { if (current()) setMemoryReport(budget) }),
-          activeTab === 'providers' && ipc.checkMineruHealth().catch(() => null).then((health) => { if (current()) recordHealth(health) }),
+          shouldCheckHealth && ipc.checkMineruHealth().catch(() => null).then((health) => { if (current()) recordHealth(health) }),
         ])
         runtimePoll.current = poll
         await poll
         if (runtimePoll.current === poll) runtimePoll.current = null
+        if (current()) setMemoryRefreshing(false)
       }
       refreshing = false
-      if (visible()) timer = window.setTimeout(refresh, revision === visibilityRevision ? 5_000 : 0)
+      if (visible() && memoryPollEnabled) {
+        timer = window.setTimeout(() => void refresh(false), revision === visibilityRevision ? memoryPollIntervalMs : 0)
+      }
     }
     const onVisibility = () => {
       visibilityRevision += 1
       window.clearTimeout(timer)
-      if (document.hidden) { setMemoryReport(null); setMineruHealth(null) } else void refresh()
+      if (document.hidden) { setMemoryReport(null); setMineruHealth(null); setMemoryRefreshing(false) }
+      else void refresh(true)
     }
     document.addEventListener('visibilitychange', onVisibility)
-    void refresh()
+    const prev = prevPollTriggerRef.current
+    const shouldFetchNow =
+      prev === null ||
+      prev.activeTab !== activeTab ||
+      prev.budgetRevision !== budgetRevision ||
+      prev.manualRefreshTick !== manualRefreshTick
+    prevPollTriggerRef.current = { activeTab, budgetRevision, manualRefreshTick }
+    if (shouldFetchNow) {
+      void refresh(manualRefreshTick > 0)
+    } else if (memoryPollEnabled && visible()) {
+      timer = window.setTimeout(() => void refresh(false), memoryPollIntervalMs)
+    }
     return () => { cancelled = true; window.clearTimeout(timer); document.removeEventListener('visibilitychange', onVisibility) }
-  }, [desktopConnected, activeTab, budgetRevision])
+  }, [desktopConnected, activeTab, budgetRevision, memoryPollEnabled, memoryPollIntervalMs, manualRefreshTick])
+
+  const handleToggleMemoryAutoRefresh = () => {
+    setMemoryPollEnabled((prev) => {
+      const next = !prev
+      try { window.localStorage.setItem(MEMORY_POLL_ENABLED_KEY, String(next)) } catch { /* ignore */ }
+      return next
+    })
+  }
+  const handleChangeMemoryInterval = (raw: string) => {
+    const parsed = Number.parseInt(raw, 10)
+    if (!(MEMORY_REFRESH_INTERVALS as readonly number[]).includes(parsed)) return
+    const next = parsed as MemoryRefreshIntervalMs
+    setMemoryPollIntervalMs(next)
+    try { window.localStorage.setItem(MEMORY_POLL_INTERVAL_KEY, String(next)) } catch { /* ignore */ }
+  }
+  const handleManualMemoryRefresh = () => {
+    lastHealthCheckAtRef.current = 0
+    if (!desktopConnected) {
+      setMemoryRefreshing(true)
+      window.setTimeout(() => setMemoryRefreshing(false), 260)
+      return
+    }
+    setManualRefreshTick((n) => n + 1)
+  }
 
   const persistSettings: SaveSettings = onSaveSettings ?? ((update, write = ipc.saveSettings) => {
     const saved = persistQueueRef.current.then(async () => applyNormalizedSettings(await write(update(appSettingsRef.current ?? await ipc.getSettings())), 'change'))
@@ -686,6 +755,9 @@ export function ServiceHub({
   const overLimit = peakMb > safeMb, totalGb = (totalMb / 1024).toFixed(1)
   const safePct = Math.min(100, Math.round((safeMb / Math.max(1, totalMb)) * 100))
   const residentPct = Math.min(100, Math.round((residentMb / Math.max(1, totalMb)) * 100))
+  const residentText = residentMb >= 1024 ? `${(residentMb / 1024).toFixed(1)} GB` : `${residentMb} MB`
+  const safeGb = (safeMb / 1024).toFixed(1)
+  const peakGb = (peakMb / 1024).toFixed(1)
 
   const activeOcrRoute = useMemo(() => config.routes.find((r) => r.capability === 'ocr'), [config.routes])
   const activeOcrProviderId = activeOcrRoute?.enabled && (activeOcrRoute.target === 'local' || activeOcrRoute.target === 'cloud') ? (activeOcrRoute.provider_id ?? null) : null
@@ -780,24 +852,98 @@ export function ServiceHub({
             </div>
           </SectionCard>
 
-          <details className="rounded-lg border border-hairline bg-surface p-3.5">
-            <summary className="cursor-pointer select-none text-xs font-semibold text-ink">
-              <span className="inline-flex flex-wrap items-center gap-1.5 align-middle">
+          <details open data-testid="memory-status-details" className="relative rounded-lg border border-hairline bg-surface p-3.5">
+            <summary className="cursor-pointer select-none pr-40 text-xs font-semibold text-ink">
+              <span className="inline-flex min-h-6 flex-wrap items-center gap-1.5 align-middle">
                 <Cpu className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />
                 <span>{sh.memoryTitle}</span>
                 {overLimit && <span className="text-status-warn">{sh.memoryWarning}</span>}
               </span>
             </summary>
-            <div className="mt-2 space-y-2 text-xs text-ink-secondary">
+            <div data-testid="memory-refresh-controls" className="absolute right-3 top-2.5 flex items-center gap-1">
+              <Tooltip content={sh.memoryRefreshNow} side="bottom">
+                <Button
+                  type="button"
+                  size="icon"
+                  variant="ghost"
+                  aria-label={sh.memoryRefreshNow}
+                  data-testid="memory-refresh-now"
+                  onClick={handleManualMemoryRefresh}
+                  className="size-7 text-ink-secondary hover:text-ink"
+                >
+                  <RefreshCw className={cn('h-3.5 w-3.5', memoryRefreshing && 'animate-spin')} aria-hidden="true" />
+                </Button>
+              </Tooltip>
+              <Tooltip content={memoryPollEnabled ? sh.memoryAutoRefreshOn : sh.memoryAutoRefreshOff} side="bottom">
+                <Button
+                  type="button"
+                  size="icon"
+                  variant={memoryPollEnabled ? 'selected' : 'ghost'}
+                  aria-label={memoryPollEnabled ? sh.memoryAutoRefreshOn : sh.memoryAutoRefreshOff}
+                  aria-pressed={memoryPollEnabled}
+                  data-testid="memory-auto-refresh-toggle"
+                  onClick={handleToggleMemoryAutoRefresh}
+                  className={cn('size-7', !memoryPollEnabled && 'text-ink-muted hover:text-ink')}
+                >
+                  {memoryPollEnabled ? (
+                    <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                </Button>
+              </Tooltip>
+              <Select
+                size="sm"
+                ariaLabel={sh.memoryRefreshIntervalAria}
+                testId="memory-refresh-interval"
+                value={String(memoryPollIntervalMs)}
+                disabled={!memoryPollEnabled}
+                options={MEMORY_REFRESH_OPTIONS}
+                onValueChange={handleChangeMemoryInterval}
+                className="w-[62px] px-1.5 font-mono"
+              />
+            </div>
+            <div className="mt-2.5 space-y-2 text-xs text-ink-secondary">
               <p className="tabular-nums" data-testid="memory-budget-value">
-                {residentMb > 0 && sh.currentResident(residentMb >= 1024 ? `${(residentMb / 1024).toFixed(1)} GB` : `${residentMb} MB`)}
-                {sh.estimatedPeak((peakMb / 1024).toFixed(1), totalGb)}
+                {residentMb > 0 && sh.currentResident(residentText)}
+                {sh.estimatedPeak(peakGb, totalGb)}
               </p>
-              <ProgressBar label={sh.peakMemoryLabel} value={peakMb} max={totalMb} tone={overLimit ? 'amber' : 'blue'} className="h-2 border border-hairline [&>div:first-child]:opacity-45">
-                {residentMb > 0 && <span className="absolute inset-y-0 left-0 bg-accent-blue motion-safe:transition-[width]" style={{ width: `${residentPct}%` }} title={`${residentMb} MB`} />}
-                <span className="absolute inset-y-0 w-px bg-amber-highlight/80" style={{ left: `${safePct}%` }} title={sh.safeLimitLine((safeMb / 1024).toFixed(1))} />
-              </ProgressBar>
-              <p className="text-[11px] text-ink-muted">{sh.safeLimitLine((safeMb / 1024).toFixed(1))}</p>
+              <div className="relative pt-4">
+                <span
+                  data-testid="memory-safe-limit-label"
+                  className="pointer-events-none absolute top-0 -translate-x-1/2 whitespace-nowrap text-[10px] font-medium text-amber-text tabular-nums"
+                  style={{ left: `clamp(2.5rem, ${safePct}%, calc(100% - 2.5rem))` }}
+                >
+                  {sh.safeLimitLine(safeGb)}
+                </span>
+                <div className="relative">
+                  <ProgressBar label={sh.peakMemoryLabel} value={peakMb} max={totalMb} tone={overLimit ? 'amber' : 'blue'} className="h-2.5 border border-hairline [&>div:first-child]:opacity-40">
+                    {residentMb > 0 && <span className="absolute inset-y-0 left-0 bg-accent-blue motion-safe:transition-[width]" style={{ width: `${residentPct}%` }} title={residentText} />}
+                  </ProgressBar>
+                  <span
+                    aria-hidden="true"
+                    data-testid="memory-safe-limit-marker"
+                    className="pointer-events-none absolute -bottom-[3px] -top-[3px] w-[2px] -translate-x-1/2 rounded-full bg-amber-highlight shadow-[0_0_0_1px_var(--folio-surface)]"
+                    style={{ left: `${safePct}%` }}
+                    title={sh.safeLimitLine(safeGb)}
+                  />
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-muted tabular-nums">
+                <span className="inline-flex items-center gap-1.5">
+                  <span aria-hidden="true" className="inline-block size-2 rounded-sm bg-accent-blue" />
+                  <span>{sh.residentLegend(residentText)}</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span aria-hidden="true" className={cn('inline-block size-2 rounded-sm opacity-45', overLimit ? 'bg-amber-highlight' : 'bg-accent-blue')} />
+                  <span>{sh.peakLegend(peakGb)}</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span aria-hidden="true" className="inline-block h-2.5 w-[2px] rounded-full bg-amber-highlight" />
+                  <span>{sh.safeLimitLine(safeGb)}</span>
+                </span>
+                <span className="ml-auto">{sh.totalMemoryLabel(totalGb)}</span>
+              </div>
             </div>
           </details>
 
@@ -1063,7 +1209,7 @@ export function ServiceHub({
 
         {/* Tab 5: Advanced Tuning & Tools */}
         <TabsPanel value="advanced" className={PANEL_SCROLL}>
-          <details className="rounded-lg border border-hairline bg-surface p-3.5">
+          <details open data-testid="local-tuning-details" className="rounded-lg border border-hairline bg-surface p-3.5">
             <summary className="cursor-pointer select-none text-xs font-semibold text-ink">
               <SlidersHorizontal className="mr-1.5 inline h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />
               <span>{sh.advancedTuningTitle}</span>

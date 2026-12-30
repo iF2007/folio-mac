@@ -28,7 +28,7 @@ pub fn default_memory_budget_m1_pro_16gb() -> MemoryBudget {
         app_safe_limit_mb: 8_704,
         estimated_active_mb: 1_540,
         vlm_idle_unload_secs: 90,
-        processing_window_size: 16,
+        processing_window_size: 8,
         max_concurrent_windows: 1,
         llama_parallel: 6,
         pdf_render_dpi: 168,
@@ -441,7 +441,7 @@ mod tests {
         assert_eq!(hub.default_parse_tier, ParseTier::Standard);
         assert_eq!(hub.default_parse_mode, ParseMode::Auto);
         assert_eq!(hub.fallback_policy, FallbackPolicy::NeverEscalateToCloud);
-        assert_eq!(hub.memory_budget.processing_window_size, 16);
+        assert_eq!(hub.memory_budget.processing_window_size, 8);
         assert_eq!(hub.memory_budget.max_concurrent_windows, 1);
         assert_eq!(hub.memory_budget.llama_parallel, 6);
         assert_eq!(hub.memory_budget.vlm_idle_unload_secs, 90);
