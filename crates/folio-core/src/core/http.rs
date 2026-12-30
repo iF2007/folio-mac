@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE,
@@ -58,63 +58,62 @@ pub enum HttpError {
     BuildClient(String),
 }
 
+fn invalid_proxy(msg: impl Into<String>) -> HttpError {
+    HttpError::InvalidProxy(msg.into())
+}
+
+fn build_err(msg: impl Into<String>) -> HttpError {
+    HttpError::BuildClient(redact_proxy_credentials(&msg.into()))
+}
+
+macro_rules! chk {
+    ($cond:expr => $err:expr) => {
+        if !($cond) {
+            return Err($err);
+        }
+    };
+}
+
 /// Mask any embedded `scheme://user:pass@host` credentials in logs or error text.
-///
-/// Only stops scanning the authority at whitespace or URI authority terminators (`/`, `?`, `#`),
-/// so passwords containing `]`, `)`, `"`, or `'` before `@` are still fully masked while IPv6
-/// hosts like `[::1]:1080` after `@` remain intact.
 pub fn redact_proxy_credentials(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
-    while let Some(scheme_pos) = rest.find("://") {
-        let authority_start = scheme_pos + 3;
-        out.push_str(&rest[..authority_start]);
-        let after_scheme = &rest[authority_start..];
-        let authority_end = after_scheme
+    while let Some(pos) = rest.find("://") {
+        let start = pos + 3;
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let end = after
             .find(['/', '?', '#', ' ', '\t', '\r', '\n'])
-            .unwrap_or(after_scheme.len());
-        let authority = &after_scheme[..authority_end];
-        if let Some(at_pos) = authority.rfind('@') {
+            .unwrap_or(after.len());
+        let auth = &after[..end];
+        if let Some(at) = auth.rfind('@') {
             out.push_str("***@");
-            out.push_str(&authority[at_pos + 1..]);
+            out.push_str(&auth[at + 1..]);
         } else {
-            out.push_str(authority);
+            out.push_str(auth);
         }
-        rest = &after_scheme[authority_end..];
+        rest = &after[end..];
     }
     out.push_str(rest);
     out
 }
 
 /// Validate a [`ProxyConfig`] before applying or persisting it.
-///
-/// `ProxyMode::Direct` and `ProxyMode::System` are always valid regardless of leftover
-/// `host`/`port` inputs so users can switch modes without losing their custom inputs.
 pub fn validate_proxy_config(config: &ProxyConfig) -> Result<(), HttpError> {
     if config.mode != ProxyMode::Custom {
         return Ok(());
     }
     let host = config.host.trim();
-    if host.is_empty() {
-        return Err(HttpError::InvalidProxy("自定义代理地址不能为空。".into()));
-    }
     if host.contains("://")
         || host
             .chars()
             .any(|c| matches!(c, '/' | '?' | '#' | '@') || c.is_whitespace() || c.is_control())
     {
-        return Err(HttpError::InvalidProxy(
-            "代理主机仅填写域名或 IP，不要包含协议头、路径或凭据。".into(),
+        return Err(invalid_proxy(
+            "代理主机仅填写域名或 IP，不要包含协议头、路径或凭据。",
         ));
     }
-    if config.port == 0 {
-        return Err(HttpError::InvalidProxy(
-            "代理端口必须在 1–65535 之间。".into(),
-        ));
-    }
-    // Verify the host and username parse cleanly via `url::Url::set_host` (handling IPv4, domains, IPv6)
-    // and enforce SOCKS5 RFC 1929 username length bounds.
-    let _ = build_proxy_url(
+    build_proxy_url(
         config.protocol,
         host,
         config.port,
@@ -125,9 +124,6 @@ pub fn validate_proxy_config(config: &ProxyConfig) -> Result<(), HttpError> {
 }
 
 fn encode_proxy_userinfo(raw: &str) -> String {
-    // Percent-encode RFC 3986 non-unreserved bytes plus `%` so hyper-util's
-    // `percent_decode_str` always recovers the exact credential (including literal `%`,
-    // `@`, `:`, `/`, `#`, `?`).
     let mut out = String::with_capacity(raw.len());
     for &b in raw.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
@@ -139,9 +135,7 @@ fn encode_proxy_userinfo(raw: &str) -> String {
     out
 }
 
-/// Construct a URL-safe proxy URL using `url::Url` setters so IPv6 literals are
-/// bracketed properly and credentials containing `@`, `:`, `/`, `#`, `?`, `%` are
-/// percent-encoded without string interpolation bugs.
+/// Construct a URL-safe proxy URL (IPv6 bracketing, RFC 3986 userinfo encoding, RFC 1929 limits).
 pub fn build_proxy_url(
     protocol: CustomProxyProtocol,
     raw_host: &str,
@@ -150,93 +144,63 @@ pub fn build_proxy_url(
     password: Option<&str>,
 ) -> Result<Url, HttpError> {
     let trimmed = raw_host.trim();
-    if trimmed.is_empty() {
-        return Err(HttpError::InvalidProxy("自定义代理地址不能为空。".into()));
-    }
-    if port == 0 {
-        return Err(HttpError::InvalidProxy(
-            "代理端口必须在 1–65535 之间。".into(),
-        ));
-    }
-    let stripped_v6 = trimmed
+    chk! { !trimmed.is_empty() => invalid_proxy("自定义代理地址不能为空。") }
+    chk! { port != 0 => invalid_proxy("代理端口必须在 1–65535 之间。") }
+    let bare_v6 = trimmed
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
-    let formatted_host = if stripped_v6.parse::<Ipv6Addr>().is_ok() {
-        format!("[{stripped_v6}]")
-    } else if trimmed.contains(':') {
-        return Err(HttpError::InvalidProxy(
-            "代理主机格式无效（IPv6 地址请填写合法地址，端口请填在端口栏）。".into(),
-        ));
+    let host = if bare_v6.parse::<Ipv6Addr>().is_ok() {
+        format!("[{bare_v6}]")
     } else {
+        chk! { !trimmed.contains(':') => invalid_proxy("代理主机格式无效（IPv6 地址请填写合法地址，端口请填在端口栏）。") }
         trimmed.to_string()
     };
-
-    let base_scheme = match protocol {
-        CustomProxyProtocol::Http => "http://placeholder",
-        CustomProxyProtocol::Socks5 => "socks5h://placeholder",
+    let base = if protocol == CustomProxyProtocol::Http {
+        "http://placeholder"
+    } else {
+        "socks5h://placeholder"
     };
-    let mut url = Url::parse(base_scheme)
-        .map_err(|e| HttpError::InvalidProxy(redact_proxy_credentials(&e.to_string())))?;
-    url.set_host(Some(&formatted_host))
-        .map_err(|_| HttpError::InvalidProxy(format!("代理主机无效: {trimmed}")))?;
+    let mut url =
+        Url::parse(base).map_err(|e| invalid_proxy(redact_proxy_credentials(&e.to_string())))?;
+    url.set_host(Some(&host))
+        .map_err(|_| invalid_proxy(format!("代理主机无效: {trimmed}")))?;
     url.set_port(Some(port))
-        .map_err(|_| HttpError::InvalidProxy(format!("代理端口无效: {port}")))?;
-
+        .map_err(|_| invalid_proxy(format!("代理端口无效: {port}")))?;
     let user = username.map(str::trim).filter(|s| !s.is_empty());
     let pass = password.filter(|s| !s.is_empty());
     if protocol == CustomProxyProtocol::Socks5 {
         for (val, label) in [(user, "用户名"), (pass, "密码")] {
-            if val.is_some_and(|v| v.len() > MAX_SOCKS5_CREDENTIAL_BYTES) {
-                return Err(HttpError::InvalidProxy(format!(
-                    "SOCKS5 代理{label}长度不能超过 255 字节（RFC 1929 限制）。"
-                )));
-            }
+            chk! { !val.is_some_and(|v| v.len() > MAX_SOCKS5_CREDENTIAL_BYTES) => invalid_proxy(format!("SOCKS5 代理{label}长度不能超过 255 字节（RFC 1929 限制）。")) }
         }
     }
     if user.is_some() || pass.is_some() {
-        let encoded_u = user.map(encode_proxy_userinfo).unwrap_or_default();
-        url.set_username(&encoded_u)
-            .map_err(|_| HttpError::InvalidProxy("代理用户名无法编码。".into()))?;
+        url.set_username(&user.map(encode_proxy_userinfo).unwrap_or_default())
+            .map_err(|_| invalid_proxy("代理用户名无法编码。"))?;
         if let Some(p) = pass {
-            let encoded_p = encode_proxy_userinfo(p);
-            url.set_password(Some(&encoded_p))
-                .map_err(|_| HttpError::InvalidProxy("代理密码无法编码。".into()))?;
+            url.set_password(Some(&encode_proxy_userinfo(p)))
+                .map_err(|_| invalid_proxy("代理密码无法编码。"))?;
         }
     }
     Ok(url)
 }
 
-/// Parse macOS `/usr/sbin/scutil --proxy` output and return a SOCKS5 `(host, port)` pair
-/// ONLY when `SOCKSEnable : 1` is active AND neither `HTTPEnable` nor `HTTPSEnable` is `1`.
+/// Parse macOS `/usr/sbin/scutil --proxy` output; returns SOCKS5 `(host, port)` only when
+/// `SOCKSEnable : 1` and neither `HTTPEnable` nor `HTTPSEnable` is `1`.
 pub fn parse_scutil_socks_proxy(output: &str) -> Option<(String, u16)> {
-    let mut http_enable = false;
-    let mut https_enable = false;
-    let mut socks_enable = false;
-    let mut socks_host: Option<String> = None;
-    let mut socks_port: Option<u16> = None;
-
-    for raw_line in output.lines() {
-        let line = raw_line.trim();
-        let Some((key, val)) = line.split_once(':') else {
-            continue;
-        };
-        let key = key.trim();
-        let val = val.trim();
-        match key {
-            "HTTPEnable" => http_enable = val == "1",
-            "HTTPSEnable" => https_enable = val == "1",
-            "SOCKSEnable" => socks_enable = val == "1",
-            "SOCKSProxy" if !val.is_empty() => socks_host = Some(val.to_string()),
-            "SOCKSPort" => socks_port = val.parse::<u16>().ok().filter(|&p| p > 0),
+    let (mut http, mut https, mut socks, mut host, mut port) = (false, false, false, None, None);
+    for (k, v) in output.lines().filter_map(|l| l.trim().split_once(':')) {
+        let (k, v) = (k.trim(), v.trim());
+        match k {
+            "HTTPEnable" => http = v == "1",
+            "HTTPSEnable" => https = v == "1",
+            "SOCKSEnable" => socks = v == "1",
+            "SOCKSProxy" if !v.is_empty() => host = Some(v.to_string()),
+            "SOCKSPort" => port = v.parse::<u16>().ok().filter(|&p| p > 0),
             _ => {}
         }
     }
-
-    if http_enable || https_enable || !socks_enable {
-        return None;
-    }
-    Some((socks_host?, socks_port?))
+    (!http && !https && socks).then_some((host?, port?))
 }
 
 fn has_env_proxy_configured() -> bool {
@@ -245,23 +209,33 @@ fn has_env_proxy_configured() -> bool {
         .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()))
 }
 
-/// Consult macOS `/usr/sbin/scutil --proxy` for a system SOCKS5 proxy fallback when
-/// no standard proxy env var is set and HTTP/HTTPS system proxies are disabled.
+/// Consult macOS `/usr/sbin/scutil --proxy` (cached 30s) when no proxy env var or HTTP proxy is set.
 #[cfg(target_os = "macos")]
 pub fn detect_macos_system_socks_proxy() -> Option<Url> {
     if has_env_proxy_configured() {
         return None;
     }
-    let output = std::process::Command::new("/usr/sbin/scutil")
-        .arg("--proxy")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    type ScutilCacheEntry = Option<(Instant, Option<Url>)>;
+    static CACHE: OnceLock<Mutex<ScutilCacheEntry>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((at, ref val)) = *cell.lock().unwrap_or_else(|e| e.into_inner()) {
+        if at.elapsed() < Duration::from_secs(30) {
+            return val.clone();
+        }
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let (host, port) = parse_scutil_socks_proxy(&stdout)?;
-    build_proxy_url(CustomProxyProtocol::Socks5, &host, port, None, None).ok()
+    let resolved = (|| {
+        let out = std::process::Command::new("/usr/sbin/scutil")
+            .arg("--proxy")
+            .output()
+            .ok()?;
+        let (host, port) = out
+            .status
+            .success()
+            .then(|| parse_scutil_socks_proxy(&String::from_utf8_lossy(&out.stdout)))??;
+        build_proxy_url(CustomProxyProtocol::Socks5, &host, port, None, None).ok()
+    })();
+    *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), resolved.clone()));
+    resolved
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -269,24 +243,20 @@ pub fn detect_macos_system_socks_proxy() -> Option<Url> {
     None
 }
 
-/// Returns `true` if `url` targets an HTTP/HTTPS loopback host (`127.0.0.1`,
-/// `localhost`, `localhost.`, `[::1]`, or any loopback IP) or a hostless Unix
-/// domain socket (`unix:///path`).
+/// Returns `true` for HTTP/HTTPS loopback hosts or hostless `unix:///path` sockets.
 pub fn is_loopback_or_unix_url(url: &Url) -> bool {
     let scheme = url.scheme();
     if scheme.eq_ignore_ascii_case("unix") {
         return url.host().is_none()
-            && url.host_str().is_none_or(|h| h.is_empty())
+            && url.host_str().is_none_or(str::is_empty)
             && url.path().starts_with('/');
     }
-
     if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
         return false;
     }
-
     match url.host() {
-        Some(url::Host::Domain(domain)) => {
-            domain.eq_ignore_ascii_case("localhost") || domain.eq_ignore_ascii_case("localhost.")
+        Some(url::Host::Domain(d)) => {
+            d.eq_ignore_ascii_case("localhost") || d.eq_ignore_ascii_case("localhost.")
         }
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
@@ -304,90 +274,66 @@ pub fn is_proxy_bypass_url(url: &Url) -> bool {
 }
 
 fn display_host(url: &Url) -> String {
-    if let Some(host) = url.host_str() {
-        if !host.is_empty() {
-            return host.to_string();
-        }
-    }
-    if url.scheme().eq_ignore_ascii_case("unix") {
-        "unix".to_string()
-    } else {
-        url.as_str().to_string()
-    }
+    url.host_str()
+        .filter(|h| !h.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if url.scheme().eq_ignore_ascii_case("unix") {
+                "unix"
+            } else {
+                url.as_str()
+            }
+            .into()
+        })
 }
 
-/// Check whether an outbound request to `url` is permitted under the current
-/// offline lock state.
+/// Check whether an outbound request to `url` is permitted under the offline lock state.
 pub fn check_outbound_allowed(url: &Url, offline_lock: bool) -> Result<(), HttpError> {
-    if !offline_lock {
-        return Ok(());
+    if !offline_lock || is_loopback_or_unix_url(url) {
+        Ok(())
+    } else {
+        Err(HttpError::BlockedByOfflineLock {
+            host: display_host(url),
+        })
     }
-    if is_loopback_or_unix_url(url) {
-        return Ok(());
-    }
-    Err(HttpError::BlockedByOfflineLock {
-        host: display_host(url),
-    })
 }
 
-/// Opaque outbound request wrapper that cannot bypass [`HttpClient`]'s
-/// send-time offline lock or `no_proxy` enforcement.
+/// Opaque outbound request wrapper enforcing send-time offline lock and `no_proxy`.
 pub struct HttpRequest {
     inner: RequestBuilder,
     gateway: HttpClient,
 }
 
+macro_rules! fwd_req {
+    ($($name:ident($($arg:ident: $ty:ty),*);)*) => {
+        $(pub fn $name(self, $($arg: $ty),*) -> Self { self.map(|b| b.$name($($arg),*)) })*
+    };
+}
+
 impl HttpRequest {
-    pub fn header(self, key: HeaderName, value: HeaderValue) -> Self {
+    fn map(self, f: impl FnOnce(RequestBuilder) -> RequestBuilder) -> Self {
         Self {
-            inner: self.inner.header(key, value),
+            inner: f(self.inner),
             gateway: self.gateway,
         }
     }
-
+    fwd_req! { header(key: HeaderName, value: HeaderValue); headers(headers: HeaderMap); timeout(timeout: Duration); }
+    pub fn bearer_auth<T: std::fmt::Display>(self, t: T) -> Self {
+        self.map(|b| b.bearer_auth(t))
+    }
+    pub fn json<T: Serialize + ?Sized>(self, j: &T) -> Self {
+        self.map(|b| b.json(j))
+    }
+    pub fn body<T: Into<Body>>(self, body: T) -> Self {
+        self.map(|b| b.body(body))
+    }
     pub fn try_header(self, key: &str, value: &str) -> Result<Self, HttpError> {
         let name = HeaderName::from_bytes(key.as_bytes())
-            .map_err(|e| HttpError::BuildClient(format!("无效请求头名称: {e}")))?;
-        let val = HeaderValue::from_str(value)
-            .map_err(|e| HttpError::BuildClient(format!("无效请求头值: {e}")))?;
+            .map_err(|e| build_err(format!("无效请求头名称: {e}")))?;
+        let val =
+            HeaderValue::from_str(value).map_err(|e| build_err(format!("无效请求头值: {e}")))?;
         Ok(self.header(name, val))
     }
-
-    pub fn headers(self, headers: HeaderMap) -> Self {
-        Self {
-            inner: self.inner.headers(headers),
-            gateway: self.gateway,
-        }
-    }
-
-    pub fn bearer_auth<T: std::fmt::Display>(self, token: T) -> Self {
-        Self {
-            inner: self.inner.bearer_auth(token),
-            gateway: self.gateway,
-        }
-    }
-
-    pub fn json<T: Serialize + ?Sized>(self, json: &T) -> Self {
-        Self {
-            inner: self.inner.json(json),
-            gateway: self.gateway,
-        }
-    }
-
-    pub fn body<T: Into<Body>>(self, body: T) -> Self {
-        Self {
-            inner: self.inner.body(body),
-            gateway: self.gateway,
-        }
-    }
-
-    pub fn timeout(self, timeout: Duration) -> Self {
-        Self {
-            inner: self.inner.timeout(timeout),
-            gateway: self.gateway,
-        }
-    }
-
     pub async fn send(self) -> Result<Response, HttpError> {
         let req = self
             .inner
@@ -397,25 +343,22 @@ impl HttpRequest {
     }
 }
 
+struct ProxyRuntime {
+    external: Client,
+    config: ProxyConfig,
+    password: Option<String>,
+}
+
 /// Single outbound HTTP gateway for the entire application.
-///
-/// Enforces the transport-level strict offline lock before every request AND on
-/// every HTTP redirect hop, and applies dynamic global [`ProxyConfig`] (`Direct`,
-/// `System` with macOS SOCKS5 fallback, or `Custom` HTTP/SOCKS5) to all external
-/// traffic while keeping loopback (`127.0.0.1`, `localhost`, `[::1]`, `unix://`)
-/// unconditionally direct.
 #[derive(Clone)]
 pub struct HttpClient {
     direct: Client,
-    external: Arc<RwLock<Client>>,
-    proxy_config: Arc<RwLock<ProxyConfig>>,
-    proxy_password: Arc<RwLock<Option<String>>>,
+    proxy: Arc<RwLock<ProxyRuntime>>,
     offline_lock: Arc<AtomicBool>,
 }
 
 fn base_client_builder() -> reqwest::ClientBuilder {
-    // Redirects are handled hop-by-hop inside `HttpClient::send` so every hop
-    // re-validates `offline_lock` and re-selects `direct` vs `external` transport.
+    // Redirects run hop-by-hop inside `HttpClient::send` so every hop re-checks `offline_lock`.
     Client::builder()
         .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(15))
@@ -429,7 +372,19 @@ fn build_direct_client() -> Result<Client, HttpError> {
     base_client_builder()
         .no_proxy()
         .build()
-        .map_err(|e| HttpError::BuildClient(redact_proxy_credentials(&e.to_string())))
+        .map_err(|e| build_err(e.to_string()))
+}
+
+fn build_proxied_client(url: &str) -> Result<Client, HttpError> {
+    let proxy = Proxy::all(url)
+        .map_err(|e| invalid_proxy(redact_proxy_credentials(&e.to_string())))?
+        .no_proxy(NoProxy::from_string(LOOPBACK_NO_PROXY));
+    // `.no_proxy()` before `.proxy(...)` prevents env proxies leaking into an explicit proxy.
+    base_client_builder()
+        .no_proxy()
+        .proxy(proxy)
+        .build()
+        .map_err(|e| build_err(e.to_string()))
 }
 
 fn build_external_client(
@@ -439,23 +394,12 @@ fn build_external_client(
     validate_proxy_config(config)?;
     match config.mode {
         ProxyMode::Direct => build_direct_client(),
-        ProxyMode::System => {
-            if let Some(socks_url) = detect_macos_system_socks_proxy() {
-                let mut proxy = Proxy::all(socks_url.as_str()).map_err(|e| {
-                    HttpError::InvalidProxy(redact_proxy_credentials(&e.to_string()))
-                })?;
-                proxy = proxy.no_proxy(NoProxy::from_string(LOOPBACK_NO_PROXY));
-                base_client_builder()
-                    .no_proxy()
-                    .proxy(proxy)
-                    .build()
-                    .map_err(|e| HttpError::BuildClient(redact_proxy_credentials(&e.to_string())))
-            } else {
-                base_client_builder()
-                    .build()
-                    .map_err(|e| HttpError::BuildClient(redact_proxy_credentials(&e.to_string())))
-            }
-        }
+        ProxyMode::System => match detect_macos_system_socks_proxy() {
+            Some(url) => build_proxied_client(url.as_str()),
+            None => base_client_builder()
+                .build()
+                .map_err(|e| build_err(e.to_string())),
+        },
         ProxyMode::Custom => {
             let url = build_proxy_url(
                 config.protocol,
@@ -464,29 +408,53 @@ fn build_external_client(
                 config.username.as_deref(),
                 password,
             )?;
-            let mut proxy = Proxy::all(url.as_str())
-                .map_err(|e| HttpError::InvalidProxy(redact_proxy_credentials(&e.to_string())))?;
-            proxy = proxy.no_proxy(NoProxy::from_string(LOOPBACK_NO_PROXY));
-            // Call `.no_proxy()` before `.proxy(...)` so host env proxy vars never bleed
-            // into an explicit custom proxy configuration.
-            base_client_builder()
-                .no_proxy()
-                .proxy(proxy)
-                .build()
-                .map_err(|e| HttpError::BuildClient(redact_proxy_credentials(&e.to_string())))
+            build_proxied_client(url.as_str())
         }
     }
 }
 
+fn proxy_env_with_bypass(pairs: Vec<(String, String)>) -> SubprocessProxyEnv {
+    let mut set_vars = pairs;
+    set_vars.push(("NO_PROXY".into(), SUBPROCESS_NO_PROXY.into()));
+    set_vars.push(("no_proxy".into(), SUBPROCESS_NO_PROXY.into()));
+    SubprocessProxyEnv {
+        set_vars,
+        remove_vars: Vec::new(),
+    }
+}
+
+fn strip_cross_origin_headers(hdrs: &mut HeaderMap) {
+    hdrs.remove(AUTHORIZATION);
+    hdrs.remove(PROXY_AUTHORIZATION);
+    hdrs.remove(COOKIE);
+    let keys: Vec<_> = hdrs
+        .keys()
+        .filter(|k| {
+            let s = k.as_str();
+            matches!(
+                s,
+                "x-api-key"
+                    | "api-key"
+                    | "ocp-apim-subscription-key"
+                    | "x-ti-app-id"
+                    | "x-ti-secret-code"
+                    | "x-goog-api-key"
+            ) || s.contains("token")
+                || s.contains("secret")
+                || s.contains("api-key")
+        })
+        .cloned()
+        .collect();
+    for key in keys {
+        hdrs.remove(&key);
+    }
+}
+
 impl HttpClient {
-    /// Construct a new HTTP client bound to a shared `offline_lock` flag using the
-    /// default [`ProxyConfig`] (`ProxyMode::System`).
     pub fn new(offline_lock: Arc<AtomicBool>) -> Result<Self, HttpError> {
         Self::with_proxy(offline_lock, ProxyConfig::default(), None)
     }
 
-    /// Construct a new HTTP client with an explicit initial [`ProxyConfig`] and
-    /// optional encrypted-vault proxy password.
     pub fn with_proxy(
         offline_lock: Arc<AtomicBool>,
         proxy: ProxyConfig,
@@ -496,261 +464,189 @@ impl HttpClient {
         let external = build_external_client(&proxy, proxy_password.as_deref())?;
         Ok(Self {
             direct,
-            external: Arc::new(RwLock::new(external)),
-            proxy_config: Arc::new(RwLock::new(proxy)),
-            proxy_password: Arc::new(RwLock::new(proxy_password)),
+            proxy: Arc::new(RwLock::new(ProxyRuntime {
+                external,
+                config: proxy,
+                password: proxy_password,
+            })),
             offline_lock,
         })
     }
 
-    /// Atomically validate and hot-reload the outbound proxy configuration.
-    ///
-    /// If validation or client construction fails, the previously active client and
-    /// stored proxy configuration remain untouched.
+    /// Atomically validate and hot-reload the outbound proxy configuration under one write lock.
     pub fn set_proxy(
         &self,
         proxy: ProxyConfig,
         proxy_password: Option<String>,
     ) -> Result<(), HttpError> {
         let next_client = build_external_client(&proxy, proxy_password.as_deref())?;
-        *self.external.write().unwrap_or_else(|e| e.into_inner()) = next_client;
-        *self.proxy_config.write().unwrap_or_else(|e| e.into_inner()) = proxy;
-        *self
-            .proxy_password
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = proxy_password;
+        let mut rt = self.proxy.write().unwrap_or_else(|e| e.into_inner());
+        rt.external = next_client;
+        rt.config = proxy;
+        rt.password = proxy_password;
         Ok(())
     }
 
-    /// Return a snapshot of the currently active [`ProxyConfig`].
     pub fn proxy_config(&self) -> ProxyConfig {
-        self.proxy_config
+        self.proxy
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .config
             .clone()
     }
 
     /// Compute subprocess proxy environment mutations matching the active [`ProxyConfig`].
     pub fn subprocess_proxy_env(&self) -> SubprocessProxyEnv {
-        let config = self.proxy_config();
-        let password = self
-            .proxy_password
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let (config, password) = {
+            let rt = self.proxy.read().unwrap_or_else(|e| e.into_inner());
+            (rt.config.clone(), rt.password.clone())
+        };
         match config.mode {
             ProxyMode::Direct => SubprocessProxyEnv {
                 set_vars: Vec::new(),
                 remove_vars: PROXY_ENV_VARS.to_vec(),
             },
-            ProxyMode::Custom => {
-                let Ok(url) = build_proxy_url(
-                    config.protocol,
-                    &config.host,
-                    config.port,
-                    config.username.as_deref(),
-                    password.as_deref(),
-                ) else {
-                    return SubprocessProxyEnv::default();
-                };
-                let url_str = url.to_string();
-                let mut set_vars: Vec<(String, String)> = PROXY_ENV_VARS
-                    .iter()
-                    .map(|k| ((*k).to_string(), url_str.clone()))
-                    .collect();
-                set_vars.push(("NO_PROXY".into(), SUBPROCESS_NO_PROXY.into()));
-                set_vars.push(("no_proxy".into(), SUBPROCESS_NO_PROXY.into()));
-                SubprocessProxyEnv {
-                    set_vars,
-                    remove_vars: Vec::new(),
-                }
-            }
-            ProxyMode::System => {
-                if let Some(socks_url) = detect_macos_system_socks_proxy() {
-                    let s = socks_url.to_string();
-                    SubprocessProxyEnv {
-                        set_vars: vec![
-                            ("ALL_PROXY".into(), s.clone()),
-                            ("all_proxy".into(), s),
-                            ("NO_PROXY".into(), SUBPROCESS_NO_PROXY.into()),
-                            ("no_proxy".into(), SUBPROCESS_NO_PROXY.into()),
-                        ],
-                        remove_vars: Vec::new(),
-                    }
-                } else {
+            ProxyMode::Custom => match build_proxy_url(
+                config.protocol,
+                &config.host,
+                config.port,
+                config.username.as_deref(),
+                password.as_deref(),
+            ) {
+                Ok(u) => proxy_env_with_bypass(
+                    PROXY_ENV_VARS
+                        .iter()
+                        .map(|k| ((*k).into(), u.to_string()))
+                        .collect(),
+                ),
+                Err(e) => {
+                    tracing::warn!(error = %redact_proxy_credentials(&e.to_string()), "invalid custom proxy config for subprocess env");
                     SubprocessProxyEnv::default()
                 }
-            }
+            },
+            ProxyMode::System => detect_macos_system_socks_proxy()
+                .map(|u| {
+                    proxy_env_with_bypass(vec![
+                        ("ALL_PROXY".into(), u.to_string()),
+                        ("all_proxy".into(), u.to_string()),
+                    ])
+                })
+                .unwrap_or_default(),
         }
     }
 
     fn external_client(&self) -> Client {
-        self.external
+        self.proxy
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .external
             .clone()
     }
-
     pub fn is_offline_locked(&self) -> bool {
         self.offline_lock.load(Ordering::Acquire)
     }
-
     pub fn set_offline_lock(&self, locked: bool) {
         self.offline_lock.store(locked, Ordering::Release);
     }
-
     pub fn parse_and_check(&self, raw_url: &str) -> Result<Url, HttpError> {
         let url = Url::parse(raw_url)?;
         check_outbound_allowed(&url, self.is_offline_locked())?;
         Ok(url)
     }
-
-    pub fn request(&self, method: Method, raw_url: &str) -> Result<HttpRequest, HttpError> {
-        let locked = self.is_offline_locked();
-        let url = Url::parse(raw_url)?;
-        check_outbound_allowed(&url, locked)?;
-        let inner = if locked || is_proxy_bypass_url(&url) {
-            self.direct.request(method, url)
+    fn select_client(&self, url: &Url, locked: bool) -> Client {
+        if locked || is_proxy_bypass_url(url) {
+            self.direct.clone()
         } else {
-            self.external_client().request(method, url)
-        };
+            self.external_client()
+        }
+    }
+    pub fn request(&self, method: Method, raw_url: &str) -> Result<HttpRequest, HttpError> {
+        let (locked, url) = (self.is_offline_locked(), Url::parse(raw_url)?);
+        check_outbound_allowed(&url, locked)?;
         Ok(HttpRequest {
-            inner,
+            inner: self.select_client(&url, locked).request(method, url),
             gateway: self.clone(),
         })
     }
-
     pub async fn get(&self, raw_url: &str) -> Result<Response, HttpError> {
         self.request(Method::GET, raw_url)?.send().await
     }
-
     pub async fn post(&self, raw_url: &str) -> Result<Response, HttpError> {
         self.request(Method::POST, raw_url)?.send().await
     }
-
     pub async fn put(&self, raw_url: &str) -> Result<Response, HttpError> {
         self.request(Method::PUT, raw_url)?.send().await
     }
 
-    /// Execute a pre-built `reqwest::Request`, enforcing the offline lock and
-    /// selecting `self.direct` vs `self.external` on the initial request AND on every
-    /// HTTP redirect hop (`301`/`302`/`303`/`307`/`308`, up to 10 hops).
-    pub async fn send(&self, request: Request) -> Result<Response, HttpError> {
-        let mut current = request;
+    /// Execute a request, enforcing `offline_lock` and proxy bypass on every redirect hop (max 10).
+    pub async fn send(&self, mut current: Request) -> Result<Response, HttpError> {
         let mut hops = 0usize;
-
         loop {
             let locked = self.is_offline_locked();
             check_outbound_allowed(current.url(), locked)?;
-
-            let current_url = current.url().clone();
-            let current_method = current.method().clone();
-            let current_headers = current.headers().clone();
-            let current_timeout = current.timeout().copied();
-            // Snapshot request for potential 307/308 body-preserving redirects before moving `current`.
-            let cloned_for_preserve = current.try_clone();
-
-            let result = if locked || is_proxy_bypass_url(&current_url) {
-                self.direct.execute(current).await
-            } else {
-                self.external_client().execute(current).await
-            };
-
-            let resp = match result {
-                Ok(r) => r,
-                Err(err) => {
-                    if let Some(src) = std::error::Error::source(&err) {
-                        if let Some(HttpError::BlockedByOfflineLock { host }) =
-                            src.downcast_ref::<HttpError>()
-                        {
-                            return Err(HttpError::BlockedByOfflineLock { host: host.clone() });
-                        }
-                    }
-                    let msg = err.to_string();
-                    if let Some(host) = extract_blocked_host(&msg) {
-                        return Err(HttpError::BlockedByOfflineLock { host });
-                    }
-                    return Err(HttpError::Request(redact_proxy_credentials(&msg)));
-                }
-            };
-
+            let (cur_url, cur_method) = (current.url().clone(), current.method().clone());
+            let (cur_headers, cur_timeout) =
+                (current.headers().clone(), current.timeout().copied());
+            let preserved = current.try_clone();
+            let resp = self
+                .select_client(&cur_url, locked)
+                .execute(current)
+                .await
+                .map_err(map_reqwest_error)?;
             let status = resp.status();
-            if !is_redirect_status(status) {
-                return Ok(resp);
-            }
-            let Some(raw_loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()) else {
+            let Some(loc) = is_redirect_status(status)
+                .then(|| resp.headers().get(LOCATION).and_then(|v| v.to_str().ok()))
+                .flatten()
+            else {
                 return Ok(resp);
             };
-            if hops >= MAX_REDIRECT_HOPS {
-                return Err(HttpError::Request("重定向次数超过上限（10 次）。".into()));
-            }
-            let next_url = current_url.join(raw_loc.trim())?;
-            // Enforce offline lock immediately before following this redirect hop.
+            chk! { hops < MAX_REDIRECT_HOPS => HttpError::Request("重定向次数超过上限（10 次）。".into()) }
+            let next_url = cur_url.join(loc.trim())?;
             check_outbound_allowed(&next_url, self.is_offline_locked())?;
-
-            let cross_origin = !same_origin(&current_url, &next_url);
-            let switch_to_get = matches!(status, StatusCode::SEE_OTHER)
+            let cross_origin = !same_origin(&cur_url, &next_url);
+            let to_get = status == StatusCode::SEE_OTHER
                 || (matches!(status, StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND)
-                    && current_method != Method::GET
-                    && current_method != Method::HEAD);
-
-            let mut next_req = if switch_to_get {
-                let mut req = Request::new(Method::GET, next_url);
-                *req.headers_mut() = current_headers;
-                req.headers_mut().remove(CONTENT_LENGTH);
-                req.headers_mut().remove(CONTENT_TYPE);
-                *req.timeout_mut() = current_timeout;
+                    && !matches!(cur_method, Method::GET | Method::HEAD));
+            let mut next_req = if to_get
+                || (preserved.is_none() && matches!(cur_method, Method::GET | Method::HEAD))
+            {
+                let mut req = Request::new(if to_get { Method::GET } else { cur_method }, next_url);
+                *req.headers_mut() = cur_headers;
+                if to_get {
+                    req.headers_mut().remove(CONTENT_LENGTH);
+                    req.headers_mut().remove(CONTENT_TYPE);
+                }
+                *req.timeout_mut() = cur_timeout;
                 req
-            } else if let Some(mut preserved) = cloned_for_preserve {
-                *preserved.url_mut() = next_url;
-                preserved
-            } else if current_method == Method::GET || current_method == Method::HEAD {
-                let mut req = Request::new(current_method, next_url);
-                *req.headers_mut() = current_headers;
-                *req.timeout_mut() = current_timeout;
-                req
+            } else if let Some(mut p) = preserved {
+                *p.url_mut() = next_url;
+                p
             } else {
-                // Streaming non-cloneable body on 307/308 cannot be replayed; return redirect response.
                 return Ok(resp);
             };
-
             if cross_origin {
-                let hdrs = next_req.headers_mut();
-                hdrs.remove(AUTHORIZATION);
-                hdrs.remove(PROXY_AUTHORIZATION);
-                hdrs.remove(COOKIE);
-                let to_strip: Vec<_> = hdrs
-                    .keys()
-                    .filter(|k| {
-                        let s = k.as_str();
-                        matches!(
-                            s,
-                            "x-api-key"
-                                | "api-key"
-                                | "ocp-apim-subscription-key"
-                                | "x-ti-app-id"
-                                | "x-ti-secret-code"
-                                | "x-goog-api-key"
-                        ) || s.contains("token")
-                            || s.contains("secret")
-                            || s.contains("api-key")
-                    })
-                    .cloned()
-                    .collect();
-                for key in to_strip {
-                    hdrs.remove(&key);
-                }
+                strip_cross_origin_headers(next_req.headers_mut());
             }
-
             hops += 1;
             current = next_req;
         }
     }
 }
 
-fn is_redirect_status(status: StatusCode) -> bool {
+fn map_reqwest_error(err: reqwest::Error) -> HttpError {
+    let mut src = std::error::Error::source(&err);
+    while let Some(s) = src {
+        if let Some(HttpError::BlockedByOfflineLock { host }) = s.downcast_ref::<HttpError>() {
+            return HttpError::BlockedByOfflineLock { host: host.clone() };
+        }
+        src = s.source();
+    }
+    HttpError::Request(redact_proxy_credentials(&err.to_string()))
+}
+
+fn is_redirect_status(s: StatusCode) -> bool {
     matches!(
-        status,
+        s,
         StatusCode::MOVED_PERMANENTLY
             | StatusCode::FOUND
             | StatusCode::SEE_OTHER
@@ -763,14 +659,6 @@ pub(crate) fn same_origin(a: &Url, b: &Url) -> bool {
     a.scheme().eq_ignore_ascii_case(b.scheme())
         && a.host() == b.host()
         && a.port_or_known_default() == b.port_or_known_default()
-}
-
-fn extract_blocked_host(message: &str) -> Option<String> {
-    let prefix = "严格离线锁已开启，已阻止请求 ";
-    let idx = message.find(prefix)?;
-    let rest = &message[idx + prefix.len()..];
-    let end = rest.find('。')?;
-    Some(rest[..end].to_string())
 }
 
 #[cfg(test)]

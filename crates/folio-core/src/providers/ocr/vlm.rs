@@ -1,20 +1,23 @@
 //! Extensible Local & Remote VLM OCR framework (`VlmOcrProfile` + `VlmOcrDriver`)
 //! with native OvisOCR 3.0 (`ATH-MaaS/OvisOCR3`) structured & markdown parsers.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use base64::Engine as _;
 use reqwest::Method;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::core::http::HttpClient;
 use crate::core::types::{
     BlockType, DocumentBlock, NormalizedRect, ParseMode, ParseTier, ParsedDocument, ParsedPage,
 };
-use crate::providers::llm::{ChatMessage, ChatRequest, LlmGateway};
+use crate::providers::llm::{ChatMessage, ChatRequest, LlmGateway, SseLineReader, SseReadError};
 use crate::providers::ocr::{
-    apply_source_transform_bbox, auto_crop_image_margins,
+    apply_source_transform_bbox, auto_crop_image_margins, ensure_ok_or_err,
     localize_markdown_blocks_from_image_bytes, make_block, parse_block_type, read_bounded_body,
     send_cancellable_until, DocumentParser, OcrError, OcrRequest, MAX_HTTP_JSON_BYTES,
 };
@@ -46,7 +49,6 @@ pub enum VlmOutputFormat {
     GenericVisionJson,
 }
 
-/// Declarative descriptor for a local or remote VLM OCR engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VlmOcrProfile {
     pub id: &'static str,
@@ -67,66 +69,35 @@ pub struct VlmOcrProfile {
     pub estimated_memory_mb: u32,
 }
 
-pub const OVIS_OCR3_PROFILE: VlmOcrProfile = VlmOcrProfile {
-    id: "ovis_ocr3",
-    schema_version: "ovisocr-3.0",
-    model_hub_id: "OvisOCR3-GGUF",
-    default_model_id: "OvisOCR3-Q4_K_M",
-    prompt_structured: OVIS_OCR3_DOCUMENT_STRUCTURED_PROMPT,
-    prompt_markdown: Some(OVIS_OCR3_DOCUMENT_MARKDOWN_PROMPT),
-    output_format: VlmOutputFormat::OvisStructuredJson,
-    default_dpi: 120,
-    max_edge_px: 1536,
-    min_image_tokens: 256,
-    max_image_tokens: 1024,
-    default_parallel: 6,
-    ctx_size: 12_288,
-    disable_thinking: true,
-    default_port: 18090,
-    estimated_memory_mb: 1_260,
-};
-
-pub const GLM_OCR_PROFILE: VlmOcrProfile = VlmOcrProfile {
-    id: "glm_ocr",
-    schema_version: "glm-ocr-1.0",
-    model_hub_id: "ggml-org/GLM-OCR-GGUF",
-    default_model_id: "GLM-OCR-Q8_0",
-    prompt_structured: GENERIC_VISION_OCR_PROMPT,
-    prompt_markdown: None,
-    output_format: VlmOutputFormat::GenericVisionJson,
-    default_dpi: 144,
-    max_edge_px: 1536,
-    min_image_tokens: 256,
-    max_image_tokens: 1024,
-    default_parallel: 2,
-    ctx_size: 8192,
-    disable_thinking: true,
-    default_port: 18091,
-    estimated_memory_mb: 1_800,
-};
-
-pub const GENERIC_VISION_PROFILE: VlmOcrProfile = VlmOcrProfile {
-    id: "vision_llm",
-    schema_version: "vision-llm-ocr-1.0",
-    model_hub_id: "",
-    default_model_id: "vision-ocr",
-    prompt_structured: GENERIC_VISION_OCR_PROMPT,
-    prompt_markdown: None,
-    output_format: VlmOutputFormat::GenericVisionJson,
-    default_dpi: 144,
-    max_edge_px: 1536,
-    min_image_tokens: 0,
-    max_image_tokens: 0,
-    default_parallel: 1,
-    ctx_size: 8192,
-    disable_thinking: false,
-    default_port: 18090,
-    estimated_memory_mb: 0,
-};
+macro_rules! vlm_profile {
+    ($name:ident => $id:literal, $sv:literal, $hub:literal, $def:literal, $ps:expr, $pm:expr, $fmt:expr, $dpi:expr, $edge:expr, $mint:expr, $maxt:expr, $par:expr, $ctx:expr, $dt:expr, $port:expr, $mem:expr) => {
+        pub const $name: VlmOcrProfile = VlmOcrProfile {
+            id: $id,
+            schema_version: $sv,
+            model_hub_id: $hub,
+            default_model_id: $def,
+            prompt_structured: $ps,
+            prompt_markdown: $pm,
+            output_format: $fmt,
+            default_dpi: $dpi,
+            max_edge_px: $edge,
+            min_image_tokens: $mint,
+            max_image_tokens: $maxt,
+            default_parallel: $par,
+            ctx_size: $ctx,
+            disable_thinking: $dt,
+            default_port: $port,
+            estimated_memory_mb: $mem,
+        };
+    };
+}
+vlm_profile!(OVIS_OCR3_PROFILE => "ovis_ocr3", "ovisocr-3.0", "OvisOCR3-GGUF", "OvisOCR3-Q4_K_M", OVIS_OCR3_DOCUMENT_STRUCTURED_PROMPT, Some(OVIS_OCR3_DOCUMENT_MARKDOWN_PROMPT), VlmOutputFormat::OvisStructuredJson, 120, 1536, 256, 1024, 6, 12_288, true, 18090, 1_260);
+vlm_profile!(GLM_OCR_PROFILE => "glm_ocr", "glm-ocr-1.0", "ggml-org/GLM-OCR-GGUF", "GLM-OCR-Q8_0", GENERIC_VISION_OCR_PROMPT, None, VlmOutputFormat::GenericVisionJson, 144, 1536, 256, 1024, 2, 8192, true, 18091, 1_800);
+vlm_profile!(GENERIC_VISION_PROFILE => "vision_llm", "vision-llm-ocr-1.0", "", "vision-ocr", GENERIC_VISION_OCR_PROMPT, None, VlmOutputFormat::GenericVisionJson, 144, 1536, 0, 0, 1, 8192, false, 18090, 0);
 
 pub fn vlm_ocr_profile(id: &str) -> Option<&'static VlmOcrProfile> {
     match id.trim().to_ascii_lowercase().as_str() {
-        "ovis_ocr3" | "ovisocr3" | "moomkzm9" => Some(&OVIS_OCR3_PROFILE),
+        "ovis_ocr3" | "ovisocr3" => Some(&OVIS_OCR3_PROFILE),
         "glm_ocr" | "glm-ocr" => Some(&GLM_OCR_PROFILE),
         "vision_llm" | "generic_vision" => Some(&GENERIC_VISION_PROFILE),
         _ => None,
@@ -137,7 +108,7 @@ enum VlmTransport {
     OpenAiEndpoint {
         base_url: String,
         api_key: Option<String>,
-        timeout: std::time::Duration,
+        timeout: Duration,
     },
     Gateway(Box<dyn LlmGateway>),
 }
@@ -147,48 +118,67 @@ pub struct VlmOcrDriver {
     pub model: String,
     pub engine_id: String,
     pub force_markdown_mode: Option<bool>,
-    /// Auto-crop uniform whitespace margins (`>= 15%` area saved) before vision encoding
-    /// and apply the exact inverse affine transform back to full-page `[0, 1]` coordinates.
     pub auto_crop_margins: bool,
     transport: VlmTransport,
 }
 
 const SSE_REPEAT_MIN_BYTES: usize = 384;
 const SSE_REPEAT_CHECK_STEP: usize = 64;
-const SSE_REPEAT_MIN_PATTERN: usize = 24;
-const SSE_REPEAT_MIN_REPEATS: usize = 5;
 
-/// Detect a runaway tail repetition loop (`>= 24`-byte pattern repeated `>= 5` consecutive
-/// times at the end of `text`), back up to the true start of the loop, and return the
-/// trimmed prefix keeping one clean copy.
-fn detect_and_trim_tail_repeat(text: &str) -> Option<String> {
-    let b = text.as_bytes();
-    let n = b.len();
-    if n < SSE_REPEAT_MIN_PATTERN * SSE_REPEAT_MIN_REPEATS {
+fn ceil_char(s: &str, mut i: usize) -> usize {
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+fn trim_tail_repeat(
+    text: &str,
+    min_pat_chars: usize,
+    max_pat_bytes: usize,
+    min_reps: usize,
+    min_total: usize,
+) -> Option<String> {
+    let (b, n) = (text.as_bytes(), text.len());
+    if n < min_total {
         return None;
     }
-    let max_pat = (n / SSE_REPEAT_MIN_REPEATS).min(512);
-    for pat in SSE_REPEAT_MIN_PATTERN..=max_pat {
+    for pat in min_pat_chars..=(n / min_reps).min(max_pat_bytes) {
         let tail = &b[n - pat..];
         let (mut count, mut start) = (1usize, n - pat);
         while start >= pat && &b[start - pat..start] == tail {
             start -= pat;
             count += 1;
         }
-        if count >= SSE_REPEAT_MIN_REPEATS {
-            // Rewind to the earliest byte where the periodic pattern begins so a chunk cut
-            // mid-pattern never truncates in the middle of a repeated token.
+        if count >= min_reps && pat * count >= min_total {
             while start > 0 && b[start - 1] == b[start + pat - 1] {
                 start -= 1;
             }
-            let mut end = (start + pat).min(n);
-            while end < n && !text.is_char_boundary(end) {
-                end += 1;
+            let (cs, end) = (
+                ceil_char(text, start),
+                ceil_char(text, (start + pat).min(n)),
+            );
+            if cs < end && text[cs..end].chars().count() >= min_pat_chars {
+                return Some(text[..end].trim_end().into());
             }
-            return Some(text[..end].trim_end().to_string());
         }
     }
     None
+}
+fn index_blocks(blks: &mut [DocumentBlock]) {
+    for (i, b) in blks.iter_mut().enumerate() {
+        b.index = i as u32;
+    }
+}
+fn trim_sse(s: &str) -> Option<String> {
+    trim_tail_repeat(s, 24, 512, 5, 120)
+}
+fn trim_sse_loop(s: &str) -> Option<String> {
+    (s.len() >= SSE_REPEAT_MIN_BYTES)
+        .then(|| trim_sse(s))
+        .flatten()
+}
+pub fn clean_truncated_repeats(text: &str) -> String {
+    trim_tail_repeat(text, 4, 600, 3, 24).unwrap_or_else(|| text.into())
 }
 
 fn crop_rect_matrix(r: [f32; 4]) -> Option<[[f64; 3]; 3]> {
@@ -196,84 +186,54 @@ fn crop_rect_matrix(r: [f32; 4]) -> Option<[[f64; 3]; 3]> {
         return None;
     }
     let [x0, y0, x1, y1] = r.map(f64::from);
-    if x1 <= x0 || y1 <= y0 {
-        return None;
-    }
-    Some([[x1 - x0, 0.0, x0], [0.0, y1 - y0, y0], [0.0, 0.0, 1.0]])
+    (x1 > x0 && y1 > y0).then_some([[x1 - x0, 0.0, x0], [0.0, y1 - y0, y0], [0.0, 0.0, 1.0]])
 }
-
-/// Process a single SSE line, appending delta content to `accum`. Returns `true` on `[DONE]`.
-fn consume_sse_line(line: &str, accum: &mut String) -> Result<bool, OcrError> {
-    let Some(rest) = line.strip_prefix("data:") else {
-        return Ok(false);
-    };
-    let payload = rest.trim();
-    if payload.is_empty() {
+fn consume_sse_data(payload: &str, accum: &mut String) -> Result<bool, OcrError> {
+    let p = payload.trim();
+    if p.is_empty() {
         return Ok(false);
     }
-    if payload == "[DONE]" {
+    if p == "[DONE]" {
         return Ok(true);
     }
-    let val: serde_json::Value =
-        sonic_rs::from_str(payload).map_err(|e| OcrError::Json(e.to_string()))?;
-    if let Some(delta) = val["choices"][0]["delta"]["content"].as_str() {
-        accum.push_str(delta);
+    let val: Value = serde_json::from_str(p).map_err(|e| OcrError::Json(e.to_string()))?;
+    if let Some(d) = val["choices"][0]["delta"]["content"].as_str() {
+        accum.push_str(d);
     }
     Ok(false)
 }
-
 async fn read_sse_stream_with_repeat_abort(
-    mut resp: reqwest::Response,
+    resp: reqwest::Response,
     cancel: &CancellationToken,
-    dl: tokio::time::Instant,
+    dl: Instant,
     label: &str,
 ) -> Result<String, OcrError> {
-    let (mut line_buf, mut accum, mut last_check) = (Vec::<u8>::new(), String::new(), 0usize);
-    let mut done = false;
-    while !done {
-        let next = tokio::time::timeout_at(dl, async {
-            tokio::select! {
-                _ = cancel.cancelled() => Err(OcrError::Canceled),
-                c = resp.chunk() => Ok(c?),
-            }
-        })
+    let mut reader = SseLineReader::new(resp.bytes_stream());
+    let (mut accum, mut last_check) = (String::new(), 0usize);
+    while let Some(frame) = tokio::time::timeout_at(dl, reader.next_frame(cancel))
         .await
-        .map_err(|_| OcrError::Timeout(label.into()))??;
-        let Some(chunk) = next else {
-            break;
-        };
-        if (accum.len() as u64).saturating_add(chunk.len() as u64) > MAX_HTTP_JSON_BYTES {
+        .map_err(|_| OcrError::Timeout(label.into()))?
+        .map_err(|e| match e {
+            SseReadError::Canceled => OcrError::Canceled,
+            SseReadError::Stream(m) => OcrError::InvalidInput(m),
+        })?
+    {
+        if (accum.len() as u64).saturating_add(frame.data.len() as u64) > MAX_HTTP_JSON_BYTES {
             return Err(OcrError::InvalidInput("SSE 响应超过上限".into()));
         }
-        line_buf.extend_from_slice(&chunk);
-        while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
-            let raw = line_buf.drain(..=nl).collect::<Vec<u8>>();
-            let line = String::from_utf8_lossy(&raw);
-            if consume_sse_line(line.trim_end_matches(['\r', '\n']), &mut accum)? {
-                done = true;
-                break;
-            }
+        if consume_sse_data(&frame.data, &mut accum)? {
+            break;
         }
         if accum.len() >= SSE_REPEAT_MIN_BYTES
             && accum.len().saturating_sub(last_check) >= SSE_REPEAT_CHECK_STEP
         {
             last_check = accum.len();
-            if let Some(trimmed) = detect_and_trim_tail_repeat(&accum) {
-                drop(resp);
-                return Ok(trimmed);
+            if let Some(t) = trim_sse_loop(&accum) {
+                return Ok(t);
             }
         }
     }
-    if !done && !line_buf.is_empty() {
-        let tail = String::from_utf8_lossy(&line_buf);
-        let _ = consume_sse_line(tail.trim_end_matches(['\r', '\n']), &mut accum)?;
-    }
-    if accum.len() >= SSE_REPEAT_MIN_BYTES {
-        if let Some(trimmed) = detect_and_trim_tail_repeat(&accum) {
-            return Ok(trimmed);
-        }
-    }
-    Ok(accum)
+    Ok(trim_sse_loop(&accum).unwrap_or(accum))
 }
 
 impl VlmOcrDriver {
@@ -292,11 +252,10 @@ impl VlmOcrDriver {
             transport: VlmTransport::OpenAiEndpoint {
                 base_url: base_url.into().trim_end_matches('/').into(),
                 api_key,
-                timeout: std::time::Duration::from_secs(180),
+                timeout: Duration::from_secs(180),
             },
         }
     }
-
     pub fn from_gateway(
         profile: VlmOcrProfile,
         gateway: Box<dyn LlmGateway>,
@@ -312,7 +271,6 @@ impl VlmOcrDriver {
             transport: VlmTransport::Gateway(gateway),
         }
     }
-
     #[allow(clippy::too_many_arguments)]
     async fn send_vlm_chat(
         &self,
@@ -331,18 +289,13 @@ impl VlmOcrDriver {
                 api_key,
                 timeout,
             } => {
-                // Place text prompt BEFORE image_url + enable cache_prompt so llama-server
-                // reuses the static prompt KV prefix across pages (1.49x pure-GPU speedup).
+                // Text prompt BEFORE image_url + cache_prompt lets llama-server reuse KV prefix.
                 let mut body = json!({
-                    "model": model,
+                    "model": model, "temperature": 0.0, "max_tokens": max_tokens, "cache_prompt": true, "stream": true,
                     "messages": [{ "role": "user", "content": [
                         { "type": "text", "text": prompt },
                         { "type": "image_url", "image_url": { "url": format!("data:{media_type};base64,{b64}") } }
-                    ] }],
-                    "temperature": 0.0,
-                    "max_tokens": max_tokens,
-                    "cache_prompt": true,
-                    "stream": true
+                    ] }]
                 });
                 if self.profile.disable_thinking {
                     body["chat_template_kwargs"] = json!({ "enable_thinking": false });
@@ -353,30 +306,21 @@ impl VlmOcrDriver {
                 if let Some(k) = api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     req = req.bearer_auth(k);
                 }
-                let dl = tokio::time::Instant::now() + *timeout;
-                let resp = send_cancellable_until(req, &cancel, dl, doc_id).await?;
-                let status = resp.status();
-                if !status.is_success() {
-                    let err_b =
-                        tokio::time::timeout_at(dl, read_bounded_body(resp, 64 * 1024, &cancel))
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                            .unwrap_or_default();
-                    return Err(OcrError::HttpStatus {
-                        status: status.as_u16(),
-                        body: String::from_utf8_lossy(&err_b).into_owned(),
-                    });
-                }
-                let is_sse = resp
+                let dl = Instant::now() + *timeout;
+                let resp = ensure_ok_or_err(
+                    send_cancellable_until(req, &cancel, dl, doc_id).await?,
+                    &cancel,
+                    dl,
+                )
+                .await?;
+                if resp
                     .headers()
                     .get(reqwest::header::CONTENT_TYPE)
                     .and_then(|v| v.to_str().ok())
-                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
-                if is_sse {
+                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+                {
                     return read_sse_stream_with_repeat_abort(resp, &cancel, dl, doc_id).await;
                 }
-                // Transparent fallback when a compatible proxy ignores `stream: true`.
                 let bytes = tokio::time::timeout_at(
                     dl,
                     read_bounded_body(resp, MAX_HTTP_JSON_BYTES, &cancel),
@@ -386,15 +330,21 @@ impl VlmOcrDriver {
                 if bytes.starts_with(b"data:") {
                     let mut accum = String::new();
                     for line in String::from_utf8_lossy(&bytes).lines() {
-                        if consume_sse_line(line.trim_end(), &mut accum)? {
-                            break;
+                        if let Some(p) = SseLineReader::<
+                            futures_util::stream::Empty<Result<Vec<u8>, String>>,
+                        >::strip_data_prefix(
+                            line.trim_end()
+                        ) {
+                            if consume_sse_data(p, &mut accum)? {
+                                break;
+                            }
                         }
                     }
-                    return Ok(detect_and_trim_tail_repeat(&accum).unwrap_or(accum));
+                    return Ok(trim_sse(&accum).unwrap_or(accum));
                 }
-                let val: serde_json::Value =
-                    sonic_rs::from_slice(&bytes).map_err(|e| OcrError::Json(e.to_string()))?;
-                Ok(val["choices"][0]["message"]["content"]
+                let v: Value =
+                    serde_json::from_slice(&bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+                Ok(v["choices"][0]["message"]["content"]
                     .as_str()
                     .unwrap_or("")
                     .into())
@@ -404,8 +354,7 @@ impl VlmOcrDriver {
                     model,
                     vec![ChatMessage::user_with_image(prompt, media_type, b64)],
                 );
-                req.temperature = Some(0.0);
-                req.max_tokens = Some(max_tokens);
+                (req.temperature, req.max_tokens) = (Some(0.0), Some(max_tokens));
                 gw.complete(req, http, cancel)
                     .await
                     .map(|r| r.content)
@@ -416,10 +365,6 @@ impl VlmOcrDriver {
             }
         }
     }
-
-    /// Parse a single page image with optional pre-cropped normalized bounds (`[x0, y0, x1, y1]`)
-    /// and option to skip XY-cut visual bbox localization when PDFKit `BboxAligner` will run.
-    #[allow(dead_code)]
     pub async fn parse_page_image(
         &self,
         req: OcrRequest,
@@ -433,25 +378,23 @@ impl VlmOcrDriver {
             && self
                 .force_markdown_mode
                 .unwrap_or(!matches!(req.tier, ParseTier::Advanced));
-        let prompt = if use_md {
-            self.profile
-                .prompt_markdown
-                .unwrap_or(self.profile.prompt_structured)
+        let (prompt, max_tokens) = if use_md {
+            (
+                self.profile
+                    .prompt_markdown
+                    .unwrap_or(self.profile.prompt_structured),
+                2048,
+            )
         } else {
-            self.profile.prompt_structured
+            (self.profile.prompt_structured, 4096)
         };
-        let max_tokens = if use_md { 2048 } else { 4096 };
-
-        // Skip redundant image decode/crop/re-encode when the caller already cropped.
         let cropped = (pre_cropped.is_none() && self.auto_crop_margins)
             .then(|| auto_crop_image_margins(req.file_bytes.as_slice(), 16, 0.15))
             .flatten();
-        let (send_bytes, send_media, crop_tf): (&[u8], &str, Option<_>) = match &cropped {
-            Some((jpg, tf)) => (jpg.as_slice(), "image/jpeg", Some(*tf)),
-            None => (req.file_bytes.as_slice(), orig_media, None),
-        };
-        let pre_mat = pre_cropped.and_then(crop_rect_matrix);
-
+        let (send_bytes, send_media, crop_tf) = cropped.as_ref().map_or(
+            (req.file_bytes.as_slice(), orig_media, None),
+            |(jpg, tf)| (jpg.as_slice(), "image/jpeg", Some(*tf)),
+        );
         let b64 = base64::engine::general_purpose::STANDARD.encode(send_bytes);
         let model = req
             .model_override
@@ -471,52 +414,40 @@ impl VlmOcrDriver {
                 cancel,
             )
             .await?;
-        let map_pre = |blks: &mut [DocumentBlock]| {
-            if let Some(m) = pre_mat.as_ref() {
-                for blk in blks {
-                    blk.bbox = apply_source_transform_bbox(blk.bbox, m).unwrap_or(blk.bbox);
-                }
-            }
-        };
         let mut blocks = match (self.profile.output_format, use_md) {
-            (VlmOutputFormat::OvisStructuredJson, false) => {
-                let mut blks = parse_ovis_structured_blocks(&req.doc_id, 0, &raw);
-                if let Some(tf) = crop_tf {
-                    tf.map_blocks_to_full_page(&mut blks);
-                } else {
-                    map_pre(&mut blks);
-                }
-                blks
-            }
             (VlmOutputFormat::OvisStructuredJson, true) | (VlmOutputFormat::OvisMarkdown, _) => {
                 let mut blks = parse_ovis_markdown_blocks(&req.doc_id, 0, &raw);
                 if let Some(tf) = crop_tf {
-                    for blk in blks
+                    for b in blks
                         .iter_mut()
                         .filter(|b| matches!(b.block_type, BlockType::Image | BlockType::Chart))
                     {
-                        blk.bbox = tf.map_rect_to_full_page(blk.bbox);
+                        b.bbox = tf.map_rect_to_full_page(b.bbox);
                     }
                 }
                 if !skip_visual_bbox {
                     localize_markdown_blocks_from_image_bytes(&mut blks, req.file_bytes.as_slice());
                 }
-                map_pre(&mut blks);
                 blks
             }
-            (VlmOutputFormat::GenericVisionJson, _) => {
-                let mut blks = parse_generic_vision_blocks(&req.doc_id, 0, &raw);
+            (fmt, _) => {
+                let mut blks = if fmt == VlmOutputFormat::OvisStructuredJson {
+                    parse_ovis_structured_blocks(&req.doc_id, 0, &raw)
+                } else {
+                    parse_generic_vision_blocks(&req.doc_id, 0, &raw)
+                };
                 if let Some(tf) = crop_tf {
                     tf.map_blocks_to_full_page(&mut blks);
-                } else {
-                    map_pre(&mut blks);
                 }
                 blks
             }
         };
-        for (i, blk) in blocks.iter_mut().enumerate() {
-            blk.index = i as u32;
+        if let Some(m) = pre_cropped.and_then(crop_rect_matrix) {
+            for b in &mut blocks {
+                b.bbox = apply_source_transform_bbox(b.bbox, &m).unwrap_or(b.bbox);
+            }
         }
+        index_blocks(&mut blocks);
         Ok(ParsedDocument {
             schema_version: self.profile.schema_version.into(),
             doc_id: req.doc_id,
@@ -531,11 +462,6 @@ impl VlmOcrDriver {
             }],
         })
     }
-
-    /// Send a single cropped region (e.g. `"table"`, `"formula"`, `"region"`) to OvisOCR3
-    /// using `OVIS_OCR3_DOCUMENT_MARKDOWN_PROMPT` (`max_tokens: 1024`, `text`-first,
-    /// `cache_prompt: true`) and return parsed blocks with relative `[0, 1]` bboxes.
-    #[allow(dead_code)]
     pub async fn parse_region_crop(
         &self,
         jpeg_bytes: Vec<u8>,
@@ -546,8 +472,10 @@ impl VlmOcrDriver {
         if jpeg_bytes.is_empty() {
             return Err(OcrError::InvalidInput("区域图像内容为空".into()));
         }
-        let doc_id = format!("region-{region_hint}");
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+        let (doc_id, b64) = (
+            format!("region-{region_hint}"),
+            base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes),
+        );
         let raw = self
             .send_vlm_chat(
                 &doc_id,
@@ -561,9 +489,7 @@ impl VlmOcrDriver {
             )
             .await?;
         let mut blocks = parse_ovis_markdown_blocks(&doc_id, 0, &raw);
-        for (i, blk) in blocks.iter_mut().enumerate() {
-            blk.index = i as u32;
-        }
+        index_blocks(&mut blocks);
         Ok(blocks)
     }
 }
@@ -572,13 +498,14 @@ pub(crate) fn validate_vlm_image_mime(req: &OcrRequest) -> Result<&'static str, 
     if req.file_bytes.is_empty() {
         return Err(OcrError::InvalidInput("输入图像内容为空".into()));
     }
-    let mime = req.mime_type.trim().to_ascii_lowercase();
-    let ext = req
-        .file_name
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let (mime, ext) = (
+        req.mime_type.trim().to_ascii_lowercase(),
+        req.file_name
+            .rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase(),
+    );
     if mime == "application/pdf"
         || (mime.is_empty() && ext == "pdf")
         || req.file_bytes.starts_with(b"%PDF-")
@@ -587,21 +514,15 @@ pub(crate) fn validate_vlm_image_mime(req: &OcrRequest) -> Result<&'static str, 
             "VLM OCR 需要先将 PDF 页面渲染为图像".into(),
         ));
     }
-    match mime.as_str() {
-        "image/jpeg" | "image/jpg" => Ok("image/jpeg"),
-        "image/png" => Ok("image/png"),
-        "image/webp" => Ok("image/webp"),
-        "" | "application/octet-stream" => match ext.as_str() {
-            "jpg" | "jpeg" => Ok("image/jpeg"),
-            "png" => Ok("image/png"),
-            "webp" => Ok("image/webp"),
-            _ => Err(OcrError::InvalidInput(format!(
-                "VLM OCR 仅支持 JPEG/PNG/WebP 图像，不支持文件 {}",
-                req.file_name
-            ))),
-        },
-        other => Err(OcrError::InvalidInput(format!(
-            "VLM OCR 仅支持 image/jpeg、image/png、image/webp，收到 {other}"
+    match (mime.as_str(), ext.as_str()) {
+        ("image/jpeg" | "image/jpg", _) | ("" | "application/octet-stream", "jpg" | "jpeg") => {
+            Ok("image/jpeg")
+        }
+        ("image/png", _) | ("" | "application/octet-stream", "png") => Ok("image/png"),
+        ("image/webp", _) | ("" | "application/octet-stream", "webp") => Ok("image/webp"),
+        _ => Err(OcrError::InvalidInput(format!(
+            "VLM OCR 仅支持 JPEG/PNG/WebP 图像: {} ({mime})",
+            req.file_name
         ))),
     }
 }
@@ -611,7 +532,6 @@ impl DocumentParser for VlmOcrDriver {
     fn id(&self) -> &str {
         &self.engine_id
     }
-
     async fn parse(
         &self,
         req: OcrRequest,
@@ -629,17 +549,15 @@ fn strip_think_and_fences(raw: &str) -> &str {
             s = after.trim();
         }
     }
-    if let Some(after_open) = s.strip_prefix("```") {
-        if let Some(body) = after_open
-            .strip_suffix("```")
-            .and_then(|inner| inner.split_once('\n').map(|(_, rest)| rest))
-        {
-            s = body.trim();
-        }
+    if let Some(body) = s
+        .strip_prefix("```")
+        .and_then(|a| a.strip_suffix("```"))
+        .and_then(|i| i.split_once('\n').map(|(_, r)| r))
+    {
+        s = body.trim();
     }
     s
 }
-
 fn strip_heading_prefix(text: &str) -> (String, Option<u8>) {
     let t = text.trim();
     let h = t.bytes().take_while(|&b| b == b'#').count();
@@ -649,7 +567,6 @@ fn strip_heading_prefix(text: &str) -> (String, Option<u8>) {
         (t.into(), None)
     }
 }
-
 fn strip_latex_delimiters(expr: &str) -> String {
     let s = expr.trim();
     for (o, c) in [("$$", "$$"), ("\\[", "\\]"), ("$", "$")] {
@@ -660,31 +577,6 @@ fn strip_latex_delimiters(expr: &str) -> String {
         }
     }
     s.into()
-}
-
-/// Trim autoregressive tail repetition loops (upstream OvisOCR3 `_clean_truncated_repeats`).
-pub fn clean_truncated_repeats(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let n = chars.len();
-    if n < 24 {
-        return text.into();
-    }
-    for pat in 4..=(n / 3).min(200) {
-        let tail = &chars[n - pat..];
-        let (mut count, mut start) = (1, n - pat);
-        while start >= pat && &chars[start - pat..start] == tail {
-            start -= pat;
-            count += 1;
-        }
-        if count >= 3 && pat * count >= 24 {
-            return chars[..start + pat]
-                .iter()
-                .collect::<String>()
-                .trim_end()
-                .into();
-        }
-    }
-    text.into()
 }
 
 #[derive(Deserialize)]
@@ -698,34 +590,22 @@ struct OvisRawBlock {
 }
 
 fn scale_ovis_bbox(raw: Option<&[f64]>) -> NormalizedRect {
+    let axis = |a: f64, b: f64| {
+        let (mut lo, mut hi) = ((a / 1000.0).clamp(0.0, 1.0), (b / 1000.0).clamp(0.0, 1.0));
+        if lo > hi {
+            std::mem::swap(&mut lo, &mut hi);
+        }
+        if hi <= lo {
+            hi = (lo + 0.001).min(1.0);
+        }
+        if hi <= lo {
+            lo = (hi - 0.001).max(0.0);
+        }
+        (lo as f32, hi as f32)
+    };
     if let Some(v) = raw.filter(|v| v.len() == 4 && v.iter().all(|x| x.is_finite())) {
-        let (mut x0, mut y0) = (
-            (v[0] / 1000.0).clamp(0.0, 1.0),
-            (v[1] / 1000.0).clamp(0.0, 1.0),
-        );
-        let (mut x1, mut y1) = (
-            (v[2] / 1000.0).clamp(0.0, 1.0),
-            (v[3] / 1000.0).clamp(0.0, 1.0),
-        );
-        if x0 > x1 {
-            std::mem::swap(&mut x0, &mut x1);
-        }
-        if y0 > y1 {
-            std::mem::swap(&mut y0, &mut y1);
-        }
-        if x1 <= x0 {
-            x1 = (x0 + 0.001).min(1.0);
-        }
-        if y1 <= y0 {
-            y1 = (y0 + 0.001).min(1.0);
-        }
-        if x1 <= x0 {
-            x0 = (x1 - 0.001).max(0.0);
-        }
-        if y1 <= y0 {
-            y0 = (y1 - 0.001).max(0.0);
-        }
-        if let Ok(r) = NormalizedRect::clamped(x0 as f32, y0 as f32, x1 as f32, y1 as f32) {
+        let ((x0, x1), (y0, y1)) = (axis(v[0], v[2]), axis(v[1], v[3]));
+        if let Ok(r) = NormalizedRect::clamped(x0, y0, x1, y1) {
             return r;
         }
     }
@@ -734,63 +614,40 @@ fn scale_ovis_bbox(raw: Option<&[f64]>) -> NormalizedRect {
 
 pub fn parse_ovis_structured_blocks(doc_id: &str, page_idx: u32, raw: &str) -> Vec<DocumentBlock> {
     let cleaned = strip_think_and_fences(raw);
-    let parsed: Option<Vec<OvisRawBlock>> = sonic_rs::from_str(cleaned).ok().or_else(|| {
+    let parsed: Option<Vec<OvisRawBlock>> = serde_json::from_str(cleaned).ok().or_else(|| {
         let (s, e) = (cleaned.find('[')?, cleaned.rfind(']')?);
-        (e > s).then(|| sonic_rs::from_str(&cleaned[s..=e]).ok())?
+        (e > s).then(|| serde_json::from_str(&cleaned[s..=e]).ok())?
     });
     let Some(items) = parsed else {
         return parse_ovis_markdown_blocks(doc_id, page_idx, raw);
     };
-    if items.is_empty() {
-        return Vec::new();
-    }
     items
         .into_iter()
         .enumerate()
-        .map(|(idx, item)| {
+        .map(|(i, it)| {
             let bt = parse_block_type(
-                &item
-                    .category
+                &it.category
                     .as_deref()
                     .unwrap_or("text")
                     .trim()
                     .to_ascii_lowercase(),
             );
-            let bbox = scale_ovis_bbox(item.bbox.as_deref());
-            let content = item.content.unwrap_or_default();
-            let mut blk = match bt {
-                BlockType::Equation => make_block(
-                    doc_id,
-                    page_idx,
-                    idx as u32,
-                    bt,
-                    bbox,
-                    strip_latex_delimiters(&content),
-                    true,
-                ),
-                BlockType::Table => {
-                    make_block(doc_id, page_idx, idx as u32, bt, bbox, content, true)
-                }
-                BlockType::Image | BlockType::Chart => {
-                    make_block(doc_id, page_idx, idx as u32, bt, bbox, String::new(), false)
-                }
+            let (bbox, content) = (
+                scale_ovis_bbox(it.bbox.as_deref()),
+                it.content.unwrap_or_default(),
+            );
+            let (txt, html, lvl) = match bt {
+                BlockType::Equation => (strip_latex_delimiters(&content), true, None),
+                BlockType::Table => (content, true, None),
+                BlockType::Image | BlockType::Chart => (String::new(), false, None),
                 BlockType::DocTitle | BlockType::ParagraphTitle => {
-                    let (t, lvl) = strip_heading_prefix(&content);
-                    let mut b = make_block(doc_id, page_idx, idx as u32, bt, bbox, t, false);
-                    b.level = lvl;
-                    b
+                    let (t, l) = strip_heading_prefix(&content);
+                    (t, false, l)
                 }
-                _ => make_block(
-                    doc_id,
-                    page_idx,
-                    idx as u32,
-                    bt,
-                    bbox,
-                    content.trim().into(),
-                    false,
-                ),
+                _ => (content.trim().into(), false, None),
             };
-            blk.image_path = None;
+            let mut blk = make_block(doc_id, page_idx, i as u32, bt, bbox, txt, html);
+            (blk.level, blk.image_path) = (lvl, None);
             blk
         })
         .collect()
@@ -800,15 +657,17 @@ fn find_html_table_open(lower: &str) -> Option<usize> {
     let mut from = 0;
     while let Some(rel) = lower[from..].find("<table") {
         let pos = from + rel;
-        let next = lower.as_bytes().get(pos + 6).copied();
-        if next.is_some_and(|b| b == b'>' || b.is_ascii_whitespace()) {
+        if lower
+            .as_bytes()
+            .get(pos + 6)
+            .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace())
+        {
             return Some(pos);
         }
         from = pos + 6;
     }
     None
 }
-
 fn parse_img_bbox_line(line: &str) -> Option<NormalizedRect> {
     if !(line.starts_with("<img ") && line.ends_with('>') && line.contains("bbox_")) {
         return None;
@@ -824,131 +683,91 @@ fn parse_img_bbox_line(line: &str) -> Option<NormalizedRect> {
     (nums.len() == 4).then(|| scale_ovis_bbox(Some(&nums)))
 }
 
-fn is_md_heading_line(line: &str) -> bool {
-    let h = line.bytes().take_while(|&b| b == b'#').count();
-    (1..=6).contains(&h) && line.as_bytes().get(h) == Some(&b' ')
-}
-
 pub fn parse_ovis_markdown_blocks(doc_id: &str, page_idx: u32, raw: &str) -> Vec<DocumentBlock> {
     let cleaned = clean_truncated_repeats(strip_think_and_fences(raw));
-    let lower = cleaned.to_ascii_lowercase();
-    let def = NormalizedRect::new(0.05, 0.05, 0.95, 0.95).unwrap();
-    let mut blocks = Vec::new();
+    let (lower, def, mut blocks) = (
+        cleaned.to_ascii_lowercase(),
+        NormalizedRect::new(0.05, 0.05, 0.95, 0.95).unwrap(),
+        Vec::new(),
+    );
+    let push = |blks: &mut Vec<DocumentBlock>, bt, bbox, txt: String, html, lvl| {
+        let mut b = make_block(doc_id, page_idx, blks.len() as u32, bt, bbox, txt, html);
+        b.level = lvl;
+        blks.push(b);
+    };
     let flush = |chunk: &str, blocks: &mut Vec<DocumentBlock>| {
-        let mut prose_buf = Vec::<&str>::new();
-        let flush_buf = |buf: &mut Vec<&str>, blocks: &mut Vec<DocumentBlock>| {
-            if buf.is_empty() {
-                return;
-            }
-            let joined = buf.join("\n");
+        let mut prose = Vec::<&str>::new();
+        let flush_prose = |buf: &mut Vec<&str>, blks: &mut Vec<DocumentBlock>| {
+            let t = buf.join("\n");
             buf.clear();
-            let trimmed = joined.trim();
-            if !trimmed.is_empty() {
-                let idx = blocks.len() as u32;
-                blocks.push(make_block(
-                    doc_id,
-                    page_idx,
-                    idx,
-                    BlockType::Text,
-                    def,
-                    trimmed.into(),
-                    false,
-                ));
+            let t = t.trim();
+            if !t.is_empty() {
+                push(blks, BlockType::Text, def, t.into(), false, None);
             }
         };
-        for raw_line in chunk.lines() {
-            let line = raw_line.trim();
+        for line in chunk.lines().map(str::trim) {
             if line.is_empty() {
-                flush_buf(&mut prose_buf, blocks);
-                continue;
-            }
-            if let Some(bbox) = parse_img_bbox_line(line) {
-                flush_buf(&mut prose_buf, blocks);
-                let idx = blocks.len() as u32;
-                blocks.push(make_block(
-                    doc_id,
-                    page_idx,
-                    idx,
-                    BlockType::Image,
-                    bbox,
-                    String::new(),
-                    false,
-                ));
-            } else if is_md_heading_line(line) {
-                flush_buf(&mut prose_buf, blocks);
-                let (t, lvl) = strip_heading_prefix(line);
+                flush_prose(&mut prose, blocks);
+            } else if let Some(bbox) = parse_img_bbox_line(line) {
+                flush_prose(&mut prose, blocks);
+                push(blocks, BlockType::Image, bbox, String::new(), false, None);
+            } else if let (t, Some(lvl)) = strip_heading_prefix(line) {
+                flush_prose(&mut prose, blocks);
                 if !t.is_empty() {
-                    let bt = if lvl == Some(1) {
-                        BlockType::DocTitle
-                    } else {
-                        BlockType::ParagraphTitle
-                    };
-                    let idx = blocks.len() as u32;
-                    let mut b = make_block(doc_id, page_idx, idx, bt, def, t, false);
-                    b.level = lvl;
-                    blocks.push(b);
+                    push(
+                        blocks,
+                        if lvl == 1 {
+                            BlockType::DocTitle
+                        } else {
+                            BlockType::ParagraphTitle
+                        },
+                        def,
+                        t,
+                        false,
+                        Some(lvl),
+                    );
                 }
             } else {
-                prose_buf.push(line);
+                prose.push(line);
             }
         }
-        flush_buf(&mut prose_buf, blocks);
+        flush_prose(&mut prose, blocks);
     };
-
     let mut off = 0;
     while off < cleaned.len() {
         let (rest, rlow) = (&cleaned[off..], &lower[off..]);
-        let next = [
+        let Some((pos, close, is_tbl)) = [
             find_html_table_open(rlow).map(|i| (i, "</table>", true)),
             rest.find("$$").map(|i| (i, "$$", false)),
             rest.find("\\[").map(|i| (i, "\\]", false)),
         ]
         .into_iter()
         .flatten()
-        .min_by_key(|&(i, _, _)| i);
-        let Some((pos, close, is_tbl)) = next else {
+        .min_by_key(|&(i, _, _)| i) else {
             flush(rest, &mut blocks);
             break;
         };
         if pos > 0 {
             flush(&rest[..pos], &mut blocks);
         }
-        let abs = off + pos;
-        let from = if is_tbl { abs } else { abs + 2 };
-        let hay = if is_tbl {
+        let (abs, from) = (off + pos, off + pos + if is_tbl { 0 } else { 2 });
+        let Some(rel_end) = (if is_tbl {
             &lower[from..]
         } else {
             &cleaned[from..]
-        };
-        let Some(rel_end) = hay.find(close) else {
+        })
+        .find(close) else {
             flush(&cleaned[abs..], &mut blocks);
             break;
         };
         let end = from + rel_end + close.len();
-        let idx = blocks.len() as u32;
-        if is_tbl {
-            blocks.push(make_block(
-                doc_id,
-                page_idx,
-                idx,
-                BlockType::Table,
-                def,
-                cleaned[abs..end].trim().into(),
-                true,
-            ));
+        let (bt, txt) = if is_tbl {
+            (BlockType::Table, cleaned[abs..end].trim())
         } else {
-            let expr = cleaned[from..from + rel_end].trim();
-            if !expr.is_empty() {
-                blocks.push(make_block(
-                    doc_id,
-                    page_idx,
-                    idx,
-                    BlockType::Equation,
-                    def,
-                    expr.into(),
-                    true,
-                ));
-            }
+            (BlockType::Equation, cleaned[from..from + rel_end].trim())
+        };
+        if is_tbl || !txt.is_empty() {
+            push(&mut blocks, bt, def, txt.into(), true, None);
         }
         off = end;
     }
@@ -957,17 +776,19 @@ pub fn parse_ovis_markdown_blocks(doc_id: &str, page_idx: u32, raw: &str) -> Vec
 
 fn parse_generic_vision_blocks(doc_id: &str, page_idx: u32, raw: &str) -> Vec<DocumentBlock> {
     let def = NormalizedRect::new(0.05, 0.05, 0.95, 0.95).unwrap();
-    if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(strip_think_and_fences(raw)) {
+    if let Ok(arr) = serde_json::from_str::<Vec<Value>>(strip_think_and_fences(raw)) {
         let blocks: Vec<DocumentBlock> = arr
             .iter()
             .enumerate()
-            .filter_map(|(i, item)| {
-                let text = item["text"].as_str().unwrap_or("").to_string();
-                let latex = item["latex"].as_str().map(str::to_string);
+            .filter_map(|(i, it)| {
+                let (text, latex) = (
+                    it["text"].as_str().unwrap_or("").to_string(),
+                    it["latex"].as_str().map(str::to_string),
+                );
                 if text.is_empty() && latex.is_none() {
                     return None;
                 }
-                let bbox = item["bbox"]
+                let bbox = it["bbox"]
                     .as_array()
                     .filter(|a| a.len() == 4)
                     .and_then(|a| {
@@ -984,13 +805,12 @@ fn parse_generic_vision_blocks(doc_id: &str, page_idx: u32, raw: &str) -> Vec<Do
                     doc_id,
                     page_idx,
                     i as u32,
-                    parse_block_type(item["type"].as_str().unwrap_or("text")),
+                    parse_block_type(it["type"].as_str().unwrap_or("text")),
                     bbox,
                     text,
                     false,
                 );
-                b.id = format!("{doc_id}-vocr-{page_idx}-{i}");
-                b.latex = latex;
+                (b.id, b.latex) = (format!("{doc_id}-vocr-{page_idx}-{i}"), latex);
                 Some(b)
             })
             .collect();
@@ -1066,9 +886,11 @@ mod tests {
             ("formula_number", "(1)", BlockType::Text),
         ];
         assert_eq!(all_cats.len(), 24);
-        let items: Vec<serde_json::Value> = all_cats.iter().enumerate().map(|(i, (cat, content, _))| {
-            json!({ "bbox": [10, i * 35, 990, i * 35 + 30], "category": cat, "content": content })
-        }).collect();
+        let items: Vec<Value> = all_cats
+            .iter()
+            .enumerate()
+            .map(|(i, (cat, content, _))| json!({ "bbox": [10, i * 35, 990, i * 35 + 30], "category": cat, "content": content }))
+            .collect();
         let raw = format!(
             "<think>internal reasoning</think>\n```json\n{}\n```",
             serde_json::to_string(&items).unwrap()
@@ -1234,8 +1056,8 @@ mod tests {
 
         srv.await.unwrap();
         let reqs = captured.lock().unwrap();
-        let r0: serde_json::Value = serde_json::from_str(&reqs[0]).unwrap();
-        let r1: serde_json::Value = serde_json::from_str(&reqs[1]).unwrap();
+        let r0: Value = serde_json::from_str(&reqs[0]).unwrap();
+        let r1: Value = serde_json::from_str(&reqs[1]).unwrap();
         assert_eq!(r0["temperature"], 0.0);
         assert_eq!(r0["max_tokens"], 4096);
         assert_eq!(r1["max_tokens"], 2048);
@@ -1269,14 +1091,9 @@ mod tests {
         let abort_bg = Arc::clone(&aborted_early);
 
         let srv = tokio::spawn(async move {
-            // Request 0: SSE stream that enters a runaway 28-byte repetition loop after intro.
             let (mut s0, _) = listener.accept().await.unwrap();
             let _ = s0.read(&mut [0u8; 4096]).await;
-            let _ = s0
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
-                )
-                .await;
+            let _ = s0.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await;
             let intro = "Header line.\n\n".to_string()
                 + &"The quick brown fox jumps over the lazy dog while scanning clean prose. "
                     .repeat(4);
@@ -1285,7 +1102,7 @@ mod tests {
                 json!({ "choices": [{ "delta": { "content": intro } }] })
             );
             let _ = s0.write_all(ev_intro.as_bytes()).await;
-            let pat = "repeat-loop-pattern-01234567"; // 28 bytes
+            let pat = "repeat-loop-pattern-01234567";
             let mut broke = false;
             for _ in 0..80 {
                 let ev = format!(
@@ -1296,14 +1113,13 @@ mod tests {
                     broke = true;
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(8)).await;
+                tokio::time::sleep(Duration::from_millis(8)).await;
             }
             if broke {
                 abort_bg.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             drop(s0);
 
-            // Request 1: Region crop SSE response split cleanly across chunks + pre_cropped test.
             let (mut s1, _) = listener.accept().await.unwrap();
             let (mut buf, mut tmp, mut cl, mut he) = (Vec::new(), [0u8; 4096], None, None);
             loop {
@@ -1332,22 +1148,13 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(String::from_utf8_lossy(&buf[he.unwrap_or(0)..]).into_owned());
-            let _ = s1
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"<table><tr><td>\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"OK</td></tr></table>\"}}]}\n\ndata: [DONE]\n\n",
-                )
-                .await;
+            let _ = s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"<table><tr><td>\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"OK</td></tr></table>\"}}]}\n\ndata: [DONE]\n\n").await;
             drop(s1);
 
-            // Request 2: pre_cropped + skip_visual_bbox
             let (mut s2, _) = listener.accept().await.unwrap();
             let _ = s2.read(&mut [0u8; 4096]).await;
             let body = json!({ "choices": [{ "message": { "content": "<img src=\"images/bbox_0_0_500_500.jpg\" />\n\nBody" } }] }).to_string();
-            let _ = s2
-                .write_all(
-                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes(),
-                )
-                .await;
+            let _ = s2.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
         });
 
         let http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
@@ -1409,7 +1216,6 @@ mod tests {
             )
             .await
             .unwrap();
-        // Cropped image bbox [0, 0, 0.5, 0.5] mapped into [0.2, 0.1, 0.8, 0.9] -> [0.2, 0.1, 0.5, 0.5].
         let img_bb = pre_doc.pages[0].blocks[0].bbox;
         assert!((img_bb.x0 - 0.2).abs() < 1e-3 && (img_bb.y0 - 0.1).abs() < 1e-3);
         assert!((img_bb.x1 - 0.5).abs() < 1e-3 && (img_bb.y1 - 0.5).abs() < 1e-3);
@@ -1419,7 +1225,7 @@ mod tests {
             aborted_early.load(std::sync::atomic::Ordering::SeqCst),
             "client must close SSE stream early on repetition loop"
         );
-        let r1: serde_json::Value = serde_json::from_str(&captured.lock().unwrap()[0]).unwrap();
+        let r1: Value = serde_json::from_str(&captured.lock().unwrap()[0]).unwrap();
         assert_eq!(r1["max_tokens"], 1024);
         assert_eq!(r1["cache_prompt"], true);
         assert_eq!(r1["messages"][0]["content"][0]["type"], "text");
@@ -1431,34 +1237,25 @@ mod tests {
 
     #[test]
     fn ovis_parser_regression_tests_cover_think_fences_blank_algorithm_inverted_table_and_lines() {
-        // 1. Literal </think> in prose must NOT truncate content unless input starts with <think>.
         let literal_think = r#"[{"bbox":[100,100,900,200],"category":"text","content":"The tag </think> appears in prose."}]"#;
         let blks = parse_ovis_structured_blocks("d-thk", 0, literal_think);
         assert_eq!(blks.len(), 1);
         assert_eq!(blks[0].text, "The tag </think> appears in prose.");
 
-        // 2. Unmatched code fence (e.g. a document ending in a code snippet) must NOT strip half a fence.
         let unmatched = "Intro paragraph\n\n```rust\nlet x = 1;\n```";
         assert_eq!(strip_think_and_fences(unmatched), unmatched);
 
-        // 3. Empty JSON array `[]` (blank page) returns 0 blocks instead of Text("[]").
         assert!(parse_ovis_structured_blocks("d-blank", 0, "[]").is_empty());
         assert!(parse_ovis_structured_blocks("d-blank2", 0, "```json\n[]\n```").is_empty());
 
-        // 4. `algorithm` / `code` preserves leading `# ` comments; inverted bbox [900,800,100,200] swaps cleanly.
         let algo = r##"[{"bbox":[900,800,100,200],"category":"algorithm","content":"# Initialize loop\nfor i in range(n): pass"}]"##;
         let ab = parse_ovis_structured_blocks("d-algo", 0, algo);
         assert_eq!(ab.len(), 1);
         assert_eq!(ab[0].block_type, BlockType::Code);
-        assert!(
-            ab[0].text.starts_with("# Initialize loop"),
-            "algorithm # comment must be preserved: {:?}",
-            ab[0].text
-        );
+        assert!(ab[0].text.starts_with("# Initialize loop"));
         assert!((ab[0].bbox.x0 - 0.1).abs() < 1e-4 && (ab[0].bbox.x1 - 0.9).abs() < 1e-4);
         assert!((ab[0].bbox.y0 - 0.2).abs() < 1e-4 && (ab[0].bbox.y1 - 0.8).abs() < 1e-4);
 
-        // 5. `<tablet>` is NOT treated as an HTML `<table>` opener, and single-\n headings & <img> split cleanly.
         let md = "# Top Heading\nBody line with <tablet> tag.\n<img src=\"images/bbox_100_300_500_700.jpg\" />\nAfter image.\n<img src=\"images/bbox_bad.jpg\" />\nStill kept.";
         let mb = parse_ovis_markdown_blocks("d-md", 0, md);
         assert_eq!(mb.len(), 4, "blocks: {mb:?}");
@@ -1471,7 +1268,6 @@ mod tests {
         assert_eq!(mb[3].block_type, BlockType::Text);
         assert!(mb[3].text.contains("After image.") && mb[3].text.contains("Still kept."));
 
-        // 6. Profile-driven schema_version (no hardcoded ovisocr-3.0 for future models).
         assert_eq!(OVIS_OCR3_PROFILE.schema_version, "ovisocr-3.0");
         assert_eq!(GLM_OCR_PROFILE.schema_version, "glm-ocr-1.0");
         assert_eq!(GENERIC_VISION_PROFILE.schema_version, "vision-llm-ocr-1.0");

@@ -7,29 +7,24 @@ import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { Tooltip, TooltipProvider } from '@/components/ui/tooltip'
 import type { CompanionMessage } from '@/features/companion/CompanionPanel'
+import { createCompanionStreamStore, type CompanionStreamStore } from '@/features/companion/streamStore'
 import { LibraryView, type ActiveOcrEngine } from '@/features/library/LibraryView'
 import type { DictLookupResult } from '@/features/reader/DictPopover'
-import { createDefaultAppSettings, FALLBACK_PRESETS, FALLBACK_PROVIDERS } from '@/features/settings/defaults'
+import { createDefaultAppSettings, FALLBACK_PRESETS, FALLBACK_PROVIDERS, mergeRouteUpdate } from '@/features/settings/defaults'
 import { formatRegionLabel } from '@/lib/bbox'
+import { APP_TITLE, NAV_ITEMS, PREVIEW_MODE_NOTICE, SECTION_EMPTY_STATES, STATUS_COPY, THEME_LABELS, type NavSection, type ServiceHubTab } from '@/lib/copy'
 import {
-  APP_TITLE, NAV_ITEMS, PREVIEW_MODE_NOTICE, SECTION_EMPTY_STATES, STATUS_COPY, THEME_LABELS,
-  type NavSection, type ServiceHubTab,
-} from '@/lib/copy'
-import {
-  applyPresetToConfig, cleanLookupPhrase, computeActiveCloudCount, DEFAULT_TYPOGRAPHY,
+  applyPresetToConfig, bindTauriEvent, cleanLookupPhrase, computeActiveCloudCount, DEFAULT_TYPOGRAPHY,
   hasLocalMineruOcrRoute, hasLocalOvisOcrRoute, ipc, ipcErrorMessage, isCustomCloudGatewayId,
   isTauriRuntime, listenAppUpdateProgress, listenCompanionStream, listenParseJobUpdated,
-  OVIS_OCR3_MODEL_HUB_ID, resolveProvidersWithCustomGateways,
+  OVIS_OCR3_MODEL_HUB_ID, resolveProvidersWithCustomGateways, runWithErrorToast,
   type AppSettings, type BookRecord, type CapabilityId, type CapabilityRoute, type ChatReadinessStatus,
   type CitationCandidate, type CompanionStreamEvent, type ConversationRecord, type ExcerptRecord,
   type NormalizedRect, type OcrEngineDescriptor, type ParsedBlockRow, type ParseTier, type PdfTocEntry,
   type PresetId, type ProviderProfile, type ReaderTypography, type SetupStatus, type SnapshotMeta,
   type TranslateBlockResult, type UpdateCheckResult, type UpdateProgressEvent,
 } from '@/lib/ipc'
-import {
-  FALLBACK_OCR_ENGINE_DESCRIPTORS, getOcrEngineDescriptor, mergeCustomCloudOcrDescriptors,
-  normalizeTierForEngine, withSyncedOcrRoute,
-} from '@/lib/ocrEngines'
+import { FALLBACK_OCR_ENGINE_DESCRIPTORS, getOcrEngineDescriptor, mergeCustomCloudOcrDescriptors, normalizeTierForEngine } from '@/lib/ocrEngines'
 import { applyTheme, loadStoredTheme, subscribeSystemThemeChange, type ThemeMode } from '@/lib/theme'
 import { cn } from '@/lib/utils'
 
@@ -43,21 +38,13 @@ const SetupDialog = lazy(() => import('@/features/setup/SetupDialog').then((m) =
 const NAV_ICONS: Record<NavSection, typeof Library> = { library: Library, reader: BookOpen, excerpts: Highlighter, settings: Settings }
 const THEME_CYCLE: ThemeMode[] = ['dark', 'light', 'system']
 const THEME_ICONS: Record<ThemeMode, typeof Moon> = { dark: Moon, light: Sun, system: Monitor }
+const isEpubBook = (book: Pick<BookRecord, 'file_format'> | null | undefined) => book?.file_format.toLowerCase() === 'epub'
+const isPdfBook = (book: Pick<BookRecord, 'file_format'> | null | undefined) => book?.file_format.toLowerCase() === 'pdf'
 
 const DISABLED_OCR_DESCRIPTOR: OcrEngineDescriptor = {
-  provider_id: 'disabled',
-  display_name: '已关闭',
-  supports_parse_tier: false,
-  parse_profiles: [],
-  default_tier: 'standard',
-  supports_parse_mode: false,
-  supported_parse_modes: [],
-  supports_image_analysis: false,
-  supports_pdf_dpi: false,
-  allowed_dpi_values: [],
-  supports_mineru_window_tuning: false,
-  manages_local_process: false,
-  runtime_summary: 'OCR 解析路由已关闭',
+  provider_id: 'disabled', display_name: '已关闭', supports_parse_tier: false, parse_profiles: [], default_tier: 'standard',
+  supports_parse_mode: false, supported_parse_modes: [], supports_image_analysis: false, supports_pdf_dpi: false,
+  allowed_dpi_values: [], supports_mineru_window_tuning: false, manages_local_process: false, runtime_summary: 'OCR 解析路由已关闭',
 }
 
 function formatChatRouteLabel(settings: AppSettings): string {
@@ -65,63 +52,31 @@ function formatChatRouteLabel(settings: AppSettings): string {
   if (!chatRoute?.enabled) return '未启用'
   const effectiveModel =
     chatRoute.model_id?.trim() ||
-    (chatRoute.provider_id
-      ? settings.service_hub.provider_overrides?.[chatRoute.provider_id]?.default_model?.trim()
-      : null)
+    (chatRoute.provider_id ? settings.service_hub.provider_overrides?.[chatRoute.provider_id]?.default_model?.trim() : null)
   return `${chatRoute.provider_id ?? '未指定'} · ${effectiveModel || '默认'}`
 }
 
 function computeTranslationRouteKey(settings: AppSettings | null): string {
   if (!settings) return ''
-  const trRoute = settings.service_hub.routes.find((r) => r.capability === 'translation')
-  const chatRoute = settings.service_hub.routes.find((r) => r.capability === 'chat')
-  const trPart = trRoute
-    ? `${trRoute.enabled ? '1' : '0'}:${trRoute.target}:${trRoute.provider_id ?? ''}:${trRoute.model_id ?? ''}`
-    : ''
-  const chatPart =
-    trRoute?.target === 'follow_chat' && chatRoute
-      ? `::${chatRoute.target}:${chatRoute.provider_id ?? ''}:${chatRoute.model_id ?? ''}`
-      : ''
-  const effectiveProviderId =
-    trRoute?.target === 'follow_chat'
-      ? chatRoute?.provider_id ?? null
-      : trRoute?.provider_id ?? null
-  const ov = effectiveProviderId
-    ? settings.service_hub.provider_overrides?.[effectiveProviderId]
-    : undefined
-  const ovPart = ov
-    ? `::ov:${ov.default_model ?? ''}:${ov.api_protocol ?? ''}:${ov.base_url ?? ''}`
-    : ''
-  return `${trPart}${chatPart}${ovPart}`
+  const tr = settings.service_hub.routes.find((r) => r.capability === 'translation')
+  const chat = settings.service_hub.routes.find((r) => r.capability === 'chat')
+  const trPart = tr ? `${tr.enabled ? '1' : '0'}:${tr.target}:${tr.provider_id ?? ''}:${tr.model_id ?? ''}` : ''
+  const chatPart = tr?.target === 'follow_chat' && chat ? `::${chat.target}:${chat.provider_id ?? ''}:${chat.model_id ?? ''}` : ''
+  const pid = tr?.target === 'follow_chat' ? chat?.provider_id ?? null : tr?.provider_id ?? null
+  const ov = pid ? settings.service_hub.provider_overrides?.[pid] : undefined
+  return `${trPart}${chatPart}${ov ? `::ov:${ov.default_model ?? ''}:${ov.api_protocol ?? ''}:${ov.base_url ?? ''}` : ''}`
 }
 
-function setupSyncKey(settings: AppSettings): string {
-  return `${hasLocalMineruOcrRoute(settings.service_hub) ? '1' : '0'}::${settings.service_hub.model_dir}::${settings.setup?.pack_choice ?? ''}`
-}
-
-function bindTauriListener<T>(
-  subscribe: (cb: (evt: T) => void) => Promise<() => void>,
-  handler: (evt: T) => void,
-  isCancelled: () => boolean,
-  onReady: (fn: () => void) => void,
-) {
-  subscribe(handler)
-    .then((fn) => {
-      if (isCancelled()) void Promise.resolve(fn()).catch(() => {})
-      else onReady(fn)
-    })
-    .catch(() => {})
-}
+const setupSyncKey = (s: AppSettings) => `${hasLocalMineruOcrRoute(s.service_hub) ? '1' : '0'}::${s.service_hub.model_dir}::${s.setup?.pack_choice ?? ''}`
 
 export function App() {
+  const desktopConnected = isTauriRuntime()
   const [activeNav, setActiveNav] = useState<NavSection>('library')
   const [settingsTab, setSettingsTab] = useState<ServiceHubTab>('overview')
-  const [settingsProviderId, setSettingsProviderId] = useState<string>('mineru_local')
+  const [settingsProviderId, setSettingsProviderId] = useState('mineru_local')
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [theme, setTheme] = useState<ThemeMode>(() => loadStoredTheme())
-  const [effectiveTheme, setEffectiveTheme] = useState<'dark' | 'light'>(() =>
-    applyTheme(loadStoredTheme()),
-  )
+  const [effectiveTheme, setEffectiveTheme] = useState<'dark' | 'light'>(() => applyTheme(loadStoredTheme()))
   const [offlineLock, setOfflineLock] = useState(false)
   const [infoCloudCount, setInfoCloudCount] = useState(0)
   const [appVersion, setAppVersion] = useState('0.0.0')
@@ -138,18 +93,12 @@ export function App() {
   const [chatModelLabel, setChatModelLabel] = useState<string | null>(null)
   const [hasConfiguredCloudKey, setHasConfiguredCloudKey] = useState<boolean | null>(null)
   const [ipcNotice, setIpcNotice] = useState<string | null>(null)
-  const desktopConnected = isTauriRuntime()
 
-  // Workspace & reader state
-  const [appSettings, setAppSettings] = useState<AppSettings | null>(() =>
-    isTauriRuntime() ? null : createDefaultAppSettings('hybrid_fast'),
-  )
-  const appSettingsRef = useRef<AppSettings | null>(appSettings)
+  const [appSettings, setAppSettings] = useState<AppSettings | null>(() => (desktopConnected ? null : createDefaultAppSettings('hybrid_fast')))
+  const appSettingsRef = useRef(appSettings)
   appSettingsRef.current = appSettings
   const activePreset: PresetId = appSettings?.service_hub?.preset ?? 'hybrid_fast'
-  const activeCloudCount = appSettings?.service_hub
-    ? computeActiveCloudCount(appSettings.service_hub)
-    : infoCloudCount
+  const activeCloudCount = appSettings?.service_hub ? computeActiveCloudCount(appSettings.service_hub) : infoCloudCount
   const translationTargetLang = appSettings?.service_hub?.translation_target_lang?.trim() || 'auto'
   const typography = appSettings?.typography ?? DEFAULT_TYPOGRAPHY
   const translationTargetLangRef = useRef(translationTargetLang)
@@ -158,15 +107,11 @@ export function App() {
   typographyRef.current = typography
 
   const [providers, setProviders] = useState<ProviderProfile[]>(FALLBACK_PROVIDERS)
-  const [ocrDescriptors, setOcrDescriptors] = useState<ReadonlyArray<OcrEngineDescriptor>>(
-    FALLBACK_OCR_ENGINE_DESCRIPTORS,
-  )
+  const [ocrDescriptors, setOcrDescriptors] = useState<ReadonlyArray<OcrEngineDescriptor>>(FALLBACK_OCR_ENGINE_DESCRIPTORS)
   const [quickRoutingSaving, setQuickRoutingSaving] = useState(false)
-  const [rerunningCapabilities, setRerunningCapabilities] = useState<
-    Partial<Record<CapabilityId, boolean>>
-  >({})
+  const [rerunningCapabilities, setRerunningCapabilities] = useState<Partial<Record<CapabilityId, boolean>>>({})
   const [translationRouteVersion, setTranslationRouteVersion] = useState(0)
-  const lastTranslationRouteKeyRef = useRef<string>('')
+  const lastTranslationRouteKeyRef = useRef('')
   const inFlightTranslationKeysRef = useRef<Set<string>>(new Set())
   const startupUpdateCheckedRef = useRef(false)
 
@@ -193,73 +138,64 @@ export function App() {
   const [attachedRegionLabel, setAttachedRegionLabel] = useState<string | null>(null)
   const [attachedRegionImage, setAttachedRegionImage] = useState<string | null>(null)
   const [excerpts, setExcerpts] = useState<ExcerptRecord[]>([])
-  const [dictState, setDictState] = useState<{
-    open: boolean
-    query: string
-    loading: boolean
-    result: DictLookupResult | null
-    error: string | null
-  }>({ open: false, query: '', loading: false, result: null, error: null })
+  const [dictState, setDictState] = useState<{ open: boolean; query: string; loading: boolean; result: DictLookupResult | null; error: string | null }>(
+    { open: false, query: '', loading: false, result: null, error: null },
+  )
 
+  // Isolated streaming store: live deltas never trigger `<App>` re-renders.
+  const companionStreamStoreRef = useRef<CompanionStreamStore | null>(null)
+  if (!companionStreamStoreRef.current) companionStreamStoreRef.current = createCompanionStreamStore()
+  const streamStore = companionStreamStoreRef.current
   const activeStreamMsgIdRef = useRef<string | null>(null)
-  const streamBufRef = useRef<{ content: string; reasoning: string; raf: number | null }>({
-    content: '',
-    reasoning: '',
-    raf: null,
-  })
-  const activeNavRef = useRef(activeNav)
-  activeNavRef.current = activeNav
-  const activeBookRef = useRef(activeBook)
-  activeBookRef.current = activeBook
-  const pageIdxRef = useRef(pageIdx)
-  pageIdxRef.current = pageIdx
+  const streamBufRef = useRef<{ content: string; reasoning: string; raf: number | null }>({ content: '', reasoning: '', raf: null })
+  const companionSeqRef = useRef(0)
+
+  const activeNavRef = useRef(activeNav); activeNavRef.current = activeNav
+  const activeBookRef = useRef(activeBook); activeBookRef.current = activeBook
+  const pageIdxRef = useRef(pageIdx); pageIdxRef.current = pageIdx
   const loadSeqRef = useRef(0)
   const pageSeqRef = useRef(0)
   const setupRefreshSeqRef = useRef(0)
   const setupSyncKeyRef = useRef<string | null>(null)
   const lastCompanionRequestRef = useRef<{
-    question: string
-    thinkingMode: 'default' | 'enabled' | 'disabled'
-    selectedText: string | null
-    imageBase64: string | null
-    imageMediaType: string | null
-    pageIndex: number
+    question: string; thinkingMode: 'default' | 'enabled' | 'disabled'
+    selectedText: string | null; imageBase64: string | null; imageMediaType: string | null; pageIndex: number
   } | null>(null)
 
-  const setAppSettingsState = useCallback((next: AppSettings) => {
-    appSettingsRef.current = next
-    setAppSettings(next)
-  }, [])
+  const setAppSettingsState = useCallback((next: AppSettings) => { appSettingsRef.current = next; setAppSettings(next) }, [])
+  const applySetupStatus = useCallback((next: SetupStatus) => { setSetupStatus(next); setMineruReachable(next.mineru_reachable) }, [])
+  const showError = useCallback((msg: string) => { toast.error(msg) }, [])
+  const runDesktopAction = useCallback(
+    (fn: () => Promise<void>, errMsg: string, previewNotice: string | null = PREVIEW_MODE_NOTICE) =>
+      runWithErrorToast(fn, errMsg, showError, { requireDesktop: true, onPreview: () => { if (previewNotice) toast.info(previewNotice) } }),
+    [showError],
+  )
+  const runSafe = useCallback((fn: () => Promise<void>, errMsg: string) => runWithErrorToast(fn, errMsg, showError), [showError])
 
-  const applySetupStatus = useCallback((next: SetupStatus) => {
-    setSetupStatus(next)
-    setMineruReachable(next.mineru_reachable)
-  }, [])
+  const clearActiveStream = useCallback(() => {
+    activeStreamMsgIdRef.current = null
+    if (streamBufRef.current.raf !== null) { cancelAnimationFrame(streamBufRef.current.raf); streamBufRef.current.raf = null }
+    streamBufRef.current = { content: '', reasoning: '', raf: null }
+    streamStore.reset()
+  }, [streamStore])
 
   useEffect(() => {
     setEffectiveTheme(applyTheme(theme))
     return theme === 'system' ? subscribeSystemThemeChange(() => setEffectiveTheme(applyTheme('system'))) : undefined
   }, [theme])
 
-  // Subscribe to backend `"companion-stream"` token deltas (rAF-batched).
+  // Subscribe to backend `"companion-stream"` deltas -> update external store only (0 `<App>` re-renders).
   useEffect(() => {
     if (!desktopConnected) return
     let unlisten: (() => void) | null = null
     let cancelled = false
-
     const flush = () => {
       streamBufRef.current.raf = null
       const msgId = activeStreamMsgIdRef.current
       if (!msgId) return
-      const { content, reasoning } = streamBufRef.current
-      setCompanionMessages((prev) =>
-        prev.map((m) =>
-          m.id === msgId ? { ...m, content: content || m.content, reasoning_content: reasoning || m.reasoning_content, streaming: true } : m,
-        ),
-      )
+      streamStore.set({ msgId, content: streamBufRef.current.content, reasoning: streamBufRef.current.reasoning })
     }
-
-    bindTauriListener(
+    bindTauriEvent(
       listenCompanionStream,
       (evt: CompanionStreamEvent) => {
         if (!activeStreamMsgIdRef.current) return
@@ -270,7 +206,7 @@ export function App() {
           return
         } else if (evt.kind === 'error' && evt.text) {
           const msgId = activeStreamMsgIdRef.current
-          activeStreamMsgIdRef.current = null
+          clearActiveStream()
           if (msgId) setCompanionMessages((prev) => prev.filter((m) => m.id !== msgId))
           setCompanionError(evt.text)
           return
@@ -280,13 +216,12 @@ export function App() {
       () => cancelled,
       (fn) => { unlisten = fn },
     )
-
     return () => {
       cancelled = true
       if (streamBufRef.current.raf !== null) { cancelAnimationFrame(streamBufRef.current.raf); streamBufRef.current.raf = null }
       if (unlisten) void Promise.resolve(unlisten()).catch(() => {})
     }
-  }, [desktopConnected])
+  }, [desktopConnected, streamStore, clearActiveStream])
 
   const syncSettingsSummary = useCallback((settings: AppSettings) => {
     if (!settings?.service_hub) return
@@ -294,14 +229,11 @@ export function App() {
     setAppSettingsState(settings)
     setOfflineLock(settings.service_hub.offline_lock)
     const nextLang = settings.service_hub.translation_target_lang?.trim() || 'auto'
-    if (nextLang !== prevLang) {
-      translationTargetLangRef.current = nextLang
-      setTranslations({})
-    }
+    if (nextLang !== prevLang) { translationTargetLangRef.current = nextLang; setTranslations({}) }
     if (settings.service_hub.custom_cloud_gateways !== undefined) {
-      const customGateways = settings.service_hub.custom_cloud_gateways
-      setProviders((prev) => resolveProvidersWithCustomGateways(prev, customGateways))
-      setOcrDescriptors((prev) => mergeCustomCloudOcrDescriptors(prev, customGateways))
+      const gws = settings.service_hub.custom_cloud_gateways
+      setProviders((prev) => resolveProvidersWithCustomGateways(prev, gws))
+      setOcrDescriptors((prev) => mergeCustomCloudOcrDescriptors(prev, gws))
     }
     const nextTrKey = computeTranslationRouteKey(settings)
     if (lastTranslationRouteKeyRef.current && lastTranslationRouteKeyRef.current !== nextTrKey) {
@@ -312,17 +244,11 @@ export function App() {
 
     const chatRoute = settings.service_hub.routes.find((r) => r.capability === 'chat')
     setChatModelLabel(formatChatRouteLabel(settings))
-    const chatProviderId = chatRoute?.provider_id ?? null
-    const overrideDefaultModel = chatProviderId ? settings.service_hub.provider_overrides?.[chatProviderId]?.default_model?.trim() : null
-    const isCustomCloudChat = isCustomCloudGatewayId(chatProviderId)
-    const customCloudDefaultModels = isCustomCloudChat
-      ? (settings.service_hub.custom_cloud_gateways?.find((gw) => gw.id === chatProviderId)?.default_models ?? [])
-      : []
-    const customGatewayNeedsModel = Boolean(
-      (chatProviderId === 'custom_local' || (isCustomCloudChat && customCloudDefaultModels.length === 0)) &&
-        !chatRoute?.model_id?.trim() && !overrideDefaultModel,
-    )
-    setChatModelConfigured(Boolean(chatRoute?.enabled && chatRoute.target !== 'disabled' && chatProviderId && !customGatewayNeedsModel))
+    const chatPid = chatRoute?.provider_id ?? null
+    const overrideDefault = chatPid ? settings.service_hub.provider_overrides?.[chatPid]?.default_model?.trim() : null
+    const customCloudModels = isCustomCloudGatewayId(chatPid) ? (settings.service_hub.custom_cloud_gateways?.find((gw) => gw.id === chatPid)?.default_models ?? []) : []
+    const needsModel = Boolean((chatPid === 'custom_local' || (isCustomCloudGatewayId(chatPid) && customCloudModels.length === 0)) && !chatRoute?.model_id?.trim() && !overrideDefault)
+    setChatModelConfigured(Boolean(chatRoute?.enabled && chatRoute.target !== 'disabled' && chatPid && !needsModel))
   }, [setAppSettingsState])
 
   const applyChatReadiness = useCallback((readiness: ChatReadinessStatus, settings?: AppSettings | null) => {
@@ -333,8 +259,7 @@ export function App() {
   }, [])
 
   const refreshChatModelConfigured = useCallback(async (settings?: AppSettings) => {
-    try { applyChatReadiness(await ipc.checkChatReadiness(), settings) }
-    catch { setChatModelConfigured(false) }
+    try { applyChatReadiness(await ipc.checkChatReadiness(), settings) } catch { setChatModelConfigured(false) }
   }, [applyChatReadiness])
 
   const refreshOvisOcr3Installed = useCallback(async () => {
@@ -342,7 +267,7 @@ export function App() {
     try {
       const catalog = await ipc.listModelCatalog()
       setOvisOcr3Installed(Boolean(catalog.find((item) => item.entry.id === OVIS_OCR3_MODEL_HUB_ID)?.installed))
-    } catch { /* non-fatal catalog probe */ }
+    } catch { /* non-fatal */ }
   }, [desktopConnected])
 
   const refreshSetupStatus = useCallback(async () => {
@@ -351,7 +276,7 @@ export function App() {
     try {
       const next = await ipc.getSetupStatus()
       if (seq === setupRefreshSeqRef.current) applySetupStatus(next)
-    } catch { /* non-fatal setup status refresh */ }
+    } catch { /* non-fatal */ }
   }, [desktopConnected, applySetupStatus])
 
   const syncSettingsAndRefreshSetup = useCallback((settings: AppSettings) => {
@@ -364,223 +289,126 @@ export function App() {
     if (hasLocalOvisOcrRoute(settings.service_hub)) void refreshOvisOcr3Installed()
   }, [syncSettingsSummary, refreshChatModelConfigured, refreshSetupStatus, refreshOvisOcr3Installed])
 
-  const handleInstallUpdate = useCallback(
-    async (tag?: string, opts?: { silent?: boolean }) => {
-      if (!desktopConnected || updateInstalling) return
-      setUpdateInstalling(true)
-      setUpdateError(null)
-      if (opts?.silent) {
-        toast.info(`发现新版本 ${tag ?? ''}，正在后台下载并准备更新…`, { id: 'app-update-progress' })
-      }
-      try {
-        await ipc.installAppUpdate(tag)
-      } catch (err: unknown) {
-        const msg = ipcErrorMessage(err, '下载或安装更新失败。')
-        setUpdateError(msg)
-        toast.error(msg, { id: 'app-update-progress' })
-      } finally {
-        setUpdateInstalling(false)
-      }
-    },
-    [desktopConnected, updateInstalling],
-  )
+  const handleInstallUpdate = useCallback(async (tag?: string, opts?: { silent?: boolean }) => {
+    if (!desktopConnected || updateInstalling) return
+    setUpdateInstalling(true); setUpdateError(null)
+    if (opts?.silent) toast.info(`发现新版本 ${tag ?? ''}，正在后台下载并准备更新…`, { id: 'app-update-progress' })
+    try { await ipc.installAppUpdate(tag) }
+    catch (err: unknown) {
+      const msg = ipcErrorMessage(err, '下载或安装更新失败。')
+      setUpdateError(msg); toast.error(msg, { id: 'app-update-progress' })
+    } finally { setUpdateInstalling(false) }
+  }, [desktopConnected, updateInstalling])
 
-  const handleCheckUpdate = useCallback(
-    async (opts?: { silent?: boolean; allowAutoInstall?: boolean }) => {
-      if (!desktopConnected) {
-        if (!opts?.silent) toast.info(PREVIEW_MODE_NOTICE)
-        return
-      }
-      if (updateChecking) return
-      setUpdateChecking(true)
-      setUpdateError(null)
-      try {
-        const res = await ipc.checkAppUpdate()
-        setUpdateInfo(res)
-        if (res.has_update) {
-          if (opts?.allowAutoInstall && appSettingsRef.current?.updates?.auto_update === true) {
-            void handleInstallUpdate(res.latest_tag, { silent: true })
-          } else {
-            toast.info(`发现新版本 ${res.latest_tag}`, {
-              id: 'app-update-available',
-              action: {
-                label: '查看更新',
-                onClick: () => {
-                  setSettingsTab('advanced')
-                  setActiveNav('settings')
-                },
-              },
-            })
-          }
-        } else if (!opts?.silent) {
-          toast.success(`当前已是最新版本（v${res.current_version.replace(/^v/, '')}）。`)
+  const handleCheckUpdate = useCallback(async (opts?: { silent?: boolean; allowAutoInstall?: boolean }) => {
+    if (!desktopConnected) { if (!opts?.silent) toast.info(PREVIEW_MODE_NOTICE); return }
+    if (updateChecking) return
+    setUpdateChecking(true); setUpdateError(null)
+    try {
+      const res = await ipc.checkAppUpdate()
+      setUpdateInfo(res)
+      if (res.has_update) {
+        if (opts?.allowAutoInstall && appSettingsRef.current?.updates?.auto_update === true) {
+          void handleInstallUpdate(res.latest_tag, { silent: true })
+        } else {
+          toast.info(`发现新版本 ${res.latest_tag}`, { id: 'app-update-available', action: { label: '查看更新', onClick: () => { setSettingsTab('advanced'); setActiveNav('settings') } } })
         }
-      } catch (err: unknown) {
-        if (!opts?.silent) {
-          const msg = ipcErrorMessage(err, '检查更新失败。')
-          setUpdateError(msg)
-          toast.error(msg)
-        }
-      } finally {
-        setUpdateChecking(false)
-      }
-    },
-    [desktopConnected, updateChecking, handleInstallUpdate],
-  )
-  const handleCheckUpdateRef = useRef(handleCheckUpdate)
-  handleCheckUpdateRef.current = handleCheckUpdate
-
-  const runDesktopAction = useCallback(
-    async (fn: () => Promise<void>, errMsg: string, previewNotice: string | null = PREVIEW_MODE_NOTICE) => {
-      if (!desktopConnected) {
-        if (previewNotice) toast.info(previewNotice)
-        return
-      }
-      try {
-        await fn()
-      } catch (err: unknown) {
-        toast.error(ipcErrorMessage(err, errMsg))
-      }
-    },
-    [desktopConnected],
-  )
+      } else if (!opts?.silent) toast.success(`当前已是最新版本（v${res.current_version.replace(/^v/, '')}）。`)
+    } catch (err: unknown) {
+      if (!opts?.silent) { const msg = ipcErrorMessage(err, '检查更新失败。'); setUpdateError(msg); toast.error(msg) }
+    } finally { setUpdateChecking(false) }
+  }, [desktopConnected, updateChecking, handleInstallUpdate])
+  const handleCheckUpdateRef = useRef(handleCheckUpdate); handleCheckUpdateRef.current = handleCheckUpdate
 
   const openSettings = useCallback((tab: ServiceHubTab = 'overview', providerId?: string) => {
-    setSettingsTab(tab)
-    if (providerId) setSettingsProviderId(providerId)
-    setActiveNav('settings')
+    setSettingsTab(tab); if (providerId) setSettingsProviderId(providerId); setActiveNav('settings')
   }, [])
 
   const resetCompanionConversation = useCallback(() => {
+    companionSeqRef.current += 1
+    clearActiveStream()
+    setCompanionLoading(false)
     setConversationId(null)
     setCompanionMessages([])
     setCompanionError(null)
     lastCompanionRequestRef.current = null
-  }, [])
+  }, [clearActiveStream])
 
-  const handleOpenReleasePage = useCallback(
-    (url: string) => runDesktopAction(() => ipc.openReleasePage(url), '打开说明页失败。'),
-    [runDesktopAction],
-  )
+  const handleOpenReleasePage = useCallback((url: string) => runDesktopAction(() => ipc.openReleasePage(url), '打开说明页失败。'), [runDesktopAction])
 
   useEffect(() => {
     if (!desktopConnected) return
-    let cancelled = false
-    let unlisten: (() => void) | null = null
-    bindTauriListener(
+    let cancelled = false, unlisten: (() => void) | null = null
+    bindTauriEvent(
       listenAppUpdateProgress,
       (evt) => {
-        if (cancelled) return
         setUpdateProgress(evt)
         if (evt.stage === 'failed' || evt.stage === 'completed') setUpdateInstalling(false)
-        if (evt.stage === 'failed' && evt.message) {
-          setUpdateError(evt.message)
-          toast.error(evt.message, { id: 'app-update-progress' })
-        } else if (evt.stage === 'completed' && evt.message) {
-          toast.success(evt.message, { id: 'app-update-progress' })
-        }
+        if (evt.stage === 'failed' && evt.message) { setUpdateError(evt.message); toast.error(evt.message, { id: 'app-update-progress' }) }
+        else if (evt.stage === 'completed' && evt.message) toast.success(evt.message, { id: 'app-update-progress' })
       },
       () => cancelled,
       (fn) => { unlisten = fn },
     )
-    return () => {
-      cancelled = true
-      if (unlisten) void Promise.resolve(unlisten()).catch(() => {})
-    }
+    return () => { cancelled = true; if (unlisten) void Promise.resolve(unlisten()).catch(() => {}) }
   }, [desktopConnected])
 
-  // Hydrate AppSettings, workspace data, and readiness probes concurrently on mount (single IPC wave).
-  // Fast local queries update UI immediately without being blocked by slower readiness/health probes.
+  // Concurrent single-wave startup hydration
   useEffect(() => {
     if (!desktopConnected) return
     let cancelled = false
+    const booksP = ipc.listBooks(), excerptsP = ipc.listExcerpts(), nativePdfP = ipc.getNativePdfAvailable()
+    const infoP = ipc.getAppInfo(), settingsP = ipc.getSettings()
+    const readinessP = ipc.checkChatReadiness(), setupP = ipc.getSetupStatus()
 
-    const booksP = ipc.listBooks()
-    const excerptsP = ipc.listExcerpts()
-    const nativePdfP = ipc.getNativePdfAvailable()
-    const infoP = ipc.getAppInfo()
-    const settingsP = ipc.getSettings()
-    const readinessP = ipc.checkChatReadiness()
-    const setupP = ipc.getSetupStatus()
-    const ocrDescriptorsP = ipc.listOcrEngineDescriptors()
+    void ipc.listOcrEngineDescriptors()
+      .then((list) => { if (!cancelled && list.length > 0) setOcrDescriptors(mergeCustomCloudOcrDescriptors(list, appSettingsRef.current?.service_hub.custom_cloud_gateways)) })
+      .catch(() => {})
 
-    void ocrDescriptorsP
-      .then((list) => {
-        if (!cancelled && Array.isArray(list) && list.length > 0) {
-          const customGateways = appSettingsRef.current?.service_hub.custom_cloud_gateways
-          setOcrDescriptors(mergeCustomCloudOcrDescriptors(list, customGateways))
+    const settingsResolved = Promise.allSettled([booksP, excerptsP, nativePdfP, infoP, settingsP]).then(([bRes, eRes, pdfRes, iRes, sRes]) => {
+      if (cancelled) return null
+      let notice: string | null = null
+      if (bRes.status === 'fulfilled') setBooks(bRes.value)
+      else notice = ipcErrorMessage(bRes.reason, '读取资源库失败。')
+      if (eRes.status === 'fulfilled') setExcerpts(eRes.value)
+      setNativePdfAvailable(pdfRes.status === 'fulfilled' ? pdfRes.value : false)
+      if (iRes.status === 'fulfilled') { setOfflineLock(iRes.value.offline_lock); setInfoCloudCount(iRes.value.active_cloud_count); setAppVersion(iRes.value.version) }
+      else notice = ipcErrorMessage(iRes.reason, '读取应用状态失败。')
+      let settings: AppSettings | null = null
+      if (sRes.status === 'fulfilled') {
+        settings = sRes.value
+        setupSyncKeyRef.current = setupSyncKey(settings)
+        syncSettingsSummary(settings)
+        setTheme(settings.theme)
+        if (hasLocalOvisOcrRoute(settings.service_hub)) void refreshOvisOcr3Installed()
+        if (!startupUpdateCheckedRef.current && !settings.service_hub.offline_lock && settings.updates?.auto_check !== false) {
+          startupUpdateCheckedRef.current = true
+          void handleCheckUpdateRef.current({ silent: true, allowAutoInstall: true })
         }
-      })
-      .catch(() => {
-        // fallback descriptors already loaded
-      })
-
-    const settingsResolved = Promise.allSettled([booksP, excerptsP, nativePdfP, infoP, settingsP]).then(
-      ([booksRes, excerptsRes, nativePdfRes, infoRes, settingsRes]) => {
-        if (cancelled) return null
-        let notice: string | null = null
-        if (booksRes.status === 'fulfilled') setBooks(booksRes.value)
-        else notice = ipcErrorMessage(booksRes.reason, '读取资源库失败。')
-        if (excerptsRes.status === 'fulfilled') setExcerpts(excerptsRes.value)
-        setNativePdfAvailable(nativePdfRes.status === 'fulfilled' ? nativePdfRes.value : false)
-        if (infoRes.status === 'fulfilled') {
-          setOfflineLock(infoRes.value.offline_lock)
-          setInfoCloudCount(infoRes.value.active_cloud_count)
-          setAppVersion(infoRes.value.version)
-        } else {
-          notice = ipcErrorMessage(infoRes.reason, '读取应用状态失败。')
-        }
-        let settings: AppSettings | null = null
-        if (settingsRes.status === 'fulfilled') {
-          settings = settingsRes.value
-          setupSyncKeyRef.current = setupSyncKey(settings)
-          syncSettingsSummary(settings)
-          setTheme(settings.theme)
-          if (hasLocalOvisOcrRoute(settings.service_hub)) void refreshOvisOcr3Installed()
-          if (!startupUpdateCheckedRef.current && !settings.service_hub.offline_lock && settings.updates?.auto_check !== false) {
-            startupUpdateCheckedRef.current = true
-            void handleCheckUpdateRef.current({ silent: true, allowAutoInstall: true })
-          }
-        } else {
-          notice = ipcErrorMessage(settingsRes.reason, '读取设置失败。')
-        }
-        if (notice) setIpcNotice(notice)
-        return settings
-      },
-    )
+      } else notice = ipcErrorMessage(sRes.reason, '读取设置失败。')
+      if (notice) setIpcNotice(notice)
+      return settings
+    })
 
     void readinessP
-      .then(async (readiness) => {
-        const settings = await settingsResolved
-        if (!cancelled && settings) applyChatReadiness(readiness, settings)
-      })
-      .catch(async () => {
-        const settings = await settingsResolved
-        if (!cancelled && settings) setChatModelConfigured(false)
-      })
+      .then(async (readiness) => { const s = await settingsResolved; if (!cancelled && s) applyChatReadiness(readiness, s) })
+      .catch(async () => { const s = await settingsResolved; if (!cancelled && s) setChatModelConfigured(false) })
 
     void setupP
       .then(async (status) => {
         if (cancelled) return
         applySetupStatus(status)
-        const settings = await settingsResolved
+        const s = await settingsResolved
         if (cancelled) return
-        if (status.show_setup && !(settings ? hasLocalOvisOcrRoute(settings.service_hub) : false)) setSetupOpen(true)
-        if (status.runtime.runtime_ready && settings && !settings.setup?.completed) {
+        if (status.show_setup && !(s ? hasLocalOvisOcrRoute(s.service_hub) : false)) setSetupOpen(true)
+        if (status.runtime.runtime_ready && s && !s.setup?.completed) {
           try {
-            const saved = await ipc.saveSettings({
-              ...settings,
-              setup: {
-                completed: true, deferred: false, auto_start_mineru: true,
-                mineru_choice: 'local', pack_choice: settings.setup?.pack_choice ?? 'recommended',
-              },
-            })
+            const saved = await ipc.saveSettings({ ...s, setup: { completed: true, deferred: false, auto_start_mineru: true, mineru_choice: 'local', pack_choice: s.setup?.pack_choice ?? 'recommended' } })
             if (!cancelled) syncSettingsSummary(saved)
-          } catch { /* non-fatal setup auto-completion persistence */ }
+          } catch { /* non-fatal */ }
         }
       })
       .catch(() => { if (!cancelled) setMineruReachable(false) })
-
     return () => { cancelled = true }
   }, [desktopConnected, syncSettingsSummary, applyChatReadiness, applySetupStatus, refreshOvisOcr3Installed])
 
@@ -588,35 +416,24 @@ export function App() {
     if (!desktopConnected) return
     let cancelled = false
     const timer = window.setInterval(() => {
-      const nav = activeNavRef.current
-      if (nav !== 'library' && nav !== 'settings') return
-      if (appSettingsRef.current?.service_hub && !hasLocalMineruOcrRoute(appSettingsRef.current.service_hub)) return
-      void ipc.checkMineruHealth()
-        .then((health) => { if (!cancelled) setMineruReachable(health.reachable) })
-        .catch(() => { if (!cancelled) setMineruReachable(false) })
+      if ((activeNavRef.current !== 'library' && activeNavRef.current !== 'settings') || (appSettingsRef.current?.service_hub && !hasLocalMineruOcrRoute(appSettingsRef.current.service_hub))) return
+      void ipc.checkMineruHealth().then((h) => { if (!cancelled) setMineruReachable(h.reachable) }).catch(() => { if (!cancelled) setMineruReachable(false) })
     }, 15_000)
     return () => { cancelled = true; window.clearInterval(timer) }
   }, [desktopConnected])
 
   useEffect(() => {
     if (!desktopConnected) return
-    let unlisten: (() => void) | null = null
-    let cancelled = false
+    let unlisten: (() => void) | null = null, cancelled = false
     let bookRefreshTimer: ReturnType<typeof setTimeout> | null = null
     let offscreenTimer: ReturnType<typeof setTimeout> | null = null
     const pendingOffscreenPages = new Map<string, Set<number>>()
 
-    const mergePageBlocks = (targetBookId: string, targetPageIdx: number, rows: ParsedBlockRow[]) => {
-      if (cancelled || activeBookRef.current?.id !== targetBookId) return
-      setBlocks((prev) =>
-        [...prev.filter((b) => b.page_idx !== targetPageIdx), ...rows].sort((a, b) =>
-          a.page_idx === b.page_idx ? a.block_index - b.block_index : a.page_idx - b.page_idx,
-        ),
-      )
-    }
-
     const fetchAndMergePage = (bId: string, pIdx: number) =>
-      void ipc.getBookBlocks(bId, pIdx).then((rows) => mergePageBlocks(bId, pIdx, rows)).catch(() => {})
+      void ipc.getBookBlocks(bId, pIdx).then((rows) => {
+        if (cancelled || activeBookRef.current?.id !== bId) return
+        setBlocks((prev) => [...prev.filter((b) => b.page_idx !== pIdx), ...rows].sort((a, b) => a.page_idx === b.page_idx ? a.block_index - b.block_index : a.page_idx - b.page_idx))
+      }).catch(() => {})
 
     const scheduleBookListRefresh = () => {
       if (bookRefreshTimer) clearTimeout(bookRefreshTimer)
@@ -626,38 +443,31 @@ export function App() {
         void ipc.listBooks().then((loadedBooks) => {
           if (cancelled) return
           setBooks(loadedBooks)
-          const updated = activeBookRef.current ? loadedBooks.find((book) => book.id === activeBookRef.current?.id) : undefined
+          const updated = activeBookRef.current ? loadedBooks.find((b) => b.id === activeBookRef.current?.id) : undefined
           if (updated) setActiveBook(updated)
         }).catch(() => {})
       }, 300)
     }
 
-    const scheduleOffscreenSync = (targetBookId: string, targetPageIdx: number) => {
-      const set = pendingOffscreenPages.get(targetBookId) ?? new Set<number>()
-      set.add(targetPageIdx)
-      pendingOffscreenPages.set(targetBookId, set)
+    const scheduleOffscreenSync = (bId: string, pIdx: number) => {
+      const set = pendingOffscreenPages.get(bId) ?? new Set<number>()
+      set.add(pIdx); pendingOffscreenPages.set(bId, set)
       if (offscreenTimer) clearTimeout(offscreenTimer)
       offscreenTimer = setTimeout(() => {
         offscreenTimer = null
         if (cancelled) return
-        const entries = Array.from(pendingOffscreenPages.entries())
-        pendingOffscreenPages.clear()
-        for (const [bId, pages] of entries) {
-          if (bId === activeBookRef.current?.id) for (const pIdx of pages) fetchAndMergePage(bId, pIdx)
-        }
+        const entries = Array.from(pendingOffscreenPages.entries()); pendingOffscreenPages.clear()
+        for (const [id, pages] of entries) if (id === activeBookRef.current?.id) for (const p of pages) fetchAndMergePage(id, p)
       }, 300)
     }
 
-    bindTauriListener(
+    bindTauriEvent(
       listenParseJobUpdated,
       (evt) => {
-        if (cancelled) return
         scheduleBookListRefresh()
         if (activeBookRef.current?.id !== evt.book_id) return
         if (evt.page_idx == null) {
-          void ipc.getBookBlocks(evt.book_id, null).then((rows) => {
-            if (!cancelled && activeBookRef.current?.id === evt.book_id) setBlocks(rows)
-          }).catch(() => {})
+          void ipc.getBookBlocks(evt.book_id, null).then((rows) => { if (!cancelled && activeBookRef.current?.id === evt.book_id) setBlocks(rows) }).catch(() => {})
           return
         }
         if (Math.abs(evt.page_idx - pageIdxRef.current) <= 1) fetchAndMergePage(evt.book_id, evt.page_idx)
@@ -677,95 +487,60 @@ export function App() {
   }, [desktopConnected])
 
   const refreshWorkspaceAfterRestore = useCallback(
-    () =>
-      runDesktopAction(
-        async () => {
-          const [loadedBooks, loadedExcerpts, settings] = await Promise.all([
-            ipc.listBooks(),
-            ipc.listExcerpts(),
-            ipc.getSettings(),
-          ])
-          setBooks(loadedBooks)
-          setExcerpts(loadedExcerpts)
-          syncSettingsSummary(settings)
-          setActiveBook(null)
-          setBlocks([])
-          setToc([])
-          setEpubHtml(undefined)
-          setActiveNav('library')
-        },
-        '恢复后刷新资源库失败。',
-        null,
-      ),
+    () => runDesktopAction(async () => {
+      const [loadedBooks, loadedExcerpts, settings] = await Promise.all([ipc.listBooks(), ipc.listExcerpts(), ipc.getSettings()])
+      setBooks(loadedBooks); setExcerpts(loadedExcerpts); syncSettingsSummary(settings)
+      setActiveBook(null); setBlocks([]); setToc([]); setEpubHtml(undefined); setActiveNav('library')
+    }, '恢复后刷新资源库失败。', null),
     [runDesktopAction, syncSettingsSummary],
   )
 
-  const loadBookContext = useCallback(
-    async (book: BookRecord, targetPage: number) => {
-      const seq = ++loadSeqRef.current
-      pageSeqRef.current += 1
-      activeBookRef.current = book
-      pageIdxRef.current = targetPage
-      setActiveBook(book)
-      setPageIdx(targetPage)
-      setActiveBlockId(null)
-      resetCompanionConversation()
-      setTranslations({})
-      setEpubHtml(undefined)
-      if (book.file_format.toLowerCase() === 'epub') setBilingualEnabled(false)
-      if (!desktopConnected) return
-      try {
-        const isEpub = book.file_format === 'epub'
-        const [loadedBlocks, loadedToc, loadedSnaps, loadedConvs, chapter] = await Promise.all([
-          ipc.getBookBlocks(book.id, null),
-          book.file_format === 'pdf' || isEpub ? ipc.getBookToc(book.id) : Promise.resolve([]),
-          ipc.listPageSnapshots(book.id, targetPage),
-          ipc.listConversations(book.id),
-          isEpub ? ipc.getEpubChapter(book.id, targetPage) : Promise.resolve(null),
-        ])
-        if (seq !== loadSeqRef.current) return
-        let nextBlocks = loadedBlocks
-        if (nextBlocks.length === 0 && book.file_format === 'pdf') {
-          try {
-            nextBlocks = await ipc.getBookNativeBlocks(book.id, targetPage)
-          } catch {
-            nextBlocks = []
-          }
-        }
-        if (seq !== loadSeqRef.current) return
-        setBlocks(nextBlocks)
-        setToc(loadedToc)
-        setSnapshots(loadedSnaps)
-        setConversations(loadedConvs)
-        if (chapter) {
-          setEpubHtml(chapter.html)
-          if (chapter.page_count !== book.page_count) {
-            setActiveBook((prev) =>
-              prev && prev.id === book.id ? { ...prev, page_count: chapter.page_count } : prev,
-            )
-          }
-        }
-        void ipc.updateViewportPriority(book.id, [targetPage])
-      } catch (err: unknown) {
-        if (seq !== loadSeqRef.current) return
-        toast.error(ipcErrorMessage(err, '读取文档内容失败。'))
+  const loadBookContext = useCallback(async (book: BookRecord, targetPage: number) => {
+    const seq = ++loadSeqRef.current
+    pageSeqRef.current += 1
+    activeBookRef.current = book; pageIdxRef.current = targetPage
+    setActiveBook(book); setPageIdx(targetPage); setActiveBlockId(null)
+    resetCompanionConversation()
+    setTranslations({}); setEpubHtml(undefined)
+    const isEpub = isEpubBook(book), isPdf = isPdfBook(book)
+    if (isEpub) setBilingualEnabled(false)
+    if (!desktopConnected) return
+    try {
+      const [loadedBlocks, loadedToc, loadedSnaps, loadedConvs, chapter] = await Promise.all([
+        ipc.getBookBlocks(book.id, null),
+        isPdf || isEpub ? ipc.getBookToc(book.id) : Promise.resolve([]),
+        ipc.listPageSnapshots(book.id, targetPage),
+        ipc.listConversations(book.id),
+        isEpub ? ipc.getEpubChapter(book.id, targetPage) : Promise.resolve(null),
+      ])
+      if (seq !== loadSeqRef.current) return
+      let nextBlocks = loadedBlocks
+      if (nextBlocks.length === 0 && isPdf) {
+        try { nextBlocks = await ipc.getBookNativeBlocks(book.id, targetPage) } catch { nextBlocks = [] }
       }
-    },
-    [desktopConnected],
-  )
+      if (seq !== loadSeqRef.current) return
+      setBlocks(nextBlocks); setToc(loadedToc); setSnapshots(loadedSnaps); setConversations(loadedConvs)
+      if (chapter) {
+        setEpubHtml(chapter.html)
+        if (chapter.page_count !== book.page_count) {
+          setActiveBook((prev) => (prev && prev.id === book.id ? { ...prev, page_count: chapter.page_count } : prev))
+        }
+      }
+      void ipc.updateViewportPriority(book.id, [targetPage])
+    } catch (err: unknown) {
+      if (seq === loadSeqRef.current) toast.error(ipcErrorMessage(err, '读取文档内容失败。'))
+    }
+  }, [desktopConnected, resetCompanionConversation])
 
   const persistSettingsPatch = useCallback((patch: Partial<AppSettings>, errorFallback?: string) => {
     if (!appSettingsRef.current) return
     const payload: AppSettings = { ...appSettingsRef.current, ...patch }
     setAppSettingsState(payload)
-    if (!desktopConnected) return
-    void ipc.saveSettings(payload).catch((err: unknown) => {
-      if (errorFallback) toast.error(ipcErrorMessage(err, errorFallback))
-    })
+    if (desktopConnected) void ipc.saveSettings(payload).catch((err: unknown) => { if (errorFallback) toast.error(ipcErrorMessage(err, errorFallback)) })
   }, [desktopConnected, setAppSettingsState])
 
   const handleTypographyChange = useCallback((patch: Partial<ReaderTypography>) => {
-    const next: ReaderTypography = { ...typographyRef.current, ...patch }
+    const next = { ...typographyRef.current, ...patch }
     typographyRef.current = next
     persistSettingsPatch({ typography: next }, '保存排版设置失败。')
   }, [persistSettingsPatch])
@@ -774,81 +549,42 @@ export function App() {
   const handleCycleTheme = useCallback(() => handleSetTheme(THEME_CYCLE[(THEME_CYCLE.indexOf(theme) + 1) % THEME_CYCLE.length]), [theme, handleSetTheme])
   const openBookInReader = useCallback((book: BookRecord) => { void loadBookContext(book, book.last_page_idx); setActiveNav('reader') }, [loadBookContext])
 
-  const handleImportPath = useCallback(
-    (filePath: string) =>
-      runDesktopAction(async () => {
-        const created = await ipc.importBook(filePath)
-        setBooks((prev) => [created, ...prev.filter((b) => b.id !== created.id)])
-        await loadBookContext(created, 0)
-        setActiveNav('reader')
-        toast.success(`已导入：${created.title}`)
-      }, '导入文档失败。'),
-    [runDesktopAction, loadBookContext],
-  )
+  const handleImportPath = useCallback((filePath: string) => runDesktopAction(async () => {
+    const created = await ipc.importBook(filePath)
+    setBooks((prev) => [created, ...prev.filter((b) => b.id !== created.id)])
+    await loadBookContext(created, 0); setActiveNav('reader')
+    toast.success(`已导入：${created.title}`)
+  }, '导入文档失败。'), [runDesktopAction, loadBookContext])
 
-  const handleImportBook = useCallback(
-    () =>
-      runDesktopAction(
-        async () => {
-          const { open: openDialog } = await import('@tauri-apps/plugin-dialog')
-          const selected = await openDialog({
-            multiple: false,
-            filters: [{ name: '文档', extensions: ['pdf', 'epub', 'png', 'jpg', 'jpeg', 'webp'] }],
-          })
-          if (!selected || Array.isArray(selected)) return
-          await handleImportPath(selected)
-        },
-        '导入文档失败。',
-        '浏览器预览模式：导入本地 PDF / EPUB / 图片需在桌面端执行。',
-      ),
-    [runDesktopAction, handleImportPath],
-  )
+  const handleImportBook = useCallback(() => runDesktopAction(async () => {
+    const { open: openDialog } = await import('@tauri-apps/plugin-dialog')
+    const selected = await openDialog({ multiple: false, filters: [{ name: '文档', extensions: ['pdf', 'epub', 'png', 'jpg', 'jpeg', 'webp'] }] })
+    if (selected && !Array.isArray(selected)) await handleImportPath(selected)
+  }, '导入文档失败。', '浏览器预览模式：导入本地 PDF / EPUB / 图片需在桌面端执行。'), [runDesktopAction, handleImportPath])
 
   const handleToggleSplitPip = useCallback(() => {
     const current = activeBookRef.current
-    if (current?.file_format.toLowerCase() === 'epub') {
-      toast.info('EPUB 文档使用单栏阅读，无需分屏或画中画。')
-      return
-    }
-    if (activeNavRef.current !== 'reader') {
-      if (!current) return
-      setActiveNav('reader')
-    }
-    handleTypographyChange({
-      view_mode: typographyRef.current.view_mode === 'split' ? 'pip' : 'split',
-    })
+    if (isEpubBook(current)) { toast.info('EPUB 文档使用单栏阅读，无需分屏或画中画。'); return }
+    if (activeNavRef.current !== 'reader') { if (!current) return; setActiveNav('reader') }
+    handleTypographyChange({ view_mode: typographyRef.current.view_mode === 'split' ? 'pip' : 'split' })
   }, [handleTypographyChange])
 
   const handleToggleBilingual = useCallback(() => {
-    const current = activeBookRef.current
-    if (current?.file_format.toLowerCase() === 'epub') {
-      toast.info('EPUB 章节暂不支持交错双语模式。')
-      return
-    }
-    if (!bilingualEnabled && blocks.length === 0) {
-      toast.info('当前文档还没有可翻译的文本。扫描件需要先完成解析。')
-      return
-    }
+    if (isEpubBook(activeBookRef.current)) { toast.info('EPUB 章节暂不支持交错双语模式。'); return }
+    if (!bilingualEnabled && blocks.length === 0) { toast.info('当前文档还没有可翻译的文本。扫描件需要先完成解析。'); return }
     setBilingualEnabled((v) => !v)
   }, [bilingualEnabled, blocks.length])
 
-  // Global macOS shortcuts: Cmd+K palette, Cmd+O import, Cmd+, settings, Cmd+\ split/PiP, Cmd+L companion
   useEffect(() => {
     const shortcuts: Record<string, () => void> = {
-      k: () => setPaletteOpen((v) => !v),
-      o: () => void handleImportBook(),
-      ',': () => setActiveNav('settings'),
-      '\\': () => handleToggleSplitPip(),
-      l: () => { if (activeNavRef.current !== 'reader') setActiveNav('reader'); setCompanionOpen((v) => !v) },
+      k: () => setPaletteOpen((v) => !v), o: () => void handleImportBook(), ',': () => setActiveNav('settings'),
+      '\\': () => handleToggleSplitPip(), l: () => { if (activeNavRef.current !== 'reader') setActiveNav('reader'); setCompanionOpen((v) => !v) },
     }
-    function onKeyDown(e: KeyboardEvent) {
+    const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return
-      const key = e.key.toLowerCase()
-      const action = shortcuts[key]
-      if (!action) return
-      if ((key === '\\' || key === 'l') && activeNavRef.current !== 'reader' && !activeBookRef.current) return
-      e.preventDefault()
-      action()
+      const key = e.key.toLowerCase(), action = shortcuts[key]
+      if (!action || ((key === '\\' || key === 'l') && activeNavRef.current !== 'reader' && !activeBookRef.current)) return
+      e.preventDefault(); action()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
@@ -860,16 +596,8 @@ export function App() {
     try {
       const persisted = await ipc.setOfflineLock(checked)
       setOfflineLock(persisted)
-      if (appSettingsRef.current) {
-        setAppSettingsState({
-          ...appSettingsRef.current,
-          service_hub: { ...appSettingsRef.current.service_hub, offline_lock: persisted },
-        })
-      }
-    } catch (err: unknown) {
-      setOfflineLock(!checked)
-      toast.error(ipcErrorMessage(err, '更新离线锁失败。'))
-    }
+      if (appSettingsRef.current) setAppSettingsState({ ...appSettingsRef.current, service_hub: { ...appSettingsRef.current.service_hub, offline_lock: persisted } })
+    } catch (err: unknown) { setOfflineLock(!checked); toast.error(ipcErrorMessage(err, '更新离线锁失败。')) }
   }
 
   async function handleApplyPreset(presetId: PresetId) {
@@ -877,8 +605,7 @@ export function App() {
     if (!desktopConnected) {
       const current = appSettingsRef.current ?? createDefaultAppSettings(activePreset)
       syncSettingsSummary({ ...current, service_hub: applyPresetToConfig(current.service_hub, FALLBACK_PRESETS[presetId], presetId) })
-      toast.success('已切换场景预设（预览模式）')
-      return
+      toast.success('已切换场景预设（预览模式）'); return
     }
     await runSafe(async () => {
       const bundle = await ipc.getPresets()
@@ -888,92 +615,47 @@ export function App() {
     }, '切换预设失败。')
   }
 
-  const runSafe = async (fn: () => Promise<void>, errMsg: string) => {
-    try {
-      await fn()
-    } catch (err: unknown) {
-      toast.error(ipcErrorMessage(err, errMsg))
-    }
-  }
-
-  const handleDeleteBook = (bookId: string) =>
-    runSafe(async () => {
-      if (desktopConnected) await ipc.deleteBook(bookId)
-      setBooks((prev) => prev.filter((b) => b.id !== bookId))
-      if (desktopConnected && activeBook?.id === bookId) {
-        setActiveBook(null)
-        setBlocks([])
-        setToc([])
-        setSnapshots([])
-      }
-      toast.success('已移除文档')
-    }, '删除文档失败。')
+  const handleDeleteBook = (bookId: string) => runSafe(async () => {
+    if (desktopConnected) await ipc.deleteBook(bookId)
+    setBooks((prev) => prev.filter((b) => b.id !== bookId))
+    if (desktopConnected && activeBook?.id === bookId) { setActiveBook(null); setBlocks([]); setToc([]); setSnapshots([]) }
+    toast.success('已移除文档')
+  }, '删除文档失败。')
 
   async function handleChangePage(nextPage: number) {
     const targetBook = activeBookRef.current
     const pageSeq = ++pageSeqRef.current
-    pageIdxRef.current = nextPage
-    setPageIdx(nextPage)
+    pageIdxRef.current = nextPage; setPageIdx(nextPage)
     if (!desktopConnected || !targetBook) return
     const targetBookId = targetBook.id
     void ipc.updateBookProgress(targetBookId, nextPage)
-    setBooks((prev) =>
-      prev.map((book) =>
-        book.id === targetBookId
-          ? { ...book, last_page_idx: nextPage, updated_at: Date.now() }
-          : book,
-      ),
-    )
-    setActiveBook((prev) =>
-      prev && prev.id === targetBookId ? { ...prev, last_page_idx: nextPage } : prev,
-    )
+    setBooks((prev) => prev.map((b) => (b.id === targetBookId ? { ...b, last_page_idx: nextPage, updated_at: Date.now() } : b)))
+    setActiveBook((prev) => (prev && prev.id === targetBookId ? { ...prev, last_page_idx: nextPage } : prev))
     void ipc.updateViewportPriority(targetBookId, [nextPage])
-    const isEpub = targetBook.file_format === 'epub'
+    const isEpub = isEpubBook(targetBook)
     const [snapsRes, chapterRes] = await Promise.allSettled([
       ipc.listPageSnapshots(targetBookId, nextPage),
       isEpub ? ipc.getEpubChapter(targetBookId, nextPage) : Promise.resolve(null),
     ])
-    if (
-      pageSeq !== pageSeqRef.current ||
-      activeBookRef.current?.id !== targetBookId ||
-      pageIdxRef.current !== nextPage
-    ) {
-      return
-    }
+    if (pageSeq !== pageSeqRef.current || activeBookRef.current?.id !== targetBookId || pageIdxRef.current !== nextPage) return
     if (snapsRes.status === 'fulfilled') setSnapshots(snapsRes.value)
     if (isEpub) {
-      if (chapterRes.status === 'fulfilled' && chapterRes.value) {
-        setEpubHtml(chapterRes.value.html)
-      } else if (chapterRes.status === 'rejected') {
-        toast.error(ipcErrorMessage(chapterRes.reason, '读取 EPUB 章节失败。'))
-      }
+      if (chapterRes.status === 'fulfilled' && chapterRes.value) setEpubHtml(chapterRes.value.html)
+      else if (chapterRes.status === 'rejected') toast.error(ipcErrorMessage(chapterRes.reason, '读取 EPUB 章节失败。'))
     }
   }
 
-  const handleQuickRoutingOpenChange = useCallback(
-    (isOpen: boolean) => {
-      if (!isOpen || !desktopConnected) return
-      void ipc
-        .listProviders()
-        .then((list) => {
-          if (list.length > 0) {
-            const customGateways = appSettingsRef.current?.service_hub.custom_cloud_gateways
-            setProviders(resolveProvidersWithCustomGateways(list, customGateways))
-          }
-        })
-        .catch(() => {})
-    },
-    [desktopConnected],
-  )
+  const handleQuickRoutingOpenChange = useCallback((isOpen: boolean) => {
+    if (!isOpen || !desktopConnected) return
+    void ipc.listProviders()
+      .then((list) => { if (list.length > 0) setProviders(resolveProvidersWithCustomGateways(list, appSettingsRef.current?.service_hub.custom_cloud_gateways)) })
+      .catch(() => {})
+  }, [desktopConnected])
 
   const resolveLatestSettingsForWrite = useCallback(async (): Promise<AppSettings | null> => {
     if (appSettingsRef.current) return appSettingsRef.current
     if (!desktopConnected) return createDefaultAppSettings(activePreset)
-    try {
-      const loaded = await ipc.getSettings()
-      setAppSettingsState(loaded)
-      return loaded
-    } catch { return null }
+    try { const loaded = await ipc.getSettings(); setAppSettingsState(loaded); return loaded } catch { return null }
   }, [activePreset, desktopConnected, setAppSettingsState])
 
   const handleQuickRouteUpdate = useCallback(async (capability: CapabilityId, nextRoute: CapabilityRoute) => {
@@ -981,81 +663,40 @@ export function App() {
     try {
       const current = await resolveLatestSettingsForWrite()
       if (!current) { toast.error('当前配置尚未加载完成，请稍后重试。'); return }
-      const nextHub =
-        capability === 'ocr'
-          ? { ...withSyncedOcrRoute(current.service_hub, nextRoute, ocrDescriptors), preset: 'custom' as const }
-          : {
-              ...current.service_hub, preset: 'custom' as const,
-              routes: current.service_hub.routes.some((r) => r.capability === capability)
-                ? current.service_hub.routes.map((r) => (r.capability === capability ? nextRoute : r))
-                : [...current.service_hub.routes, nextRoute],
-            }
-      const nextSettings: AppSettings = { ...current, service_hub: nextHub }
+      const nextSettings: AppSettings = { ...current, service_hub: mergeRouteUpdate(current.service_hub, capability, nextRoute, ocrDescriptors) }
       if (!desktopConnected) { syncSettingsSummary(nextSettings); return }
       syncSettingsAndRefreshSetup(await ipc.saveSettings(nextSettings))
-    } catch (err: unknown) {
-      toast.error(ipcErrorMessage(err, '更新能力路由失败。'))
-    } finally {
-      if (desktopConnected) setQuickRoutingSaving(false)
-    }
+    } catch (err: unknown) { toast.error(ipcErrorMessage(err, '更新能力路由失败。')) }
+    finally { if (desktopConnected) setQuickRoutingSaving(false) }
   }, [desktopConnected, ocrDescriptors, resolveLatestSettingsForWrite, syncSettingsAndRefreshSetup, syncSettingsSummary])
 
   const handleTranslationTargetLangChange = useCallback(async (nextLang: string) => {
     const normalized = nextLang.trim() || 'auto'
-    translationTargetLangRef.current = normalized
-    setTranslations({})
+    translationTargetLangRef.current = normalized; setTranslations({})
     const current = await resolveLatestSettingsForWrite()
     if (!current) { toast.error('当前配置尚未加载完成，请稍后重试。'); return }
     const nextSettings: AppSettings = { ...current, service_hub: { ...current.service_hub, translation_target_lang: normalized } }
     setAppSettingsState(nextSettings)
-    if (!desktopConnected) return
-    await runSafe(async () => syncSettingsSummary(await ipc.saveSettings(nextSettings)), '保存翻译目标语言失败。')
-  }, [desktopConnected, resolveLatestSettingsForWrite, setAppSettingsState, syncSettingsSummary])
+    if (desktopConnected) await runSafe(async () => syncSettingsSummary(await ipc.saveSettings(nextSettings)), '保存翻译目标语言失败。')
+  }, [desktopConnected, resolveLatestSettingsForWrite, setAppSettingsState, syncSettingsSummary, runSafe])
 
-  const handleRequestTranslateVisible = useCallback(
-    async (visibleBlocks: ParsedBlockRow[]): Promise<boolean> => {
-      const targetBook = activeBookRef.current
-      if (!desktopConnected || !targetBook || visibleBlocks.length === 0) return false
-      const targetBookId = targetBook.id
-      const requestedTargetLang = translationTargetLangRef.current || 'auto'
-      const requestedRouteKey = lastTranslationRouteKeyRef.current
-      const pendingKeyFor = (blockId: string) =>
-        `${targetBookId}::${requestedTargetLang}::${requestedRouteKey}::${blockId}`
-      const blocksToTranslate = visibleBlocks.filter(
-        (b) => !inFlightTranslationKeysRef.current.has(pendingKeyFor(b.id)),
-      )
-      if (blocksToTranslate.length === 0) return true
-      const claimedKeys = blocksToTranslate.map((b) => pendingKeyFor(b.id))
-      for (const k of claimedKeys) inFlightTranslationKeysRef.current.add(k)
-      try {
-        const res = await ipc.translateBlocks(
-          targetBookId,
-          blocksToTranslate.map((b) => ({ block_id: b.id, page_idx: b.page_idx, text: b.text })),
-          'auto',
-          requestedTargetLang,
-        )
-        if (
-          activeBookRef.current?.id !== targetBookId ||
-          translationTargetLangRef.current !== requestedTargetLang ||
-          lastTranslationRouteKeyRef.current !== requestedRouteKey
-        ) {
-          return false
-        }
-        setTranslations((prev) => {
-          const next = { ...prev }
-          for (const item of res) next[item.block_id] = item
-          return next
-        })
-        return true
-      } catch (err: unknown) {
-        toast.error(ipcErrorMessage(err, '翻译请求失败。'))
-        return false
-      } finally {
-        for (const k of claimedKeys) inFlightTranslationKeysRef.current.delete(k)
-      }
-    },
-    [desktopConnected],
-  )
+  const handleRequestTranslateVisible = useCallback(async (visibleBlocks: ParsedBlockRow[]): Promise<boolean> => {
+    const targetBook = activeBookRef.current
+    if (!desktopConnected || !targetBook || visibleBlocks.length === 0) return false
+    const targetBookId = targetBook.id, targetLang = translationTargetLangRef.current || 'auto', routeKey = lastTranslationRouteKeyRef.current
+    const keyOf = (id: string) => `${targetBookId}::${targetLang}::${routeKey}::${id}`
+    const pending = visibleBlocks.filter((b) => !inFlightTranslationKeysRef.current.has(keyOf(b.id)))
+    if (!pending.length) return true
+    const claimed = pending.map((b) => keyOf(b.id))
+    for (const k of claimed) inFlightTranslationKeysRef.current.add(k)
+    try {
+      const res = await ipc.translateBlocks(targetBookId, pending.map((b) => ({ block_id: b.id, page_idx: b.page_idx, text: b.text })), 'auto', targetLang)
+      if (activeBookRef.current?.id !== targetBookId || translationTargetLangRef.current !== targetLang || lastTranslationRouteKeyRef.current !== routeKey) return false
+      setTranslations((prev) => { const next = { ...prev }; for (const item of res) next[item.block_id] = item; return next })
+      return true
+    } catch (err: unknown) { toast.error(ipcErrorMessage(err, '翻译请求失败。')); return false }
+    finally { for (const k of claimed) inFlightTranslationKeysRef.current.delete(k) }
+  }, [desktopConnected])
 
   async function handleSendCompanion(
     question: string, thinkingMode: 'default' | 'enabled' | 'disabled',
@@ -1065,32 +706,30 @@ export function App() {
     const effectiveSelection = opts && 'selectedText' in opts ? opts.selectedText ?? null : attachedSelection
     const effectiveImageBase64 = opts && 'imageBase64' in opts ? opts.imageBase64 ?? null : attachedRegionImage
     const effectiveImageMediaType = opts && 'imageMediaType' in opts ? opts.imageMediaType ?? null : effectiveImageBase64 ? 'image/png' : null
-    lastCompanionRequestRef.current = {
-      question, thinkingMode, selectedText: effectiveSelection,
-      imageBase64: effectiveImageBase64, imageMediaType: effectiveImageMediaType, pageIndex: pageIdxRef.current,
-    }
+    lastCompanionRequestRef.current = { question, thinkingMode, selectedText: effectiveSelection, imageBase64: effectiveImageBase64, imageMediaType: effectiveImageMediaType, pageIndex: pageIdxRef.current }
     const userMsg: CompanionMessage = { id: `u_${Date.now()}`, role: 'user', content: question }
     if (!desktopConnected) {
       setCompanionMessages((prev) => [...prev, userMsg])
       setCompanionError('浏览器预览模式：伴读问答需在桌面端连接模型后使用。')
       return
     }
+    const reqSeq = ++companionSeqRef.current
+    const reqBookId = activeBookRef.current?.id ?? null
     const streamMsgId = `s_${Date.now()}`
+    clearActiveStream()
     activeStreamMsgIdRef.current = streamMsgId
-    streamBufRef.current = { content: '', reasoning: '', raf: null }
     setCompanionMessages((prev) => [...prev, userMsg, { id: streamMsgId, role: 'assistant', content: '', streaming: true }])
     setCompanionLoading(true)
     try {
       const reply = await ipc.askCompanion({
-        book_id: activeBook?.id ?? null, conversation_id: conversationId, question,
+        book_id: reqBookId, conversation_id: conversationId, question,
         selected_text: effectiveSelection, image_base64: effectiveImageBase64,
         image_media_type: effectiveImageMediaType, thinking_mode: thinkingMode,
       })
-      activeStreamMsgIdRef.current = null
+      if (reqSeq !== companionSeqRef.current) return
+      clearActiveStream()
       setConversationId(reply.conversation_id)
-      setAttachedSelection(null)
-      setAttachedRegionLabel(null)
-      setAttachedRegionImage(null)
+      setAttachedSelection(null); setAttachedRegionLabel(null); setAttachedRegionImage(null)
       setCompanionMessages((prev) =>
         prev.map((m) =>
           m.id === streamMsgId
@@ -1098,151 +737,99 @@ export function App() {
             : m,
         ),
       )
-      if (activeBook) void ipc.listConversations(activeBook.id).then(setConversations).catch(() => {})
+      if (reqBookId) {
+        void ipc.listConversations(reqBookId).then((list) => { if (reqSeq === companionSeqRef.current) setConversations(list) }).catch(() => {})
+      }
     } catch (err: unknown) {
-      activeStreamMsgIdRef.current = null
+      if (reqSeq !== companionSeqRef.current) return
+      clearActiveStream()
       setCompanionMessages((prev) => prev.filter((m) => m.id !== streamMsgId))
       setCompanionError(ipcErrorMessage(err, '伴读问答失败。'))
     } finally {
-      setCompanionLoading(false)
+      if (reqSeq === companionSeqRef.current) setCompanionLoading(false)
     }
   }
 
   const handleSelectConversation = (convId: string) => {
-    setConversationId(convId)
-    setCompanionError(null)
+    const reqSeq = ++companionSeqRef.current
+    clearActiveStream(); setCompanionLoading(false); setConversationId(convId); setCompanionError(null)
     if (!desktopConnected) return
     return runSafe(async () => {
       const rows = await ipc.listMessages(convId)
-      setCompanionMessages(
-        rows.map((r) => {
-          let citations: CitationCandidate[] = []
-          try { citations = JSON.parse(r.citations_json) as CitationCandidate[] } catch { citations = [] }
-          return { id: r.id, role: r.role === 'user' ? 'user' : 'assistant', content: r.content, reasoning_content: r.reasoning_content, citations }
-        }),
-      )
+      if (reqSeq !== companionSeqRef.current) return
+      setCompanionMessages(rows.map((r) => {
+        let citations: CitationCandidate[] = []
+        try { citations = JSON.parse(r.citations_json) as CitationCandidate[] } catch { citations = [] }
+        return { id: r.id, role: r.role === 'user' ? 'user' : 'assistant', content: r.content, reasoning_content: r.reasoning_content, citations }
+      }))
     }, '读取历史对话失败。')
   }
 
-  const handleDeleteConversation = (convId: string) =>
-    runDesktopAction(
-      async () => {
-        await ipc.deleteConversation(convId)
-        setConversations((prev) => prev.filter((c) => c.id !== convId))
-        if (conversationId === convId) {
-          setConversationId(null)
-          setCompanionMessages([])
-        }
-        toast.success('已删除对话')
-      },
-      '删除对话失败。',
-      null,
-    )
+  const handleDeleteConversation = (convId: string) => runDesktopAction(async () => {
+    await ipc.deleteConversation(convId)
+    setConversations((prev) => prev.filter((c) => c.id !== convId))
+    if (conversationId === convId) resetCompanionConversation()
+    toast.success('已删除对话')
+  }, '删除对话失败。', null)
 
   const handleSaveExcerptSelection = (text: string, block: ParsedBlockRow) => {
     if (!activeBook) return
     const now = Date.now()
-    const draft: ExcerptRecord = {
-      id: desktopConnected ? '' : `exc_${now}`,
-      book_id: activeBook.id,
-      page_idx: block.page_idx,
-      block_id: block.id,
-      bbox_json: block.bbox_json,
-      quote_text: text,
-      note_text: '',
-      color: 'amber',
-      created_at: now,
-      updated_at: now,
-    }
+    const draft: ExcerptRecord = { id: desktopConnected ? '' : `exc_${now}`, book_id: activeBook.id, page_idx: block.page_idx, block_id: block.id, bbox_json: block.bbox_json, quote_text: text, note_text: '', color: 'amber', created_at: now, updated_at: now }
     return runSafe(async () => {
       const saved = desktopConnected ? await ipc.saveExcerpt(draft) : draft
-      setExcerpts((prev) => [saved, ...prev])
-      toast.success('已保存摘录')
+      setExcerpts((prev) => [saved, ...prev]); toast.success('已保存摘录')
     }, '保存摘录失败。')
   }
 
-  const handleSaveExcerptNote = (exc: ExcerptRecord, noteText: string) =>
-    runSafe(async () => {
-      const updated: ExcerptRecord = { ...exc, note_text: noteText, updated_at: Date.now() }
-      const saved = desktopConnected ? await ipc.saveExcerpt(updated) : updated
-      setExcerpts((prev) => prev.map((e) => (e.id === exc.id ? saved : e)))
-      toast.success('已保存备注')
-    }, '保存备注失败。')
+  const handleSaveExcerptNote = (exc: ExcerptRecord, noteText: string) => runSafe(async () => {
+    const updated = { ...exc, note_text: noteText, updated_at: Date.now() }
+    const saved = desktopConnected ? await ipc.saveExcerpt(updated) : updated
+    setExcerpts((prev) => prev.map((e) => (e.id === exc.id ? saved : e))); toast.success('已保存备注')
+  }, '保存备注失败。')
 
-  const handleDeleteExcerpt = (excerptId: string) =>
-    runSafe(async () => {
-      if (desktopConnected) await ipc.deleteExcerpt(excerptId)
-      setExcerpts((prev) => prev.filter((e) => e.id !== excerptId))
-      toast.success('已删除摘录')
-    }, '删除摘录失败。')
+  const handleDeleteExcerpt = (excerptId: string) => runSafe(async () => {
+    if (desktopConnected) await ipc.deleteExcerpt(excerptId)
+    setExcerpts((prev) => prev.filter((e) => e.id !== excerptId)); toast.success('已删除摘录')
+  }, '删除摘录失败。')
 
-  const handleExportExcerpts = (bookId: string | null) =>
-    runDesktopAction(async () => {
-      const { save: saveDialog } = await import('@tauri-apps/plugin-dialog')
-      const targetBook = bookId ? books.find((b) => b.id === bookId) : undefined
-      const safeName = targetBook
-        ? `${targetBook.title.replace(/[/\\:*?"<>|]/g, '_').slice(0, 64)}-excerpts.md`
-        : 'folio-excerpts.md'
-      const outputPath = await saveDialog({ defaultPath: safeName, filters: [{ name: 'Markdown', extensions: ['md'] }] })
-      if (!outputPath) return
-      const count = await ipc.exportExcerptsToFile(bookId, outputPath)
-      toast.success(`已导出 ${count} 条摘录至本地文件`)
-    }, '导出摘录失败。')
+  const handleExportExcerpts = (bookId: string | null) => runDesktopAction(async () => {
+    const { save: saveDialog } = await import('@tauri-apps/plugin-dialog')
+    const targetBook = bookId ? books.find((b) => b.id === bookId) : undefined
+    const safeName = targetBook ? `${targetBook.title.replace(/[/\\:*?"<>|]/g, '_').slice(0, 64)}-excerpts.md` : 'folio-excerpts.md'
+    const outputPath = await saveDialog({ defaultPath: safeName, filters: [{ name: 'Markdown', extensions: ['md'] }] })
+    if (!outputPath) return
+    toast.success(`已导出 ${await ipc.exportExcerptsToFile(bookId, outputPath)} 条摘录至本地文件`)
+  }, '导出摘录失败。')
 
   async function handleLookupWord(word: string) {
     const cleaned = cleanLookupPhrase(word)
     if (!cleaned) return
     setDictState({ open: true, query: cleaned, loading: true, result: null, error: null })
-    if (!desktopConnected) {
-      setDictState({ open: true, query: cleaned, loading: false, result: null, error: null })
-      return
-    }
-    try {
-      setDictState({ open: true, query: cleaned, loading: false, result: await ipc.lookupWord(cleaned), error: null })
-    } catch (err: unknown) {
-      setDictState({ open: true, query: cleaned, loading: false, result: null, error: ipcErrorMessage(err, '查词失败。') })
-    }
+    if (!desktopConnected) { setDictState({ open: true, query: cleaned, loading: false, result: null, error: null }); return }
+    try { setDictState({ open: true, query: cleaned, loading: false, result: await ipc.lookupWord(cleaned), error: null }) }
+    catch (err: unknown) { setDictState({ open: true, query: cleaned, loading: false, result: null, error: ipcErrorMessage(err, '查词失败。') }) }
   }
 
   function jumpToBookLocation(bookId: string | null | undefined, targetPage: number, blockId: string | null, forceReaderNav: boolean) {
     const targetBook = bookId ? books.find((b) => b.id === bookId) : undefined
     if (targetBook && activeBook?.id !== targetBook.id) {
       void loadBookContext(targetBook, targetPage).then(() => setActiveBlockId(blockId))
-      setActiveNav('reader')
-      return
+      setActiveNav('reader'); return
     }
-    void handleChangePage(targetPage)
-    setActiveBlockId(blockId)
+    void handleChangePage(targetPage); setActiveBlockId(blockId)
     if (forceReaderNav) setActiveNav('reader')
   }
 
-  const handleJumpToCitation = (cite: CitationCandidate) =>
-    jumpToBookLocation(cite.book_id, cite.page_idx, cite.block_id, false)
-
-  const handleJumpToExcerpt = (exc: ExcerptRecord) =>
-    jumpToBookLocation(exc.book_id, exc.page_idx, exc.block_id ?? null, true)
-
   async function handleReparsePage(tier: ParseTier, overrideProviderId?: string | null) {
-    const book = activeBookRef.current
-    const targetPage = pageIdxRef.current
-    if (!book) {
-      toast.info('请先打开文档')
-      return
-    }
+    const book = activeBookRef.current, targetPage = pageIdxRef.current
+    if (!book) { toast.info('请先打开文档'); return }
+    if (isEpubBook(book)) { toast.info('EPUB 文档已直接索引，无需重排。'); return }
+    if (!desktopConnected) { toast.info(`浏览器预览模式：已模拟第 ${targetPage + 1} 页 ${tier} 档重排。`); return }
     const targetBookId = book.id
-    if (book.file_format.toLowerCase() === 'epub') {
-      toast.info('EPUB 文档已直接索引，无需重排。')
-      return
-    }
-    if (!desktopConnected) {
-      toast.info(`浏览器预览模式：已模拟第 ${targetPage + 1} 页 ${tier} 档重排。`)
-      return
-    }
     setReparsing(true)
     try {
-      const settings = await ipc.getSettings()
-      syncSettingsSummary(settings)
-      const mode = settings.service_hub.default_parse_mode
+      const mode = appSettingsRef.current?.service_hub.default_parse_mode ?? 'auto'
       const res = overrideProviderId
         ? await ipc.reparsePage(targetBookId, targetPage, tier, mode, overrideProviderId)
         : await ipc.reparsePage(targetBookId, targetPage, tier, mode)
@@ -1261,34 +848,22 @@ export function App() {
         })
         if (pageIdxRef.current === targetPage) setSnapshots(res.snapshots)
       }
-      try {
-        const loadedBooks = await ipc.listBooks()
-        setBooks(loadedBooks)
-        const updated = loadedBooks.find((item) => item.id === targetBookId)
-        if (updated && activeBookRef.current?.id === targetBookId) setActiveBook(updated)
-      } catch {
-        const patch = { parse_tier: res.tier, engine_id: res.engine_id }
-        setActiveBook((prev) => (prev && prev.id === targetBookId ? { ...prev, ...patch } : prev))
-        setBooks((prev) => prev.map((item) => (item.id === targetBookId ? { ...item, ...patch } : item)))
-      }
+      const patch = { parse_tier: res.tier, engine_id: res.engine_id }
+      setActiveBook((prev) => (prev && prev.id === targetBookId ? { ...prev, ...patch } : prev))
+      setBooks((prev) => prev.map((item) => (item.id === targetBookId ? { ...item, ...patch } : item)))
       toast.success(`第 ${targetPage + 1} 页已按 ${res.tier} 档重排（${res.blocks.length} 块）`)
-    } catch (err: unknown) {
-      toast.error(ipcErrorMessage(err, '重排当前页失败。'))
-    } finally {
-      setReparsing(false)
-    }
+    } catch (err: unknown) { toast.error(ipcErrorMessage(err, '重排当前页失败。')) }
+    finally { setReparsing(false) }
   }
 
   function handleRegionSelect(rect: NormalizedRect, pIdx: number, cropBase64?: string) {
-    setAttachedRegionLabel(formatRegionLabel(rect, pIdx))
-    setAttachedRegionImage(cropBase64 ?? null)
-    setCompanionOpen(true)
+    setAttachedRegionLabel(formatRegionLabel(rect, pIdx)); setAttachedRegionImage(cropBase64 ?? null); setCompanionOpen(true)
     if (cropBase64) toast.success('已截取框选区域，可输入问题提问')
   }
 
   function canRerunQuickCapability(cap: CapabilityId): boolean {
     if (activeNav !== 'reader' || !activeBook) return false
-    const isEpub = activeBook.file_format.toLowerCase() === 'epub'
+    const isEpub = isEpubBook(activeBook)
     if (cap === 'ocr') return !isEpub
     if (cap === 'translation') return !isEpub && blocks.some((b) => b.page_idx === pageIdx)
     if (cap === 'dictionary') return Boolean(dictState.open && dictState.query.trim())
@@ -1304,25 +879,21 @@ export function App() {
         const baseTier = appSettingsRef.current?.service_hub.default_parse_tier ?? activeBookRef.current?.parse_tier ?? 'standard'
         await handleReparsePage(normalizeTierForEngine(providerId, baseTier, ocrDescriptors), providerId)
       } else if (cap === 'translation') {
-        const currentPageBlocks = blocks.filter((b) => b.page_idx === pageIdxRef.current)
-        if (currentPageBlocks.length === 0) { toast.info('当前页暂无可翻译文本块。'); return }
-        const pageBlockIds = new Set(currentPageBlocks.map((b) => b.id))
-        setTranslations((prev) => { const next = { ...prev }; for (const id of pageBlockIds) delete next[id]; return next })
+        const pageBlocks = blocks.filter((b) => b.page_idx === pageIdxRef.current)
+        if (!pageBlocks.length) { toast.info('当前页暂无可翻译文本块。'); return }
+        const ids = new Set(pageBlocks.map((b) => b.id))
+        setTranslations((prev) => { const next = { ...prev }; for (const id of ids) delete next[id]; return next })
         if (!bilingualEnabled) setBilingualEnabled(true)
-        await handleRequestTranslateVisible(currentPageBlocks)
+        await handleRequestTranslateVisible(pageBlocks)
       } else if (cap === 'dictionary') {
         if (dictState.query.trim()) await handleLookupWord(dictState.query)
       } else if (cap !== 'postprocess') {
         const lastReq = lastCompanionRequestRef.current
         if (!lastReq) { toast.info('暂无可重新执行的伴读提问。'); return }
         setCompanionOpen(true)
-        await handleSendCompanion(lastReq.question, lastReq.thinkingMode, {
-          selectedText: lastReq.selectedText, imageBase64: lastReq.imageBase64, imageMediaType: lastReq.imageMediaType,
-        })
+        await handleSendCompanion(lastReq.question, lastReq.thinkingMode, { selectedText: lastReq.selectedText, imageBase64: lastReq.imageBase64, imageMediaType: lastReq.imageMediaType })
       }
-    } finally {
-      setRerunningCapabilities((prev) => ({ ...prev, [cap]: false }))
-    }
+    } finally { setRerunningCapabilities((prev) => ({ ...prev, [cap]: false })) }
   }
 
   const autoRerunCapabilities: CapabilityId[] = activeNav === 'reader' && activeBook && bilingualEnabled ? ['translation'] : []
@@ -1334,60 +905,39 @@ export function App() {
     () => (isOcrDisabled ? null : ocrRoute?.enabled && ocrRoute.provider_id ? ocrRoute.provider_id : setupStatus?.local_ocr === false ? 'paddleocr_vl' : 'mineru_local'),
     [isOcrDisabled, ocrRoute, setupStatus],
   )
-  const activeOcrDescriptor = useMemo(
-    () => (isOcrDisabled ? DISABLED_OCR_DESCRIPTOR : getOcrEngineDescriptor(activeOcrProviderId, ocrDescriptors)),
-    [isOcrDisabled, activeOcrProviderId, ocrDescriptors],
-  )
+  const activeOcrDescriptor = useMemo(() => (isOcrDisabled ? DISABLED_OCR_DESCRIPTOR : getOcrEngineDescriptor(activeOcrProviderId, ocrDescriptors)), [isOcrDisabled, activeOcrProviderId, ocrDescriptors])
   const activeOcrEngine: ActiveOcrEngine = isOcrDisabled ? 'other'
-    : appSettings?.service_hub
-      ? hasLocalMineruOcrRoute(appSettings.service_hub) ? 'mineru_local' : hasLocalOvisOcrRoute(appSettings.service_hub) ? 'ovis_ocr3' : 'other'
+    : appSettings?.service_hub ? (hasLocalMineruOcrRoute(appSettings.service_hub) ? 'mineru_local' : hasLocalOvisOcrRoute(appSettings.service_hub) ? 'ovis_ocr3' : 'other')
       : setupStatus?.local_ocr === false ? 'other' : 'mineru_local'
   const setupNeeded = Boolean(setupStatus && activeOcrEngine === 'mineru_local' && !setupStatus.runtime.runtime_ready)
   const bookExcerpts = useMemo(() => (activeBook ? excerpts.filter((e) => e.book_id === activeBook.id) : []), [activeBook, excerpts])
-  const activeBookFileUrl = useMemo(
-    () => (activeBook ? `folio://localhost/${encodeURIComponent(activeBook.id)}/source.${activeBook.file_format}` : null),
-    [activeBook],
-  )
-  const effectiveServiceHubConfig = useMemo(
-    () => appSettings?.service_hub ?? { ...createDefaultAppSettings(activePreset).service_hub, offline_lock: offlineLock },
-    [appSettings, activePreset, offlineLock],
-  )
+  const activeBookFileUrl = useMemo(() => (activeBook ? `folio://localhost/${encodeURIComponent(activeBook.id)}/source.${activeBook.file_format}` : null), [activeBook])
+  const effectiveServiceHubConfig = useMemo(() => appSettings?.service_hub ?? { ...createDefaultAppSettings(activePreset).service_hub, offline_lock: offlineLock }, [appSettings, activePreset, offlineLock])
   const translationRouteKey = `${computeTranslationRouteKey(appSettings)}::v${translationRouteVersion}`
 
   return (
     <TooltipProvider>
       <div className="flex h-full w-full flex-col bg-canvas text-ink">
-        {/* Top macOS Overlay Titlebar (streamlined; device baseline moved into Settings) */}
         <header data-tauri-drag-region className="flex h-11 shrink-0 items-center justify-between border-b border-hairline bg-surface pl-[76px] pr-3">
           <div className="flex items-center gap-2.5" data-tauri-drag-region>
             <span className="text-[13px] font-semibold tracking-tight text-ink">{APP_TITLE}</span>
             <span className="h-3.5 w-px bg-hairline" aria-hidden="true" />
             <span className="text-xs text-ink-secondary">{section.heading}</span>
           </div>
-
           <div className="flex items-center gap-2">
             <QuickRoutingPopover
               config={effectiveServiceHubConfig} providers={providers} ocrDescriptors={ocrDescriptors}
-              offlineLock={offlineLock} saving={quickRoutingSaving}
-              onOpenChange={handleQuickRoutingOpenChange} onUpdateRoute={handleQuickRouteUpdate}
-              onRerunCapability={handleRerunQuickCapability} canRerunCapability={canRerunQuickCapability}
+              offlineLock={offlineLock} saving={quickRoutingSaving} onOpenChange={handleQuickRoutingOpenChange}
+              onUpdateRoute={handleQuickRouteUpdate} onRerunCapability={handleRerunQuickCapability} canRerunCapability={canRerunQuickCapability}
               rerunningCapabilities={{
-                ...rerunningCapabilities,
-                ocr: Boolean(rerunningCapabilities.ocr || reparsing),
-                chat: Boolean(rerunningCapabilities.chat || companionLoading),
-                vision_qa: Boolean(rerunningCapabilities.vision_qa || companionLoading),
-                embedding: Boolean(rerunningCapabilities.embedding || companionLoading),
-                reranker: Boolean(rerunningCapabilities.reranker || companionLoading),
+                ...rerunningCapabilities, ocr: Boolean(rerunningCapabilities.ocr || reparsing),
+                chat: Boolean(rerunningCapabilities.chat || companionLoading), vision_qa: Boolean(rerunningCapabilities.vision_qa || companionLoading),
+                embedding: Boolean(rerunningCapabilities.embedding || companionLoading), reranker: Boolean(rerunningCapabilities.reranker || companionLoading),
                 dictionary: Boolean(rerunningCapabilities.dictionary || dictState.loading),
               }}
-              autoRerunCapabilities={autoRerunCapabilities}
-              onOpenDetailedSettings={() => openSettings('routing')}
+              autoRerunCapabilities={autoRerunCapabilities} onOpenDetailedSettings={() => openSettings('routing')}
             />
-
-            <Badge tone={activeCloudCount > 0 ? 'amber' : 'neutral'} data-testid="cloud-count-badge">
-              {STATUS_COPY.activeCloudBadge(activeCloudCount)}
-            </Badge>
-
+            <Badge tone={activeCloudCount > 0 ? 'amber' : 'neutral'} data-testid="cloud-count-badge">{STATUS_COPY.activeCloudBadge(activeCloudCount)}</Badge>
             <div className="flex items-center gap-1.5 rounded-full border border-hairline bg-surface-elevated px-2.5 py-0.5">
               {offlineLock ? <Lock className="h-3 w-3 text-status-ok" aria-hidden="true" /> : <LockOpen className="h-3 w-3 text-ink-muted" aria-hidden="true" />}
               <span className={cn('whitespace-nowrap text-[11px] font-medium', offlineLock ? 'text-status-ok' : 'text-ink-secondary')} data-testid="offline-lock-status">
@@ -1395,7 +945,6 @@ export function App() {
               </span>
               <Switch aria-label={STATUS_COPY.offlineLockToggle} checked={offlineLock} onCheckedChange={handleToggleOfflineLock} />
             </div>
-
             <Tooltip content={`切换外观（当前：${THEME_LABELS[theme]}）`} side="bottom">
               <Button variant="ghost" size="sm" onClick={handleCycleTheme} aria-label={`切换外观（当前：${THEME_LABELS[theme]}）`} data-testid="theme-toggle">
                 <ThemeIcon className="h-3.5 w-3.5" aria-hidden="true" /><span>{THEME_LABELS[theme]}</span>
@@ -1404,21 +953,16 @@ export function App() {
           </div>
         </header>
 
-        {/* Body: 48px Minimal Left Rail + Main Workspace */}
         <div className="flex min-h-0 flex-1">
           <nav aria-label="主导航" className="flex w-12 shrink-0 flex-col items-center justify-between border-r border-hairline bg-surface py-2">
             <div className="flex flex-col items-center gap-1">
               {NAV_ITEMS.map((item) => {
-                const Icon = NAV_ICONS[item.id]
-                const isActive = activeNav === item.id
+                const Icon = NAV_ICONS[item.id], isActive = activeNav === item.id
                 return (
                   <Tooltip key={item.id} content={item.label} side="right">
                     <button
                       type="button" onClick={() => setActiveNav(item.id)} aria-label={item.label} aria-current={isActive ? 'page' : undefined}
-                      className={cn(
-                        'relative flex h-9 w-9 cursor-pointer items-center justify-center rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue',
-                        isActive ? 'border-accent-blue-border bg-accent-blue-soft font-semibold text-accent-blue' : 'border-transparent text-ink-muted hover:bg-surface-elevated hover:text-ink',
-                      )}
+                      className={cn('relative flex h-9 w-9 cursor-pointer items-center justify-center rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue', isActive ? 'border-accent-blue-border bg-accent-blue-soft font-semibold text-accent-blue' : 'border-transparent text-ink-muted hover:bg-surface-elevated hover:text-ink')}
                     >
                       {isActive && <span aria-hidden="true" className="absolute -left-1.5 bottom-1.5 top-1.5 w-0.5 rounded-full bg-accent-blue" />}
                       <Icon className="h-4 w-4" strokeWidth={isActive ? 2.1 : 1.75} aria-hidden="true" />
@@ -1432,12 +976,7 @@ export function App() {
             </div>
           </nav>
 
-          <main
-            className={cn(
-              'flex min-w-0 flex-1 flex-col',
-              activeNav === 'reader' ? 'overflow-hidden p-0' : activeNav === 'settings' ? 'overflow-hidden px-5 pt-4 md:px-6' : 'folio-scroll overflow-y-auto px-5 py-4 md:px-6',
-            )}
-          >
+          <main className={cn('flex min-w-0 flex-1 flex-col', activeNav === 'reader' ? 'overflow-hidden p-0' : activeNav === 'settings' ? 'overflow-hidden px-5 pt-4 md:px-6' : 'folio-scroll overflow-y-auto px-5 py-4 md:px-6')}>
             {ipcNotice && (
               <div role="alert" className={cn('flex items-center justify-between rounded-md border border-amber-highlight/40 bg-amber-soft px-3.5 py-2 text-xs text-ink', activeNav === 'reader' ? 'm-3 mb-0' : 'mb-4')}>
                 <span>{ipcNotice}</span>
@@ -1447,32 +986,25 @@ export function App() {
 
             {activeNav === 'library' ? (
               <LibraryView
-                books={books} activeBookId={activeBook?.id ?? null} desktopConnected={desktopConnected}
-                activePreset={activePreset} activeOcrEngine={activeOcrEngine} activeOcrProviderId={activeOcrProviderId ?? undefined}
-                ocrDescriptors={ocrDescriptors} mineruReachable={mineruReachable} ovisOcr3Installed={ovisOcr3Installed}
-                setupNeeded={setupNeeded} hasConfiguredCloudKey={hasConfiguredCloudKey}
-                onImport={() => void handleImportBook()} onImportPath={handleImportPath}
-                onOpenBook={openBookInReader} onDeleteBook={(id) => void handleDeleteBook(id)}
-                onOpenSettings={openSettings} onOpenSetup={() => setSetupOpen(true)}
-                onDragDropNotice={(msg) => toast.info(msg)}
+                books={books} activeBookId={activeBook?.id ?? null} desktopConnected={desktopConnected} activePreset={activePreset}
+                activeOcrEngine={activeOcrEngine} activeOcrProviderId={activeOcrProviderId ?? undefined} ocrDescriptors={ocrDescriptors}
+                mineruReachable={mineruReachable} ovisOcr3Installed={ovisOcr3Installed} setupNeeded={setupNeeded}
+                hasConfiguredCloudKey={hasConfiguredCloudKey} onImport={() => void handleImportBook()} onImportPath={handleImportPath}
+                onOpenBook={openBookInReader} onDeleteBook={(id) => void handleDeleteBook(id)} onOpenSettings={openSettings}
+                onOpenSetup={() => setSetupOpen(true)} onDragDropNotice={(msg) => toast.info(msg)}
               />
             ) : (
               <Suspense fallback={null}>
                 {activeNav === 'settings' ? (
                   <ServiceHub
-                    offlineLock={offlineLock} initialTab={settingsTab} initialProviderId={settingsProviderId}
-                    typography={typography} ocrDescriptors={ocrDescriptors} appVersion={appVersion}
-                    updateInfo={updateInfo} updateProgress={updateProgress} updateChecking={updateChecking}
-                    updateInstalling={updateInstalling} updateError={updateError}
-                    onCheckUpdate={() => handleCheckUpdate({ silent: false })}
-                    onInstallUpdate={(tag) => handleInstallUpdate(tag)} onOpenReleasePage={handleOpenReleasePage}
-                    onOfflineLockChange={handleToggleOfflineLock} onOfflineLockSync={setOfflineLock}
+                    offlineLock={offlineLock} initialTab={settingsTab} initialProviderId={settingsProviderId} typography={typography}
+                    ocrDescriptors={ocrDescriptors} appVersion={appVersion} updateInfo={updateInfo} updateProgress={updateProgress}
+                    updateChecking={updateChecking} updateInstalling={updateInstalling} updateError={updateError}
+                    onCheckUpdate={() => handleCheckUpdate({ silent: false })} onInstallUpdate={(tag) => handleInstallUpdate(tag)}
+                    onOpenReleasePage={handleOpenReleasePage} onOfflineLockChange={handleToggleOfflineLock} onOfflineLockSync={setOfflineLock}
                     onActiveCloudCountChange={setInfoCloudCount} onTypographyChange={handleTypographyChange}
                     onSettingsLoaded={syncSettingsAndRefreshSetup} onSettingsChange={syncSettingsAndRefreshSetup}
-                    onProvidersChanged={(nextProviders, nextDescriptors) => {
-                      setProviders(nextProviders)
-                      if (nextDescriptors && nextDescriptors.length > 0) setOcrDescriptors(nextDescriptors)
-                    }}
+                    onProvidersChanged={(nextProviders, nextDescriptors) => { setProviders(nextProviders); if (nextDescriptors?.length) setOcrDescriptors(nextDescriptors) }}
                     onSecretsChanged={() => void refreshChatModelConfigured(appSettingsRef.current ?? undefined)}
                     onLibraryRestored={() => void refreshWorkspaceAfterRestore()}
                     onMineruHealthChange={(health) => setMineruReachable(health.reachable)}
@@ -1481,56 +1013,49 @@ export function App() {
                   />
                 ) : activeNav === 'reader' ? (
                   <ReaderView
-                    book={activeBook} pageIdx={pageIdx} blocks={blocks} toc={toc} excerpts={bookExcerpts}
-                    snapshots={snapshots} nativePdfAvailable={nativePdfAvailable} fileUrl={activeBookFileUrl}
-                    epubHtml={epubHtml} effectiveTheme={effectiveTheme} ocrDescriptor={activeOcrDescriptor}
-                    defaultParseTier={appSettings?.service_hub?.default_parse_tier}
+                    book={activeBook} pageIdx={pageIdx} blocks={blocks} toc={toc} excerpts={bookExcerpts} snapshots={snapshots}
+                    nativePdfAvailable={nativePdfAvailable} fileUrl={activeBookFileUrl} epubHtml={epubHtml} effectiveTheme={effectiveTheme}
+                    ocrDescriptor={activeOcrDescriptor} defaultParseTier={appSettings?.service_hub?.default_parse_tier}
                     packChoice={activeOcrEngine === 'mineru_local' ? (appSettings?.setup?.pack_choice ?? setupStatus?.setup.pack_choice ?? 'recommended') : undefined}
-                    translations={translations} bilingualEnabled={bilingualEnabled}
-                    translationTargetLang={translationTargetLang} translationRouteKey={translationRouteKey}
-                    typography={typography} companionOpen={companionOpen} reparsing={reparsing}
+                    translations={translations} bilingualEnabled={bilingualEnabled} translationTargetLang={translationTargetLang}
+                    translationRouteKey={translationRouteKey} typography={typography} companionOpen={companionOpen} reparsing={reparsing}
                     activeBlockId={activeBlockId} searchTrigger={searchTrigger} dictState={dictState}
                     onChangePage={(p) => void handleChangePage(p)}
                     onSelectBlock={(b) => { setActiveBlockId(b.id); if (b.page_idx !== pageIdx) void handleChangePage(b.page_idx) }}
-                    onToggleBilingual={handleToggleBilingual}
-                    onTranslationTargetLangChange={(lang) => void handleTranslationTargetLangChange(lang)}
+                    onToggleBilingual={handleToggleBilingual} onTranslationTargetLangChange={(lang) => void handleTranslationTargetLangChange(lang)}
                     onTypographyChange={handleTypographyChange} onToggleCompanion={() => setCompanionOpen((v) => !v)}
-                    onReparsePage={(tier) => void handleReparsePage(tier)}
-                    onRequestTranslateVisible={handleRequestTranslateVisible}
+                    onReparsePage={(tier) => void handleReparsePage(tier)} onRequestTranslateVisible={handleRequestTranslateVisible}
                     onAskSelection={(text, block) => { setAttachedSelection(text); if (block) setActiveBlockId(block.id); setCompanionOpen(true) }}
                     onSaveExcerptSelection={(text, block) => void handleSaveExcerptSelection(text, block)}
-                    onLookupWord={(w) => void handleLookupWord(w)}
-                    onCloseDict={() => setDictState((s) => ({ ...s, open: false }))}
+                    onLookupWord={(w) => void handleLookupWord(w)} onCloseDict={() => setDictState((s) => ({ ...s, open: false }))}
                     onExplainWordWithCompanion={(word) => {
-                      setDictState((s) => ({ ...s, open: false }))
-                      setAttachedSelection(word)
-                      setCompanionOpen(true)
+                      setDictState((s) => ({ ...s, open: false })); setAttachedSelection(word); setCompanionOpen(true)
                       void handleSendCompanion(`解释词语「${word}」在当前学术语境中的含义。`, 'default', { selectedText: word })
                     }}
-                    onRegionSelect={handleRegionSelect} onJumpToExcerpt={handleJumpToExcerpt}
+                    onRegionSelect={handleRegionSelect}
+                    onJumpToExcerpt={(exc) => jumpToBookLocation(exc.book_id, exc.page_idx, exc.block_id ?? null, true)}
                     onBackToLibrary={() => setActiveNav('library')}
-                    companionSlot={
-                      companionOpen ? (
-                        <Suspense fallback={null}>
-                          <CompanionPanel
-                            bookTitle={activeBook?.title ?? null} messages={companionMessages} loading={companionLoading}
-                            error={companionError} attachedSelection={attachedSelection} attachedRegionLabel={attachedRegionLabel}
-                            conversations={conversations} activeConversationId={conversationId}
-                            modelConfigured={chatModelConfigured} activeModelLabel={chatModelLabel}
-                            onClearSelection={() => { setAttachedSelection(null); setAttachedRegionLabel(null); setAttachedRegionImage(null) }}
-                            onSend={(q, mode) => handleSendCompanion(q, mode)} onJumpToCitation={handleJumpToCitation}
-                            onNewConversation={resetCompanionConversation}
-                            onSelectConversation={(id) => void handleSelectConversation(id)}
-                            onDeleteConversation={(id) => void handleDeleteConversation(id)}
-                            onOpenSettings={() => openSettings('providers')} onClose={() => setCompanionOpen(false)}
-                          />
-                        </Suspense>
-                      ) : undefined
-                    }
+                    companionSlot={companionOpen ? (
+                      <Suspense fallback={null}>
+                        <CompanionPanel
+                          bookTitle={activeBook?.title ?? null} messages={companionMessages} loading={companionLoading}
+                          error={companionError} attachedSelection={attachedSelection} attachedRegionLabel={attachedRegionLabel}
+                          streamStore={streamStore} conversations={conversations} activeConversationId={conversationId}
+                          modelConfigured={chatModelConfigured} activeModelLabel={chatModelLabel}
+                          onClearSelection={() => { setAttachedSelection(null); setAttachedRegionLabel(null); setAttachedRegionImage(null) }}
+                          onSend={(q, mode) => handleSendCompanion(q, mode)}
+                          onJumpToCitation={(cite) => jumpToBookLocation(cite.book_id, cite.page_idx, cite.block_id, false)}
+                          onNewConversation={resetCompanionConversation} onSelectConversation={(id) => void handleSelectConversation(id)}
+                          onDeleteConversation={(id) => void handleDeleteConversation(id)}
+                          onOpenSettings={() => openSettings('providers')} onClose={() => setCompanionOpen(false)}
+                        />
+                      </Suspense>
+                    ) : undefined}
                   />
                 ) : (
                   <ExcerptsView
-                    excerpts={excerpts} books={books} onJumpToExcerpt={handleJumpToExcerpt}
+                    excerpts={excerpts} books={books}
+                    onJumpToExcerpt={(exc) => jumpToBookLocation(exc.book_id, exc.page_idx, exc.block_id ?? null, true)}
                     onSaveNote={handleSaveExcerptNote} onDeleteExcerpt={(id) => void handleDeleteExcerpt(id)}
                     onExportMarkdown={(bookId) => void handleExportExcerpts(bookId)} onOpenReader={() => setActiveNav('reader')}
                   />
@@ -1548,30 +1073,17 @@ export function App() {
               onOpenBook={openBookInReader} onToggleOfflineLock={() => void handleToggleOfflineLock(!offlineLock)}
               onToggleSplitPip={handleToggleSplitPip} onToggleBilingual={handleToggleBilingual}
               onToggleCompanion={() => { if (activeNav !== 'reader' && activeBook) setActiveNav('reader'); setCompanionOpen((v) => !v) }}
-              onCycleTheme={handleCycleTheme} onSetTheme={handleSetTheme}
-              onApplyPreset={(preset) => void handleApplyPreset(preset)}
+              onCycleTheme={handleCycleTheme} onSetTheme={handleSetTheme} onApplyPreset={(preset) => void handleApplyPreset(preset)}
               onToggleFont={() => handleTypographyChange({ font_family: typographyRef.current.font_family === 'sans' ? 'serif' : 'sans' })}
-              onReparseCurrentPage={() =>
-                void handleReparsePage(
-                  isOcrDisabled
-                    ? DISABLED_OCR_DESCRIPTOR.default_tier
-                    : normalizeTierForEngine(activeOcrProviderId, appSettingsRef.current?.service_hub.default_parse_tier ?? 'standard', ocrDescriptors),
-                )
-              }
-              onSearchDocument={() => {
-                if (activeBook) { setActiveNav('reader'); setSearchTrigger((n) => n + 1) }
-                else toast.info('请先从资源库打开文档')
-              }}
+              onReparseCurrentPage={() => void handleReparsePage(isOcrDisabled ? DISABLED_OCR_DESCRIPTOR.default_tier : normalizeTierForEngine(activeOcrProviderId, appSettingsRef.current?.service_hub.default_parse_tier ?? 'standard', ocrDescriptors))}
+              onSearchDocument={() => { if (activeBook) { setActiveNav('reader'); setSearchTrigger((n) => n + 1) } else toast.info('请先从资源库打开文档') }}
             />
           </Suspense>
         )}
 
         {setupOpen && setupStatus && appSettings && (
           <Suspense fallback={null}>
-            <SetupDialog
-              open={setupOpen} status={setupStatus} settings={appSettings} offlineLock={offlineLock}
-              onOpenChange={setSetupOpen} onStatusChange={applySetupStatus} onSettingsChange={syncSettingsSummary}
-            />
+            <SetupDialog open={setupOpen} status={setupStatus} settings={appSettings} offlineLock={offlineLock} onOpenChange={setSetupOpen} onStatusChange={applySetupStatus} onSettingsChange={syncSettingsSummary} />
           </Suspense>
         )}
 

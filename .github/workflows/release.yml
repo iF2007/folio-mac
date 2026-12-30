@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.1-alpha.4). Leave empty to build artifacts only.'
+        description: 'Release tag name (e.g. v0.1.1-alpha.5). Leave empty to build artifacts only.'
         required: false
         type: string
       create_release:
@@ -108,7 +108,8 @@ jobs:
           cp -R "$APP_PATH" "$STAGING_DIR/Folio.app"
           ln -s /Applications "$STAGING_DIR/Applications"
           DMG_OUT="release-assets/Folio_${TAG}_aarch64.dmg"
-          hdiutil create -volname "Folio" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_OUT"
+          # ULMO (LZMA) shrinks .dmg by ~63% vs UDZO; supported on macOS 10.15+ (app minOS is 14.0).
+          hdiutil create -volname "Folio" -srcfolder "$STAGING_DIR" -ov -format ULMO "$DMG_OUT"
           hdiutil verify "$DMG_OUT"
           ls -lh release-assets/
 
@@ -186,9 +187,8 @@ jobs:
           ### Documentation
 
           - [OCR Benchmark (OvisOCR 3.0 & MinerU 4.5.6 on Apple Silicon)](https://github.com/${{ github.repository }}/blob/${TAG}/docs/OCR_BENCHMARK.md)
-          - [macOS Packaging & Signing](https://github.com/${{ github.repository }}/blob/${TAG}/docs/PACKAGING_MACOS.md)
-          - [Release Policy](https://github.com/${{ github.repository }}/blob/${TAG}/docs/RELEASE.md)
-          - [End-to-End Verification Report](https://github.com/${{ github.repository }}/blob/${TAG}/docs/E2E_VERIFICATION_REPORT.md)
+          - [macOS Packaging & Release Runbook](https://github.com/${{ github.repository }}/blob/${TAG}/docs/RELEASE.md)
+          - [Project Architecture & Runtime Contracts](https://github.com/${{ github.repository }}/blob/${TAG}/PROJECT.md)
           EOF
 
           {

@@ -1,153 +1,109 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use folio_core::{
-    build_llm_gateway_with_override, check_llama_server_health, compare_backends,
-    enqueue_pages_smart, ensure_local_vlm_ready, expand_user_path, export_library_backup,
-    extract_epub_chapter_at, extract_epub_chapters, hybrid_retrieve, interpolate_unaligned_bboxes,
-    is_placeholder_rect, list_mineru_tiers_endpoint, normalize_dpi_for_engine,
-    normalize_tier_for_engine, parse_mineru_profile_stages, persist_parsed_document,
-    repair_parsed_document_from_native, repair_parsed_document_ocr_text,
-    resolve_llama_server_binary, resolve_local_vlm_weights, restore_library_backup_staged,
-    start_mcp_http_server, tokenize_for_fts, translate_blocks_cached,
-    translate_blocks_google_free_cached, translate_via_google_free, unix_now_ms,
-    validate_citations, validate_custom_headers, validate_doc_id, vlm_ocr_profile, AppSettings,
-    BackendBenchmarkReport, BackupManifest, BboxAligner, BenchmarkComparison, BlockType,
-    BookRecord, CapabilityId, CapabilityRoute, ChatMessage, ChatRequest, ChatRole,
-    CitationCandidate, ConversationRecord, CustomGatewayProtocol, DbHandle, DictionaryRecord,
-    DocumentBlock, DocumentParser, EmbeddingSpace, ExcerptRecord, LocalVlmRuntimeManager,
-    McpServerConfig, MdxDictionary, MessageRecord, MinerUV1Driver, NativeLineRect, NormalizedRect,
-    OcrRequest, OverrideLlmGateway, ParseMode, ParseSnapshotRecord, ParseTier, ParsedBlockRow,
-    ParsedDocument, ParsedPage, PdfTocEntry, ProviderKind, ProviderOverride, ProviderProfile,
-    ProviderProtocol, RerankItem, RouteTargetKind, SnapshotMeta, StageTiming, StreamEvent,
-    StructuredDocApiDriver, StructuredOcrKind, ThinkingMode, TileRequest, TranslateBlockInput,
-    TranslateBlockResult, VisionLlmOcrDriver, VlmOcrDriver, GOOGLE_TRANSLATE_FREE_BASE_URL,
-    GOOGLE_TRANSLATE_FREE_MODEL_ID,
-};
+use folio_core::providers::llm::resolve_effective_reasoning_level;
+use folio_core::*;
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    apply_runtime_settings, compute_effective_mineru_ceiling, find_enabled_route, find_route,
-    load_app_settings, load_app_settings_cached, lock_unpoison, reload_http_proxy_from_settings,
-    restart_mineru_and_wait, run_blocking, run_blocking_res, start_mineru_and_wait,
-    stop_idle_mineru_for_16gb, to_err, AppState, MCP_CONFIG_DB_KEY, SETTINGS_DB_KEY,
-};
+use super::*;
 
-const MAX_REPARSE_FILE_BYTES: u64 = 200 * 1024 * 1024; // 200 MiB cap for HTTP upload
-const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-
-fn is_embedding_model_id(model_id: &str) -> bool {
-    model_id.to_ascii_lowercase().contains("embed")
-}
-
-fn is_auto_generation_candidate(model_id: &str) -> bool {
-    let lower = model_id.to_ascii_lowercase();
-    !lower.trim().is_empty()
-        && !lower.contains("embed")
-        && !lower.contains("rerank")
-        && !lower.contains("-ocr")
-        && !lower.contains("ocr-")
-        && !lower.contains("ovisocr")
-        && !lower.contains("moomkzm9")
-}
-
-fn resolve_generation_model_id(
-    route_model: Option<String>,
-    ov: Option<&ProviderOverride>,
-    profile: &ProviderProfile,
-) -> Option<String> {
-    let explicit = route_model
-        .filter(|id| !id.trim().is_empty())
-        .or_else(|| non_empty_owned(ov.and_then(|o| o.default_model.as_deref())));
-    match explicit {
-        Some(id) => (!is_embedding_model_id(&id)).then_some(id),
-        None => pick_first_generation_model(&profile.default_models),
-    }
-}
+const MAX_REPARSE_FILE_BYTES: u64 = 200 * 1024 * 1024;
+const LOCAL_PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+const ERR_MAX_UPLOAD: &str = "文档体积超过 200 MiB 上传上限，请先拆分或使用本地页级渲染。";
+const ERR_OCR_DISABLED: &str = "OCR 解析路由已禁用，请先在「设置 → 服务与模型」启用 OCR 引擎。";
 
 fn non_empty_owned(s: Option<&str>) -> Option<String> {
     s.map(str::trim)
         .filter(|id| !id.is_empty())
         .map(str::to_string)
 }
-
-fn pick_first_generation_model(models: &[String]) -> Option<String> {
-    models
-        .iter()
-        .map(|id| id.trim())
-        .find(|id| is_auto_generation_candidate(id))
+fn is_embedding_model_id(id: &str) -> bool {
+    id.to_ascii_lowercase().contains("embed")
+}
+fn is_auto_generation_candidate(id: &str) -> bool {
+    let l = id.to_ascii_lowercase();
+    !l.trim().is_empty()
+        && !["embed", "rerank", "-ocr", "ocr-", "ovisocr"]
+            .iter()
+            .any(|k| l.contains(k))
+}
+fn pick_first_generation_model(ms: &[String]) -> Option<String> {
+    ms.iter()
+        .map(|s| s.trim())
+        .find(|s| is_auto_generation_candidate(s))
         .map(str::to_string)
 }
-
+fn resolve_generation_model_id(
+    route_model: Option<String>,
+    ov: Option<&ProviderOverride>,
+    p: &ProviderProfile,
+) -> Option<String> {
+    route_model
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| non_empty_owned(ov.and_then(|o| o.default_model.as_deref())))
+        .map_or_else(
+            || pick_first_generation_model(&p.default_models),
+            |id| (!is_embedding_model_id(&id)).then_some(id),
+        )
+}
 fn pick_fallback_cloud_provider(
-    capability: CapabilityId,
-    providers: &[ProviderProfile],
-    provider_overrides: &BTreeMap<String, ProviderOverride>,
-    configured_key_ids: &HashSet<String>,
-    offline_lock: bool,
+    cap: CapabilityId,
+    ps: &[ProviderProfile],
+    ovs: &BTreeMap<String, ProviderOverride>,
+    keys: &HashSet<String>,
+    off: bool,
 ) -> Option<(ProviderProfile, String)> {
-    if offline_lock {
+    if off {
         return None;
     }
-    providers.iter().find_map(|p| {
-        // NeverEscalateToCloud: keyless Google Translate must only run when explicitly routed.
-        let key_id = p.secret_key_id.as_deref().unwrap_or(&p.id);
+    ps.iter().find_map(|p| {
+        let kid = p.secret_key_id.as_deref().unwrap_or(&p.id);
         let ok = p.protocol != ProviderProtocol::GoogleTranslateFree
             && p.kind == ProviderKind::Cloud
-            && p.capabilities.contains(&capability)
-            && (!p.requires_api_key || configured_key_ids.contains(key_id));
-        if !ok {
-            return None;
-        }
-        resolve_generation_model_id(None, provider_overrides.get(&p.id), p).map(|m| (p.clone(), m))
+            && p.capabilities.contains(&cap)
+            && (!p.requires_api_key || keys.contains(kid));
+        ok.then(|| resolve_generation_model_id(None, ovs.get(&p.id), p).map(|m| (p.clone(), m)))
+            .flatten()
     })
 }
 
-struct ResolvedGenerationTarget {
-    provider_id: String,
-    profile: ProviderProfile,
-    api_key: Option<String>,
-    provider_override: Option<ProviderOverride>,
-    model_id: String,
+struct ResolvedGen(
+    ProviderProfile,
+    Option<String>,
+    Option<ProviderOverride>,
+    String,
+);
+fn llm_gw(
+    p: ProviderProfile,
+    k: Option<String>,
+    ov: Option<&ProviderOverride>,
+) -> Box<dyn LlmGateway> {
+    build_llm_gateway_with_override(p, k, ov)
 }
-
-fn gen_target(
-    profile: ProviderProfile,
-    api_key: Option<String>,
-    provider_override: Option<ProviderOverride>,
-    model_id: String,
-) -> ResolvedGenerationTarget {
-    ResolvedGenerationTarget {
-        provider_id: profile.id.clone(),
-        profile,
-        api_key,
-        provider_override,
-        model_id,
-    }
-}
-
-fn effective_provider_override<'a>(
-    settings: &'a AppSettings,
-    provider_id: &str,
+fn eff_ov<'a>(
+    s: &'a AppSettings,
+    pid: &str,
     loaded: Option<&'a ProviderOverride>,
 ) -> Option<&'a ProviderOverride> {
-    loaded.or_else(|| settings.service_hub.provider_overrides.get(provider_id))
+    loaded.or_else(|| s.service_hub.provider_overrides.get(pid))
 }
-
-fn wrap_override_gateway(
-    settings: &AppSettings,
-    provider_id: &str,
-    profile: ProviderProfile,
-    api_key: Option<String>,
+fn wrap_override_gw(
+    s: &AppSettings,
+    pid: &str,
+    p: ProviderProfile,
+    k: Option<String>,
     ov: Option<&ProviderOverride>,
 ) -> OverrideLlmGateway {
-    let inner = build_llm_gateway_with_override(profile, api_key, ov);
-    let ov = effective_provider_override(settings, provider_id, ov);
+    let inner = llm_gw(p, k, ov);
+    let ov = eff_ov(s, pid, ov);
     OverrideLlmGateway {
         inner,
         clear_thinking: ov.and_then(|o| o.clear_thinking_enabled),
@@ -155,49 +111,125 @@ fn wrap_override_gateway(
         reasoning_level: ov.and_then(|o| o.reasoning_level),
     }
 }
-
-fn effective_route_for(settings: &AppSettings, cap: CapabilityId) -> Option<&CapabilityRoute> {
-    let route = find_route(settings, cap);
-    match route.map(|r| r.target) {
-        Some(RouteTargetKind::FollowChat) | None => find_route(settings, CapabilityId::Chat),
-        _ => route,
+fn effective_route_for(s: &AppSettings, cap: CapabilityId) -> Option<&CapabilityRoute> {
+    let r = find_route(s, cap);
+    if matches!(
+        r.map(|x| x.target),
+        Some(RouteTargetKind::FollowChat) | None
+    ) {
+        find_route(s, CapabilityId::Chat)
+    } else {
+        r
     }
 }
-
-async fn load_optional_secret(state: &AppState, secret_key_id: Option<&str>) -> Option<String> {
-    match secret_key_id {
-        Some(kid) => state.secrets.get_key(kid).await.ok().flatten(),
-        None => None,
-    }
+fn override_base_url<'a>(ov: Option<&'a ProviderOverride>, fb: &'a str) -> &'a str {
+    ov.and_then(|o| o.base_url.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fb)
 }
-
-async fn load_book_record(db: &DbHandle, book_id: &str) -> Result<BookRecord, String> {
-    db.get_book(book_id.to_string())
+async fn opt_secret(st: &AppState, kid: Option<&str>) -> Option<String> {
+    st.secrets.get_key(kid?).await.ok().flatten()
+}
+async fn book_and_db(st: &AppState, id: &str) -> Result<(DbHandle, BookRecord), String> {
+    let db = book_db(st, id).await?;
+    let b = db
+        .get_book(id.into())
         .await
         .map_err(to_err)?
-        .ok_or_else(|| "未找到该文档记录。".to_string())
+        .ok_or("未找到该文档记录。")?;
+    Ok((db, b))
 }
-
-async fn book_db(state: &AppState, book_id: &str) -> Result<DbHandle, String> {
-    validate_doc_id(book_id).map_err(to_err)?;
-    state.db_handle().await
+async fn book_db(st: &AppState, id: &str) -> Result<DbHandle, String> {
+    validate_doc_id(id).map_err(to_err)?;
+    st.db_handle().await
 }
-
 async fn read_json_setting<T: serde::de::DeserializeOwned>(db: &DbHandle, key: &str) -> Option<T> {
-    serde_json::from_str::<T>(&db.get_setting(key.to_string()).await.ok()??).ok()
+    serde_json::from_str(&db.get_setting(key.into()).await.ok()??).ok()
 }
-
-async fn probe_local_models(
-    http: &folio_core::HttpClient,
-    profile: &ProviderProfile,
-    api_key: Option<String>,
+async fn check_size(path: &Path, msg: &str) -> Result<(), String> {
+    ensure(
+        tokio::fs::metadata(path)
+            .await
+            .map_err(ec("读取原文元数据失败"))?
+            .len()
+            <= MAX_REPARSE_FILE_BYTES,
+        msg,
+    )
+}
+async fn probe_local(
+    http: &HttpClient,
+    p: &ProviderProfile,
+    k: Option<String>,
     ov: Option<&ProviderOverride>,
 ) -> Option<Vec<String>> {
-    let gw = build_llm_gateway_with_override(profile.clone(), api_key, ov);
-    tokio::time::timeout(LOCAL_PROBE_TIMEOUT, gw.list_models(http))
-        .await
-        .ok()?
-        .ok()
+    tokio::time::timeout(
+        LOCAL_PROBE_TIMEOUT,
+        llm_gw(p.clone(), k, ov).list_models(http),
+    )
+    .await
+    .ok()?
+    .ok()
+}
+async fn cloud_key_ids(st: &AppState, ps: &[ProviderProfile]) -> HashSet<String> {
+    let ks: Vec<_> = ps
+        .iter()
+        .filter(|p| p.kind == ProviderKind::Cloud)
+        .filter_map(|p| p.secret_key_id.clone())
+        .collect();
+    if ks.is_empty() {
+        return HashSet::new();
+    }
+    let Ok(list) = st.secrets.key_status(&ks).await else {
+        return HashSet::new();
+    };
+    list.into_iter()
+        .filter(|s| s.configured)
+        .map(|s| s.key_id)
+        .collect()
+}
+fn text_row(
+    book_id: String,
+    page_idx: u32,
+    block_index: u32,
+    bbox_json: String,
+    text: String,
+    content_html: Option<String>,
+) -> ParsedBlockRow {
+    let (id, level) = if content_html.is_some() {
+        (format!("{book_id}-epub-{page_idx}"), Some(1))
+    } else {
+        (format!("{book_id}-native-{page_idx}-{block_index}"), None)
+    };
+    let tokenized_text = tokenize_for_fts(&text);
+    ParsedBlockRow {
+        id,
+        book_id,
+        page_idx,
+        block_index,
+        block_type: "paragraph".into(),
+        bbox_json,
+        text,
+        tokenized_text,
+        content_html,
+        latex: None,
+        image_path: None,
+        level,
+        rotation_deg: 0.0,
+    }
+}
+fn write_book_images(dir: &Path, items: Vec<(PathBuf, Vec<u8>)>) -> Result<Vec<PathBuf>, String> {
+    let mut made = HashSet::new();
+    let mut ok = Vec::with_capacity(items.len());
+    for (rel, bytes) in items {
+        let target = dir.join(&rel);
+        if let Some(p) = target.parent().filter(|p| made.insert(p.to_path_buf())) {
+            std::fs::create_dir_all(p).map_err(ec("创建图片切片目录失败"))?;
+        }
+        std::fs::write(&target, bytes).map_err(ec("写入图片切片失败"))?;
+        ok.push(rel);
+    }
+    Ok(ok)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -207,898 +239,6 @@ pub struct ChatReadinessStatus {
     pub model_id: Option<String>,
     pub has_cloud_key: bool,
 }
-
-async fn configured_cloud_key_ids(
-    state: &AppState,
-    providers: &[ProviderProfile],
-) -> HashSet<String> {
-    let key_ids: Vec<String> = providers
-        .iter()
-        .filter(|p| p.kind == ProviderKind::Cloud)
-        .filter_map(|p| p.secret_key_id.clone())
-        .collect();
-    if key_ids.is_empty() {
-        return HashSet::new();
-    }
-    state
-        .secrets
-        .key_status(&key_ids)
-        .await
-        .map(|list| {
-            list.into_iter()
-                .filter(|s| s.configured)
-                .map(|s| s.key_id)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn resolve_generation_target(
-    state: &AppState,
-    settings: &AppSettings,
-    capability: CapabilityId,
-    effective_route: Option<&CapabilityRoute>,
-    explicit_provider: Option<String>,
-    explicit_model: Option<String>,
-    probe_configured_local: bool,
-    preloaded_cloud_keys: Option<&HashSet<String>>,
-) -> Result<Option<ResolvedGenerationTarget>, String> {
-    let providers = settings.service_hub.resolved_providers();
-    let offline = settings.service_hub.offline_lock || state.http.is_offline_locked();
-    if explicit_provider.is_some() || explicit_model.is_some() {
-        let pid = explicit_provider
-            .or_else(|| effective_route.and_then(|r| r.provider_id.clone()))
-            .unwrap_or_else(|| "omlx".into());
-        let (p, k, ov) = resolve_provider_and_key(state, settings, &pid).await?;
-        let m_req = explicit_model.or_else(|| effective_route.and_then(|r| r.model_id.clone()));
-        return Ok(
-            resolve_generation_model_id(m_req, ov.as_ref(), &p).map(|m| gen_target(p, k, ov, m))
-        );
-    }
-    if effective_route.is_some_and(|r| !r.enabled || r.target == RouteTargetKind::Disabled) {
-        return Ok(None);
-    }
-    let cfg_pid = effective_route
-        .and_then(|r| r.provider_id.clone())
-        .unwrap_or_else(|| "omlx".into());
-    let cfg_model = non_empty_owned(effective_route.and_then(|r| r.model_id.as_deref()));
-    if cfg_model.as_deref().is_some_and(is_embedding_model_id) {
-        return Ok(None);
-    }
-
-    if let Ok((p, k, ov)) = resolve_provider_and_key(state, settings, &cfg_pid).await {
-        let cloud = p.kind == ProviderKind::Cloud;
-        let cloud_ok = cloud && !offline && (!p.requires_api_key || k.is_some());
-        let picked = match cfg_model {
-            Some(_) if cloud && !cloud_ok => return Ok(None),
-            Some(m) if !cloud && probe_configured_local => {
-                probe_local_models(&state.http, &p, k.clone(), ov.as_ref())
-                    .await
-                    .and(Some(m))
-            }
-            Some(m) => Some(m),
-            None => {
-                let cand = resolve_generation_model_id(None, ov.as_ref(), &p);
-                if cand
-                    .as_ref()
-                    .is_some_and(|_| cloud_ok || (!cloud && !probe_configured_local))
-                {
-                    cand
-                } else if !cloud && cand.is_some() {
-                    // Skip re-probing if this configured local probe fails (L3).
-                    probe_local_models(&state.http, &p, k.clone(), ov.as_ref())
-                        .await
-                        .and(cand)
-                } else if !cloud && p.capabilities.contains(&capability) {
-                    probe_local_models(&state.http, &p, k.clone(), ov.as_ref())
-                        .await
-                        .as_deref()
-                        .and_then(pick_first_generation_model)
-                } else {
-                    None
-                }
-            }
-        };
-        if let Some(m) = picked {
-            return Ok(Some(gen_target(p, k, ov, m)));
-        }
-    }
-
-    if !offline {
-        let fetched;
-        let keys = match preloaded_cloud_keys {
-            Some(k) => k,
-            None => {
-                fetched = configured_cloud_key_ids(state, &providers).await;
-                &fetched
-            }
-        };
-        if let Some((p, m)) = pick_fallback_cloud_provider(
-            capability,
-            &providers,
-            &settings.service_hub.provider_overrides,
-            keys,
-            false,
-        ) {
-            let k = load_optional_secret(state, p.secret_key_id.as_deref()).await;
-            let ov = settings.service_hub.provider_overrides.get(&p.id).cloned();
-            return Ok(Some(gen_target(p, k, ov, m)));
-        }
-    }
-
-    // Concurrently probe other local generation runtimes preserving priority order (S6).
-    let mut tasks = tokio::task::JoinSet::new();
-    for (idx, cid) in ["omlx", "ollama", "llama_cpp", "mlx_lm", "custom_local"]
-        .into_iter()
-        .filter(|&id| id != cfg_pid)
-        .enumerate()
-    {
-        let Some(p) = providers
-            .iter()
-            .find(|p| {
-                p.id == cid && p.kind == ProviderKind::Local && p.capabilities.contains(&capability)
-            })
-            .cloned()
-        else {
-            continue;
-        };
-        let (k, ov, http) = (
-            load_optional_secret(state, p.secret_key_id.as_deref()).await,
-            settings.service_hub.provider_overrides.get(&p.id).cloned(),
-            state.http.clone(),
-        );
-        tasks.spawn(async move {
-            let models = probe_local_models(&http, &p, k.clone(), ov.as_ref()).await?;
-            Some((
-                idx,
-                gen_target(p, k, ov, pick_first_generation_model(&models)?),
-            ))
-        });
-    }
-    let mut best: Option<(usize, ResolvedGenerationTarget)> = None;
-    while let Some(Ok(Some((idx, t)))) = tasks.join_next().await {
-        if best.as_ref().is_none_or(|(b, _)| idx < *b) {
-            best = Some((idx, t));
-            if idx == 0 {
-                tasks.abort_all();
-                break;
-            }
-        }
-    }
-    Ok(best.map(|(_, t)| t))
-}
-
-#[tauri::command]
-pub async fn check_chat_readiness(
-    state: State<'_, AppState>,
-) -> Result<ChatReadinessStatus, String> {
-    let settings = load_app_settings(&state).await?;
-    let cloud_keys =
-        configured_cloud_key_ids(&state, &settings.service_hub.resolved_providers()).await;
-    let has_cloud_key = !cloud_keys.is_empty();
-    let target = resolve_generation_target(
-        &state,
-        &settings,
-        CapabilityId::Chat,
-        find_route(&settings, CapabilityId::Chat),
-        None,
-        None,
-        true,
-        Some(&cloud_keys),
-    )
-    .await?;
-    Ok(ChatReadinessStatus {
-        configured: target.is_some(),
-        provider_id: target.as_ref().map(|r| r.provider_id.clone()),
-        model_id: target.map(|r| r.model_id),
-        has_cloud_key,
-    })
-}
-
-fn localize_model_runtime_error(provider_id: &str, err: impl std::fmt::Display) -> String {
-    let message = err.to_string();
-    if [
-        "error sending request",
-        "Connection refused",
-        "tcp connect",
-        "dns error",
-    ]
-    .iter()
-    .any(|s| message.contains(s))
-    {
-        format!("本地模型服务 {provider_id} 未启动或不可达。请前往「设置 → 服务与模型」启动该引擎，或改用已保存密钥的云端供应商。")
-    } else {
-        message
-    }
-}
-
-async fn read_book_src(
-    state: &AppState,
-    book: &BookRecord,
-) -> Result<(Arc<Vec<u8>>, String, String), String> {
-    Ok((
-        read_source_bytes(state, &book.file_path).await?,
-        format!("source.{}", book.file_format),
-        mime_for_book_format(&book.file_format),
-    ))
-}
-
-async fn read_source_bytes(state: &AppState, path: &str) -> Result<Arc<Vec<u8>>, String> {
-    let path_buf = PathBuf::from(path);
-    let meta = tokio::fs::metadata(&path_buf)
-        .await
-        .map_err(|e| format!("读取原文文件失败：{e}"))?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if let Some(c) = lock_unpoison(&state.source_bytes)
-        .as_ref()
-        .filter(|c| c.path == path_buf && c.mtime_secs == mtime && c.len == meta.len())
-    {
-        return Ok(Arc::clone(&c.bytes));
-    }
-    let bytes = Arc::new(
-        tokio::fs::read(&path_buf)
-            .await
-            .map_err(|e| format!("读取原文文件失败：{e}"))?,
-    );
-    *lock_unpoison(&state.source_bytes) = Some(super::SourceBytesCache {
-        path: path_buf,
-        mtime_secs: mtime,
-        len: meta.len(),
-        bytes: Arc::clone(&bytes),
-    });
-    Ok(bytes)
-}
-
-pub fn is_supported_import_ext(ext: &str) -> bool {
-    matches!(ext, "pdf" | "epub" | "png" | "jpg" | "jpeg" | "webp")
-}
-
-pub fn is_image_format(fmt: &str) -> bool {
-    matches!(fmt, "png" | "jpg" | "jpeg" | "webp")
-}
-
-fn parsed_has_searchable_text(doc: &ParsedDocument) -> bool {
-    doc.pages.iter().flat_map(|p| &p.blocks).any(|b| {
-        b.text
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .take(8)
-            .count()
-            >= 8
-    })
-}
-
-fn canonical_ocr_provider_id(provider_id: &str) -> &str {
-    if provider_id == "mistral_ocr" {
-        "mistral"
-    } else {
-        provider_id
-    }
-}
-
-fn structured_ocr_kind_for_provider(provider_id: &str) -> Option<StructuredOcrKind> {
-    match provider_id {
-        "paddleocr_vl" => Some(StructuredOcrKind::PaddleOcrVl),
-        "textin" => Some(StructuredOcrKind::TextInXParse),
-        "llamaparse" => Some(StructuredOcrKind::LlamaParseV2),
-        "mistral" | "mistral_ocr" => Some(StructuredOcrKind::MistralOcr41),
-        "reducto" => Some(StructuredOcrKind::Reducto),
-        "azure_doc_intel" => Some(StructuredOcrKind::AzureDocIntelV4),
-        _ => None,
-    }
-}
-
-fn is_ocr_capable_default_model(model_id: &str) -> bool {
-    let l = model_id.to_ascii_lowercase();
-    !l.trim().is_empty() && !l.contains("embed") && !l.contains("rerank")
-}
-
-fn resolve_ocr_model_override(
-    chosen: &str,
-    route: Option<&CapabilityRoute>,
-    profile: &ProviderProfile,
-) -> Option<String> {
-    let canon = canonical_ocr_provider_id(chosen);
-    let from_route = route
-        .filter(|r| {
-            r.provider_id
-                .as_deref()
-                .is_some_and(|p| canonical_ocr_provider_id(p) == canon)
-        })
-        .and_then(|r| non_empty_owned(r.model_id.as_deref()));
-    from_route.or_else(|| {
-        profile
-            .default_models
-            .iter()
-            .find(|id| id.to_ascii_lowercase().contains("ocr") && is_ocr_capable_default_model(id))
-            .or_else(|| {
-                profile
-                    .default_models
-                    .iter()
-                    .find(|id| is_ocr_capable_default_model(id))
-            })
-            .cloned()
-    })
-}
-
-fn normalize_single_page_blocks(parsed: &mut ParsedDocument, book_id: &str, page_idx: u32) {
-    if let [p] = parsed.pages.as_mut_slice() {
-        p.page_idx = page_idx;
-        for blk in &mut p.blocks {
-            blk.page_idx = page_idx;
-            blk.id = format!("{book_id}-p{page_idx}-b{}", blk.index);
-        }
-    }
-}
-
-fn next_book_parse_tier(existing: &str, page_tier: ParseTier, manual: bool) -> ParseTier {
-    if manual {
-        return page_tier;
-    }
-    ParseTier::from_mineru_wire(existing).map_or(page_tier, |cur| cur.max(page_tier))
-}
-
-fn tier_fallback_chain(requested: ParseTier) -> Vec<ParseTier> {
-    [
-        ParseTier::Advanced,
-        ParseTier::Standard,
-        ParseTier::Basic,
-        ParseTier::Flash,
-    ]
-    .into_iter()
-    .filter(|&t| t <= requested)
-    .collect()
-}
-
-fn tier_is_advertised(tier: ParseTier, adv: &[String]) -> bool {
-    adv.is_empty()
-        || adv
-            .iter()
-            .any(|x| x == tier.mineru_tier() || x == tier.as_str())
-}
-
-async fn refresh_mineru_tiers_cache(state: &AppState) -> Vec<String> {
-    let adv = list_mineru_tiers_endpoint(&state.http, &state.mineru_base_url()).await;
-    if !adv.is_empty() {
-        let epoch = state
-            .mineru_lifecycle_epoch
-            .load(std::sync::atomic::Ordering::SeqCst);
-        *lock_unpoison(&state.mineru_tiers_cache) = Some((epoch, adv.clone()));
-    }
-    adv
-}
-
-async fn ensure_local_mineru_for_tier(
-    state: &AppState,
-    settings: &AppSettings,
-    tier: ParseTier,
-    manual: bool,
-) -> Result<Vec<String>, String> {
-    let (max_ceil, small_ok, vlm_ok, _) =
-        compute_effective_mineru_ceiling(state, settings, tier).await;
-    if manual && tier > max_ceil {
-        let offline = settings.service_hub.offline_lock || state.http.is_offline_locked();
-        let t = tier.as_str();
-        return Err(if !small_ok {
-            format!("本地尚未安装 MinerU 模型包，当前仅支持 flash 档。请先在「设置 → 服务与模型」下载所需模型包后再使用 {t} 档。")
-        } else if offline && !vlm_ok {
-            format!("严格离线锁已开启且本地尚未安装视觉模型（VLM）包，无法在离线状态下启动 {t} 档。请先关闭离线锁并在「设置 → 服务与模型」下载视觉模型，或改选 flash / basic 档。")
-        } else {
-            format!("当前仅安装了小模型包（未包含视觉模型），不支持 {t} 档。请前往「设置 → 服务与模型」切换为推荐模型包并下载视觉模型，或改选 flash / basic 档。")
-        });
-    }
-    let (running, mut cfg) = {
-        let mut mgr = state.mineru.lock().await;
-        (mgr.is_running(), mgr.config().clone())
-    };
-    let mut restarted = false;
-    if manual && tier > cfg.tier_ceiling {
-        cfg.tier_ceiling = tier.min(max_ceil);
-        cfg.tier = cfg.tier_ceiling;
-        restart_mineru_and_wait(
-            state,
-            Some(cfg),
-            Duration::from_secs(90),
-            "MinerU 升档重启健康检查未通过",
-        )
-        .await?;
-        restarted = true;
-    } else if !running {
-        apply_runtime_settings(state, settings).await;
-        start_mineru_and_wait(state, Duration::from_secs(90), "MinerU 健康检查未通过").await?;
-        restarted = true;
-    }
-    let epoch = state
-        .mineru_lifecycle_epoch
-        .load(std::sync::atomic::Ordering::SeqCst);
-    let cached = (!restarted)
-        .then(|| {
-            lock_unpoison(&state.mineru_tiers_cache)
-                .as_ref()
-                .filter(|(e, t)| *e == epoch && !t.is_empty())
-                .map(|(_, t)| t.clone())
-        })
-        .flatten();
-    let mut adv = match cached {
-        Some(t) => t,
-        None => refresh_mineru_tiers_cache(state).await,
-    };
-    if manual && !adv.is_empty() && !tier_is_advertised(tier, &adv) && !restarted {
-        let mut next = state.mineru.lock().await.config().clone();
-        next.tier_ceiling = next.tier_ceiling.max(tier).min(max_ceil);
-        next.tier = tier.min(next.tier_ceiling);
-        restart_mineru_and_wait(
-            state,
-            Some(next),
-            Duration::from_secs(90),
-            "MinerU 升档重启健康检查未通过",
-        )
-        .await?;
-        adv = refresh_mineru_tiers_cache(state).await;
-    }
-    if manual && !adv.is_empty() && !tier_is_advertised(tier, &adv) {
-        return Err(format!("本地 MinerU 当前未开放 {} 档（已开放：{}）。请先在「设置 → 服务与模型」确认对应模型包已下载完整，或改选可用档位。", tier.as_str(), adv.join(", ")));
-    }
-    Ok(adv)
-}
-
-fn make_ocr_req(
-    book: &BookRecord,
-    page_idx: u32,
-    tier: ParseTier,
-    parse_mode: ParseMode,
-    dpi: u32,
-    file: (Arc<Vec<u8>>, String, String),
-    model_override: Option<String>,
-) -> OcrRequest {
-    OcrRequest {
-        doc_id: book.id.clone(),
-        file_bytes: file.0,
-        file_name: file.1,
-        mime_type: file.2,
-        tier,
-        parse_mode,
-        page_range: (book.file_format == "pdf").then(|| (page_idx + 1).to_string()),
-        dpi: Some(dpi),
-        model_override,
-        version_override: None,
-    }
-}
-
-async fn parse_mineru_best_available(
-    state: &AppState,
-    drv: &MinerUV1Driver,
-    req: OcrRequest,
-    local: bool,
-    manual: bool,
-    adv: Vec<String>,
-    cancel: CancellationToken,
-) -> Result<(ParsedDocument, folio_core::ExtractedMinerUZip, ParseTier), String> {
-    if cancel.is_cancelled() {
-        return Err(folio_core::OcrError::Canceled.to_string());
-    }
-    let mut chain: Vec<ParseTier> = if local && manual {
-        if !adv.is_empty() && !tier_is_advertised(req.tier, &adv) {
-            return Err(format!("本地 MinerU 当前未开放 {} 档（已开放：{}）。请先安装对应模型包并重启 MinerU，或改选可用档位。", req.tier.as_str(), adv.join(", ")));
-        }
-        vec![req.tier]
-    } else {
-        tier_fallback_chain(req.tier)
-            .into_iter()
-            .filter(|t| tier_is_advertised(*t, &adv))
-            .collect()
-    };
-    if chain.is_empty() {
-        chain.push(ParseTier::Flash);
-    }
-    let mut last_err = None;
-    for tier in chain {
-        if cancel.is_cancelled() {
-            return Err(folio_core::OcrError::Canceled.to_string());
-        }
-        let attempt = OcrRequest {
-            tier,
-            ..req.clone()
-        };
-        let mut res = drv
-            .parse_with_assets(attempt.clone(), &state.http, cancel.clone())
-            .await;
-        if local
-            && !cancel.is_cancelled()
-            && res
-                .as_ref()
-                .err()
-                .is_some_and(|e| e.to_string().to_ascii_lowercase().contains("broken pipe"))
-        {
-            restart_mineru_and_wait(
-                state,
-                None,
-                Duration::from_secs(90),
-                "MinerU 健康检查未通过",
-            )
-            .await?;
-            res = drv
-                .parse_with_assets(attempt, &state.http, cancel.clone())
-                .await;
-        }
-        match res {
-            Ok((doc, ext))
-                if tier == ParseTier::Flash
-                    || parsed_has_searchable_text(&doc)
-                    || (local && manual) =>
-            {
-                return Ok((doc, ext, tier))
-            }
-            Ok(_) => last_err = Some(format!("MinerU {} 档没有返回可检索文本。", tier.as_str())),
-            Err(e) if e.to_string().to_ascii_lowercase().contains("not available") => {
-                if local && manual {
-                    return Err(format!("本地 MinerU 无法执行 {} 档重排：{e}。请确认对应模型包已安装并检查引擎配置。", tier.as_str()));
-                }
-                last_err = Some(e.to_string());
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| "MinerU 解析失败。".into()))
-}
-
-fn should_use_native_flash_fast_path(
-    explicit_manual: bool,
-    tier: ParseTier,
-    mode: ParseMode,
-    file_format: &str,
-    has_native_lines: bool,
-) -> bool {
-    !explicit_manual
-        && tier == ParseTier::Flash
-        && mode != ParseMode::Ocr
-        && file_format == "pdf"
-        && has_native_lines
-}
-
-fn union_bbox(a: NormalizedRect, b: NormalizedRect) -> NormalizedRect {
-    NormalizedRect::clamped(
-        a.x0.min(b.x0),
-        a.y0.min(b.y0),
-        a.x1.max(b.x1),
-        a.y1.max(b.y1),
-    )
-    .unwrap_or(a)
-}
-
-fn rows_overlap(a: &NormalizedRect, b: &NormalizedRect) -> bool {
-    (a.y1.min(b.y1) - a.y0.max(b.y0)).max(0.0) >= a.height().min(b.height()).max(1e-4) * 0.45
-}
-
-pub(crate) fn is_two_column_prose_band(band: &[&NativeLineRect]) -> bool {
-    let (mut left_y, mut right_y) = (
-        (f32::INFINITY, f32::NEG_INFINITY),
-        (f32::INFINITY, f32::NEG_INFINITY),
-    );
-    let (mut left_w, mut right_w) = (Vec::new(), Vec::new());
-    for line in band {
-        let w = line.bbox.width();
-        if w < 0.48 && line.bbox.x1 <= 0.52 {
-            left_y = (left_y.0.min(line.bbox.y0), left_y.1.max(line.bbox.y1));
-            left_w.push(w);
-        } else if w < 0.48 && line.bbox.x0 >= 0.48 {
-            right_y = (right_y.0.min(line.bbox.y0), right_y.1.max(line.bbox.y1));
-            right_w.push(w);
-        }
-    }
-    if left_w.len() < 3 || right_w.len() < 3 {
-        return false;
-    }
-    let overlap = (left_y.1.min(right_y.1) - left_y.0.max(right_y.0)).max(0.0);
-    let total_span = (left_y.1.max(right_y.1) - left_y.0.min(right_y.0)).max(1e-4);
-    let avg = |ws: &[f32]| ws.iter().sum::<f32>() / ws.len() as f32;
-    (overlap >= 0.20 || overlap / total_span >= 0.55) && avg(&left_w).max(avg(&right_w)) >= 0.22
-}
-
-fn is_cjk_or_tight_join_char(ch: char) -> bool {
-    matches!(ch as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3000..=0x303F | 0xFF00..=0xFFEF)
-        || matches!(
-            ch,
-            '_' | '-' | '/' | '.' | '「' | '」' | '（' | '）' | '(' | ')'
-        )
-}
-
-fn cmp_yx(a: &NativeLineRect, b: &NativeLineRect) -> std::cmp::Ordering {
-    a.bbox
-        .y0
-        .total_cmp(&b.bbox.y0)
-        .then_with(|| a.bbox.x0.total_cmp(&b.bbox.x0))
-}
-
-/// Merge adjacent horizontal PDFKit fragments on the same visual row (e.g., `Q8` + `_` + `0`,
-/// `page` + `_` + `idx`, or mixed CJK/Latin font splits) before paragraph clustering.
-fn merge_same_row_native_fragments(lines: &[NativeLineRect]) -> Vec<NativeLineRect> {
-    let (raw, mut out) = (
-        lines
-            .iter()
-            .filter(|l| !l.text.trim().is_empty())
-            .collect::<Vec<_>>(),
-        Vec::with_capacity(lines.len()),
-    );
-    let mut raw: Vec<NativeLineRect> = raw.into_iter().cloned().collect();
-    raw.sort_by(cmp_yx);
-    let mut rows: Vec<Vec<NativeLineRect>> = Vec::new();
-    for item in raw {
-        if let Some(row) = rows
-            .iter_mut()
-            .rev()
-            .take(4)
-            .find(|r| rows_overlap(&r[0].bbox, &item.bbox))
-        {
-            row.push(item);
-        } else {
-            rows.push(vec![item]);
-        }
-    }
-    for mut row in rows {
-        row.sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0));
-        for frag in row {
-            let text = frag.text.trim();
-            if out.last().is_some_and(|p: &NativeLineRect| {
-                rows_overlap(&p.bbox, &frag.bbox)
-                    && (-0.015..=0.022).contains(&(frag.bbox.x0 - p.bbox.x1))
-            }) {
-                let p = out.last_mut().unwrap();
-                let tight = frag.bbox.x0 - p.bbox.x1 <= 0.005
-                    || p.text.chars().last().is_some_and(is_cjk_or_tight_join_char)
-                    || text.chars().next().is_some_and(is_cjk_or_tight_join_char);
-                if !tight {
-                    p.text.push(' ');
-                }
-                p.text.push_str(text);
-                p.bbox = union_bbox(p.bbox, frag.bbox);
-            } else {
-                out.push(NativeLineRect {
-                    text: text.into(),
-                    bbox: frag.bbox,
-                });
-            }
-        }
-    }
-    out
-}
-
-/// Column-aware native PDFKit paragraph clustering for background `FlashPreIndex` (`>= 40` alnum).
-/// Segments lines into vertical bands separated by full-width lines (`width >= 0.55`) so
-/// full-width content below a table or two-column band never reorders ahead of narrow lines.
-pub(crate) fn build_native_flash_document(
-    book_id: &str,
-    page_idx: u32,
-    engine_id: &str,
-    lines: &[NativeLineRect],
-) -> Option<ParsedDocument> {
-    if lines
-        .iter()
-        .flat_map(|l| l.text.chars())
-        .filter(|c| c.is_alphanumeric())
-        .take(40)
-        .count()
-        < 40
-    {
-        return None;
-    }
-    let coalesced = merge_same_row_native_fragments(lines);
-    let mut by_y: Vec<&NativeLineRect> = coalesced.iter().collect();
-    by_y.sort_by(|a, b| cmp_yx(a, b));
-
-    fn flush_narrow_band<'a>(
-        band: &mut Vec<&'a NativeLineRect>,
-        out: &mut Vec<&'a NativeLineRect>,
-    ) {
-        if band.is_empty() {
-            return;
-        }
-        if is_two_column_prose_band(band) {
-            band.sort_by(|a, b| {
-                u8::from(a.bbox.center().0 >= 0.5)
-                    .cmp(&u8::from(b.bbox.center().0 >= 0.5))
-                    .then_with(|| cmp_yx(a, b))
-            });
-            out.append(band);
-            return;
-        }
-        let mut row: Vec<&'a NativeLineRect> = Vec::new();
-        let (mut row_y, mut row_h) = (0.0_f32, 0.0_f32);
-        for line in band.drain(..) {
-            if !row.is_empty()
-                && (line.bbox.y0 - row_y).abs() > row_h.max(line.bbox.height()).max(0.01) * 0.6
-            {
-                row.sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0));
-                out.append(&mut row);
-            }
-            if row.is_empty() {
-                (row_y, row_h) = (line.bbox.y0, line.bbox.height());
-            }
-            row.push(line);
-        }
-        row.sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0));
-        out.append(&mut row);
-    }
-
-    let (mut blocks, mut narrow_band) = (Vec::<DocumentBlock>::new(), Vec::new());
-    let mut ordered = Vec::with_capacity(by_y.len());
-    for line in by_y {
-        if line.bbox.width() >= 0.55 || (line.bbox.x0 < 0.46 && line.bbox.x1 > 0.54) {
-            flush_narrow_band(&mut narrow_band, &mut ordered);
-            ordered.push(line);
-        } else {
-            narrow_band.push(line);
-        }
-    }
-    flush_narrow_band(&mut narrow_band, &mut ordered);
-
-    for line in ordered {
-        let text = line.text.trim();
-        let merge = blocks.last().is_some_and(|p| {
-            let lh = p.bbox.height().min(line.bbox.height()).max(0.01);
-            (p.bbox.x0 - line.bbox.x0).abs() < 0.14
-                && (p.bbox.x1.min(line.bbox.x1) - p.bbox.x0.max(line.bbox.x0)) > 0.05
-                && (-lh * 0.4..=lh * 1.45).contains(&(line.bbox.y0 - p.bbox.y1))
-        });
-        if merge {
-            let p = blocks.last_mut().unwrap();
-            if p.text.ends_with('-') {
-                p.text.pop();
-            } else {
-                p.text.push(' ');
-            }
-            p.text.push_str(text);
-            p.bbox = union_bbox(p.bbox, line.bbox);
-        } else {
-            let idx = blocks.len() as u32;
-            blocks.push(DocumentBlock {
-                id: format!("{book_id}-p{page_idx}-b{idx}"),
-                page_idx,
-                index: idx,
-                block_type: BlockType::Text,
-                bbox: line.bbox,
-                content_html: None,
-                text: text.into(),
-                latex: None,
-                image_path: None,
-                level: None,
-                rotation_deg: 0.0,
-                spans: Vec::new(),
-            });
-        }
-    }
-    (!blocks.is_empty()).then(|| ParsedDocument {
-        schema_version: "pdfkit-native-1.0".into(),
-        doc_id: book_id.into(),
-        tier: ParseTier::Flash,
-        parse_mode: ParseMode::Auto,
-        engine_id: engine_id.into(),
-        pages: vec![ParsedPage {
-            page_idx,
-            width_pt: None,
-            height_pt: None,
-            blocks,
-        }],
-    })
-}
-
-async fn render_page_for_vlm(
-    state: &AppState,
-    book: &BookRecord,
-    page_idx: u32,
-    dpi: u32,
-    max_edge_px: u32,
-    auto_crop: bool,
-) -> Result<(Arc<Vec<u8>>, String, String, Option<[f32; 4]>), String> {
-    if book.file_format != "pdf" {
-        let meta = tokio::fs::metadata(&book.file_path)
-            .await
-            .map_err(|e| format!("读取原文元数据失败：{e}"))?;
-        if meta.len() > MAX_REPARSE_FILE_BYTES {
-            return Err("图像体积超过 200 MiB 处理上限，请先压缩后再试。".to_string());
-        }
-        let (b, n, m) = read_book_src(state, book).await?;
-        return Ok((b, n, m, None));
-    }
-    if !state.pdf_backend.is_available() {
-        return Err("使用视觉 OCR 进行页级 PDF 解析需要原生 PDF 渲染桥接（macOS）。".into());
-    }
-    ensure_pdf_open(state, &book.id).await?;
-    #[cfg(target_os = "macos")]
-    if let Some(ref bridge) = state.macos_pdf {
-        let (b, id) = (Arc::clone(bridge), book.id.clone());
-        let r = run_blocking_res("渲染 PDF 页面任务失败", move || {
-            b.render_page_cropped_jpeg(&id, page_idx, dpi, max_edge_px, 0.85, auto_crop)
-        })
-        .await
-        .map_err(|e| format!("渲染 PDF 页面失败：{e}"))?;
-        return Ok((
-            Arc::new(r.jpeg),
-            format!("page_{page_idx}.jpg"),
-            "image/jpeg".into(),
-            r.was_cropped.then_some(r.crop_rect),
-        ));
-    }
-    let (pdf, id) = (Arc::clone(&state.pdf_backend), book.id.clone());
-    let img = run_blocking_res("渲染 PDF 页面任务失败", move || {
-        pdf.render_page_jpeg(&id, page_idx, dpi, max_edge_px)
-    })
-    .await
-    .map_err(|e| format!("渲染 PDF 页面失败：{e}"))?;
-    let ext = if img.mime_type == "image/jpeg" {
-        "jpg"
-    } else {
-        "png"
-    };
-    Ok((
-        Arc::new(img.bytes),
-        format!("page_{page_idx}.{ext}"),
-        img.mime_type,
-        None,
-    ))
-}
-
-async fn crop_vlm_image_blocks(
-    state: &AppState,
-    book_id: &str,
-    page_idx: u32,
-    doc: &mut ParsedDocument,
-) {
-    let Some(page) = doc.pages.first_mut() else {
-        return;
-    };
-    for blk in &mut page.blocks {
-        if !matches!(blk.block_type, BlockType::Image | BlockType::Chart) {
-            continue;
-        }
-        blk.image_path = None;
-        let b = blk.bbox;
-        if b.width() < 0.02 || b.height() < 0.02 || (b.width() > 0.96 && b.height() > 0.96) {
-            continue;
-        }
-        let req = TileRequest {
-            doc_id: book_id.into(),
-            page_idx,
-            x: b.x0,
-            y: b.y0,
-            width: b.width(),
-            height: b.height(),
-            scale: 1.5,
-            dark_mode_preserve_images: false,
-        };
-        let pdf = Arc::clone(&state.pdf_backend);
-        let Ok(Ok(tile)) = tokio::task::spawn_blocking(move || pdf.render_tile(&req)).await else {
-            continue;
-        };
-        let rel = format!("images/ovis_p{page_idx}_b{}.png", blk.index);
-        let target = state.asset_root.join(book_id).join(&rel);
-        let dir_ok = match target.parent() {
-            Some(p) => tokio::fs::create_dir_all(p).await.is_ok(),
-            None => false,
-        };
-        if dir_ok && tokio::fs::write(&target, &tile.png_bytes).await.is_ok() {
-            blk.image_path = Some(rel);
-        }
-    }
-}
-
-pub fn mime_for_book_format(fmt: &str) -> String {
-    match fmt {
-        "pdf" => "application/pdf".to_string(),
-        "png" => "image/png".to_string(),
-        "jpg" | "jpeg" => "image/jpeg".to_string(),
-        "webp" => "image/webp".to_string(),
-        "epub" => "application/epub+zip".to_string(),
-        _ => "application/octet-stream".to_string(),
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct EpubChapterPayload {
     pub index: u32,
@@ -1107,7 +247,6 @@ pub struct EpubChapterPayload {
     pub text: String,
     pub page_count: u32,
 }
-
 #[derive(Debug, Clone, Serialize)]
 pub struct CompanionReply {
     pub conversation_id: String,
@@ -1119,7 +258,6 @@ pub struct CompanionReply {
     pub invalid_refs: Vec<u32>,
     pub model: String,
 }
-
 #[derive(Debug, Clone, Serialize)]
 pub struct CompanionStreamEventPayload {
     pub conversation_id: String,
@@ -1127,7 +265,6 @@ pub struct CompanionStreamEventPayload {
     pub text: Option<String>,
     pub finish_reason: Option<String>,
 }
-
 #[derive(Debug, Clone, Serialize)]
 pub struct ReparsePageResult {
     pub blocks: Vec<ParsedBlockRow>,
@@ -1135,7 +272,6 @@ pub struct ReparsePageResult {
     pub engine_id: String,
     pub tier: ParseTier,
 }
-
 #[derive(Debug, Clone, Serialize)]
 pub struct DictLookupHit {
     pub word: String,
@@ -1143,7 +279,6 @@ pub struct DictLookupHit {
     pub dict_name: String,
     pub html: String,
 }
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct AskCompanionArgs {
     pub book_id: Option<String>,
@@ -1157,16 +292,770 @@ pub struct AskCompanionArgs {
     pub thinking_mode: Option<ThinkingMode>,
 }
 
+async fn resolve_gen(
+    st: &AppState,
+    s: &AppSettings,
+    cap: CapabilityId,
+    route: Option<&CapabilityRoute>,
+    (exp_pid, exp_mid): (Option<String>, Option<String>),
+    probe: bool,
+    preloaded: Option<&HashSet<String>>,
+) -> Result<Option<ResolvedGen>, String> {
+    let ps = s.service_hub.resolved_providers();
+    let off = s.service_hub.offline_lock || st.http.is_offline_locked();
+    let ovs = &s.service_hub.provider_overrides;
+    if exp_pid.is_some() || exp_mid.is_some() {
+        let r_pid = route.and_then(|r| r.provider_id.clone());
+        let pid = exp_pid.or(r_pid).unwrap_or_else(|| "omlx".into());
+        let (p, k, ov) = resolve_provider_and_key(st, s, &pid).await?;
+        let mid = exp_mid.or_else(|| route.and_then(|r| r.model_id.clone()));
+        let m = resolve_generation_model_id(mid, ov.as_ref(), &p);
+        return Ok(m.map(|m| ResolvedGen(p, k, ov, m)));
+    }
+    if route.is_some_and(|r| !r.enabled || r.target == RouteTargetKind::Disabled) {
+        return Ok(None);
+    }
+    let cfg_pid = route
+        .and_then(|r| r.provider_id.clone())
+        .unwrap_or_else(|| "omlx".into());
+    let cfg_m = non_empty_owned(route.and_then(|r| r.model_id.as_deref()));
+    if cfg_m.as_deref().is_some_and(is_embedding_model_id) {
+        return Ok(None);
+    }
+    if let Ok((p, k, ov)) = resolve_provider_and_key(st, s, &cfg_pid).await {
+        let cloud = p.kind == ProviderKind::Cloud;
+        let cloud_ok = cloud && !off && (!p.requires_api_key || k.is_some());
+        if cloud && !cloud_ok && cfg_m.is_some() {
+            return Ok(None);
+        }
+        let cand = cfg_m.or_else(|| resolve_generation_model_id(None, ov.as_ref(), &p));
+        let picked = if cloud {
+            cloud_ok.then_some(cand).flatten()
+        } else if !probe {
+            cand
+        } else if cand.is_some() || p.capabilities.contains(&cap) {
+            let ms = probe_local(&st.http, &p, k.clone(), ov.as_ref()).await;
+            ms.and_then(|ms| cand.or_else(|| pick_first_generation_model(&ms)))
+        } else {
+            None
+        };
+        if let Some(m) = picked {
+            return Ok(Some(ResolvedGen(p, k, ov, m)));
+        }
+    }
+    if !off {
+        let mut buf = None;
+        let ks = match preloaded {
+            Some(k) => k,
+            None => buf.insert(cloud_key_ids(st, &ps).await),
+        };
+        if let Some((p, m)) = pick_fallback_cloud_provider(cap, &ps, ovs, ks, false) {
+            let k = opt_secret(st, p.secret_key_id.as_deref()).await;
+            return Ok(Some(ResolvedGen(p.clone(), k, ovs.get(&p.id).cloned(), m)));
+        }
+    }
+    let mut js = tokio::task::JoinSet::new();
+    let locals = ["omlx", "ollama", "llama_cpp", "mlx_lm", "custom_local"];
+    for (idx, cid) in locals.into_iter().filter(|&id| id != cfg_pid).enumerate() {
+        let found = ps.iter().find(|p| {
+            p.id == cid && p.kind == ProviderKind::Local && p.capabilities.contains(&cap)
+        });
+        let Some(p) = found.cloned() else { continue };
+        let k = opt_secret(st, p.secret_key_id.as_deref()).await;
+        let (ov, http) = (ovs.get(&p.id).cloned(), st.http.clone());
+        js.spawn(async move {
+            let ms = probe_local(&http, &p, k.clone(), ov.as_ref()).await?;
+            let m = pick_first_generation_model(&ms)?;
+            Some((idx, ResolvedGen(p, k, ov, m)))
+        });
+    }
+    let mut best: Option<(usize, ResolvedGen)> = None;
+    while let Some(Ok(Some((idx, t)))) = js.join_next().await {
+        if best.as_ref().is_none_or(|(b, _)| idx < *b) {
+            best = Some((idx, t));
+            if idx == 0 {
+                js.abort_all();
+                break;
+            }
+        }
+    }
+    Ok(best.map(|(_, t)| t))
+}
+#[tauri::command]
+pub async fn check_chat_readiness(
+    state: State<'_, AppState>,
+) -> Result<ChatReadinessStatus, String> {
+    let s = load_app_settings_cached(&state).await?;
+    let ks = cloud_key_ids(&state, &s.service_hub.resolved_providers()).await;
+    let (cap, r) = (CapabilityId::Chat, find_route(&s, CapabilityId::Chat));
+    let t = resolve_gen(&state, &s, cap, r, (None, None), true, Some(&ks)).await?;
+    let (configured, has_cloud_key) = (t.is_some(), !ks.is_empty());
+    let (provider_id, model_id) = (t.as_ref().map(|r| r.0.id.clone()), t.map(|r| r.3));
+    Ok(ChatReadinessStatus {
+        configured,
+        provider_id,
+        model_id,
+        has_cloud_key,
+    })
+}
+
+fn localize_model_runtime_error(pid: &str, err: impl std::fmt::Display) -> String {
+    let m = err.to_string();
+    let ks = [
+        "error sending request",
+        "Connection refused",
+        "tcp connect",
+        "dns error",
+    ];
+    if ks.iter().any(|k| m.contains(k)) {
+        format!("本地模型服务 {pid} 未启动或不可达。请前往「设置 → 服务与模型」启动该引擎，或改用已保存密钥的云端供应商。")
+    } else {
+        m
+    }
+}
+async fn read_book_src(
+    st: &AppState,
+    b: &BookRecord,
+) -> Result<(Arc<Vec<u8>>, String, String), String> {
+    let path = PathBuf::from(&b.file_path);
+    let meta = tokio::fs::metadata(&path)
+        .await
+        .map_err(ec("读取原文文件失败"))?;
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    let len = meta.len();
+    let hit = lock_unpoison(&st.source_bytes)
+        .as_ref()
+        .filter(|c| c.path == path && c.mtime_secs == mtime_secs && c.len == len)
+        .map(|c| Arc::clone(&c.bytes));
+    let bytes = if let Some(b) = hit {
+        b
+    } else {
+        let d = Arc::new(
+            tokio::fs::read(&path)
+                .await
+                .map_err(ec("读取原文文件失败"))?,
+        );
+        let c = SourceBytesCache {
+            path,
+            mtime_secs,
+            len,
+            bytes: Arc::clone(&d),
+        };
+        *lock_unpoison(&st.source_bytes) = Some(c);
+        d
+    };
+    Ok((
+        bytes,
+        format!("source.{}", b.file_format),
+        mime_for_book_format(&b.file_format),
+    ))
+}
+
+pub fn is_supported_import_ext(ext: &str) -> bool {
+    matches!(ext, "pdf" | "epub" | "png" | "jpg" | "jpeg" | "webp")
+}
+pub fn is_image_format(fmt: &str) -> bool {
+    matches!(fmt, "png" | "jpg" | "jpeg" | "webp")
+}
+pub fn mime_for_book_format(fmt: &str) -> String {
+    match fmt {
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "epub" => "application/epub+zip",
+        _ => "application/octet-stream",
+    }
+    .into()
+}
+fn has_n_alnum(cs: impl Iterator<Item = char>, n: usize) -> bool {
+    cs.filter(|c| c.is_alphanumeric()).take(n).count() >= n
+}
+fn parsed_has_searchable_text(doc: &ParsedDocument) -> bool {
+    doc.pages
+        .iter()
+        .flat_map(|p| &p.blocks)
+        .any(|b| has_n_alnum(b.text.chars(), 8))
+}
+fn canonical_ocr_provider_id(id: &str) -> &str {
+    if id == "mistral_ocr" {
+        "mistral"
+    } else {
+        id
+    }
+}
+fn structured_ocr_kind_for_provider(id: &str) -> Option<StructuredOcrKind> {
+    Some(match id {
+        "paddleocr_vl" => StructuredOcrKind::PaddleOcrVl,
+        "textin" => StructuredOcrKind::TextInXParse,
+        "llamaparse" => StructuredOcrKind::LlamaParseV2,
+        "mistral" | "mistral_ocr" => StructuredOcrKind::MistralOcr41,
+        "reducto" => StructuredOcrKind::Reducto,
+        "azure_doc_intel" => StructuredOcrKind::AzureDocIntelV4,
+        _ => return None,
+    })
+}
+fn resolve_ocr_model_override(
+    chosen: &str,
+    route: Option<&CapabilityRoute>,
+    p: &ProviderProfile,
+) -> Option<String> {
+    let ok = |id: &str| {
+        let l = id.to_ascii_lowercase();
+        !l.trim().is_empty() && !l.contains("embed") && !l.contains("rerank")
+    };
+    let canon = canonical_ocr_provider_id(chosen);
+    let r = route.filter(|r| {
+        r.provider_id
+            .as_deref()
+            .is_some_and(|id| canonical_ocr_provider_id(id) == canon)
+    });
+    if let Some(m) = r.and_then(|r| non_empty_owned(r.model_id.as_deref())) {
+        return Some(m);
+    }
+    let ms = &p.default_models;
+    ms.iter()
+        .find(|id| id.to_ascii_lowercase().contains("ocr") && ok(id))
+        .or_else(|| ms.iter().find(|id| ok(id)))
+        .cloned()
+}
+fn normalize_single_page_blocks(doc: &mut ParsedDocument, bid: &str, pidx: u32) {
+    if let [p] = doc.pages.as_mut_slice() {
+        p.page_idx = pidx;
+        p.blocks.iter_mut().for_each(|b| {
+            b.page_idx = pidx;
+            b.id = format!("{bid}-p{pidx}-b{}", b.index);
+        });
+    }
+}
+fn next_book_parse_tier(cur: &str, page_tier: ParseTier, manual: bool) -> ParseTier {
+    if manual {
+        page_tier
+    } else {
+        ParseTier::from_mineru_wire(cur).map_or(page_tier, |c| c.max(page_tier))
+    }
+}
+fn tier_fallback_chain(req: ParseTier) -> Vec<ParseTier> {
+    [
+        ParseTier::Advanced,
+        ParseTier::Standard,
+        ParseTier::Basic,
+        ParseTier::Flash,
+    ]
+    .into_iter()
+    .filter(|&t| t <= req)
+    .collect()
+}
+fn tier_is_advertised(tier: ParseTier, adv: &[String]) -> bool {
+    adv.is_empty()
+        || adv
+            .iter()
+            .any(|x| x == tier.mineru_tier() || x == tier.as_str())
+}
+async fn refresh_mineru_tiers(st: &AppState) -> Vec<String> {
+    let adv = list_mineru_tiers_endpoint(&st.http, &st.mineru_base_url()).await;
+    if !adv.is_empty() {
+        *lock_unpoison(&st.mineru_tiers_cache) = Some((
+            st.mineru_lifecycle_epoch.load(Ordering::SeqCst),
+            adv.clone(),
+        ));
+    }
+    adv
+}
+async fn restart_mineru_for_tier(
+    st: &AppState,
+    mut cfg: MinerULaunchConfig,
+    ceil: ParseTier,
+    tier: ParseTier,
+) -> Result<MinerUHealthStatus, String> {
+    cfg.tier_ceiling = ceil;
+    cfg.tier = tier;
+    restart_mineru_and_wait(
+        st,
+        Some(cfg),
+        Duration::from_secs(90),
+        "MinerU 升档重启健康检查未通过",
+    )
+    .await
+}
+async fn ensure_local_mineru_for_tier(
+    st: &AppState,
+    s: &AppSettings,
+    tier: ParseTier,
+    manual: bool,
+) -> Result<Vec<String>, String> {
+    let (max_ceil, small_ok, vlm_ok, _) = compute_effective_mineru_ceiling(st, s, tier).await;
+    if manual && tier > max_ceil {
+        let off = s.service_hub.offline_lock || st.http.is_offline_locked();
+        let t = tier.as_str();
+        return Err(if !small_ok {
+            format!("本地尚未安装 MinerU 模型包，当前仅支持 flash 档。请先在「设置 → 服务与模型」下载所需模型包后再使用 {t} 档。")
+        } else if off && !vlm_ok {
+            format!("严格离线锁已开启且本地尚未安装视觉模型（VLM）包，无法在离线状态下启动 {t} 档。请先关闭离线锁并在「设置 → 服务与模型」下载视觉模型，或改选 flash / basic 档。")
+        } else {
+            format!("当前仅安装了小模型包（未包含视觉模型），不支持 {t} 档。请前往「设置 → 服务与模型」切换为推荐模型包并下载视觉模型，或改选 flash / basic 档。")
+        });
+    }
+    let (running, cfg) = {
+        let mut m = st.mineru.lock().await;
+        (m.is_running(), m.config().clone())
+    };
+    let mut restarted = true;
+    if manual && tier > cfg.tier_ceiling {
+        let ceil = tier.min(max_ceil);
+        restart_mineru_for_tier(st, cfg, ceil, ceil).await?;
+    } else if !running {
+        apply_runtime_settings(st, s).await;
+        start_mineru_and_wait(st, Duration::from_secs(90), "MinerU 健康检查未通过").await?;
+    } else {
+        restarted = false;
+    }
+    let ep = st.mineru_lifecycle_epoch.load(Ordering::SeqCst);
+    let mut adv = if restarted {
+        Vec::new()
+    } else {
+        let g = lock_unpoison(&st.mineru_tiers_cache);
+        g.as_ref()
+            .filter(|(e, t)| *e == ep && !t.is_empty())
+            .map(|(_, t)| t.clone())
+            .unwrap_or_default()
+    };
+    if adv.is_empty() {
+        adv = refresh_mineru_tiers(st).await;
+    }
+    if manual && !restarted && !adv.is_empty() && !tier_is_advertised(tier, &adv) {
+        let next = st.mineru.lock().await.config().clone();
+        let ceil = next.tier_ceiling.max(tier).min(max_ceil);
+        restart_mineru_for_tier(st, next, ceil, tier.min(ceil)).await?;
+        adv = refresh_mineru_tiers(st).await;
+    }
+    ensure(!(manual && !adv.is_empty() && !tier_is_advertised(tier, &adv)), format!("本地 MinerU 当前未开放 {} 档（已开放：{}）。请先在「设置 → 服务与模型」确认对应模型包已下载完整，或改选可用档位。", tier.as_str(), adv.join(", ")))?;
+    Ok(adv)
+}
+fn make_ocr_req(
+    b: &BookRecord,
+    page: u32,
+    tier: ParseTier,
+    parse_mode: ParseMode,
+    dpi: u32,
+    (file_bytes, file_name, mime_type): (Arc<Vec<u8>>, String, String),
+    model_override: Option<String>,
+) -> OcrRequest {
+    let page_range = (b.file_format == "pdf").then(|| (page + 1).to_string());
+    OcrRequest {
+        doc_id: b.id.clone(),
+        file_bytes,
+        file_name,
+        mime_type,
+        tier,
+        parse_mode,
+        page_range,
+        dpi: Some(dpi),
+        model_override,
+        version_override: None,
+    }
+}
+async fn parse_mineru(
+    st: &AppState,
+    drv: &MinerUV1Driver,
+    req: OcrRequest,
+    local: bool,
+    manual: bool,
+    adv: Vec<String>,
+    cancel: CancellationToken,
+) -> Result<(ParsedDocument, ExtractedMinerUZip, ParseTier), String> {
+    ensure(!cancel.is_cancelled(), OcrError::Canceled.to_string())?;
+    let mut chain: Vec<_> = if local && manual {
+        ensure(adv.is_empty() || tier_is_advertised(req.tier, &adv), format!("本地 MinerU 当前未开放 {} 档（已开放：{}）。请先安装对应模型包并重启 MinerU，或改选可用档位。", req.tier.as_str(), adv.join(", ")))?;
+        vec![req.tier]
+    } else {
+        tier_fallback_chain(req.tier)
+            .into_iter()
+            .filter(|t| tier_is_advertised(*t, &adv))
+            .collect()
+    };
+    if chain.is_empty() {
+        chain.push(ParseTier::Flash);
+    }
+    let mut last_err = None;
+    for tier in chain {
+        ensure(!cancel.is_cancelled(), OcrError::Canceled.to_string())?;
+        let att = OcrRequest {
+            tier,
+            ..req.clone()
+        };
+        let mut res = drv
+            .parse_with_assets(att.clone(), &st.http, cancel.clone())
+            .await;
+        let broken = res
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.to_string().to_ascii_lowercase().contains("broken pipe"));
+        if local && !cancel.is_cancelled() && broken {
+            restart_mineru_and_wait(st, None, Duration::from_secs(90), "MinerU 健康检查未通过")
+                .await?;
+            res = drv.parse_with_assets(att, &st.http, cancel.clone()).await;
+        }
+        match res {
+            Ok((doc, ext))
+                if tier == ParseTier::Flash
+                    || parsed_has_searchable_text(&doc)
+                    || (local && manual) =>
+            {
+                return Ok((doc, ext, tier))
+            }
+            Ok(_) => last_err = Some(format!("MinerU {} 档没有返回可检索文本。", tier.as_str())),
+            Err(e) if e.to_string().to_ascii_lowercase().contains("not available") => {
+                ensure(!(local && manual), format!("本地 MinerU 无法执行 {} 档重排：{e}。请确认对应模型包已安装并检查引擎配置。", tier.as_str()))?;
+                last_err = Some(e.to_string());
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "MinerU 解析失败。".into()))
+}
+
+fn should_use_native_flash_fast_path(
+    manual: bool,
+    tier: ParseTier,
+    mode: ParseMode,
+    fmt: &str,
+    has_lines: bool,
+) -> bool {
+    !manual && tier == ParseTier::Flash && mode != ParseMode::Ocr && fmt == "pdf" && has_lines
+}
+fn union_bbox(a: NormalizedRect, b: NormalizedRect) -> NormalizedRect {
+    NormalizedRect::clamped(
+        a.x0.min(b.x0),
+        a.y0.min(b.y0),
+        a.x1.max(b.x1),
+        a.y1.max(b.y1),
+    )
+    .unwrap_or(a)
+}
+fn rows_overlap(a: &NormalizedRect, b: &NormalizedRect) -> bool {
+    (a.y1.min(b.y1) - a.y0.max(b.y0)).max(0.0) >= a.height().min(b.height()).max(1e-4) * 0.45
+}
+fn cmp_yx(a: &NativeLineRect, b: &NativeLineRect) -> std::cmp::Ordering {
+    a.bbox
+        .y0
+        .total_cmp(&b.bbox.y0)
+        .then_with(|| a.bbox.x0.total_cmp(&b.bbox.x0))
+}
+pub(crate) fn is_two_column_prose_band(band: &[&NativeLineRect]) -> bool {
+    let mut ly = (f32::INFINITY, f32::NEG_INFINITY);
+    let mut ry = ly;
+    let mut lw = Vec::new();
+    let mut rw = Vec::new();
+    for l in band.iter().filter(|l| l.bbox.width() < 0.48) {
+        if l.bbox.x1 <= 0.52 {
+            ly = (ly.0.min(l.bbox.y0), ly.1.max(l.bbox.y1));
+            lw.push(l.bbox.width());
+        } else if l.bbox.x0 >= 0.48 {
+            ry = (ry.0.min(l.bbox.y0), ry.1.max(l.bbox.y1));
+            rw.push(l.bbox.width());
+        }
+    }
+    let ov = (ly.1.min(ry.1) - ly.0.max(ry.0)).max(0.0);
+    let span = (ly.1.max(ry.1) - ly.0.min(ry.0)).max(1e-4);
+    let avg = |ws: &[f32]| ws.iter().sum::<f32>() / ws.len() as f32;
+    lw.len() >= 3
+        && rw.len() >= 3
+        && (ov >= 0.20 || ov / span >= 0.55)
+        && avg(&lw).max(avg(&rw)) >= 0.22
+}
+pub(crate) fn build_native_flash_document(
+    bid: &str,
+    page_idx: u32,
+    eid: &str,
+    lines: &[NativeLineRect],
+) -> Option<ParsedDocument> {
+    if !has_n_alnum(lines.iter().flat_map(|l| l.text.chars()), 40) {
+        return None;
+    }
+    let tight = |c: char| {
+        matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3000..=0x303F | 0xFF00..=0xFFEF)
+            || "_-/.「」（）()".contains(c)
+    };
+    let mut raw: Vec<_> = lines
+        .iter()
+        .filter(|l| !l.text.trim().is_empty())
+        .cloned()
+        .collect();
+    raw.sort_by(cmp_yx);
+    let mut rows: Vec<Vec<NativeLineRect>> = Vec::new();
+    for it in raw {
+        let hit = rows
+            .iter_mut()
+            .rev()
+            .take(4)
+            .find(|r| rows_overlap(&r[0].bbox, &it.bbox));
+        if let Some(r) = hit {
+            r.push(it);
+        } else {
+            rows.push(vec![it]);
+        }
+    }
+    let mut merged = Vec::with_capacity(lines.len());
+    for mut row in rows {
+        row.sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0));
+        for f in row {
+            let txt = f.text.trim();
+            if let Some(p) = merged.last_mut().filter(|p: &&mut NativeLineRect| {
+                rows_overlap(&p.bbox, &f.bbox)
+                    && (-0.015..=0.022).contains(&(f.bbox.x0 - p.bbox.x1))
+            }) {
+                let tight_join = f.bbox.x0 - p.bbox.x1 <= 0.005
+                    || p.text.chars().last().is_some_and(tight)
+                    || txt.chars().next().is_some_and(tight);
+                if !tight_join {
+                    p.text.push(' ');
+                }
+                p.text.push_str(txt);
+                p.bbox = union_bbox(p.bbox, f.bbox);
+            } else {
+                merged.push(NativeLineRect {
+                    text: txt.into(),
+                    bbox: f.bbox,
+                });
+            }
+        }
+    }
+    merged.sort_by(cmp_yx);
+    fn flush<'a>(band: &mut Vec<&'a NativeLineRect>, out: &mut Vec<&'a NativeLineRect>) {
+        if band.is_empty() {
+            return;
+        }
+        if is_two_column_prose_band(band) {
+            let col = |l: &&NativeLineRect| u8::from(l.bbox.center().0 >= 0.5);
+            band.sort_by(|a, b| col(a).cmp(&col(b)).then_with(|| cmp_yx(a, b)));
+            out.append(band);
+            return;
+        }
+        let (mut row, mut ry, mut rh) = (Vec::<&'a NativeLineRect>::new(), 0.0_f32, 0.0_f32);
+        let mut emit = |r: &mut Vec<&'a NativeLineRect>| {
+            r.sort_by(|a, b| a.bbox.x0.total_cmp(&b.bbox.x0));
+            out.append(r);
+        };
+        for l in band.drain(..) {
+            if !row.is_empty() && (l.bbox.y0 - ry).abs() > rh.max(l.bbox.height()).max(0.01) * 0.6 {
+                emit(&mut row);
+            }
+            if row.is_empty() {
+                (ry, rh) = (l.bbox.y0, l.bbox.height());
+            }
+            row.push(l);
+        }
+        emit(&mut row);
+    }
+    let (mut blocks, mut narrow, mut ordered) = (
+        Vec::<DocumentBlock>::new(),
+        Vec::new(),
+        Vec::with_capacity(merged.len()),
+    );
+    for l in &merged {
+        if l.bbox.width() >= 0.55 || (l.bbox.x0 < 0.46 && l.bbox.x1 > 0.54) {
+            flush(&mut narrow, &mut ordered);
+            ordered.push(l);
+        } else {
+            narrow.push(l);
+        }
+    }
+    flush(&mut narrow, &mut ordered);
+    for l in ordered {
+        let txt = l.text.trim();
+        let join = blocks.last_mut().filter(|p| {
+            let lh = p.bbox.height().min(l.bbox.height()).max(0.01);
+            let x_ov = p.bbox.x1.min(l.bbox.x1) - p.bbox.x0.max(l.bbox.x0);
+            (p.bbox.x0 - l.bbox.x0).abs() < 0.14
+                && x_ov > 0.05
+                && (-lh * 0.4..=lh * 1.45).contains(&(l.bbox.y0 - p.bbox.y1))
+        });
+        if let Some(p) = join {
+            if p.text.ends_with('-') {
+                p.text.pop();
+            } else {
+                p.text.push(' ');
+            }
+            p.text.push_str(txt);
+            p.bbox = union_bbox(p.bbox, l.bbox);
+        } else {
+            let index = blocks.len() as u32;
+            let (id, block_type, bbox, text, spans) = (
+                format!("{bid}-p{page_idx}-b{index}"),
+                BlockType::Text,
+                l.bbox,
+                txt.into(),
+                Vec::new(),
+            );
+            blocks.push(DocumentBlock {
+                id,
+                page_idx,
+                index,
+                block_type,
+                bbox,
+                content_html: None,
+                text,
+                latex: None,
+                image_path: None,
+                level: None,
+                rotation_deg: 0.0,
+                spans,
+            });
+        }
+    }
+    let page = ParsedPage {
+        page_idx,
+        width_pt: None,
+        height_pt: None,
+        blocks,
+    };
+    (!page.blocks.is_empty()).then(|| ParsedDocument {
+        schema_version: "pdfkit-native-1.0".into(),
+        doc_id: bid.into(),
+        tier: ParseTier::Flash,
+        parse_mode: ParseMode::Auto,
+        engine_id: eid.into(),
+        pages: vec![page],
+    })
+}
+
+async fn render_page_for_vlm(
+    st: &AppState,
+    b: &BookRecord,
+    page: u32,
+    dpi: u32,
+    max_edge: u32,
+    crop: bool,
+) -> Result<(Arc<Vec<u8>>, String, String, Option<[f32; 4]>), String> {
+    if b.file_format != "pdf" {
+        check_size(
+            Path::new(&b.file_path),
+            "图像体积超过 200 MiB 处理上限，请先压缩后再试。",
+        )
+        .await?;
+        let (d, n, m) = read_book_src(st, b).await?;
+        return Ok((d, n, m, None));
+    }
+    ensure(
+        st.pdf_backend.is_available(),
+        "使用视觉 OCR 进行页级 PDF 解析需要原生 PDF 渲染桥接（macOS）。",
+    )?;
+    ensure_pdf_open(st, &b.id).await?;
+    let id = b.id.clone();
+    #[cfg(target_os = "macos")]
+    if let Some(br) = st.macos_pdf.as_ref().map(Arc::clone) {
+        let f = move || br.render_page_cropped_jpeg(&id, page, dpi, max_edge, 0.85, crop);
+        let r = run_blocking_res("渲染 PDF 页面任务失败", f)
+            .await
+            .map_err(ec("渲染 PDF 页面失败"))?;
+        return Ok((
+            Arc::new(r.jpeg),
+            format!("page_{page}.jpg"),
+            "image/jpeg".into(),
+            r.was_cropped.then_some(r.crop_rect),
+        ));
+    }
+    let pdf = Arc::clone(&st.pdf_backend);
+    let img = run_blocking_res("渲染 PDF 页面任务失败", move || {
+        pdf.render_page_jpeg(&id, page, dpi, max_edge)
+    })
+    .await
+    .map_err(ec("渲染 PDF 页面失败"))?;
+    let ext = if img.mime_type == "image/jpeg" {
+        "jpg"
+    } else {
+        "png"
+    };
+    Ok((
+        Arc::new(img.bytes),
+        format!("page_{page}.{ext}"),
+        img.mime_type,
+        None,
+    ))
+}
+async fn crop_vlm_image_blocks(
+    st: &AppState,
+    bid: &str,
+    pidx: u32,
+    eid: &str,
+    doc: &mut ParsedDocument,
+) {
+    let Some(page) = doc.pages.first_mut() else {
+        return;
+    };
+    let pfx: String = eid
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .collect();
+    let pfx = if pfx.is_empty() { "vlm".into() } else { pfx };
+    let mut jobs = Vec::new();
+    for blk in &mut page.blocks {
+        if !matches!(blk.block_type, BlockType::Image | BlockType::Chart) {
+            continue;
+        }
+        blk.image_path = None;
+        let b = blk.bbox;
+        let (width, height, x, y) = (b.width(), b.height(), b.x0, b.y0);
+        if width < 0.02 || height < 0.02 || (width > 0.96 && height > 0.96) {
+            continue;
+        }
+        let (doc_id, page_idx, scale, dark_mode_preserve_images) = (bid.into(), pidx, 1.5, false);
+        jobs.push((
+            blk.index,
+            TileRequest {
+                doc_id,
+                page_idx,
+                x,
+                y,
+                width,
+                height,
+                scale,
+                dark_mode_preserve_images,
+            },
+        ));
+    }
+    if jobs.is_empty() {
+        return;
+    }
+    let (pdf, dir) = (Arc::clone(&st.pdf_backend), st.asset_root.join(bid));
+    let saved = tokio::task::spawn_blocking(move || {
+        let (mut items, mut idxs) = (Vec::new(), Vec::new());
+        for (idx, req) in jobs {
+            if let Ok(t) = pdf.render_tile(&req) {
+                idxs.push(idx);
+                items.push((
+                    PathBuf::from(format!("images/{pfx}_p{pidx}_b{idx}.png")),
+                    t.png_bytes,
+                ));
+            }
+        }
+        let rels = write_book_images(&dir, items).ok()?;
+        Some(idxs.into_iter().zip(rels).collect::<HashMap<_, _>>())
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    for b in &mut page.blocks {
+        if let Some(rel) = saved.get(&b.index) {
+            b.image_path = Some(rel.to_string_lossy().into_owned());
+        }
+    }
+}
+
 #[tauri::command]
 pub fn get_native_pdf_available(state: State<'_, AppState>) -> bool {
     state.pdf_backend.is_available()
 }
-
 #[tauri::command]
 pub async fn list_books(state: State<'_, AppState>) -> Result<Vec<BookRecord>, String> {
     state.db_handle().await?.list_books().await.map_err(to_err)
 }
-
 #[tauri::command]
 pub async fn import_book(
     state: State<'_, AppState>,
@@ -1174,193 +1063,156 @@ pub async fn import_book(
 ) -> Result<BookRecord, String> {
     import_book_inner(&state, &file_path).await
 }
-
 pub(crate) async fn import_book_inner(
-    state: &AppState,
+    st: &AppState,
     file_path: &str,
 ) -> Result<BookRecord, String> {
-    let db = state.db_handle().await?;
+    let db = st.db_handle().await?;
     let src = PathBuf::from(file_path);
-    if !src.is_file() {
-        return Err("未找到指定文档文件。".to_string());
-    }
+    ensure(src.is_file(), "未找到指定文档文件。")?;
     let ext = src
         .extension()
         .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if !is_supported_import_ext(&ext) {
-        return Err(format!(
-            "不支持的文档格式：.{ext}（支持 PDF、EPUB、PNG、JPG、WEBP）。"
-        ));
-    }
-
-    // Stream-hash in 64 KiB chunks so huge PDFs never load wholly into RAM.
-    let src_for_hash = src.clone();
-    let file_sha256 = run_blocking("哈希任务失败", move || {
-        folio_core::sha256_file_hex(&src_for_hash)
-    })
-    .await?
-    .map_err(|e| format!("读取文档失败：{e}"))?;
-    let book_id = format!("bk_{}", &file_sha256[..16]);
-    validate_doc_id(&book_id).map_err(to_err)?;
-    let dest_dir = state.asset_root.join(&book_id);
-    tokio::fs::create_dir_all(&dest_dir)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    ensure(
+        is_supported_import_ext(&ext),
+        format!("不支持的文档格式：.{ext}（支持 PDF、EPUB、PNG、JPG、WEBP）。"),
+    )?;
+    check_size(&src, ERR_MAX_UPLOAD).await?;
+    let sh = src.clone();
+    let sha = run_blocking("哈希任务失败", move || sha256_file_hex(&sh))
+        .await?
+        .map_err(ec("读取文档失败"))?;
+    let bid = format!("bk_{}", &sha[..16]);
+    validate_doc_id(&bid).map_err(to_err)?;
+    let dir = st.asset_root.join(&bid);
+    tokio::fs::create_dir_all(&dir)
         .await
-        .map_err(|e| format!("创建资源库目录失败：{e}"))?;
-    let dest_file = dest_dir.join(format!("source.{ext}"));
-    if !matches!((std::fs::canonicalize(&src), std::fs::canonicalize(&dest_file)), (Ok(a), Ok(b)) if a == b)
+        .map_err(ec("创建资源库目录失败"))?;
+    let dest = dir.join(format!("source.{ext}"));
+    if !matches!((std::fs::canonicalize(&src), std::fs::canonicalize(&dest)), (Ok(a), Ok(b)) if a == b)
     {
-        tokio::fs::copy(&src, &dest_file)
+        tokio::fs::copy(&src, &dest)
             .await
-            .map_err(|e| format!("复制资源库文件失败：{e}"))?;
+            .map_err(ec("复制资源库文件失败"))?;
     }
-
-    let page_count = if ext == "pdf" && state.pdf_backend.is_available() {
-        let (pdf, id, file) = (
-            Arc::clone(&state.pdf_backend),
-            book_id.clone(),
-            dest_file.clone(),
-        );
-        tokio::task::spawn_blocking(move || pdf.open_document(&id, &file))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(0)
+    let pages = if ext == "pdf" && st.pdf_backend.is_available() {
+        let (pdf, id, f) = (Arc::clone(&st.pdf_backend), bid.clone(), dest.clone());
+        let res = tokio::task::spawn_blocking(move || pdf.open_document(&id, &f)).await;
+        res.ok().and_then(Result::ok).unwrap_or(0)
     } else {
         u32::from(is_image_format(&ext))
     };
-
-    let title = src
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("未命名文档")
-        .to_string();
-    let settings = load_app_settings(state).await?;
-    let ocr_provider = find_route(&settings, CapabilityId::Ocr)
-        .and_then(|r| r.provider_id.clone())
-        .unwrap_or_else(|| "mineru_local".to_string());
+    let s = load_app_settings(st).await?;
     let now = unix_now_ms();
-    let mut record = db
-        .get_book(book_id.clone())
-        .await
-        .map_err(to_err)?
-        .unwrap_or_else(|| BookRecord {
-            id: book_id.clone(),
-            title: String::new(),
-            authors_json: "[]".into(),
-            file_path: String::new(),
-            file_sha256: String::new(),
-            file_format: String::new(),
-            page_count: 0,
-            last_page_idx: 0,
-            parse_tier: "flash".into(),
-            parse_mode: format!("{:?}", settings.service_hub.default_parse_mode).to_lowercase(),
-            engine_id: Some(ocr_provider.clone()),
-            added_at: now,
-            updated_at: now,
-        });
-    record.title = title;
-    record.file_path = dest_file.to_string_lossy().into_owned();
-    record.file_sha256 = file_sha256;
-    record.file_format = ext.clone();
-    record.page_count = page_count;
-    record.engine_id.get_or_insert_with(|| ocr_provider.clone());
-    record.updated_at = now;
-    db.upsert_book(record.clone()).await.map_err(to_err)?;
-    lock_unpoison(&state.book_paths).insert(book_id.clone(), dest_file);
-
+    let enabled_ocr = find_enabled_route(&s, CapabilityId::Ocr);
+    let r_pid = enabled_ocr
+        .or_else(|| find_route(&s, CapabilityId::Ocr))
+        .and_then(|r| r.provider_id.clone());
+    let ocr_pid = r_pid.unwrap_or_else(|| "mineru_local".into());
+    let existing = db.get_book(bid.clone()).await.map_err(to_err)?;
+    let mut rec = existing.unwrap_or_else(|| BookRecord {
+        id: bid.clone(),
+        title: String::new(),
+        authors_json: "[]".into(),
+        file_path: String::new(),
+        file_sha256: String::new(),
+        file_format: String::new(),
+        page_count: 0,
+        last_page_idx: 0,
+        parse_tier: "flash".into(),
+        parse_mode: format!("{:?}", s.service_hub.default_parse_mode).to_lowercase(),
+        engine_id: Some(ocr_pid.clone()),
+        added_at: now,
+        updated_at: now,
+    });
+    rec.title = src
+        .file_stem()
+        .and_then(|x| x.to_str())
+        .unwrap_or("未命名文档")
+        .into();
+    rec.file_path = dest.to_string_lossy().into_owned();
+    rec.file_sha256 = sha;
+    rec.file_format = ext.clone();
+    rec.page_count = pages;
+    rec.updated_at = now;
+    rec.engine_id.get_or_insert_with(|| ocr_pid.clone());
+    db.upsert_book(rec.clone()).await.map_err(to_err)?;
+    lock_unpoison(&st.book_paths).insert(bid.clone(), dest);
     if ext == "epub" {
-        return ensure_epub_indexed(state, &record).await;
+        return ensure_epub_indexed(st, &rec).await;
     }
-    if ext == "pdf" || is_image_format(&ext) {
-        let pages = record.page_count.max(1);
-        let indexed = db
-            .list_indexed_pages(book_id.clone())
-            .await
-            .unwrap_or_default();
-        if (0..pages).any(|p| !indexed.contains(&p)) {
-            let visible = [record.last_page_idx.min(pages.saturating_sub(1))];
-            let tier =
-                normalize_tier_for_engine(&ocr_provider, settings.service_hub.default_parse_tier);
-            enqueue_pages_smart(
-                &state.scheduler,
-                &book_id,
-                pages,
-                &visible,
-                tier,
-                &ocr_provider,
-                ext == "pdf",
-            );
+    if let Some(route) = enabled_ocr.filter(|_| ext == "pdf" || is_image_format(&ext)) {
+        let cnt = rec.page_count.max(1);
+        let idx = db.list_indexed_pages(bid.clone()).await.unwrap_or_default();
+        if (0..cnt).any(|p| !idx.contains(&p)) {
+            let ep = route.provider_id.as_deref().unwrap_or(&ocr_pid);
+            let tier = normalize_tier_for_engine(ep, s.service_hub.default_parse_tier);
+            let focus = [rec.last_page_idx.min(cnt.saturating_sub(1))];
+            enqueue_pages_smart(&st.scheduler, &bid, cnt, &focus, tier, ep, ext == "pdf");
         }
     }
-    Ok(record)
+    Ok(rec)
 }
 
-fn clear_source_bytes_for_book(state: &AppState, book_id: &str, removed_path: Option<&Path>) {
-    let dir = state.asset_root.join(book_id);
-    let mut cache = lock_unpoison(&state.source_bytes);
-    if cache.as_ref().is_some_and(|c| {
-        removed_path.is_some_and(|p| p == c.path.as_path()) || c.path.starts_with(&dir)
-    }) {
+fn clear_source_bytes_for_book(st: &AppState, bid: &str, removed: Option<&Path>) {
+    let dir = st.asset_root.join(bid);
+    let mut cache = lock_unpoison(&st.source_bytes);
+    let hit = cache
+        .as_ref()
+        .is_some_and(|c| removed == Some(c.path.as_path()) || c.path.starts_with(&dir));
+    if hit {
         *cache = None;
     }
 }
-
 #[tauri::command]
 pub async fn delete_book(state: State<'_, AppState>, book_id: String) -> Result<bool, String> {
     let db = book_db(&state, &book_id).await?;
     state.scheduler.cancel_book(&book_id);
     state.pdf_backend.close_document(&book_id);
     state.tile_cache.invalidate_doc(&book_id);
-    let removed_path = lock_unpoison(&state.book_paths).remove(&book_id);
-    clear_source_bytes_for_book(&state, &book_id, removed_path.as_deref());
+    let removed = lock_unpoison(&state.book_paths).remove(&book_id);
+    clear_source_bytes_for_book(&state, &book_id, removed.as_deref());
     let dir = state.asset_root.join(&book_id);
     if dir.is_dir() {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
     db.delete_book(book_id).await.map_err(to_err)
 }
-
 #[tauri::command]
 pub async fn update_book_progress(
     state: State<'_, AppState>,
     book_id: String,
     last_page_idx: u32,
 ) -> Result<(), String> {
-    book_db(&state, &book_id)
-        .await?
-        .update_book_progress(book_id, last_page_idx)
+    let db = book_db(&state, &book_id).await?;
+    db.update_book_progress(book_id, last_page_idx)
         .await
         .map_err(to_err)
 }
-
 #[tauri::command]
 pub async fn get_book_blocks(
     state: State<'_, AppState>,
     book_id: String,
     page_idx: Option<u32>,
 ) -> Result<Vec<ParsedBlockRow>, String> {
-    book_db(&state, &book_id)
-        .await?
-        .list_book_blocks(book_id, page_idx)
+    let db = book_db(&state, &book_id).await?;
+    db.list_book_blocks_slim(book_id, page_idx)
         .await
         .map_err(to_err)
 }
-
 #[tauri::command]
 pub async fn list_page_snapshots(
     state: State<'_, AppState>,
     book_id: String,
     page_idx: u32,
 ) -> Result<Vec<SnapshotMeta>, String> {
-    book_db(&state, &book_id)
-        .await?
-        .list_page_snapshots_for_page(book_id, page_idx)
+    let db = book_db(&state, &book_id).await?;
+    db.list_page_snapshots_for_page(book_id, page_idx)
         .await
         .map_err(to_err)
 }
-
 #[tauri::command]
 pub async fn get_snapshot_payload(
     state: State<'_, AppState>,
@@ -1369,8 +1221,8 @@ pub async fn get_snapshot_payload(
     tier: String,
     engine_id: String,
 ) -> Result<Option<String>, String> {
-    let snap: Option<ParseSnapshotRecord> = book_db(&state, &book_id)
-        .await?
+    let db = book_db(&state, &book_id).await?;
+    let snap = db
         .get_parse_snapshot(book_id, page_idx, tier, engine_id)
         .await
         .map_err(to_err)?;
@@ -1382,38 +1234,59 @@ fn validate_safe_rel_image_path(rel: &str) -> Option<PathBuf> {
     if !norm.starts_with("images/") || norm.contains('\\') || norm.contains('\0') {
         return None;
     }
-    let mut clean = PathBuf::new();
-    for comp in Path::new(norm).components() {
-        match comp {
-            Component::Normal(part) => clean.push(part),
-            _ => return None,
-        }
-    }
-    (!clean.as_os_str().is_empty()).then_some(clean)
+    let out: PathBuf = Path::new(norm)
+        .components()
+        .map(|c| match c {
+            Component::Normal(p) => Some(p),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    (!out.as_os_str().is_empty()).then_some(out)
 }
-
 async fn persist_extracted_images(
     asset_root: &Path,
-    book_id: &str,
+    bid: &str,
     images: &HashMap<String, Vec<u8>>,
 ) -> Result<(), String> {
-    let book_dir = asset_root.join(book_id);
-    for (rel_name, bytes) in images {
-        let Some(safe_rel) = validate_safe_rel_image_path(rel_name) else {
-            tracing::warn!(book_id, path = %rel_name, "跳过非法 MinerU ZIP 图片路径");
-            continue;
-        };
-        let target = book_dir.join(safe_rel);
-        if let Some(parent) = target.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|e| format!("创建图片切片目录失败：{e}"))?;
-        }
-        tokio::fs::write(&target, bytes)
-            .await
-            .map_err(|e| format!("写入图片切片失败：{e}"))?;
+    if images.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let (dir, id, raw) = (asset_root.join(bid), bid.to_string(), images.clone());
+    run_blocking_res("写入图片切片任务失败", move || {
+        let items = raw
+            .into_iter()
+            .filter_map(|(k, v)| match validate_safe_rel_image_path(&k) {
+                Some(p) => Some((p, v)),
+                None => {
+                    tracing::warn!(book_id = %id, path = %k, "跳过非法 MinerU ZIP 图片路径");
+                    None
+                }
+            })
+            .collect();
+        write_book_images(&dir, items).map(|_| ())
+    })
+    .await
+}
+async fn update_book_tier(
+    db: &DbHandle,
+    id: String,
+    cur: &str,
+    used: ParseTier,
+    mode: ParseMode,
+    eng: &str,
+    manual: bool,
+) {
+    let next = next_book_parse_tier(cur, used, manual);
+    if manual || next.as_str() != cur {
+        let m = format!("{mode:?}").to_lowercase();
+        let _ = db
+            .update_book_parse_meta(id, next.as_str().into(), m, Some(eng.into()), None)
+            .await;
+    }
+}
+fn json_doc(doc: ParsedDocument) -> Result<(ParsedDocument, Vec<u8>), String> {
+    let raw = serde_json::to_vec(&doc).map_err(to_err)?;
+    Ok((doc, raw))
 }
 
 #[tauri::command]
@@ -1425,8 +1298,8 @@ pub async fn reparse_page(
     parse_mode: Option<ParseMode>,
     provider_id: Option<String>,
 ) -> Result<ReparsePageResult, String> {
-    // Preempt competing background parse jobs for the same page on interactive user request.
     state.scheduler.cancel_page_jobs(&book_id, page_idx);
+    let tok = CancellationToken::new();
     reparse_page_inner(
         &state,
         book_id,
@@ -1434,504 +1307,328 @@ pub async fn reparse_page(
         tier,
         parse_mode,
         provider_id,
-        CancellationToken::new(),
+        tok,
         true,
     )
     .await
 }
-
-async fn update_book_tier_after_parse(
-    db: &DbHandle,
-    book_id: String,
-    existing_tier: &str,
-    used_tier: ParseTier,
-    mode: ParseMode,
-    engine_id: &str,
-    manual: bool,
-) {
-    let next_tier = next_book_parse_tier(existing_tier, used_tier, manual);
-    if manual || next_tier.as_str() != existing_tier {
-        let _ = db
-            .update_book_parse_meta(
-                book_id,
-                next_tier.as_str().into(),
-                format!("{mode:?}").to_lowercase(),
-                Some(engine_id.into()),
-                None,
-            )
-            .await;
-    }
-}
-
-/// Batch contiguous pages of a single PDF in one local MinerU task (`format_contiguous_page_range`),
-/// avoiding N-1 redundant full-PDF uploads and PDFium re-opens.
 pub async fn reparse_mineru_batch_inner(
-    state: &AppState,
-    book_id: String,
-    page_indices: &[u32],
+    st: &AppState,
+    bid: String,
+    pages: &[u32],
     tier: ParseTier,
     cancel: CancellationToken,
 ) -> Result<Vec<u32>, String> {
-    if cancel.is_cancelled() {
-        return Err(folio_core::OcrError::Canceled.to_string());
-    }
-    let db = book_db(state, &book_id).await?;
-    let book = load_book_record(&db, &book_id).await?;
-    if book.file_format != "pdf" || page_indices.is_empty() {
+    ensure(!cancel.is_cancelled(), OcrError::Canceled.to_string())?;
+    let (db, book) = book_and_db(st, &bid).await?;
+    if book.file_format != "pdf" || pages.is_empty() {
         return Ok(Vec::new());
     }
-    let settings = load_app_settings_cached(state).await?;
-    let mode = settings.service_hub.default_parse_mode;
-    let eff_tier = normalize_tier_for_engine("mineru_local", tier);
-    let adv = ensure_local_mineru_for_tier(state, &settings, eff_tier, false).await?;
-    let mut req = make_ocr_req(
-        &book,
-        page_indices[0],
-        eff_tier,
-        mode,
-        settings.service_hub.memory_budget.pdf_render_dpi,
-        read_book_src(state, &book).await?,
-        None,
-    );
-    req.page_range = MinerUV1Driver::format_contiguous_page_range(page_indices);
-    let drv = MinerUV1Driver::local(state.mineru_base_url(), None);
-    let (doc, extracted, used_tier) =
-        parse_mineru_best_available(state, &drv, req, true, false, adv, cancel.clone()).await?;
-    if cancel.is_cancelled() {
-        return Err(folio_core::OcrError::Canceled.to_string());
-    }
-    persist_extracted_images(&state.asset_root, &book.id, &extracted.images).await?;
-    let mut by_page: HashMap<u32, ParsedPage> =
-        doc.pages.into_iter().map(|p| (p.page_idx, p)).collect();
-    let mut completed = Vec::new();
-    for &pidx in page_indices {
+    check_size(Path::new(&book.file_path), ERR_MAX_UPLOAD).await?;
+    let s = load_app_settings_cached(st).await?;
+    let mode = s.service_hub.default_parse_mode;
+    let eff = normalize_tier_for_engine("mineru_local", tier);
+    let adv = ensure_local_mineru_for_tier(st, &s, eff, false).await?;
+    let dpi = s.service_hub.memory_budget.pdf_render_dpi;
+    let src = read_book_src(st, &book).await?;
+    let mut req = make_ocr_req(&book, pages[0], eff, mode, dpi, src, None);
+    req.page_range = MinerUV1Driver::format_contiguous_page_range(pages);
+    let drv = MinerUV1Driver::local(st.mineru_base_url(), None);
+    let (doc, ext, used) = parse_mineru(st, &drv, req, true, false, adv, cancel.clone()).await?;
+    ensure(!cancel.is_cancelled(), OcrError::Canceled.to_string())?;
+    persist_extracted_images(&st.asset_root, &book.id, &ext.images).await?;
+    let mut by_page: HashMap<_, _> = doc.pages.into_iter().map(|p| (p.page_idx, p)).collect();
+    let mut done = Vec::new();
+    let (sv, pm, ei) = (doc.schema_version, doc.parse_mode, doc.engine_id);
+    for &pidx in pages {
         let Some(page) = by_page.remove(&pidx) else {
             continue;
         };
+        let (schema_version, doc_id, parse_mode, engine_id) =
+            (sv.clone(), book.id.clone(), pm, ei.clone());
         let mut single = ParsedDocument {
-            schema_version: doc.schema_version.clone(),
-            doc_id: book.id.clone(),
-            tier: used_tier,
-            parse_mode: doc.parse_mode,
-            engine_id: doc.engine_id.clone(),
+            schema_version,
+            doc_id,
+            tier: used,
+            parse_mode,
+            engine_id,
             pages: vec![page],
         };
         normalize_single_page_blocks(&mut single, &book.id, pidx);
         repair_parsed_document_ocr_text(&mut single);
-        let snap = serde_json::to_vec(&single).unwrap_or_else(|_| extracted.middle_json.clone());
-        persist_parsed_document(&db, &single, &snap)
+        let raw = serde_json::to_vec(&single).unwrap_or_else(|_| ext.middle_json.clone());
+        persist_parsed_document(&db, &single, &raw)
             .await
             .map_err(to_err)?;
-        completed.push(pidx);
+        done.push(pidx);
     }
-    if !completed.is_empty() {
-        update_book_tier_after_parse(
-            &db,
-            book_id,
-            &book.parse_tier,
-            used_tier,
-            mode,
-            "mineru_local",
-            false,
-        )
-        .await;
+    let cur = &book.parse_tier;
+    if !done.is_empty() {
+        update_book_tier(&db, bid, cur, used, mode, "mineru_local", false).await;
     }
-    Ok(completed)
-}
-
-fn json_doc_result(doc: ParsedDocument) -> Result<(ParsedDocument, Vec<u8>), String> {
-    let raw = serde_json::to_vec(&doc).map_err(to_err)?;
-    Ok((doc, raw))
+    Ok(done)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub async fn reparse_page_inner(
-    state: &AppState,
-    book_id: String,
-    page_idx: u32,
+    st: &AppState,
+    bid: String,
+    pidx: u32,
     tier: ParseTier,
     parse_mode: Option<ParseMode>,
     provider_id: Option<String>,
     cancel: CancellationToken,
-    explicit_manual: bool,
+    manual: bool,
 ) -> Result<ReparsePageResult, String> {
-    if cancel.is_cancelled() {
-        return Err(folio_core::OcrError::Canceled.to_string());
-    }
-    let db = book_db(state, &book_id).await?;
-    let book = load_book_record(&db, &book_id).await?;
-    if book.file_format == "epub" {
-        return Err("EPUB 使用本地章节抽取，无需页级 OCR 重排。".into());
-    }
-    let settings = if explicit_manual {
-        load_app_settings(state).await?
+    ensure(!cancel.is_cancelled(), OcrError::Canceled.to_string())?;
+    let (db, book) = book_and_db(st, &bid).await?;
+    ensure(
+        book.file_format != "epub",
+        "EPUB 使用本地章节抽取，无需页级 OCR 重排。",
+    )?;
+    let s = if manual {
+        load_app_settings(st).await?
     } else {
-        load_app_settings_cached(state).await?
+        load_app_settings_cached(st).await?
     };
-    let ocr_route = find_route(&settings, CapabilityId::Ocr);
-    let chosen_provider = canonical_ocr_provider_id(
+    let route = find_route(&s, CapabilityId::Ocr);
+    let disabled = route.is_some_and(|r| !r.enabled || r.target == RouteTargetKind::Disabled);
+    ensure(
+        !(disabled && (provider_id.is_none() || !manual)),
+        ERR_OCR_DISABLED,
+    )?;
+    let r_pid = route.and_then(|r| r.provider_id.clone());
+    let chosen = canonical_ocr_provider_id(
         &provider_id
-            .or_else(|| ocr_route.and_then(|r| r.provider_id.clone()))
+            .or(r_pid)
             .unwrap_or_else(|| "mineru_local".into()),
     )
     .to_string();
-    let mode = parse_mode.unwrap_or(settings.service_hub.default_parse_mode);
-    let inspection = super::ocr_accel::inspect_pdf_page_once(
-        state,
-        &book_id,
-        page_idx,
-        book.file_format == "pdf",
-    )
-    .await;
-    let native_lines = &inspection.native_lines;
-    let fast_doc = should_use_native_flash_fast_path(
-        explicit_manual,
-        tier,
-        mode,
-        &book.file_format,
-        !native_lines.is_empty(),
-    )
-    .then(|| build_native_flash_document(&book_id, page_idx, &chosen_provider, native_lines))
-    .flatten();
-    let eff_tier = normalize_tier_for_engine(&chosen_provider, tier);
-    let (mut parsed, raw_snap) = if let Some(doc) = fast_doc {
-        json_doc_result(doc)?
-    } else {
-        parse_via_provider(
-            state,
-            &settings,
-            &book,
-            ocr_route,
-            &chosen_provider,
-            page_idx,
-            eff_tier,
-            mode,
-            explicit_manual,
-            &inspection,
-            cancel.clone(),
-        )
-        .await?
+    let mode = parse_mode.unwrap_or(s.service_hub.default_parse_mode);
+    let fmt = &book.file_format;
+    let ins = ocr_accel::inspect_pdf_page_once(st, &bid, pidx, fmt == "pdf").await;
+    let use_fast =
+        should_use_native_flash_fast_path(manual, tier, mode, fmt, !ins.native_lines.is_empty());
+    let fast = use_fast
+        .then(|| build_native_flash_document(&bid, pidx, &chosen, &ins.native_lines))
+        .flatten();
+    let (tier, ch, tok) = (
+        normalize_tier_for_engine(&chosen, tier),
+        chosen.as_str(),
+        cancel.clone(),
+    );
+    let (mut doc, snap) = match fast {
+        Some(d) => json_doc(d)?,
+        None => {
+            parse_via_provider(
+                st, &s, &book, route, ch, pidx, tier, mode, manual, &ins, tok,
+            )
+            .await?
+        }
     };
-    if cancel.is_cancelled() {
-        return Err(folio_core::OcrError::Canceled.to_string());
-    }
-    normalize_single_page_blocks(&mut parsed, &book_id, page_idx);
+    ensure(!cancel.is_cancelled(), OcrError::Canceled.to_string())?;
+    normalize_single_page_blocks(&mut doc, &bid, pidx);
     if !matches!(
-        parsed.schema_version.as_str(),
+        doc.schema_version.as_str(),
         "pdfkit-native-1.0" | "folio-native-digital-1.0"
     ) {
-        let native_text: String = native_lines
+        let nt = ins
+            .native_lines
             .iter()
             .map(|l| l.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        if !native_text.trim().is_empty() {
-            repair_parsed_document_from_native(
-                &mut parsed,
-                &HashMap::from([(page_idx, native_text)]),
-            );
+        if !nt.trim().is_empty() {
+            repair_parsed_document_from_native(&mut doc, &HashMap::from([(pidx, nt)]));
         }
-        repair_parsed_document_ocr_text(&mut parsed);
+        repair_parsed_document_ocr_text(&mut doc);
     }
-    persist_parsed_document(&db, &parsed, &raw_snap)
+    persist_parsed_document(&db, &doc, &snap)
         .await
         .map_err(to_err)?;
-    let latest_tier = if explicit_manual {
-        db.get_book(book_id.clone())
+    let mut latest = None;
+    if manual {
+        latest = db
+            .get_book(bid.clone())
             .await
             .ok()
             .flatten()
-            .map(|b| b.parse_tier)
-            .unwrap_or(book.parse_tier)
-    } else {
-        book.parse_tier
-    };
-    update_book_tier_after_parse(
-        &db,
-        book_id.clone(),
-        &latest_tier,
-        parsed.tier,
-        mode,
-        &chosen_provider,
-        explicit_manual,
-    )
-    .await;
-    // Background workers discard ReparsePageResult; skip redundant post-persist SELECTs.
-    let (blocks, snapshots) = if explicit_manual {
-        (
-            db.list_book_blocks(book_id.clone(), Some(page_idx))
-                .await
-                .map_err(to_err)?,
-            db.list_page_snapshots_for_page(book_id, page_idx)
-                .await
-                .map_err(to_err)?,
-        )
-    } else {
-        (Vec::new(), Vec::new())
-    };
+            .map(|b| b.parse_tier);
+    }
+    let cur = latest.as_deref().unwrap_or(&book.parse_tier);
+    update_book_tier(&db, bid.clone(), cur, doc.tier, mode, ch, manual).await;
+    let (mut blocks, mut snapshots) = (Vec::new(), Vec::new());
+    if manual {
+        blocks = db
+            .list_book_blocks(bid.clone(), Some(pidx))
+            .await
+            .map_err(to_err)?;
+        snapshots = db
+            .list_page_snapshots_for_page(bid, pidx)
+            .await
+            .map_err(to_err)?;
+    }
     Ok(ReparsePageResult {
         blocks,
         snapshots,
-        engine_id: chosen_provider,
-        tier: parsed.tier,
+        engine_id: chosen,
+        tier: doc.tier,
     })
 }
-
 #[allow(clippy::too_many_arguments)]
 async fn parse_via_provider(
-    state: &AppState,
-    settings: &AppSettings,
-    book: &BookRecord,
-    ocr_route: Option<&CapabilityRoute>,
-    chosen_provider: &str,
-    page_idx: u32,
+    st: &AppState,
+    s: &AppSettings,
+    b: &BookRecord,
+    route: Option<&CapabilityRoute>,
+    chosen: &str,
+    page: u32,
     tier: ParseTier,
     mode: ParseMode,
-    explicit_manual: bool,
-    inspection: &super::ocr_accel::PageInspectionBundle,
+    manual: bool,
+    ins: &ocr_accel::PageInspectionBundle,
     cancel: CancellationToken,
 ) -> Result<(ParsedDocument, Vec<u8>), String> {
-    let (profile, api_key, provider_override) =
-        resolve_provider_and_key(state, settings, chosen_provider).await?;
-    let base_override = provider_override.as_ref().and_then(|o| o.base_url.clone());
-    let model_override = resolve_ocr_model_override(chosen_provider, ocr_route, &profile);
-    let base_url = base_override
-        .clone()
-        .unwrap_or_else(|| profile.base_url.clone());
-    let is_pdf = book.file_format == "pdf";
-    let vlm_profile = (profile.protocol == ProviderProtocol::LocalVlmOcr)
+    let req = |m, d, f, o| make_ocr_req(b, page, tier, m, d, f, o);
+    let (profile, key, ov) = resolve_provider_and_key(st, s, chosen).await?;
+    let base_ov = ov.as_ref().and_then(|o| o.base_url.clone());
+    let model_ov = resolve_ocr_model_override(chosen, route, &profile);
+    let base_url = base_ov.clone().unwrap_or_else(|| profile.base_url.clone());
+    let (m_ref, b_ref, is_pdf) = (
+        model_ov.as_deref(),
+        base_ov.as_deref(),
+        b.file_format == "pdf",
+    );
+    let vlm_p = (profile.protocol == ProviderProtocol::LocalVlmOcr)
         .then(|| vlm_ocr_profile(&profile.id))
         .flatten();
-
-    // Layer 1: Universal born-digital hybrid router (native digital or native + selective VLM crops).
     #[cfg(target_os = "macos")]
-    if let Some(hybrid) = super::ocr_accel::try_hybrid_born_digital_parse(
-        state,
-        settings,
-        book,
-        page_idx,
-        tier,
-        mode,
-        chosen_provider,
-        profile.protocol,
-        vlm_profile,
-        model_override.as_deref(),
-        base_override.as_deref(),
-        api_key.clone(),
-        inspection,
-        cancel.clone(),
-    )
-    .await
     {
-        return Ok(hybrid);
-    }
-
-    if profile.protocol == ProviderProtocol::LocalVlmOcr {
-        let vp =
-            vlm_profile.ok_or_else(|| format!("未注册本地视觉 OCR 引擎配置：{}", profile.id))?;
-        let managed =
-            LocalVlmRuntimeManager::external_endpoint_override(vp, base_override.as_deref())
-                .is_none();
-        // Render & margin-crop OUTSIDE `local_vlm_sem` so CPU CoreGraphics work overlaps Metal GPU decoding.
-        let (img, name, mime, pre_cropped) = render_page_for_vlm(
-            state,
-            book,
-            page_idx,
-            vp.default_dpi,
-            vp.max_edge_px.min(folio_core::MAX_TILE_EDGE_PX),
-            true,
-        )
-        .await?;
-        // Layer 2: Apple Vision ANE fast-path for clean scanned pages/images (zero Metal GPU use).
-        #[cfg(target_os = "macos")]
-        if let Some(ane_doc) = super::ocr_accel::try_vision_ane_fast_path(
-            state,
-            &book.id,
-            page_idx,
-            tier,
-            mode,
-            chosen_provider,
-            Arc::clone(&img),
-            pre_cropped,
+        let (pr, k, tok) = (profile.protocol, key.clone(), cancel.clone());
+        if let Some(hy) = ocr_accel::try_hybrid_born_digital_parse(
+            st, s, b, page, tier, mode, chosen, pr, vlm_p, m_ref, b_ref, k, ins, tok,
         )
         .await
         {
-            return Ok(ane_doc);
+            return Ok(hy);
         }
-        let native_lines = &inspection.native_lines;
-        let has_native = is_pdf && !native_lines.is_empty();
-        let skip_visual_bbox = !matches!(tier, ParseTier::Advanced) && has_native;
-        let model_dir = expand_user_path(&settings.service_hub.model_dir);
-        // Layer 3: Acquire `local_vlm_sem` strictly around GPU HTTP inference (zero CPU/DB bubble).
-        let mut doc = {
-            let _permit = state.local_vlm_sem.acquire().await.ok();
-            if managed {
-                let running = {
-                    let mut mgr = state.local_vlm.lock().await;
-                    mgr.set_network_policy(
-                        settings.service_hub.offline_lock,
-                        state.http.subprocess_proxy_env(),
-                    );
-                    mgr.is_running()
-                };
-                if !running {
-                    stop_idle_mineru_for_16gb(state).await;
-                }
+    }
+    if profile.protocol == ProviderProtocol::LocalVlmOcr {
+        let vp = vlm_p.ok_or_else(|| format!("未注册本地视觉 OCR 引擎配置：{}", profile.id))?;
+        let managed = LocalVlmRuntimeManager::external_endpoint_override(vp, b_ref).is_none();
+        let edge = vp.max_edge_px.min(MAX_TILE_EDGE_PX);
+        let (img, name, mime, crop) =
+            render_page_for_vlm(st, b, page, vp.default_dpi, edge, true).await?;
+        #[cfg(target_os = "macos")]
+        {
+            let (id, im) = (&b.id, Arc::clone(&img));
+            let ane =
+                ocr_accel::try_vision_ane_fast_path(st, id, page, tier, mode, chosen, im, crop);
+            if let Some(ane) = ane.await {
+                return Ok(ane);
             }
-            let req = make_ocr_req(
-                book,
-                page_idx,
-                tier,
-                ParseMode::Ocr,
-                vp.default_dpi,
-                (img, name, mime),
-                None,
-            );
-            let run_once = |c: CancellationToken| async {
-                let (ep, w, _inf) = ensure_local_vlm_ready(
-                    &state.local_vlm,
-                    vp,
-                    model_override.as_deref(),
-                    base_override.as_deref(),
-                    &model_dir,
-                    &state.http,
-                    Duration::from_secs(90),
-                    c.clone(),
-                )
-                .await
-                .map_err(|e| (false, e.to_string()))?;
-                VlmOcrDriver::local_endpoint(*vp, ep, w.active_model_id, api_key.clone())
-                    .parse_page_image(req.clone(), &state.http, c, pre_cropped, skip_visual_bbox)
-                    .await
-                    .map_err(|e| (matches!(e, folio_core::OcrError::Http(_)), e.to_string()))
-            };
-            match run_once(cancel.clone()).await {
-                Ok(d) => d,
-                Err((true, _)) if managed && !cancel.is_cancelled() => {
-                    // Managed server may have exited between fast-path checks; invalidate & retry once.
-                    state.local_vlm.lock().await.invalidate_fast_path();
-                    run_once(cancel).await.map_err(|(_, m)| m)?
-                }
-                Err((_, m)) => return Err(m),
-            }
+        }
+        let skip_bbox =
+            !matches!(tier, ParseTier::Advanced) && is_pdf && !ins.native_lines.is_empty();
+        let md = expand_user_path(&s.service_hub.model_dir);
+        let tmo = Duration::from_secs(90);
+        let _permit = st.local_vlm_sem.acquire().await.ok();
+        let running = {
+            let mut m = st.local_vlm.lock().await;
+            m.set_network_policy(s.service_hub.offline_lock, st.http.subprocess_proxy_env());
+            m.is_running()
         };
-        if !matches!(tier, ParseTier::Advanced) && has_native {
-            if let Some(page) = doc.pages.first_mut() {
-                let _ = BboxAligner::align_blocks(&mut page.blocks, native_lines);
-                if page.blocks.iter().any(|b| is_placeholder_rect(b.bbox)) {
-                    let flags: Vec<bool> = page
-                        .blocks
-                        .iter()
-                        .map(|b| !is_placeholder_rect(b.bbox))
-                        .collect();
-                    interpolate_unaligned_bboxes(&mut page.blocks, &flags);
-                }
+        if managed && !running {
+            stop_idle_mineru_for_16gb(st).await;
+        }
+        let v_req = req(ParseMode::Ocr, vp.default_dpi, (img, name, mime), None);
+        let (lm, h) = (&st.local_vlm, &st.http);
+        let run = |tok: CancellationToken| async {
+            let r = ensure_local_vlm_ready(lm, vp, m_ref, b_ref, &md, h, tmo, tok.clone());
+            let (ep, w, _) = r.await.map_err(|e| (false, e.to_string()))?;
+            let drv = VlmOcrDriver::local_endpoint(*vp, ep, w.active_model_id, key.clone());
+            let p = drv.parse_page_image(v_req.clone(), h, tok, crop, skip_bbox);
+            p.await
+                .map_err(|e| (matches!(e, OcrError::Http(_)), e.to_string()))
+        };
+        let mut doc = match run(cancel.clone()).await {
+            Ok(d) => d,
+            Err((true, _)) if managed && !cancel.is_cancelled() => {
+                st.local_vlm.lock().await.invalidate_fast_path();
+                run(cancel).await.map_err(|(_, m)| m)?
+            }
+            Err((_, m)) => return Err(m),
+        };
+        drop(_permit);
+        if let (true, Some(p)) = (skip_bbox, doc.pages.first_mut()) {
+            let _ = BboxAligner::align_blocks(&mut p.blocks, &ins.native_lines);
+            let flags: Vec<_> = p
+                .blocks
+                .iter()
+                .map(|b| !is_placeholder_rect(b.bbox))
+                .collect();
+            if flags.iter().any(|&ok| !ok) {
+                interpolate_unaligned_bboxes(&mut p.blocks, &flags);
             }
         }
-        if is_pdf && state.pdf_backend.is_available() {
-            crop_vlm_image_blocks(state, &book.id, page_idx, &mut doc).await;
+        if is_pdf && st.pdf_backend.is_available() {
+            crop_vlm_image_blocks(st, &b.id, page, chosen, &mut doc).await;
         }
-        return json_doc_result(doc);
+        return json_doc(doc);
     }
-
-    let meta = tokio::fs::metadata(&book.file_path)
-        .await
-        .map_err(|e| format!("读取原文元数据失败：{e}"))?;
-    if meta.len() > MAX_REPARSE_FILE_BYTES {
-        return Err("文档体积超过 200 MiB 上传上限，请先拆分或使用本地页级渲染。".into());
-    }
-    let dpi = settings.service_hub.memory_budget.pdf_render_dpi;
-    if matches!(chosen_provider, "mineru_local" | "mineru_cloud") {
-        let local = chosen_provider == "mineru_local";
-        let _permit = if local && explicit_manual {
-            state.mineru_sem.acquire().await.ok()
+    check_size(Path::new(&b.file_path), ERR_MAX_UPLOAD).await?;
+    let dpi = s.service_hub.memory_budget.pdf_render_dpi;
+    if matches!(chosen, "mineru_local" | "mineru_cloud") {
+        let local = chosen == "mineru_local";
+        let _p = if local && manual {
+            st.mineru_sem.acquire().await.ok()
         } else {
             None
         };
         let adv = if local {
-            ensure_local_mineru_for_tier(state, settings, tier, explicit_manual).await?
+            ensure_local_mineru_for_tier(st, s, tier, manual).await?
         } else {
             Vec::new()
         };
-        let req = make_ocr_req(
-            book,
-            page_idx,
-            tier,
-            mode,
-            dpi,
-            read_book_src(state, book).await?,
-            model_override,
-        );
+        let m_req = req(mode, dpi, read_book_src(st, b).await?, model_ov);
         let drv = if local {
-            MinerUV1Driver::local(base_url, api_key)
+            MinerUV1Driver::local(base_url, key)
         } else {
-            let mut d = MinerUV1Driver::cloud(api_key.ok_or("未配置 MinerU 云端 API Key。")?);
-            if let Some(ov) = base_override.filter(|s| !s.trim().is_empty()) {
-                d.base_url = ov.trim_end_matches('/').into();
+            let mut d = MinerUV1Driver::cloud(key.ok_or("未配置 MinerU 云端 API Key。")?);
+            if let Some(u) = base_ov.filter(|x| !x.trim().is_empty()) {
+                d.base_url = u.trim_end_matches('/').into();
             }
             d
         };
-        let (mut doc, ext, used_tier) =
-            parse_mineru_best_available(state, &drv, req, local, explicit_manual, adv, cancel)
-                .await?;
-        persist_extracted_images(&state.asset_root, &book.id, &ext.images).await?;
-        doc.tier = used_tier;
+        let (mut doc, ext, used) =
+            parse_mineru(st, &drv, m_req, local, manual, adv, cancel).await?;
+        persist_extracted_images(&st.asset_root, &b.id, &ext.images).await?;
+        doc.tier = used;
         return Ok((doc, ext.middle_json));
     }
-    if let Some(kind) = structured_ocr_kind_for_provider(chosen_provider) {
-        let req = make_ocr_req(
-            book,
-            page_idx,
-            tier,
-            mode,
-            normalize_dpi_for_engine(chosen_provider, dpi),
-            read_book_src(state, book).await?,
-            model_override,
-        );
-        let app_id = if kind == StructuredOcrKind::TextInXParse {
-            state.secrets.get_key("textin_app_id").await.ok().flatten()
+    if let Some(kind) = structured_ocr_kind_for_provider(chosen) {
+        let edpi = normalize_dpi_for_engine(chosen, dpi);
+        let s_req = req(mode, edpi, read_book_src(st, b).await?, model_ov);
+        let ti = kind == StructuredOcrKind::TextInXParse;
+        let app_id = if ti {
+            opt_secret(st, Some("textin_app_id")).await
         } else {
             None
         };
-        return json_doc_result(
-            StructuredDocApiDriver::new(kind, base_url, api_key, app_id)
-                .parse(req, &state.http, cancel)
-                .await
-                .map_err(to_err)?,
-        );
+        let drv = StructuredDocApiDriver::new(kind, base_url, key, app_id);
+        return json_doc(drv.parse(s_req, &st.http, cancel).await.map_err(to_err)?);
     }
     if profile.capabilities.contains(&CapabilityId::VisionQa)
         || profile.capabilities.contains(&CapabilityId::Ocr)
     {
-        let model = model_override
-            .ok_or_else(|| format!("供应商 {chosen_provider} 未配置视觉 OCR 模型 ID。"))?;
-        let (b, n, m, _) = render_page_for_vlm(
-            state,
-            book,
-            page_idx,
-            dpi,
-            folio_core::MAX_TILE_EDGE_PX,
-            false,
-        )
-        .await?;
-        let gw: Box<dyn folio_core::LlmGateway> = Box::new(wrap_override_gateway(
-            settings,
-            chosen_provider,
-            profile,
-            api_key,
-            provider_override.as_ref(),
-        ));
-        let req = make_ocr_req(book, page_idx, tier, ParseMode::Ocr, dpi, (b, n, m), None);
-        return json_doc_result(
-            VisionLlmOcrDriver::new(gw, model, chosen_provider)
-                .parse(req, &state.http, cancel)
-                .await
-                .map_err(to_err)?,
-        );
+        let model = model_ov.ok_or_else(|| format!("供应商 {chosen} 未配置视觉 OCR 模型 ID。"))?;
+        let f = render_page_for_vlm(st, b, page, dpi, MAX_TILE_EDGE_PX, false).await?;
+        let gw = Box::new(wrap_override_gw(s, chosen, profile, key, ov.as_ref()));
+        let v_req = req(ParseMode::Ocr, dpi, (f.0, f.1, f.2), None);
+        let drv = VisionLlmOcrDriver::new(gw, model, chosen);
+        return json_doc(drv.parse(v_req, &st.http, cancel).await.map_err(to_err)?);
     }
-    Err(format!(
-        "暂不支持直接使用 {chosen_provider} 作为页级 PDF 解析引擎。"
-    ))
+    Err(format!("暂不支持直接使用 {chosen} 作为页级 PDF 解析引擎。"))
 }
 
 #[tauri::command]
@@ -1946,73 +1643,47 @@ pub async fn get_book_native_blocks(
     }
     ensure_pdf_open(&state, &book_id).await?;
     let pdf = Arc::clone(&state.pdf_backend);
-    run_blocking(
+    run_blocking_res(
         "提取 PDF 原生文本块任务失败",
         move || -> Result<Vec<ParsedBlockRow>, String> {
-            let page_count = pdf.page_count(&book_id).map_err(to_err)?;
+            let n = pdf.page_count(&book_id).map_err(to_err)?;
             let range = match page_idx {
-                Some(p) if p < page_count => p..p + 1,
+                Some(p) if p < n => p..p + 1,
                 Some(_) => return Ok(Vec::new()),
-                None => 0..page_count,
+                None => 0..n,
             };
-            let mut blocks = Vec::new();
+            let mut out = Vec::new();
             for p in range {
-                for (idx, line) in pdf
+                for (i, l) in pdf
                     .extract_line_rects(&book_id, p)
                     .map_err(to_err)?
                     .into_iter()
                     .enumerate()
                 {
-                    let text = line.text.trim().to_string();
-                    if text.is_empty() {
-                        continue;
+                    let text = l.text.trim().to_string();
+                    if !text.is_empty() {
+                        let bbox = serde_json::to_string(&l.bbox).unwrap_or_else(|_| "{}".into());
+                        out.push(text_row(book_id.clone(), p, i as u32, bbox, text, None));
                     }
-                    blocks.push(ParsedBlockRow {
-                        id: format!("{book_id}-native-{p}-{idx}"),
-                        book_id: book_id.clone(),
-                        page_idx: p,
-                        block_index: idx as u32,
-                        block_type: "paragraph".into(),
-                        bbox_json: serde_json::to_string(&line.bbox)
-                            .unwrap_or_else(|_| "{}".into()),
-                        tokenized_text: tokenize_for_fts(&text),
-                        text,
-                        content_html: None,
-                        latex: None,
-                        image_path: None,
-                        level: None,
-                        rotation_deg: 0.0,
-                    });
                 }
             }
-            Ok(blocks)
+            Ok(out)
         },
     )
-    .await?
+    .await
 }
-
 #[tauri::command]
 pub async fn get_book_toc(
     state: State<'_, AppState>,
     book_id: String,
 ) -> Result<Vec<PdfTocEntry>, String> {
-    let db = book_db(&state, &book_id).await?;
-    let book = load_book_record(&db, &book_id).await?;
+    let (_, book) = book_and_db(&state, &book_id).await?;
     if book.file_format == "epub" {
-        let epub_path = PathBuf::from(&book.file_path);
-        let chapters = run_blocking_res("EPUB 目录抽取任务失败", move || {
-            extract_epub_chapters(&epub_path)
+        let ep = PathBuf::from(&book.file_path);
+        return run_blocking_res("EPUB 目录抽取任务失败", move || {
+            extract_epub_toc_fast(&ep)
         })
-        .await?;
-        return Ok(chapters
-            .into_iter()
-            .map(|ch| PdfTocEntry {
-                title: ch.title,
-                page_idx: Some(ch.index),
-                level: 1,
-                children: Vec::new(),
-            })
-            .collect());
+        .await;
     }
     if !state.pdf_backend.is_available() {
         return Ok(Vec::new());
@@ -2024,152 +1695,112 @@ pub async fn get_book_toc(
     })
     .await
 }
-
 #[tauri::command]
 pub async fn get_epub_chapter(
     state: State<'_, AppState>,
     book_id: String,
     page_idx: u32,
 ) -> Result<EpubChapterPayload, String> {
-    get_epub_chapter_inner(&state, book_id, page_idx).await
-}
-
-pub async fn get_epub_chapter_inner(
-    state: &AppState,
-    book_id: String,
-    page_idx: u32,
-) -> Result<EpubChapterPayload, String> {
-    let db = book_db(state, &book_id).await?;
-    let book = load_book_record(&db, &book_id).await?;
-    if book.file_format != "epub" {
-        return Err("当前文档不是 EPUB。".to_string());
-    }
-    let indexed = ensure_epub_indexed(state, &book).await?;
-    let epub_path = PathBuf::from(&indexed.file_path);
-    let chapter = run_blocking_res("EPUB 章节抽取任务失败", move || {
-        extract_epub_chapter_at(&epub_path, page_idx)
+    let (_, book) = book_and_db(&state, &book_id).await?;
+    ensure(book.file_format == "epub", "当前文档不是 EPUB。")?;
+    let indexed = ensure_epub_indexed(&state, &book).await?;
+    let ep = PathBuf::from(&indexed.file_path);
+    let ch = run_blocking_res("EPUB 章节抽取任务失败", move || {
+        extract_epub_chapter_at(&ep, page_idx)
     })
     .await?;
+    let page_count = indexed.page_count.max(ch.index + 1);
+    let (index, title, html, text) = (ch.index, ch.title, ch.html, ch.text);
     Ok(EpubChapterPayload {
-        index: chapter.index,
-        title: chapter.title,
-        html: chapter.html,
-        text: chapter.text,
-        page_count: indexed.page_count.max(chapter.index + 1),
+        index,
+        title,
+        html,
+        text,
+        page_count,
     })
 }
-
-pub async fn ensure_epub_indexed(
-    state: &AppState,
-    book: &BookRecord,
-) -> Result<BookRecord, String> {
-    let db = state.db_handle().await?;
-    let indexed_pages = db
+pub async fn ensure_epub_indexed(st: &AppState, book: &BookRecord) -> Result<BookRecord, String> {
+    let db = st.db_handle().await?;
+    let idx = db
         .list_indexed_pages(book.id.clone())
         .await
         .map_err(to_err)?;
-    if !indexed_pages.is_empty() {
-        if book.page_count > 0 {
-            return Ok(book.clone());
+    if !idx.is_empty() {
+        let mut u = book.clone();
+        if u.page_count == 0 {
+            u.page_count = idx.len() as u32;
+            u.updated_at = unix_now_ms();
+            db.upsert_book(u.clone()).await.map_err(to_err)?;
         }
-        let mut updated = book.clone();
-        updated.page_count = indexed_pages.len() as u32;
-        updated.updated_at = unix_now_ms();
-        db.upsert_book(updated.clone()).await.map_err(to_err)?;
-        return Ok(updated);
+        return Ok(u);
     }
-    let (path, book_id) = (PathBuf::from(&book.file_path), book.id.clone());
-    let (chapter_count, pages_batch) = run_blocking_res("EPUB 抽取任务失败", move || {
-        let chapters = extract_epub_chapters(&path)?;
-        let count = chapters.len() as u32;
-        let pages = chapters
+    let (path, bid) = (PathBuf::from(&book.file_path), book.id.clone());
+    let (n, batch) = run_blocking_res("EPUB 抽取任务失败", move || {
+        let chs = extract_epub_chapters(&path)?;
+        let len = chs.len() as u32;
+        let batch = chs
             .into_iter()
-            .map(|ch| {
-                let row = ParsedBlockRow {
-                    id: format!("{book_id}-epub-{}", ch.index),
-                    book_id: book_id.clone(),
-                    page_idx: ch.index,
-                    block_index: 0,
-                    block_type: "paragraph".into(),
-                    bbox_json: "{}".into(),
-                    tokenized_text: tokenize_for_fts(&ch.text),
-                    text: ch.text,
-                    content_html: Some(ch.html),
-                    latex: None,
-                    image_path: None,
-                    level: Some(1),
-                    rotation_deg: 0.0,
-                };
-                (ch.index, vec![row])
+            .map(|c| {
+                let r = text_row(bid.clone(), c.index, 0, "{}".into(), c.text, Some(c.html));
+                (c.index, vec![r])
             })
-            .collect::<Vec<_>>();
-        Ok::<_, folio_core::EpubError>((count, pages))
+            .collect();
+        Ok::<_, EpubError>((len, batch))
     })
     .await?;
-    db.replace_book_blocks_batch(book.id.clone(), pages_batch)
+    db.replace_book_blocks_batch(book.id.clone(), batch)
         .await
         .map_err(to_err)?;
-    let mut updated = book.clone();
-    updated.page_count = chapter_count;
-    updated.parse_tier = "flash".to_string();
-    updated.updated_at = unix_now_ms();
-    db.upsert_book(updated.clone()).await.map_err(to_err)?;
-    Ok(updated)
+    let mut u = book.clone();
+    u.page_count = n;
+    u.parse_tier = "flash".into();
+    u.updated_at = unix_now_ms();
+    db.upsert_book(u.clone()).await.map_err(to_err)?;
+    Ok(u)
 }
-
-pub(crate) async fn ensure_pdf_open(state: &AppState, book_id: &str) -> Result<(), String> {
-    let (pdf_probe, probe_id) = (Arc::clone(&state.pdf_backend), book_id.to_string());
-    if tokio::task::spawn_blocking(move || pdf_probe.page_count(&probe_id).is_ok())
+pub(crate) async fn ensure_pdf_open(st: &AppState, bid: &str) -> Result<(), String> {
+    let (p, id) = (Arc::clone(&st.pdf_backend), bid.to_string());
+    if tokio::task::spawn_blocking(move || p.page_count(&id).is_ok())
         .await
         .unwrap_or(false)
     {
         return Ok(());
     }
-    let db = state.db_handle().await?;
-    let book = load_book_record(&db, book_id).await?;
-    let (pdf, doc_id, file_path) = (
-        Arc::clone(&state.pdf_backend),
-        book_id.to_string(),
+    let (db, mut book) = book_and_db(st, bid).await?;
+    let (pdf, id, fp) = (
+        Arc::clone(&st.pdf_backend),
+        bid.to_string(),
         PathBuf::from(&book.file_path),
     );
-    let count = run_blocking_res("打开 PDF 文档任务失败", move || {
-        pdf.open_document(&doc_id, &file_path)
+    let cnt = run_blocking_res("打开 PDF 文档任务失败", move || {
+        pdf.open_document(&id, &fp)
     })
     .await?;
-    lock_unpoison(&state.book_paths).insert(book_id.to_string(), PathBuf::from(&book.file_path));
-    if count > 0 && book.page_count != count {
-        let mut updated = book;
-        updated.page_count = count;
-        let _ = db.upsert_book(updated).await;
+    lock_unpoison(&st.book_paths).insert(bid.into(), PathBuf::from(&book.file_path));
+    if cnt > 0 && book.page_count != cnt {
+        book.page_count = cnt;
+        let _ = db.upsert_book(book).await;
     }
     Ok(())
 }
 
-// ---- LLM & Companion ----
-
 async fn resolve_provider_and_key(
-    state: &AppState,
-    settings: &AppSettings,
-    provider_id: &str,
+    st: &AppState,
+    s: &AppSettings,
+    pid: &str,
 ) -> Result<(ProviderProfile, Option<String>, Option<ProviderOverride>), String> {
-    let profile = settings
+    let p = s
         .service_hub
         .resolved_providers()
         .into_iter()
-        .find(|p| p.id == provider_id)
-        .ok_or_else(|| format!("未知供应商：{provider_id}。"))?;
-    let api_key = match profile.secret_key_id {
-        Some(ref kid) => state.secrets.get_key(kid).await.map_err(to_err)?,
+        .find(|p| p.id == pid)
+        .ok_or_else(|| format!("未知供应商：{pid}。"))?;
+    let k = match p.secret_key_id {
+        Some(ref kid) => st.secrets.get_key(kid).await.map_err(to_err)?,
         None => None,
     };
-    let ov = settings
-        .service_hub
-        .provider_overrides
-        .get(provider_id)
-        .cloned();
-    Ok((profile, api_key, ov))
+    Ok((p, k, s.service_hub.provider_overrides.get(pid).cloned()))
 }
-
 #[tauri::command]
 pub async fn test_provider_connection(
     state: State<'_, AppState>,
@@ -2179,108 +1810,75 @@ pub async fn test_provider_connection(
     custom_headers: Option<BTreeMap<String, String>>,
     extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<Vec<String>, String> {
-    test_provider_connection_inner(
-        &state,
+    let (pid, bu, ap, ch, eb) = (
         &provider_id,
         base_url,
         api_protocol,
         custom_headers,
         extra_body,
-    )
-    .await
+    );
+    test_provider_connection_inner(&state, pid, bu, ap, ch, eb).await
 }
-
 pub(crate) async fn test_provider_connection_inner(
-    state: &AppState,
-    provider_id: &str,
+    st: &AppState,
+    pid: &str,
     base_url: Option<String>,
     api_protocol: Option<CustomGatewayProtocol>,
     custom_headers: Option<BTreeMap<String, String>>,
     extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 ) -> Result<Vec<String>, String> {
-    let settings = load_app_settings(state).await?;
-    let (profile, api_key, saved_override) =
-        resolve_provider_and_key(state, &settings, provider_id).await?;
-    let mut ov = saved_override.unwrap_or_default();
+    let s = load_app_settings(st).await?;
+    let (p, k, saved) = resolve_provider_and_key(st, &s, pid).await?;
+    let mut ov = saved.unwrap_or_default();
     if let Some(u) = non_empty_owned(base_url.as_deref()) {
         ov.base_url = Some(u);
     }
     ov.api_protocol = api_protocol.or(ov.api_protocol);
+    ov.extra_body = extra_body.or(ov.extra_body);
     if let Some(h) = custom_headers {
         ov.custom_headers = h;
     }
     if !ov.custom_headers.is_empty() {
         validate_custom_headers(&ov.custom_headers).map_err(to_err)?;
     }
-    ov.extra_body = extra_body.or(ov.extra_body);
-
-    if profile.protocol == ProviderProtocol::GoogleTranslateFree {
-        let probe_url = ov
-            .base_url
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&profile.base_url);
-        translate_via_google_free(
-            &state.http,
-            probe_url,
-            "hello",
-            "auto",
-            "zh-CN",
-            CancellationToken::new(),
-        )
-        .await
-        .map_err(to_err)?;
-        return Ok(vec![GOOGLE_TRANSLATE_FREE_MODEL_ID.to_string()]);
+    if p.protocol == ProviderProtocol::GoogleTranslateFree {
+        let base = override_base_url(Some(&ov), &p.base_url);
+        let tok = CancellationToken::new();
+        translate_via_google_free(&st.http, base, "hello", "auto", "zh-CN", tok)
+            .await
+            .map_err(to_err)?;
+        return Ok(vec![GOOGLE_TRANSLATE_FREE_MODEL_ID.into()]);
     }
-    if profile.protocol == ProviderProtocol::LocalVlmOcr {
-        let vp = vlm_ocr_profile(&profile.id)
-            .ok_or_else(|| format!("未注册本地视觉 OCR 引擎配置：{}", profile.id))?;
-        if LocalVlmRuntimeManager::external_endpoint_override(vp, ov.base_url.as_deref()).is_some()
+    if p.protocol == ProviderProtocol::LocalVlmOcr {
+        let vp = vlm_ocr_profile(&p.id)
+            .ok_or_else(|| format!("未注册本地视觉 OCR 引擎配置：{}", p.id))?;
+        if LocalVlmRuntimeManager::external_endpoint_override(vp, ov.base_url.as_deref()).is_none()
         {
-            return build_llm_gateway_with_override(profile, api_key, Some(&ov))
-                .list_models(&state.http)
-                .await
-                .map_err(to_err);
-        }
-        // Confirm liveness via `/health` while returning clean catalog model IDs.
-        let running_url = {
-            let mut mgr = state.local_vlm.lock().await;
-            mgr.is_running().then(|| mgr.active_base_url()).flatten()
-        };
-        if let Some(url) = running_url {
-            let (healthy, status) = check_llama_server_health(&state.http, &url).await;
-            if !healthy {
-                return Err(format!(
-                    "本地视觉 OCR 进程正在运行但健康检查未通过：{status}"
-                ));
+            let run_url = {
+                let mut m = st.local_vlm.lock().await;
+                m.is_running().then(|| m.active_base_url()).flatten()
+            };
+            if let Some(u) = run_url {
+                let (ok, status) = check_llama_server_health(&st.http, &u).await;
+                ensure(
+                    ok,
+                    format!("本地视觉 OCR 进程正在运行但健康检查未通过：{status}"),
+                )?;
             }
-        }
-        let (model_dir, default_models) = (
-            expand_user_path(&settings.service_hub.model_dir),
-            profile.default_models,
-        );
-        return run_blocking("检查本地视觉 OCR 就绪状态任务失败", move || {
-            if resolve_llama_server_binary().is_none() {
-                return Err("未检测到本机 llama-server 运行时。请先安装 MinerU 运行环境或执行 brew install llama.cpp。".to_string());
-            }
-            let primary = resolve_local_vlm_weights(vp, None, &model_dir).map_err(|_| {
-                format!("本地尚未下载 {} 权重（需要主模型与 mmproj-bf16 文件）。请点击「一键下载」或在模型目录放入权重后重试。", vp.model_hub_id)
-            })?;
-            let mut detected = Vec::new();
-            for cand in &default_models {
-                if let Ok(w) = resolve_local_vlm_weights(vp, Some(cand), &model_dir) {
+            let (md, defaults) = (expand_user_path(&s.service_hub.model_dir), p.default_models);
+            return run_blocking_res("检查本地视觉 OCR 就绪状态任务失败", move || {
+                ensure(resolve_llama_server_binary().is_some(), "未检测到本机 llama-server 运行时。请先安装 MinerU 运行环境或执行 brew install llama.cpp。")?;
+                let pri = resolve_local_vlm_weights(vp, None, &md).map_err(|_| format!("本地尚未下载 {} 权重（需要主模型与 mmproj-bf16 文件）。请点击「一键下载」或在模型目录放入权重后重试。", vp.model_hub_id))?;
+                let found: Vec<_> = defaults.iter().filter(|c| resolve_local_vlm_weights(vp, Some(c), &md).is_ok_and(|w| {
                     let stem = w.model_path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_uppercase();
-                    if cand.split('-').next_back().is_some_and(|q| stem.contains(&q.to_ascii_uppercase())) && !detected.contains(cand) {
-                        detected.push(cand.clone());
-                    }
-                }
-            }
-            if detected.is_empty() { detected.push(primary.active_model_id); }
-            Ok(detected)
-        }).await?;
+                    c.split('-').next_back().is_some_and(|q| stem.contains(&q.to_ascii_uppercase()))
+                })).cloned().collect();
+                Ok::<_, String>(if found.is_empty() { vec![pri.active_model_id] } else { found })
+            }).await;
+        }
     }
-    build_llm_gateway_with_override(profile, api_key, Some(&ov))
-        .list_models(&state.http)
+    llm_gw(p, k, Some(&ov))
+        .list_models(&st.http)
         .await
         .map_err(to_err)
 }
@@ -2290,172 +1888,108 @@ pub async fn list_conversations(
     state: State<'_, AppState>,
     book_id: Option<String>,
 ) -> Result<Vec<ConversationRecord>, String> {
-    state
-        .db_handle()
-        .await?
-        .list_conversations(book_id)
-        .await
-        .map_err(to_err)
+    let db = state.db_handle().await?;
+    db.list_conversations(book_id).await.map_err(to_err)
 }
-
 #[tauri::command]
 pub async fn list_messages(
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<Vec<MessageRecord>, String> {
-    state
-        .db_handle()
-        .await?
-        .list_messages(conversation_id)
-        .await
-        .map_err(to_err)
+    let db = state.db_handle().await?;
+    db.list_messages(conversation_id).await.map_err(to_err)
 }
-
 #[tauri::command]
 pub async fn delete_conversation(
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<bool, String> {
-    state
-        .db_handle()
-        .await?
-        .delete_conversation(conversation_id)
+    let db = state.db_handle().await?;
+    db.delete_conversation(conversation_id)
         .await
         .map_err(to_err)
 }
 
 async fn try_embed_query(
-    state: &State<'_, AppState>,
+    st: &AppState,
     db: &DbHandle,
-    settings: &AppSettings,
+    s: &AppSettings,
     query: &str,
 ) -> Option<(Vec<f32>, EmbeddingSpace)> {
-    let emb_route = find_enabled_route(settings, CapabilityId::Embedding)?;
-    let (emb_pid, emb_mid) = (
-        emb_route.provider_id.as_deref()?,
-        emb_route.model_id.as_deref()?,
-    );
-    let (_, dim, space_version, _) = db
-        .list_embedding_spaces()
-        .await
-        .ok()?
-        .into_iter()
-        .find(|(m, _, _, cnt)| m == emb_mid && *cnt > 0)?;
-    let (profile, api_key, ov) = resolve_provider_and_key(state, settings, emb_pid)
-        .await
-        .ok()?;
-    let q_vec = build_llm_gateway_with_override(profile, api_key, ov.as_ref())
-        .embed(emb_mid, &[query.to_string()], &state.http)
-        .await
+    let r = find_enabled_route(s, CapabilityId::Embedding)?;
+    let (pid, mid) = (r.provider_id.as_deref()?, r.model_id.as_deref()?);
+    let spaces = db.list_embedding_spaces().await.ok()?;
+    let (_, dim, space_version, _) = spaces.into_iter().find(|(m, _, _, c)| m == mid && *c > 0)?;
+    let (p, k, ov) = resolve_provider_and_key(st, s, pid).await.ok()?;
+    let emb = llm_gw(p, k, ov.as_ref())
+        .embed(mid, &[query.into()], &st.http)
+        .await;
+    let v = emb
         .map_err(|e| tracing::warn!(error = %e, "查询向量化失败，回退至 FTS5/trigram 检索"))
         .ok()?
         .into_iter()
         .next()?;
-    if q_vec.len() as u32 != dim {
+    if v.len() as u32 != dim {
         tracing::warn!(
-            actual = q_vec.len(),
+            actual = v.len(),
             expected = dim,
             "查询向量维度与索引不一致，回退至 FTS5/trigram 检索"
         );
         return None;
     }
     Some((
-        q_vec,
+        v,
         EmbeddingSpace {
-            model_id: emb_mid.to_string(),
+            model_id: mid.into(),
             dim,
             space_version,
         },
     ))
 }
-
-struct ResolvedRerankerTarget {
-    provider_id: String,
-    profile: ProviderProfile,
-    api_key: Option<String>,
-    provider_override: Option<ProviderOverride>,
-    model_id: String,
-}
-
-async fn resolve_reranker_target(
-    state: &AppState,
-    settings: &AppSettings,
-) -> Option<ResolvedRerankerTarget> {
-    let route = find_enabled_route(settings, CapabilityId::Reranker)?;
-    let provider_id = non_empty_owned(route.provider_id.as_deref()).or_else(|| {
-        tracing::warn!("Reranker 路由已启用但未指定供应商，回退至 RRF 顺序");
-        None
-    })?;
-    let (profile, api_key, provider_override) = resolve_provider_and_key(state, settings, &provider_id).await
-        .map_err(|err| tracing::warn!(provider = %provider_id, error = %err, "加载 Reranker 供应商失败，回退至 RRF 顺序")).ok()?;
-    if profile.kind == ProviderKind::Cloud {
-        if settings.service_hub.offline_lock || state.http.is_offline_locked() {
-            tracing::warn!(provider = %provider_id, "严格离线锁已开启，跳过云端 Reranker 并回退至 RRF 顺序");
-            return None;
-        }
-        if profile.requires_api_key && api_key.is_none() {
-            tracing::warn!(provider = %provider_id, "云端 Reranker 缺少 API Key，回退至 RRF 顺序");
-            return None;
-        }
+async fn resolve_reranker(st: &AppState, s: &AppSettings) -> Option<ResolvedGen> {
+    let r = find_enabled_route(s, CapabilityId::Reranker)?;
+    let pid = non_empty_owned(r.provider_id.as_deref())?;
+    let (p, k, ov) = resolve_provider_and_key(st, s, &pid).await.map_err(|e| tracing::warn!(provider = %pid, error = %e, "加载 Reranker 供应商失败，回退至 RRF 顺序")).ok()?;
+    let blocked = s.service_hub.offline_lock
+        || st.http.is_offline_locked()
+        || (p.requires_api_key && k.is_none());
+    if p.kind == ProviderKind::Cloud && blocked {
+        tracing::warn!(provider = %pid, "云端 Reranker 被离线锁拦截或缺少 API Key，回退至 RRF 顺序");
+        return None;
     }
-    let model_id = non_empty_owned(route.model_id.as_deref())
-        .or_else(|| {
-            profile
-                .default_models
-                .iter()
-                .find(|m| m.to_ascii_lowercase().contains("rerank"))
-                .cloned()
-        })
-        .or_else(|| {
-            tracing::warn!(provider = %provider_id, "Reranker 路由未配置模型 ID，回退至 RRF 顺序");
-            None
-        })?;
-    Some(ResolvedRerankerTarget {
-        provider_id,
-        profile,
-        api_key,
-        provider_override,
-        model_id,
-    })
+    let ms = &p.default_models;
+    let fb = || {
+        ms.iter()
+            .find(|m| m.to_ascii_lowercase().contains("rerank"))
+            .cloned()
+    };
+    let model = non_empty_owned(r.model_id.as_deref()).or_else(fb)?;
+    Some(ResolvedGen(p, k, ov, model))
 }
-
-fn renumber_citations(
-    mut citations: Vec<CitationCandidate>,
-    top_n: usize,
-) -> Vec<CitationCandidate> {
-    citations.truncate(top_n);
-    for (idx, item) in citations.iter_mut().enumerate() {
-        item.ref_id = (idx as u32) + 1;
-    }
-    citations
-}
-
 fn apply_rerank_and_renumber(
-    candidates: Vec<CitationCandidate>,
+    cands: Vec<CitationCandidate>,
     items: &[RerankItem],
     top_n: usize,
 ) -> Vec<CitationCandidate> {
-    if candidates.is_empty() || top_n == 0 {
-        return Vec::new();
-    }
     let mut ranked = items.to_vec();
     ranked.sort_by(|a, b| b.score.total_cmp(&a.score));
-    let (mut seen, mut out) = (
-        HashSet::new(),
-        Vec::with_capacity(top_n.min(candidates.len())),
-    );
-    for item in ranked {
+    let (mut seen, mut out) = (HashSet::new(), Vec::new());
+    for it in ranked {
         if out.len() >= top_n {
             break;
         }
-        if item.index >= candidates.len() || !seen.insert(item.index) {
-            continue;
+        if it.index < cands.len() && seen.insert(it.index) {
+            let mut c = cands[it.index].clone();
+            c.score = it.score;
+            out.push(c);
         }
-        let mut selected = candidates[item.index].clone();
-        selected.score = item.score;
-        out.push(selected);
     }
-    renumber_citations(if out.is_empty() { candidates } else { out }, top_n)
+    let mut res = if out.is_empty() { cands } else { out };
+    res.truncate(top_n);
+    res.iter_mut()
+        .enumerate()
+        .for_each(|(i, c)| c.ref_id = i as u32 + 1);
+    res
 }
 
 #[tauri::command]
@@ -2465,127 +1999,94 @@ pub async fn ask_companion(
     args: AskCompanionArgs,
 ) -> Result<CompanionReply, String> {
     let db = state.db_handle().await?;
-    let settings = load_app_settings(&state).await?;
-    let required_cap = if args.image_base64.as_deref().is_some_and(|s| !s.is_empty()) {
+    let s = load_app_settings(&state).await?;
+    let has_img = args.image_base64.as_deref().is_some_and(|x| !x.is_empty());
+    let cap = if has_img {
         CapabilityId::VisionQa
     } else {
         CapabilityId::Chat
     };
-    let tgt = resolve_generation_target(
-        &state,
-        &settings,
-        required_cap,
-        effective_route_for(&settings, required_cap),
-        args.provider_id,
-        args.model_id,
-        false,
-        None,
-    )
-    .await?
-    .ok_or("尚未配置对话模型或密钥，请前往「设置 → 服务与模型」配置。")?;
-
-    let (selected, final_top_k) = (
-        args.selected_text
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        6usize,
-    );
-    let query = match selected {
-        Some(sel) if args.question.chars().count() < 24 => {
+    let route = effective_route_for(&s, cap);
+    let exp = (args.provider_id, args.model_id);
+    let tgt = resolve_gen(&state, &s, cap, route, exp, false, None).await?;
+    let err = "尚未配置对话模型或密钥，请前往「设置 → 服务与模型」配置。";
+    let ResolvedGen(profile, api_key, prov_ov, model_id) = tgt.ok_or(err)?;
+    let pid = profile.id.clone();
+    let sel = args
+        .selected_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|x| !x.is_empty());
+    let top_k = 6usize;
+    let q = match sel {
+        Some(x) if args.question.chars().count() < 24 => {
             format!(
                 "{} {}",
                 args.question,
-                sel.chars().take(120).collect::<String>()
+                x.chars().take(120).collect::<String>()
             )
         }
         _ => args.question.clone(),
     };
-    let (q_emb, reranker) = (
-        try_embed_query(&state, &db, &settings, &query).await,
-        resolve_reranker_target(&state, &settings).await,
-    );
-    let raw = hybrid_retrieve(
-        &db,
-        args.book_id.clone(),
-        &query,
-        q_emb.as_ref().map(|(v, sp)| (v.as_slice(), sp)),
-        if reranker.is_some() { 18 } else { final_top_k },
-    )
-    .await
-    .map_err(to_err)?;
-    let citations = if let Some(rr) = reranker.filter(|_| raw.len() > 1) {
-        let docs: Vec<String> = raw.iter().map(|c| c.snippet.clone()).collect();
-        let gw =
-            build_llm_gateway_with_override(rr.profile, rr.api_key, rr.provider_override.as_ref());
-        match gw
-            .rerank(&rr.model_id, &query, &docs, final_top_k, &state.http)
-            .await
-        {
-            Ok(items) => apply_rerank_and_renumber(raw, &items, final_top_k),
-            Err(err) => {
-                tracing::warn!(provider = %rr.provider_id, model = %rr.model_id, error = %err, "Reranker 重排失败，回退至 RRF 顺序");
-                renumber_citations(raw, final_top_k)
-            }
-        }
+    let emb = try_embed_query(&state, &db, &s, &q).await;
+    let rr = resolve_reranker(&state, &s).await;
+    let emb_ref = emb.as_ref().map(|(v, sp)| (v.as_slice(), sp));
+    let k = if rr.is_some() { 18 } else { top_k };
+    let raw = hybrid_retrieve(&db, args.book_id.clone(), &q, emb_ref, k)
+        .await
+        .map_err(to_err)?;
+    let items = if let Some(ResolvedGen(rp, rk, rov, rm)) = rr.filter(|_| raw.len() > 1) {
+        let rpid = rp.id.clone();
+        let docs: Vec<_> = raw.iter().map(|c| c.snippet.clone()).collect();
+        llm_gw(rp, rk, rov.as_ref()).rerank(&rm, &q, &docs, top_k, &state.http).await.unwrap_or_else(|e| { tracing::warn!(provider = %rpid, model = %rm, error = %e, "Reranker 重排失败，回退至 RRF 顺序"); Vec::new() })
     } else {
-        renumber_citations(raw, final_top_k)
+        Vec::new()
     };
-
-    let conv_id = args
+    let citations = apply_rerank_and_renumber(raw, &items, top_k);
+    let conversation_id = args
         .conversation_id
-        .clone()
-        .unwrap_or_else(|| format!("conv_{}", folio_core::new_uuid()));
-    let existing_conv = db.get_conversation(conv_id.clone()).await.map_err(to_err)?;
+        .unwrap_or_else(|| format!("conv_{}", new_uuid()));
+    let existing = db
+        .get_conversation(conversation_id.clone())
+        .await
+        .map_err(to_err)?;
     let sys = if citations.is_empty() {
-        "你是学术阅读伴读助手。回答简明准确；当前未检索到相关原文片段，请明确说明。".to_string()
+        "你是学术阅读伴读助手。回答简明准确；当前未检索到相关原文片段，请明确说明。".into()
     } else {
-        let ctx = citations
-            .iter()
-            .map(|c| format!("[{}] (第 {} 页) {}", c.ref_id, c.page_idx + 1, c.snippet))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        format!("你是学术阅读伴读助手。仅依据下列原文片段回答，并在句末使用 [n] 标注对应引用编号（禁止编造编号）：\n\n{ctx}")
+        format!("你是学术阅读伴读助手。仅依据下列原文片段回答，并在句末使用 [n] 标注对应引用编号（禁止编造编号）：\n\n{}", citations.iter().map(|c| format!("[{}] (第 {} 页) {}", c.ref_id, c.page_idx + 1, c.snippet)).collect::<Vec<_>>().join("\n\n"))
     };
-    let mut messages = vec![ChatMessage::text(ChatRole::System, sys)];
-    if existing_conv.is_some() {
-        let history = db
-            .list_messages(conv_id.clone())
+    let mut msgs = vec![ChatMessage::text(ChatRole::System, sys)];
+    if existing.is_some() {
+        let h = db
+            .list_messages(conversation_id.clone())
             .await
-            .map_err(|e| format!("读取会话历史消息失败：{e}"))?;
-        messages.extend(history[history.len().saturating_sub(12)..].iter().map(|m| {
+            .map_err(ec("读取会话历史消息失败"))?;
+        for m in &h[h.len().saturating_sub(12)..] {
             let role = match m.role.as_str() {
                 "assistant" => ChatRole::Assistant,
                 "system" => ChatRole::System,
                 _ => ChatRole::User,
             };
-            ChatMessage::text(role, m.content.clone())
-        }));
-    }
-    let user_prompt = selected.map_or_else(
-        || args.question.clone(),
-        |sel| format!("选中原文：\n{sel}\n\n问题：{}", args.question),
-    );
-    messages.push(match (args.image_base64, args.image_media_type) {
-        (Some(img), Some(mt)) if !img.is_empty() => {
-            ChatMessage::user_with_image(user_prompt, mt, img)
+            msgs.push(ChatMessage::text(role, m.content.clone()));
         }
-        _ => ChatMessage::text(ChatRole::User, user_prompt),
-    });
-    let mut req = ChatRequest::simple(tgt.model_id, messages);
-    req.thinking = args.thinking_mode.unwrap_or(ThinkingMode::Default);
-    let eff_ov =
-        effective_provider_override(&settings, &tgt.provider_id, tgt.provider_override.as_ref());
-    if let Some(ov) = eff_ov {
-        (req.clear_thinking, req.provider_pin) =
-            (ov.clear_thinking_enabled, ov.provider_pin.clone());
     }
-    req.reasoning_level =
-        folio_core::providers::llm::resolve_effective_reasoning_level(req.thinking, eff_ov);
-
+    let prompt = sel.map_or_else(
+        || args.question.clone(),
+        |x| format!("选中原文：\n{x}\n\n问题：{}", args.question),
+    );
+    msgs.push(match (args.image_base64, args.image_media_type) {
+        (Some(i), Some(mt)) if !i.is_empty() => ChatMessage::user_with_image(prompt, mt, i),
+        _ => ChatMessage::text(ChatRole::User, prompt),
+    });
+    let mut req = ChatRequest::simple(model_id, msgs);
+    let ov = eff_ov(&s, &pid, prov_ov.as_ref());
+    req.thinking = args.thinking_mode.unwrap_or(ThinkingMode::Default);
+    req.clear_thinking = ov.and_then(|o| o.clear_thinking_enabled);
+    req.provider_pin = ov.and_then(|o| o.provider_pin.clone());
+    req.reasoning_level = resolve_effective_reasoning_level(req.thinking, ov);
     let (tx, mut rx) = mpsc::channel::<StreamEvent>(64);
-    let (conv_evt, pid_evt) = (conv_id.clone(), tgt.provider_id.clone());
-    let forwarder = tokio::spawn(async move {
+    let (cid, fpid) = (conversation_id.clone(), pid.clone());
+    let fwd = tokio::spawn(async move {
         while let Some(evt) = rx.recv().await {
             let (kind, text, finish_reason) = match evt {
                 StreamEvent::Delta { text } => ("delta", Some(text), None),
@@ -2593,93 +2094,87 @@ pub async fn ask_companion(
                 StreamEvent::Done { finish_reason } => ("done", None, finish_reason),
                 StreamEvent::Error { message } => (
                     "error",
-                    Some(localize_model_runtime_error(&pid_evt, message)),
+                    Some(localize_model_runtime_error(&fpid, message)),
                     None,
                 ),
             };
-            let _ = app.emit(
-                "companion-stream",
-                CompanionStreamEventPayload {
-                    conversation_id: conv_evt.clone(),
-                    kind: kind.into(),
-                    text,
-                    finish_reason,
-                },
-            );
+            let ev = CompanionStreamEventPayload {
+                conversation_id: cid.clone(),
+                kind: kind.into(),
+                text,
+                finish_reason,
+            };
+            let _ = app.emit("companion-stream", ev);
         }
     });
-    let gw =
-        build_llm_gateway_with_override(tgt.profile, tgt.api_key, tgt.provider_override.as_ref());
-    let resp_res = gw
+    let gw = llm_gw(profile, api_key, prov_ov.as_ref());
+    let res = gw
         .stream_chat(req, &state.http, tx, CancellationToken::new())
         .await;
-    let _ = forwarder.await;
-    let resp = resp_res.map_err(|e| localize_model_runtime_error(&tgt.provider_id, e))?;
-
-    let validated = if settings.service_hub.citation_validation_enabled {
-        validate_citations(&resp.content, &citations.iter().map(|c| c.ref_id).collect())
+    let _ = fwd.await;
+    let resp = res.map_err(|e| localize_model_runtime_error(&pid, e))?;
+    let val = if s.service_hub.citation_validation_enabled {
+        let valid: HashSet<_> = citations.iter().map(|c| c.ref_id).collect();
+        validate_citations(&resp.content, &valid)
     } else {
-        folio_core::CitationValidationResult {
+        CitationValidationResult {
             sanitized_text: resp.content.clone(),
             valid_refs: Vec::new(),
             invalid_refs: Vec::new(),
         }
     };
     let now = unix_now_ms();
-    let (title, created_at) = existing_conv.map_or_else(
-        || (args.question.chars().take(40).collect(), now),
-        |p| (p.title, p.created_at),
-    );
-    db.upsert_conversation(ConversationRecord {
-        id: conv_id.clone(),
+    let short_q = || args.question.chars().take(40).collect();
+    let (title, created_at) =
+        existing.map_or_else(|| (short_q(), now), |p| (p.title, p.created_at));
+    let conv = ConversationRecord {
+        id: conversation_id.clone(),
         book_id: args.book_id,
         title,
-        provider_id: Some(tgt.provider_id),
+        provider_id: Some(pid),
         model_id: Some(resp.model.clone()),
         created_at,
         updated_at: now,
-    })
-    .await
-    .map_err(to_err)?;
-    let mk_msg = |role: &str, content: String, reasoning: Option<String>, cites: &str, at: i64| {
-        MessageRecord {
-            id: format!("msg_{}", folio_core::new_uuid()),
-            conversation_id: conv_id.clone(),
-            role: role.into(),
-            content,
-            reasoning_content: reasoning,
-            citations_json: cites.into(),
-            created_at: at,
-        }
     };
-    db.insert_message(mk_msg("user", args.question, None, "[]", now))
+    db.upsert_conversation(conv).await.map_err(to_err)?;
+    let mk = |role: &str, content, reasoning_content, cites: &str, created_at| MessageRecord {
+        id: format!("msg_{}", new_uuid()),
+        conversation_id: conversation_id.clone(),
+        role: role.into(),
+        content,
+        reasoning_content,
+        citations_json: cites.into(),
+        created_at,
+    };
+    let um = mk("user", args.question, None, "[]", now);
+    db.insert_message(um)
         .await
-        .map_err(|e| format!("保存用户消息失败：{e}"))?;
-    let citations_json = serde_json::to_string(&citations).unwrap_or_else(|_| "[]".into());
-    let assistant_msg = mk_msg(
+        .map_err(ec("保存用户消息失败"))?;
+    let cj = serde_json::to_string(&citations).unwrap_or_else(|_| "[]".into());
+    let (content, reasoning_content) = (val.sanitized_text, resp.reasoning_content);
+    let am = mk(
         "assistant",
-        validated.sanitized_text.clone(),
-        resp.reasoning_content.clone(),
-        &citations_json,
+        content.clone(),
+        reasoning_content.clone(),
+        &cj,
         now + 1,
     );
-    let reply_id = assistant_msg.id.clone();
-    db.insert_message(assistant_msg)
+    let message_id = am.id.clone();
+    db.insert_message(am)
         .await
-        .map_err(|e| format!("保存助手回复失败：{e}"))?;
+        .map_err(ec("保存助手回复失败"))?;
+    let (valid_refs, invalid_refs, model) = (val.valid_refs, val.invalid_refs, resp.model);
     Ok(CompanionReply {
-        conversation_id: conv_id,
-        message_id: reply_id,
-        content: validated.sanitized_text,
-        reasoning_content: resp.reasoning_content,
+        conversation_id,
+        message_id,
+        content,
+        reasoning_content,
         citations,
-        valid_refs: validated.valid_refs,
-        invalid_refs: validated.invalid_refs,
-        model: resp.model,
+        valid_refs,
+        invalid_refs,
+        model,
     })
 }
-
-// ---- Translation ----
 
 #[tauri::command]
 pub async fn translate_blocks(
@@ -2690,189 +2185,98 @@ pub async fn translate_blocks(
     target_lang: String,
     glossary_hash: Option<String>,
 ) -> Result<Vec<TranslateBlockResult>, String> {
-    translate_blocks_inner(
-        &state,
-        book_id,
-        blocks,
-        source_lang,
-        target_lang,
-        glossary_hash,
-    )
-    .await
+    let (b, sl, tl, gh) = (book_id, source_lang, target_lang, glossary_hash);
+    translate_blocks_inner(&state, b, blocks, sl, tl, gh).await
 }
-
-fn override_base_url<'a>(ov: Option<&'a ProviderOverride>, fallback: &'a str) -> &'a str {
-    ov.and_then(|o| o.base_url.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback)
-}
-
 pub(crate) async fn translate_blocks_inner(
-    state: &AppState,
+    st: &AppState,
     book_id: Option<String>,
     blocks: Vec<TranslateBlockInput>,
-    source_lang: String,
-    target_lang: String,
-    glossary_hash: Option<String>,
+    src: String,
+    dst: String,
+    glossary: Option<String>,
 ) -> Result<Vec<TranslateBlockResult>, String> {
-    let db = state.db_handle().await?;
-    let settings = load_app_settings(state).await?;
-    let effective = effective_route_for(&settings, CapabilityId::Translation);
-    let target = if target_lang.trim().is_empty() {
-        settings.service_hub.translation_target_lang.clone()
+    let db = st.db_handle().await?;
+    let s = load_app_settings(st).await?;
+    let eff = effective_route_for(&s, CapabilityId::Translation);
+    let dst = if dst.trim().is_empty() {
+        s.service_hub.translation_target_lang.clone()
     } else {
-        target_lang
+        dst
     };
-    let (glossary, shield) = (
-        glossary_hash.as_deref().unwrap_or(""),
-        settings.service_hub.latex_shield_enabled,
+    let (gl, sh, tok) = (
+        glossary.as_deref().unwrap_or(""),
+        s.service_hub.latex_shield_enabled,
+        CancellationToken::new(),
     );
-    // Route explicitly configured to keyless Google Translate runs directly via HttpClient.
-    let explicit_google = effective.is_some_and(|r| {
+    let (bid, cap) = (book_id.as_deref(), CapabilityId::Translation);
+    let exp_g = eff.is_some_and(|r| {
         r.enabled
             && r.target != RouteTargetKind::Disabled
             && r.provider_id.as_deref() == Some("google_translate")
     });
-    let llm_tgt = if explicit_google {
+    let llm = if exp_g {
         None
     } else {
-        Some(
-            resolve_generation_target(
-                state,
-                &settings,
-                CapabilityId::Translation,
-                effective,
-                None,
-                None,
-                false,
-                None,
-            )
-            .await?
-            .ok_or("未配置翻译模型，请前往「设置 → 服务与模型」设置。")?,
-        )
+        let g = resolve_gen(st, &s, cap, eff, (None, None), false, None).await?;
+        Some(g.ok_or("未配置翻译模型，请前往「设置 → 服务与模型」设置。")?)
     };
-    if explicit_google
-        || llm_tgt
+    let is_g = exp_g
+        || llm
             .as_ref()
-            .is_some_and(|t| t.profile.protocol == ProviderProtocol::GoogleTranslateFree)
-    {
-        let base_url = match &llm_tgt {
-            Some(t) => override_base_url(t.provider_override.as_ref(), &t.profile.base_url),
-            None => override_base_url(
-                settings
-                    .service_hub
-                    .provider_overrides
-                    .get("google_translate"),
-                GOOGLE_TRANSLATE_FREE_BASE_URL,
-            ),
-        };
-        return translate_blocks_google_free_cached(
-            &db,
-            &state.http,
-            base_url,
-            book_id.as_deref(),
-            &source_lang,
-            &target,
-            glossary,
-            shield,
-            blocks,
-            CancellationToken::new(),
-        )
-        .await
-        .map_err(to_err);
+            .is_some_and(|t| t.0.protocol == ProviderProtocol::GoogleTranslateFree);
+    if is_g {
+        let g_ov = s.service_hub.provider_overrides.get("google_translate");
+        let base = llm.as_ref().map_or_else(
+            || override_base_url(g_ov, GOOGLE_TRANSLATE_FREE_BASE_URL),
+            |t| override_base_url(t.2.as_ref(), &t.0.base_url),
+        );
+        let res = translate_blocks_google_free_cached(
+            &db, &st.http, base, bid, &src, &dst, gl, sh, blocks, tok,
+        );
+        return res.await.map_err(to_err);
     }
-    let tgt = llm_tgt.unwrap();
-    let gw = wrap_override_gateway(
-        &settings,
-        &tgt.provider_id,
-        tgt.profile,
-        tgt.api_key,
-        tgt.provider_override.as_ref(),
+    let ResolvedGen(p, k, ov, mid) = llm.unwrap();
+    let pid = p.id.clone();
+    let gw = wrap_override_gw(&s, &pid, p, k, ov.as_ref());
+    let res = translate_blocks_cached(
+        &db, &gw, &st.http, bid, &mid, &src, &dst, gl, sh, blocks, tok,
     );
-    translate_blocks_cached(
-        &db,
-        &gw,
-        &state.http,
-        book_id.as_deref(),
-        &tgt.model_id,
-        &source_lang,
-        &target,
-        glossary,
-        shield,
-        blocks,
-        CancellationToken::new(),
-    )
-    .await
-    .map_err(|e| localize_model_runtime_error(&tgt.provider_id, e))
+    res.await.map_err(|e| localize_model_runtime_error(&pid, e))
 }
-
-// ---- Excerpts ----
 
 #[tauri::command]
 pub async fn list_excerpts(
     state: State<'_, AppState>,
     book_id: Option<String>,
 ) -> Result<Vec<ExcerptRecord>, String> {
-    state
-        .db_handle()
-        .await?
-        .list_excerpts(book_id)
-        .await
-        .map_err(to_err)
+    let db = state.db_handle().await?;
+    db.list_excerpts(book_id).await.map_err(to_err)
 }
-
 #[tauri::command]
 pub async fn save_excerpt(
     state: State<'_, AppState>,
-    excerpt: ExcerptRecord,
+    mut excerpt: ExcerptRecord,
 ) -> Result<ExcerptRecord, String> {
     validate_doc_id(&excerpt.book_id).map_err(to_err)?;
-    let mut rec = excerpt;
     let now = unix_now_ms();
-    if rec.id.is_empty() {
-        rec.id = format!("exc_{}", folio_core::new_uuid());
-        rec.created_at = now;
+    if excerpt.id.is_empty() {
+        excerpt.id = format!("exc_{}", new_uuid());
+        excerpt.created_at = now;
     }
-    rec.updated_at = now;
-    state
-        .db_handle()
-        .await?
-        .upsert_excerpt(rec.clone())
-        .await
-        .map_err(to_err)?;
-    Ok(rec)
+    excerpt.updated_at = now;
+    let db = state.db_handle().await?;
+    db.upsert_excerpt(excerpt.clone()).await.map_err(to_err)?;
+    Ok(excerpt)
 }
-
 #[tauri::command]
 pub async fn delete_excerpt(
     state: State<'_, AppState>,
     excerpt_id: String,
 ) -> Result<bool, String> {
-    state
-        .db_handle()
-        .await?
-        .delete_excerpt(excerpt_id)
-        .await
-        .map_err(to_err)
+    let db = state.db_handle().await?;
+    db.delete_excerpt(excerpt_id).await.map_err(to_err)
 }
-
-fn render_excerpts_markdown(items: &[ExcerptRecord]) -> String {
-    let mut out = String::from("# Folio 摘录导出\n\n");
-    for exc in items {
-        out.push_str(&format!(
-            "## 第 {} 页\n\n> {}\n\n",
-            exc.page_idx + 1,
-            exc.quote_text.trim().replace('\n', "\n> ")
-        ));
-        if !exc.note_text.trim().is_empty() {
-            out.push_str(&format!("{}\n\n", exc.note_text.trim()));
-        }
-        out.push_str("---\n\n");
-    }
-    out
-}
-
 #[tauri::command]
 pub async fn export_excerpts_to_file(
     state: State<'_, AppState>,
@@ -2881,83 +2285,74 @@ pub async fn export_excerpts_to_file(
 ) -> Result<usize, String> {
     export_excerpts_to_file_inner(&state, book_id, &output_path).await
 }
-
 pub(crate) async fn export_excerpts_to_file_inner(
-    state: &AppState,
+    st: &AppState,
     book_id: Option<String>,
     output_path: &str,
 ) -> Result<usize, String> {
-    let trimmed = output_path.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
-        return Err("导出文件路径无效。".to_string());
-    }
-    let path = PathBuf::from(trimmed);
-    if !path.is_absolute() || path.file_name().is_none() {
-        return Err("导出路径必须是完整的本地文件路径。".to_string());
-    }
-    let parent_buf = path
+    let t = output_path.trim();
+    ensure(!t.is_empty() && !t.contains('\0'), "导出文件路径无效。")?;
+    let path = PathBuf::from(t);
+    ensure(
+        path.is_absolute() && path.file_name().is_some(),
+        "导出路径必须是完整的本地文件路径。",
+    )?;
+    let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .ok_or("导出路径缺少有效的父目录。")?
-        .to_path_buf();
-    let items = state
-        .db_handle()
-        .await?
-        .list_excerpts(book_id)
-        .await
-        .map_err(to_err)?;
-    let (count, md) = (items.len(), render_excerpts_markdown(&items));
-
+        .ok_or("导出路径缺少有效的父目录。")?;
+    let parent = parent.to_path_buf();
+    let db = st.db_handle().await?;
+    let items = db.list_excerpts(book_id).await.map_err(to_err)?;
+    let cnt = items.len();
+    let mut md = String::from("# Folio 摘录导出\n\n");
+    for e in &items {
+        let q = e.quote_text.trim().replace('\n', "\n> ");
+        md.push_str(&format!("## 第 {} 页\n\n> {q}\n\n", e.page_idx + 1));
+        if !e.note_text.trim().is_empty() {
+            md.push_str(&format!("{}\n\n", e.note_text.trim()));
+        }
+        md.push_str("---\n\n");
+    }
     run_blocking_res(
         "写入摘录文件任务失败",
         move || -> Result<(), String> {
-            use std::io::Write;
-            if !parent_buf.is_dir() {
-                return Err("导出目标的父目录不存在。".into());
+            use std::{fs, io::Write};
+            ensure(parent.is_dir(), "导出目标的父目录不存在。")?;
+            if let Ok(m) = fs::symlink_metadata(&path) {
+                ensure(
+                    !m.file_type().is_symlink(),
+                    "出于安全限制，拒绝覆盖符号链接目标。",
+                )?;
+                ensure(!m.is_dir(), "导出目标路径是目录而非文件。")?;
             }
-            if let Ok(m) = std::fs::symlink_metadata(&path) {
-                if m.file_type().is_symlink() {
-                    return Err("出于安全限制，拒绝覆盖符号链接目标。".into());
-                }
-                if m.is_dir() {
-                    return Err("导出目标路径是目录而非文件。".into());
-                }
-            }
-            let tmp = parent_buf.join(format!(".folio_excerpts_{}.tmp", folio_core::new_uuid()));
-            let res = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-                .and_then(|mut f| {
-                    f.write_all(md.as_bytes())?;
-                    f.sync_all()?;
-                    std::fs::rename(&tmp, &path)
-                });
-            if let Err(e) = res {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(format!("写入摘录文件失败：{e}"));
-            }
-            Ok(())
+            let tmp = parent.join(format!(".folio_excerpts_{}.tmp", new_uuid()));
+            let write = || -> std::io::Result<()> {
+                let mut f = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp)?;
+                f.write_all(md.as_bytes())?;
+                f.sync_all()?;
+                fs::rename(&tmp, &path)
+            };
+            write().map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("写入摘录文件失败：{e}")
+            })
         },
     )
     .await?;
-    Ok(count)
+    Ok(cnt)
 }
-
-// ---- Dictionaries (.mdx) ----
 
 #[tauri::command]
 pub async fn list_dictionaries(
     state: State<'_, AppState>,
 ) -> Result<Vec<DictionaryRecord>, String> {
-    state
-        .db_handle()
-        .await?
-        .list_dictionaries()
-        .await
-        .map_err(to_err)
+    let db = state.db_handle().await?;
+    db.list_dictionaries().await.map_err(to_err)
 }
-
 #[tauri::command]
 pub async fn add_dictionary(
     state: State<'_, AppState>,
@@ -2965,29 +2360,21 @@ pub async fn add_dictionary(
 ) -> Result<DictionaryRecord, String> {
     let db = state.db_handle().await?;
     let p = PathBuf::from(&file_path);
-    if p.extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-        != Some("mdx")
-    {
-        return Err("仅支持 .mdx 格式离线词典文件。".to_string());
-    }
-    let dict = run_blocking(
-        "加载词典任务失败",
-        move || -> Result<Arc<MdxDictionary>, String> {
-            if !p.is_file() {
-                return Err("未找到指定的 .mdx 词典文件。".to_string());
-            }
-            MdxDictionary::open(&p).map(Arc::new).map_err(to_err)
-        },
-    )
-    .await??;
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+    ensure(
+        ext.eq_ignore_ascii_case("mdx"),
+        "仅支持 .mdx 格式离线词典文件。",
+    )?;
+    let dict = run_blocking_res("加载词典任务失败", move || {
+        ensure(p.is_file(), "未找到指定的 .mdx 词典文件。")?;
+        MdxDictionary::open(&p).map(Arc::new).map_err(to_err)
+    })
+    .await?;
     let rec = DictionaryRecord {
-        id: format!("dict_{}", folio_core::new_uuid()),
-        name: dict.title().to_string(),
+        id: format!("dict_{}", new_uuid()),
+        name: dict.title().into(),
         file_path: file_path.clone(),
-        format_version: dict.format_version().to_string(),
+        format_version: dict.format_version().into(),
         entry_count: dict.entry_count(),
         enabled: true,
         priority: 0,
@@ -2997,21 +2384,19 @@ pub async fn add_dictionary(
     lock_unpoison(&state.dict_cache).insert(file_path, dict);
     Ok(rec)
 }
-
 #[tauri::command]
 pub async fn remove_dictionary(
     state: State<'_, AppState>,
     dict_id: String,
 ) -> Result<bool, String> {
     let db = state.db_handle().await?;
-    if let Ok(dicts) = db.list_dictionaries().await {
-        if let Some(target) = dicts.into_iter().find(|d| d.id == dict_id) {
-            lock_unpoison(&state.dict_cache).remove(&target.file_path);
+    if let Ok(ds) = db.list_dictionaries().await {
+        if let Some(t) = ds.into_iter().find(|d| d.id == dict_id) {
+            lock_unpoison(&state.dict_cache).remove(&t.file_path);
         }
     }
     db.delete_dictionary(dict_id).await.map_err(to_err)
 }
-
 #[tauri::command]
 pub async fn lookup_word(
     state: State<'_, AppState>,
@@ -3019,69 +2404,44 @@ pub async fn lookup_word(
 ) -> Result<Option<DictLookupHit>, String> {
     lookup_word_inner(&state, &word).await
 }
-
-pub async fn lookup_word_inner(
-    state: &AppState,
-    word: &str,
-) -> Result<Option<DictLookupHit>, String> {
-    let dicts: Vec<DictionaryRecord> = state
-        .db_handle()
-        .await?
-        .list_dictionaries()
-        .await
-        .map_err(to_err)?
-        .into_iter()
-        .filter(|d| d.enabled)
-        .collect();
+pub async fn lookup_word_inner(st: &AppState, word: &str) -> Result<Option<DictLookupHit>, String> {
+    let db = st.db_handle().await?;
+    let ds = db.list_dictionaries().await.map_err(to_err)?;
+    let dicts: Vec<_> = ds.into_iter().filter(|d| d.enabled).collect();
     if dicts.is_empty() {
         return Ok(None);
     }
-    let (dict_cache, query) = (Arc::clone(&state.dict_cache), word.to_string());
+    let (cache, q) = (Arc::clone(&st.dict_cache), word.to_string());
     run_blocking("查词任务失败", move || {
         for d in dicts {
-            let cached = lock_unpoison(&dict_cache).get(&d.file_path).cloned();
-            let loaded = match cached {
-                Some(hit) => hit,
-                None => match MdxDictionary::open(Path::new(&d.file_path)) {
-                    Ok(dict) => {
-                        let opened = Arc::new(dict);
-                        lock_unpoison(&dict_cache).insert(d.file_path.clone(), Arc::clone(&opened));
-                        opened
-                    }
-                    Err(err) => {
-                        tracing::warn!(dict_id = %d.id, dict_name = %d.name, path = %d.file_path, error = %err, "词典文件缺失或损坏，跳过并继续查询后续已启用词典");
-                        continue;
-                    }
-                },
+            let hit = lock_unpoison(&cache).get(&d.file_path).cloned();
+            let loaded = if let Some(o) = hit { o } else {
+                match MdxDictionary::open(Path::new(&d.file_path)) {
+                    Ok(dict) => { let o = Arc::new(dict); lock_unpoison(&cache).insert(d.file_path.clone(), Arc::clone(&o)); o }
+                    Err(e) => { tracing::warn!(dict_id = %d.id, dict_name = %d.name, path = %d.file_path, error = %e, "词典文件缺失或损坏，跳过并继续查询后续已启用词典"); continue; }
+                }
             };
-            match loaded.lookup(&query) {
+            match loaded.lookup(&q) {
                 Ok(Some(e)) => return Some(DictLookupHit { word: e.word, resolved_word: e.resolved_word, dict_name: d.name, html: e.html }),
                 Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!(dict_id = %d.id, dict_name = %d.name, path = %d.file_path, error = %err, "词典查询失败，跳过并继续查询后续已启用词典");
-                    lock_unpoison(&dict_cache).remove(&d.file_path);
-                }
+                Err(e) => { tracing::warn!(dict_id = %d.id, dict_name = %d.name, path = %d.file_path, error = %e, "词典查询失败，跳过并继续查询后续已启用词典"); lock_unpoison(&cache).remove(&d.file_path); }
             }
         }
         None
     }).await
 }
 
-// ---- Phase 5: Benchmark, Backup/Restore, Read-Only Local MCP ----
-
 #[tauri::command]
 pub fn parse_benchmark_log(raw_log: String) -> Vec<StageTiming> {
     parse_mineru_profile_stages(&raw_log)
 }
-
 #[tauri::command]
 pub fn compare_benchmark_reports(
     reports: Vec<BackendBenchmarkReport>,
     safe_limit_mb: Option<u32>,
 ) -> BenchmarkComparison {
-    compare_backends(reports, safe_limit_mb.unwrap_or(8_704))
+    compare_backends(reports, safe_limit_mb.unwrap_or(DEFAULT_APP_SAFE_LIMIT_MB))
 }
-
 #[tauri::command]
 pub async fn export_backup(
     state: State<'_, AppState>,
@@ -3089,158 +2449,87 @@ pub async fn export_backup(
 ) -> Result<BackupManifest, String> {
     export_backup_inner(&state, Path::new(&output_path)).await
 }
-
-pub async fn export_backup_inner(
-    state: &AppState,
-    output_path: &Path,
-) -> Result<BackupManifest, String> {
-    let (db_path, asset_root, out_path) = (
-        state.data_dir.join("folio.db"),
-        state.asset_root.clone(),
-        output_path.to_path_buf(),
+pub async fn export_backup_inner(st: &AppState, out: &Path) -> Result<BackupManifest, String> {
+    let (db_p, lib, o) = (
+        st.data_dir.join("folio.db"),
+        st.asset_root.clone(),
+        out.to_path_buf(),
     );
     run_blocking_res("备份导出任务失败", move || {
-        export_library_backup(&db_path, &asset_root, &out_path)
+        export_library_backup(&db_p, &lib, &o)
     })
     .await
 }
 
-fn remap_restored_book_path(asset_root: &Path, book: &BookRecord) -> PathBuf {
-    let ext = book.file_format.trim().to_ascii_lowercase();
-    if !ext.is_empty() && validate_doc_id(&book.id).is_ok() {
-        let canonical = asset_root.join(&book.id).join(format!("source.{ext}"));
-        if canonical.is_file() || !Path::new(&book.file_path).is_file() {
-            return canonical;
-        }
-    }
-    PathBuf::from(&book.file_path)
-}
-
-fn swap_asset_root_atomic(
-    staged_lib: &Path,
-    asset_root: &Path,
-    pre_lib: &Path,
-) -> Result<(), std::io::Error> {
-    if !staged_lib.exists() {
-        std::fs::create_dir_all(staged_lib)?;
-    }
-    if pre_lib.exists() {
-        std::fs::remove_dir_all(pre_lib)?;
-    }
-    let moved_old = if asset_root.exists() {
-        std::fs::rename(asset_root, pre_lib)?;
-        true
-    } else {
-        false
-    };
-    if let Err(err) = std::fs::rename(staged_lib, asset_root) {
-        if moved_old && pre_lib.exists() {
-            let _ = std::fs::rename(pre_lib, asset_root);
-        }
-        return Err(err);
-    }
-    Ok(())
-}
-
 fn remove_sqlite_sidecars(db_path: &Path) {
-    let (Some(name), Some(parent)) = (
-        db_path.file_name().and_then(|n| n.to_str()),
+    if let (Some(n), Some(p)) = (
+        db_path.file_name().and_then(|x| x.to_str()),
         db_path.parent(),
-    ) else {
-        return;
-    };
-    for suffix in ["-wal", "-shm"] {
-        let sidecar = parent.join(format!("{name}{suffix}"));
-        if sidecar.exists() {
-            let _ = std::fs::remove_file(&sidecar);
+    ) {
+        for s in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(p.join(format!("{n}{s}")));
         }
     }
 }
-
-fn swap_sqlite_db_files(db_p: &Path, pre_p: &Path, stg_p: &Path) -> Result<(), String> {
-    remove_sqlite_sidecars(db_p);
-    if stg_p.is_file() {
-        if pre_p.is_file() {
-            let _ = std::fs::remove_file(pre_p);
-        }
-        if db_p.is_file() {
-            std::fs::rename(db_p, pre_p).map_err(|e| format!("备份原数据库失败：{e}"))?;
-        }
-        remove_sqlite_sidecars(db_p);
-        if let Err(err) = std::fs::rename(stg_p, db_p) {
-            if pre_p.is_file() {
-                let _ = std::fs::rename(pre_p, db_p);
-            }
-            return Err(format!("替换数据库失败：{err}"));
-        }
+fn swap_path_atomic(
+    stg: &Path,
+    dst: &Path,
+    bak: &Path,
+    is_dir: bool,
+) -> Result<(), std::io::Error> {
+    if is_dir && !stg.exists() {
+        std::fs::create_dir_all(stg)?;
     }
-    Ok(())
+    if bak.exists() {
+        let _ = if is_dir {
+            std::fs::remove_dir_all(bak)
+        } else {
+            std::fs::remove_file(bak)
+        };
+    }
+    let moved = dst.exists();
+    if moved {
+        std::fs::rename(dst, bak)?;
+    }
+    std::fs::rename(stg, dst).inspect_err(|_| {
+        if moved && bak.exists() {
+            let _ = std::fs::rename(bak, dst);
+        }
+    })
 }
-
-#[allow(clippy::too_many_arguments)]
-async fn rollback_db_after_restore_failure(
-    state: &AppState,
-    db_guard: &mut Option<DbHandle>,
+struct RestorePaths {
+    db: PathBuf,
+    pre_db: PathBuf,
+    pre_lib: PathBuf,
+    stage: PathBuf,
+    stg_db: PathBuf,
+    stg_lib: PathBuf,
+}
+async fn rollback_restore(
+    st: &AppState,
+    dbg: &mut Option<DbHandle>,
     reopened: Option<DbHandle>,
-    pre_backup: &Path,
-    db_path: &Path,
-    stage_dir: &Path,
-    prev_book_paths: HashMap<String, PathBuf>,
+    p: &RestorePaths,
+    prev_paths: HashMap<String, PathBuf>,
 ) {
-    if let Some(handle) = reopened {
-        handle.close().await;
-        drop(handle);
+    if let Some(h) = reopened {
+        h.close().await;
+        drop(h);
     }
-    // Delete any WAL/SHM sidecars from the aborted restore BEFORE restoring the original DB.
-    remove_sqlite_sidecars(db_path);
-    if pre_backup.is_file() {
-        if let Err(err) = std::fs::rename(pre_backup, db_path) {
-            tracing::error!(error = %err, "回滚原数据库文件失败");
+    remove_sqlite_sidecars(&p.db);
+    if p.pre_db.is_file() {
+        if let Err(e) = std::fs::rename(&p.pre_db, &p.db) {
+            tracing::error!(error = %e, "回滚原数据库文件失败");
         }
     }
-    remove_sqlite_sidecars(db_path);
-    if let Ok(old) = DbHandle::open(db_path) {
-        state.secrets.replace_db(old.clone()).await;
-        *db_guard = Some(old);
+    remove_sqlite_sidecars(&p.db);
+    if let Ok(old) = DbHandle::open(&p.db) {
+        st.secrets.replace_db(old.clone()).await;
+        *dbg = Some(old);
     }
-    *lock_unpoison(&state.book_paths) = prev_book_paths;
-    let _ = std::fs::remove_dir_all(stage_dir);
+    *lock_unpoison(&st.book_paths) = prev_paths;
+    let _ = std::fs::remove_dir_all(&p.stage);
 }
-
-async fn apply_restored_runtime_and_mcp(
-    state: &AppState,
-    reopened: DbHandle,
-    restored_settings: Option<AppSettings>,
-) {
-    if let Some(ref s) = restored_settings {
-        let _ = reload_http_proxy_from_settings(state, &s.proxy, true).await;
-        apply_runtime_settings(state, s).await;
-        if s.service_hub.offline_lock {
-            super::restart_running_mineru_if_active(state).await;
-        }
-    } else {
-        let _ =
-            reload_http_proxy_from_settings(state, &folio_core::ProxyConfig::default(), true).await;
-    }
-    if let Some(cfg) = read_json_setting::<McpServerConfig>(&reopened, MCP_CONFIG_DB_KEY).await {
-        if folio_core::is_loopback_bind_addr(&cfg.bind_addr) {
-            let enforced = McpServerConfig {
-                read_only: true,
-                ..cfg
-            };
-            *lock_unpoison(&state.mcp_config) = enforced.clone();
-            if enforced.enabled {
-                match start_mcp_http_server(reopened, enforced).await {
-                    Ok(handle) => *state.mcp_server.lock().await = Some(handle),
-                    Err(err) => tracing::warn!(error = %err, "恢复备份后重启本机只读 MCP 监听失败"),
-                }
-            }
-        }
-    } else {
-        *lock_unpoison(&state.mcp_config) = McpServerConfig::default();
-    }
-}
-
 #[tauri::command]
 pub async fn restore_backup(
     state: State<'_, AppState>,
@@ -3248,208 +2537,211 @@ pub async fn restore_backup(
 ) -> Result<BackupManifest, String> {
     restore_backup_inner(&state, Path::new(&zip_path)).await
 }
-
 pub async fn restore_backup_inner(
-    state: &AppState,
+    st: &AppState,
     zip_path: &Path,
 ) -> Result<BackupManifest, String> {
-    restore_backup_with_hook(state, zip_path, |_| Box::pin(async {})).await
+    restore_backup_with_hook(st, zip_path, |_| Box::pin(async {})).await
 }
-
 async fn restore_backup_with_hook<F>(
-    state: &AppState,
+    st: &AppState,
     zip_path: &Path,
     after_reopen: F,
 ) -> Result<BackupManifest, String>
 where
-    F: FnOnce(&DbHandle) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>,
+    F: FnOnce(&DbHandle) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>,
 {
-    let stage_dir = state
-        .data_dir
-        .join(format!(".restore_stage_{}", folio_core::new_uuid()));
-    let (zip_buf, stage_extract) = (zip_path.to_path_buf(), stage_dir.clone());
-    let manifest = match run_blocking_res("备份解压任务失败", move || {
-        restore_library_backup_staged(&zip_buf, &stage_extract)
-    })
-    .await
-    {
-        Ok(m) => m,
-        Err(err) => {
-            let _ = std::fs::remove_dir_all(&stage_dir);
-            return Err(err);
-        }
+    let stage = st.data_dir.join(format!(".restore_stage_{}", new_uuid()));
+    let rp = RestorePaths {
+        db: st.data_dir.join("folio.db"),
+        pre_db: st.data_dir.join("folio.db.pre_restore"),
+        pre_lib: st.data_dir.join(".library.pre_restore"),
+        stg_db: stage.join("folio.db"),
+        stg_lib: stage.join("library"),
+        stage,
     };
-
-    if let Some(prev_mcp) = state.mcp_server.lock().await.take() {
-        prev_mcp.stop();
-    }
-    // Clear `book_paths` BEFORE closing open PDF handles so `folio://tile` cannot reopen old PDFs mid-swap.
-    let prev_book_paths = std::mem::take(&mut *lock_unpoison(&state.book_paths));
-    if let Err(err) = state.pdf_backend.close_all_documents() {
-        tracing::warn!(error = %err, "恢复备份前关闭全部 PDF 句柄返回警告");
-    }
-    *lock_unpoison(&state.source_bytes) = None;
-    lock_unpoison(&state.dict_cache).clear();
-    state.tile_cache.clear();
-
-    let (db_path, pre_backup, pre_lib) = (
-        state.data_dir.join("folio.db"),
-        state.data_dir.join("folio.db.pre_restore"),
-        state.data_dir.join(".library.pre_restore"),
-    );
-    let (staged_db, staged_lib) = (stage_dir.join("folio.db"), stage_dir.join("library"));
-    let mut db_guard = state.db.write().await;
-    if let Some(old_db) = db_guard.take() {
-        old_db.close().await;
-        drop(old_db);
-    }
-
-    macro_rules! rollback {
-        ($reopened:expr) => {
-            rollback_db_after_restore_failure(
-                state,
-                &mut db_guard,
-                $reopened,
-                &pre_backup,
-                &db_path,
-                &stage_dir,
-                prev_book_paths,
-            )
-            .await
-        };
-    }
-
-    let (db_p, pre_p, stg_p) = (db_path.clone(), pre_backup.clone(), staged_db.clone());
-    if let Err(err) = run_blocking("数据库替换任务失败", move || {
-        swap_sqlite_db_files(&db_p, &pre_p, &stg_p)
+    let (zb, se) = (zip_path.to_path_buf(), rp.stage.clone());
+    let stg_err = rp.stage.clone();
+    let manifest = run_blocking_res("备份解压任务失败", move || {
+        restore_library_backup_staged(&zb, &se)
     })
     .await
-    .and_then(|r| r)
-    {
-        rollback!(None);
-        return Err(err);
+    .inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&stg_err);
+    })?;
+    let (prev_off, prev_proxy) = (st.http.is_offline_locked(), st.http.proxy_config());
+    let _ = st.mcp_server.lock().await.take().map(McpServerHandle::stop);
+    let prev_paths = std::mem::take(&mut *lock_unpoison(&st.book_paths));
+    if let Err(e) = st.pdf_backend.close_all_documents() {
+        tracing::warn!(error = %e, "恢复备份前关闭全部 PDF 句柄返回警告");
     }
-    let reopened = match DbHandle::open(&db_path) {
-        Ok(handle) => handle,
-        Err(err) => {
-            rollback!(None);
-            return Err(format!("打开恢复后的数据库失败，已回滚：{err}"));
+    *lock_unpoison(&st.source_bytes) = None;
+    lock_unpoison(&st.dict_cache).clear();
+    st.tile_cache.clear();
+    let mut dbg = st.db.write().await;
+    if let Some(old) = dbg.take() {
+        old.close().await;
+        drop(old);
+    }
+    let (d1, p1, s1) = (rp.db.clone(), rp.pre_db.clone(), rp.stg_db.clone());
+    let swap_db = run_blocking_res("数据库替换任务失败", move || {
+        remove_sqlite_sidecars(&d1);
+        if s1.is_file() {
+            swap_path_atomic(&s1, &d1, &p1, false)?;
+            remove_sqlite_sidecars(&d1);
+        }
+        Ok::<_, std::io::Error>(())
+    })
+    .await;
+    if let Err(e) = swap_db {
+        rollback_restore(st, &mut dbg, None, &rp, prev_paths).await;
+        return Err(format!("替换数据库失败：{e}"));
+    }
+    let reopened = match DbHandle::open(&rp.db) {
+        Ok(h) => h,
+        Err(e) => {
+            rollback_restore(st, &mut dbg, None, &rp, prev_paths).await;
+            return Err(format!("打开恢复后的数据库失败，已回滚：{e}"));
         }
     };
     after_reopen(&reopened).await;
-
-    let (stg_l, asset_l, pre_l) = (
-        staged_lib.clone(),
-        state.asset_root.clone(),
-        pre_lib.clone(),
+    let (sl, al, pl) = (
+        rp.stg_lib.clone(),
+        st.asset_root.clone(),
+        rp.pre_lib.clone(),
     );
-    if let Err(err) = run_blocking("资源库目录切换任务失败", move || {
-        swap_asset_root_atomic(&stg_l, &asset_l, &pre_l)
+    if let Err(e) = run_blocking_res("资源库目录切换任务失败", move || {
+        swap_path_atomic(&sl, &al, &pl, true)
     })
     .await
-    .and_then(|r| r.map_err(|e| format!("恢复资源库文件失败，已回滚：{e}")))
     {
-        rollback!(Some(reopened));
-        return Err(err);
+        rollback_restore(st, &mut dbg, Some(reopened), &rp, prev_paths).await;
+        return Err(format!("恢复资源库文件失败，已回滚：{e}"));
     }
-
-    // Remap restored book paths BEFORE deleting rollback backups.
     let remapped = async {
-        let list = reopened
+        let mut out = HashMap::new();
+        for mut b in reopened
             .list_books()
             .await
-            .map_err(|e| format!("读取恢复后的资源库列表失败：{e}"))?;
-        let mut out = HashMap::with_capacity(list.len());
-        for mut b in list {
-            let mapped = remap_restored_book_path(&state.asset_root, &b);
-            let mapped_str = mapped.to_string_lossy().into_owned();
-            if b.file_path != mapped_str {
-                b.file_path = mapped_str;
+            .map_err(ec("读取恢复后的资源库列表失败"))?
+        {
+            let ext = b.file_format.trim().to_ascii_lowercase();
+            let valid = !ext.is_empty() && validate_doc_id(&b.id).is_ok();
+            let canon = valid
+                .then(|| st.asset_root.join(&b.id).join(format!("source.{ext}")))
+                .filter(|p| p.is_file() || !Path::new(&b.file_path).is_file())
+                .unwrap_or_else(|| PathBuf::from(&b.file_path));
+            let ms = canon.to_string_lossy().into_owned();
+            if b.file_path != ms {
+                b.file_path = ms;
                 reopened
                     .upsert_book(b.clone())
                     .await
                     .map_err(|e| format!("重映射恢复文档路径失败（{}）：{e}", b.id))?;
             }
-            out.insert(b.id, mapped);
+            out.insert(b.id, canon);
         }
         Ok::<_, String>(out)
     }
     .await;
     let next_paths = match remapped {
         Ok(p) => p,
-        Err(err) => {
-            let (asset_rb, pre_rb) = (state.asset_root.clone(), pre_lib.clone());
+        Err(e) => {
+            let (ar, pr) = (st.asset_root.clone(), rp.pre_lib.clone());
             let _ = tokio::task::spawn_blocking(move || {
-                if pre_rb.exists() {
-                    let _ = std::fs::remove_dir_all(&asset_rb);
-                    let _ = std::fs::rename(&pre_rb, &asset_rb);
+                if pr.exists() {
+                    let _ = std::fs::remove_dir_all(&ar);
+                    let _ = std::fs::rename(&pr, &ar);
                 }
             })
             .await;
-            rollback!(Some(reopened));
-            return Err(format!("{err}，已回滚原数据库与资源库目录"));
+            rollback_restore(st, &mut dbg, Some(reopened), &rp, prev_paths).await;
+            return Err(format!("{e}，已回滚原数据库与资源库目录"));
         }
     };
-    *lock_unpoison(&state.book_paths) = next_paths;
-    let (pre_b, pre_l, stg_c) = (pre_backup.clone(), pre_lib.clone(), stage_dir.clone());
+    *lock_unpoison(&st.book_paths) = next_paths;
+    let (pb, pl, sc) = (rp.pre_db, rp.pre_lib, rp.stage);
     let _ = tokio::task::spawn_blocking(move || {
-        let _ = std::fs::remove_file(&pre_b);
-        let _ = std::fs::remove_dir_all(&pre_l);
-        let _ = std::fs::remove_dir_all(&stg_c);
+        let _ = std::fs::remove_file(&pb);
+        let _ = std::fs::remove_dir_all(&pl);
+        let _ = std::fs::remove_dir_all(&sc);
     })
     .await;
-
-    let restored_settings: Option<AppSettings> =
-        read_json_setting(&reopened, SETTINGS_DB_KEY).await;
-    if let Some(ref s) = restored_settings {
-        state.http.set_offline_lock(s.service_hub.offline_lock);
+    let restored: Option<AppSettings> = read_json_setting(&reopened, SETTINGS_DB_KEY).await;
+    if let Some(ref s) = restored {
+        st.http.set_offline_lock(s.service_hub.offline_lock);
     }
-    state.secrets.replace_db(reopened.clone()).await;
-    *db_guard = Some(reopened.clone());
-    drop(db_guard);
-    state.invalidate_settings_cache().await;
-    apply_restored_runtime_and_mcp(state, reopened, restored_settings).await;
+    st.secrets.replace_db(reopened.clone()).await;
+    *dbg = Some(reopened.clone());
+    drop(dbg);
+    st.invalidate_settings_cache().await;
+    let d_proxy = ProxyConfig::default();
+    let proxy = restored.as_ref().map_or(&d_proxy, |s| &s.proxy);
+    let _ = reload_http_proxy_from_settings(st, proxy, true).await;
+    if let Some(s) = restored.as_ref() {
+        apply_runtime_settings(st, s).await;
+    }
+    let lock_chg = restored
+        .as_ref()
+        .is_some_and(|s| s.service_hub.offline_lock != prev_off);
+    if *proxy != prev_proxy || lock_chg {
+        restart_running_mineru_if_active(st).await;
+    }
+    match read_json_setting::<McpServerConfig>(&reopened, MCP_CONFIG_DB_KEY).await {
+        Some(cfg) if is_loopback_bind_addr(&cfg.bind_addr) => {
+            if let Err(e) = apply_mcp_config(st, reopened, cfg).await {
+                tracing::warn!(error = %e, "恢复备份后重启本机只读 MCP 监听失败");
+            }
+        }
+        Some(_) => {}
+        None => *lock_unpoison(&st.mcp_config) = McpServerConfig::default(),
+    }
     Ok(manifest)
 }
-
+async fn apply_mcp_config(
+    st: &AppState,
+    db: DbHandle,
+    cfg: McpServerConfig,
+) -> Result<McpServerConfig, String> {
+    let enf = McpServerConfig {
+        read_only: true,
+        ..cfg
+    };
+    let mut srv = st.mcp_server.lock().await;
+    let _ = srv.take().map(McpServerHandle::stop);
+    *lock_unpoison(&st.mcp_config) = enf.clone();
+    if enf.enabled {
+        *srv = Some(
+            start_mcp_http_server(db, enf.clone())
+                .await
+                .map_err(ec("启动本机只读 MCP 监听失败"))?,
+        );
+    }
+    Ok(enf)
+}
 #[tauri::command]
 pub fn get_mcp_config(state: State<'_, AppState>) -> Result<McpServerConfig, String> {
     Ok(lock_unpoison(&state.mcp_config).clone())
 }
-
 #[tauri::command]
 pub async fn set_mcp_config(
     state: State<'_, AppState>,
     config: McpServerConfig,
 ) -> Result<McpServerConfig, String> {
-    if !folio_core::is_loopback_bind_addr(&config.bind_addr) {
-        return Err("MCP 服务仅允许绑定回环地址 127.0.0.1。".to_string());
-    }
-    let enforced = McpServerConfig {
+    ensure(
+        is_loopback_bind_addr(&config.bind_addr),
+        "MCP 服务仅允许绑定回环地址 127.0.0.1。",
+    )?;
+    let enf = McpServerConfig {
         read_only: true,
         ..config
     };
-    let mut srv_guard = state.mcp_server.lock().await;
-    if let Some(prev) = srv_guard.take() {
-        prev.stop();
-    }
-    if enforced.enabled {
-        let db = state.db_handle().await?;
-        *srv_guard = Some(
-            start_mcp_http_server(db, enforced.clone())
-                .await
-                .map_err(|e| format!("启动本机只读 MCP 监听失败：{e}"))?,
-        );
-    }
-    *lock_unpoison(&state.mcp_config) = enforced.clone();
-    let json = serde_json::to_string(&enforced).map_err(to_err)?;
-    state
-        .db_handle()
-        .await?
-        .set_setting(MCP_CONFIG_DB_KEY.to_string(), json)
+    let db = state.db_handle().await?;
+    let json = serde_json::to_string(&enf).map_err(to_err)?;
+    db.set_setting(MCP_CONFIG_DB_KEY.into(), json)
         .await
         .map_err(to_err)?;
-    Ok(enforced)
+    apply_mcp_config(&state, db, enf).await
 }
 
 #[cfg(test)]
@@ -5242,6 +4534,10 @@ mod tests {
         super::super::save_settings_inner(&state, settings)
             .await
             .unwrap();
+        // Match production `bootstrap_runtime`, which pre-warms Apple Vision ANE on app launch.
+        tokio::task::spawn_blocking(crate::pdf_bridge::vision_warmup)
+            .await
+            .unwrap();
 
         let ocr_cases = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/ocr_cases");
         let pdf_cases = [
@@ -5373,6 +4669,10 @@ mod tests {
             }
         }
         super::super::save_settings_inner(&state, settings)
+            .await
+            .unwrap();
+        // Match production `bootstrap_runtime`, which pre-warms Apple Vision ANE on app launch.
+        tokio::task::spawn_blocking(crate::pdf_bridge::vision_warmup)
             .await
             .unwrap();
 

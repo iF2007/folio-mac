@@ -64,21 +64,24 @@ impl Drop for TempDirGuard {
 }
 
 fn is_sensitive_custom_header(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    lower == "authorization"
-        || lower == "proxy-authorization"
-        || lower == "cookie"
-        || lower == "set-cookie"
-        || lower.contains("api-key")
-        || lower.contains("apikey")
-        || lower.contains("token")
-        || lower.contains("secret")
-        || lower.contains("passwd")
-        || lower.contains("password")
-        || lower.contains("credential")
-        || lower.contains("auth")
-        || lower.ends_with("-key")
-        || lower.ends_with("_key")
+    let l = name.trim().to_ascii_lowercase();
+    matches!(
+        l.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "x-ti-app-id"
+    ) || [
+        "api-key",
+        "apikey",
+        "token",
+        "secret",
+        "passwd",
+        "password",
+        "credential",
+        "auth",
+    ]
+    .iter()
+    .any(|k| l.contains(k))
+        || l.ends_with("-key")
+        || l.ends_with("_key")
 }
 
 /// Scrub sensitive credentials from an exported `settings` JSON blob (in particular
@@ -122,6 +125,14 @@ pub fn scrub_settings_json_for_backup(raw_json: &str) -> Option<String> {
     }
 }
 
+fn strip_secrets_and_scrub(db_path: &Path) -> Result<(), BackupError> {
+    let conn = Connection::open(db_path)?;
+    conn.execute("DELETE FROM secrets;", [])?;
+    scrub_exported_settings_table(&conn)?;
+    conn.execute_batch("VACUUM;")?;
+    Ok(())
+}
+
 fn scrub_exported_settings_table(conn: &Connection) -> Result<(), BackupError> {
     let mut stmt = conn.prepare("SELECT key, value_json FROM settings;")?;
     let rows: Vec<(String, String)> = stmt
@@ -155,38 +166,29 @@ pub fn export_library_backup(
             std::fs::create_dir_all(parent)?;
         }
     }
-    let tmp_name = format!(".folio_backup_{}.db", uuid::Uuid::new_v4());
     let tmp_db = output_zip
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .map(|p| p.join(&tmp_name))
-        .unwrap_or_else(|| PathBuf::from(&tmp_name));
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".folio_backup_{}.db", uuid::Uuid::new_v4()));
     let _tmp_guard = TempFileGuard(tmp_db.clone());
-
-    // Create a consistent SQLite snapshot via VACUUM INTO, then delete secrets rows
-    // and scrub sensitive headers/passwords from settings JSON.
     let src_conn = Connection::open(db_path)?;
     src_conn.busy_timeout(std::time::Duration::from_secs(5))?;
     let escaped = tmp_db.to_string_lossy().replace('\'', "''");
     src_conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
     drop(src_conn);
+    strip_secrets_and_scrub(&tmp_db)?;
 
-    let snap_conn = Connection::open(&tmp_db)?;
-    snap_conn.execute("DELETE FROM secrets;", [])?;
-    scrub_exported_settings_table(&snap_conn)?;
-    snap_conn.execute_batch("VACUUM;")?;
-    drop(snap_conn);
-
-    let out_file = File::create(output_zip)?;
-    let mut zip = ZipWriter::new(out_file);
+    let mut zip = ZipWriter::new(File::create(output_zip)?);
     let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-
-    let mut file_count = 0usize;
-    zip.start_file("folio.db", opts)
-        .map_err(|e| BackupError::Zip(e.to_string()))?;
-    let mut snap_file = File::open(&tmp_db)?;
-    std::io::copy(&mut snap_file, &mut zip)?;
-    file_count += 1;
+    let mut add_file = |zip_name: String, src: &Path| -> Result<(), BackupError> {
+        zip.start_file(zip_name, opts)
+            .map_err(|e| BackupError::Zip(e.to_string()))?;
+        std::io::copy(&mut File::open(src)?, &mut zip)?;
+        Ok(())
+    };
+    add_file("folio.db".into(), &tmp_db)?;
+    let mut file_count = 1usize;
 
     if asset_root.is_dir() {
         let mut stack = vec![asset_root.to_path_buf()];
@@ -202,19 +204,16 @@ pub fn export_library_backup(
                     stack.push(path);
                     continue;
                 }
-                let file_name = entry.file_name().to_string_lossy().to_string();
-                if is_excluded_backup_filename(&file_name) {
+                if is_excluded_backup_filename(&entry.file_name().to_string_lossy()) {
                     continue;
                 }
                 let rel = path
                     .strip_prefix(asset_root)
                     .map_err(|_| BackupError::PathTraversal(path.display().to_string()))?;
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                let archive_path = format!("library/{rel_str}");
-                zip.start_file(archive_path, opts)
-                    .map_err(|e| BackupError::Zip(e.to_string()))?;
-                let mut f = File::open(&path)?;
-                std::io::copy(&mut f, &mut zip)?;
+                add_file(
+                    format!("library/{}", rel.to_string_lossy().replace('\\', "/")),
+                    &path,
+                )?;
                 file_count += 1;
             }
         }
@@ -233,7 +232,6 @@ pub fn export_library_backup(
         .map_err(|e| BackupError::Zip(e.to_string()))?;
     zip.write_all(&manifest_json)?;
     zip.finish().map_err(|e| BackupError::Zip(e.to_string()))?;
-
     Ok(manifest)
 }
 
@@ -284,22 +282,13 @@ pub fn restore_library_backup_staged(
         if name == "manifest.json" || name.ends_with('/') {
             continue;
         }
-        let lower_name = name.to_ascii_lowercase();
-        if lower_name == "master.dek"
-            || lower_name.ends_with(".dek")
-            || lower_name.ends_with(".part")
-        {
-            continue;
-        }
         let rel = validate_relative_backup_path(&name)?;
         if rel
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(is_excluded_backup_filename)
+            || (name != "folio.db" && !rel.starts_with("library"))
         {
-            continue;
-        }
-        if name != "folio.db" && !rel.starts_with("library") {
             continue;
         }
 
@@ -329,11 +318,7 @@ pub fn restore_library_backup_staged(
     if !db_meta.is_file() || db_meta.len() == 0 {
         return Err(BackupError::MissingDatabase);
     }
-    let conn = Connection::open(&restored_db)?;
-    conn.execute("DELETE FROM secrets;", [])?;
-    scrub_exported_settings_table(&conn)?;
-    conn.execute_batch("VACUUM;")?;
-
+    strip_secrets_and_scrub(&restored_db)?;
     Ok(manifest)
 }
 

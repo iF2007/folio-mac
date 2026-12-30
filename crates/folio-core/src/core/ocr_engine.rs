@@ -137,90 +137,75 @@ fn textin_descriptor() -> OcrEngineDescriptor {
     }
 }
 
-fn structured_cloud_descriptor(
-    provider_id: &str,
-    display_name: &str,
-    runtime_summary: &str,
-) -> OcrEngineDescriptor {
+fn simple_descriptor(id: &str, name: &str, dpi: bool, summary: &str) -> OcrEngineDescriptor {
     OcrEngineDescriptor {
-        provider_id: provider_id.into(),
-        display_name: display_name.into(),
-        runtime_summary: runtime_summary.into(),
+        provider_id: id.into(),
+        display_name: name.into(),
+        supports_pdf_dpi: dpi,
+        runtime_summary: summary.into(),
         ..Default::default()
     }
 }
 
-fn vision_llm_ocr_descriptor(
-    provider_id: &str,
-    display_name: &str,
-    runtime_summary: &str,
-) -> OcrEngineDescriptor {
-    OcrEngineDescriptor {
-        provider_id: provider_id.into(),
-        display_name: display_name.into(),
-        supports_pdf_dpi: true,
-        runtime_summary: runtime_summary.into(),
-        ..Default::default()
-    }
-}
-
-/// Complete declarative list of OCR engine capability descriptors for a resolved provider
-/// list (built-in presets + user-defined custom cloud gateways), ordered with managed local
-/// runtimes first, followed by dedicated cloud OCR services (sorted A→Z) and vision LLM providers.
 pub fn ocr_engine_descriptors_for(providers: &[ProviderProfile]) -> Vec<OcrEngineDescriptor> {
-    let mut descriptors = vec![
-        mineru_local_descriptor(),
-        ovis_ocr3_descriptor(),
-        structured_cloud_descriptor(
+    const CLOUD: [(&str, &str, &str); 5] = [
+        (
             "azure_doc_intel",
             "Azure Document Intelligence v4",
             "云端 Azure Document Intelligence v4，使用 prebuilt-layout 模型解析。",
         ),
-        structured_cloud_descriptor(
+        (
             "llamaparse",
             "LlamaParse v2",
             "云端 LlamaParse v2，由路由模型 ID 指定 tier（如 agentic）。",
         ),
-        mineru_cloud_descriptor(),
-        structured_cloud_descriptor(
+        (
             "mistral",
             "Mistral AI",
             "云端 Mistral OCR（如 mistral-ocr-4-1），由路由模型 ID 直接控制。",
         ),
-        structured_cloud_descriptor(
+        (
             "paddleocr_vl",
             "PaddleOCR-VL 1.8",
             "云端或自建 PaddleOCR-VL /layout-parsing，由路由模型 ID 控制解析版本。",
         ),
-        structured_cloud_descriptor(
+        (
             "reducto",
             "Reducto Parse",
             "云端 Reducto Parse，返回归一化坐标与结构化内容块。",
         ),
-        textin_descriptor(),
     ];
-
-    for profile in providers {
-        if descriptors.iter().any(|d| d.provider_id == profile.id) {
-            continue;
-        }
-        if profile.capabilities.contains(&CapabilityId::Ocr)
-            || profile.capabilities.contains(&CapabilityId::VisionQa)
+    let mut out = Vec::with_capacity(9 + providers.len());
+    out.push(mineru_local_descriptor());
+    out.push(ovis_ocr3_descriptor());
+    out.extend(
+        CLOUD[..2]
+            .iter()
+            .map(|&(id, n, s)| simple_descriptor(id, n, false, s)),
+    );
+    out.push(mineru_cloud_descriptor());
+    out.extend(
+        CLOUD[2..]
+            .iter()
+            .map(|&(id, n, s)| simple_descriptor(id, n, false, s)),
+    );
+    out.push(textin_descriptor());
+    for p in providers {
+        if !out.iter().any(|d| d.provider_id == p.id)
+            && (p.capabilities.contains(&CapabilityId::Ocr)
+                || p.capabilities.contains(&CapabilityId::VisionQa))
         {
-            let summary = if profile.id == "mlx_vlm" {
+            let s = if p.id == "mlx_vlm" {
                 "外部 mlx-vlm 视觉服务（127.0.0.1:8080/v1），将页面渲染为图像后发送至视觉模型解析。"
+            } else if p.id.starts_with("custom_cloud_") {
+                "自定义云端网关 OCR：将页面渲染为图像后交由所选视觉模型解析，由路由模型 ID 控制。"
             } else {
                 "视觉语言模型 OCR：将页面渲染为图像后交由所选视觉模型解析，由路由模型 ID 控制。"
             };
-            descriptors.push(vision_llm_ocr_descriptor(
-                &profile.id,
-                &profile.name,
-                summary,
-            ));
+            out.push(simple_descriptor(&p.id, &p.name, true, s));
         }
     }
-
-    descriptors
+    out
 }
 
 /// Complete declarative list of OCR engine capability descriptors for the built-in presets.
@@ -228,24 +213,39 @@ pub fn ocr_engine_descriptors() -> Vec<OcrEngineDescriptor> {
     ocr_engine_descriptors_for(&provider_presets())
 }
 
-/// Look up an OCR engine capability descriptor by provider ID (handles `mistral_ocr` alias).
-pub fn ocr_engine_descriptor(provider_id: &str) -> OcrEngineDescriptor {
+/// Look up an OCR engine capability descriptor against an explicit resolved provider list
+/// (handles `mistral_ocr` alias and `custom_cloud_*` gateways).
+pub fn ocr_engine_descriptor_for(
+    provider_id: &str,
+    providers: &[ProviderProfile],
+) -> OcrEngineDescriptor {
     let canon = canonical_provider_id(provider_id);
-    if let Some(found) = ocr_engine_descriptors()
+    if let Some(found) = ocr_engine_descriptors_for(providers)
         .into_iter()
         .find(|d| d.provider_id == canon)
     {
         return found;
     }
-    vision_llm_ocr_descriptor(
+    let summary = if canon.starts_with("custom_cloud_") {
+        "自定义云端网关视觉 OCR 引擎，由所选路由模型直接控制。"
+    } else {
+        "通用视觉 OCR 引擎，由所选路由模型直接控制。"
+    };
+    simple_descriptor(
         if canon.is_empty() { "unknown" } else { canon },
         if canon.is_empty() {
             "未知解析引擎"
         } else {
             canon
         },
-        "通用视觉 OCR 引擎，由所选路由模型直接控制。",
+        true,
+        summary,
     )
+}
+
+/// Look up an OCR engine capability descriptor by provider ID (handles `mistral_ocr` alias).
+pub fn ocr_engine_descriptor(provider_id: &str) -> OcrEngineDescriptor {
+    ocr_engine_descriptor_for(provider_id, &provider_presets())
 }
 
 /// Map a requested [`ParseTier`] onto the closest valid tier supported by `provider_id`.

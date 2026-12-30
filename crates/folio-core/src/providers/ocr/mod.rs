@@ -5,12 +5,14 @@ pub mod mineru_driver;
 pub mod postprocess;
 pub mod vlm;
 
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use thiserror::Error;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -69,15 +71,11 @@ pub struct OcrRequest {
 }
 
 impl OcrRequest {
-    pub fn pdf(
-        doc_id: impl Into<String>,
-        file_name: impl Into<String>,
-        file_bytes: Vec<u8>,
-    ) -> Self {
+    pub fn pdf(doc_id: impl Into<String>, file_name: impl Into<String>, bytes: Vec<u8>) -> Self {
         Self {
             doc_id: doc_id.into(),
             file_name: file_name.into(),
-            file_bytes: Arc::new(file_bytes),
+            file_bytes: Arc::new(bytes),
             mime_type: "application/pdf".into(),
             tier: ParseTier::Standard,
             parse_mode: ParseMode::Auto,
@@ -101,20 +99,17 @@ pub trait DocumentParser: Send + Sync {
 }
 
 pub(crate) fn same_origin(base: &str, target: &str) -> bool {
-    matches!(
-        (Url::parse(base), Url::parse(target)),
-        (Ok(b), Ok(t)) if crate::core::http::same_origin(&b, &t)
-    )
+    matches!((Url::parse(base), Url::parse(target)), (Ok(b), Ok(t)) if crate::core::http::same_origin(&b, &t))
 }
 
 pub(crate) async fn send_cancellable_until(
     builder: HttpRequest,
     cancel: &CancellationToken,
-    deadline: tokio::time::Instant,
+    deadline: Instant,
     label: &str,
 ) -> Result<reqwest::Response, OcrError> {
     let rem = deadline
-        .checked_duration_since(tokio::time::Instant::now())
+        .checked_duration_since(Instant::now())
         .filter(|d| !d.is_zero())
         .ok_or_else(|| OcrError::Timeout(label.into()))?;
     tokio::time::timeout_at(deadline, async {
@@ -138,11 +133,11 @@ pub(crate) async fn read_bounded_body(
         )));
     }
     let (mut stream, mut out) = (resp.bytes_stream(), Vec::new());
-    while let Some(chunk_res) = tokio::select! {
+    while let Some(res) = tokio::select! {
         _ = cancel.cancelled() => return Err(OcrError::Canceled),
         next = stream.next() => next,
     } {
-        let chunk = chunk_res?;
+        let chunk = res?;
         if (out.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
             return Err(OcrError::InvalidInput(format!(
                 "响应体超过上限 ({max_bytes} 字节)"
@@ -153,26 +148,35 @@ pub(crate) async fn read_bounded_body(
     Ok(out)
 }
 
+pub(crate) async fn ensure_ok_or_err(
+    resp: reqwest::Response,
+    cancel: &CancellationToken,
+    deadline: Instant,
+) -> Result<reqwest::Response, OcrError> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let body = tokio::time::timeout_at(deadline, read_bounded_body(resp, 64 * 1024, cancel))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    Err(OcrError::HttpStatus {
+        status: status.as_u16(),
+        body: String::from_utf8_lossy(&body).into_owned(),
+    })
+}
+
 pub(crate) async fn send_and_read_ok_until(
     builder: HttpRequest,
     max_bytes: u64,
     cancel: &CancellationToken,
-    deadline: tokio::time::Instant,
+    deadline: Instant,
     label: &str,
 ) -> Result<Vec<u8>, OcrError> {
     let resp = send_cancellable_until(builder, cancel, deadline, label).await?;
-    let status = resp.status();
-    if !status.is_success() {
-        let err_b = tokio::time::timeout_at(deadline, read_bounded_body(resp, 64 * 1024, cancel))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
-        return Err(OcrError::HttpStatus {
-            status: status.as_u16(),
-            body: String::from_utf8_lossy(&err_b).into_owned(),
-        });
-    }
+    let resp = ensure_ok_or_err(resp, cancel, deadline).await?;
     tokio::time::timeout_at(deadline, read_bounded_body(resp, max_bytes, cancel))
         .await
         .map_err(|_| OcrError::Timeout(label.into()))?
@@ -181,7 +185,7 @@ pub(crate) async fn send_and_read_ok_until(
 pub(crate) async fn send_json_until(
     builder: HttpRequest,
     cancel: &CancellationToken,
-    deadline: tokio::time::Instant,
+    deadline: Instant,
     label: &str,
 ) -> Result<serde_json::Value, OcrError> {
     let bytes =
@@ -194,29 +198,26 @@ pub(crate) enum PollOutcome<T> {
     Pending,
 }
 
-pub(crate) async fn poll_until_ready<T, F, Fut, OnCancel, CancelFut>(
-    initial_interval: Duration,
+pub(crate) async fn poll_until_ready<T, Fut, CancelFut>(
+    initial: Duration,
     max_interval: Duration,
-    deadline: tokio::time::Instant,
+    deadline: Instant,
     label: &str,
     cancel: &CancellationToken,
-    mut step: F,
-    mut on_cancel: OnCancel,
+    mut step: impl FnMut() -> Fut,
+    mut on_cancel: impl FnMut() -> CancelFut,
 ) -> Result<T, OcrError>
 where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<PollOutcome<T>, OcrError>>,
-    OnCancel: FnMut() -> CancelFut,
-    CancelFut: std::future::Future<Output = ()>,
+    Fut: Future<Output = Result<PollOutcome<T>, OcrError>>,
+    CancelFut: Future<Output = ()>,
 {
-    let cap = max_interval.max(initial_interval);
-    let mut wait = initial_interval;
+    let (cap, mut wait) = (max_interval.max(initial), initial);
     loop {
         if cancel.is_cancelled() {
             on_cancel().await;
             return Err(OcrError::Canceled);
         }
-        if tokio::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Err(OcrError::Timeout(label.into()));
         }
         match step().await? {
@@ -319,12 +320,12 @@ pub(crate) fn make_block(
     content: String,
     extract_rich: bool,
 ) -> DocumentBlock {
-    let content_html = (extract_rich && block_type == BlockType::Table).then(|| content.clone());
-    let latex = (extract_rich && block_type == BlockType::Equation).then(|| content.clone());
-    let text = if extract_rich && block_type == BlockType::Table {
-        strip_html_tags(&content)
+    let (content_html, latex, text) = if extract_rich && block_type == BlockType::Table {
+        (Some(content.clone()), None, strip_html_tags(&content))
+    } else if extract_rich && block_type == BlockType::Equation {
+        (None, Some(content.clone()), content)
     } else {
-        content
+        (None, None, content)
     };
     DocumentBlock {
         id: format!("{doc_id}-p{page_idx}-b{index}"),

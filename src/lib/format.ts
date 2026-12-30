@@ -8,3 +8,13 @@ export function formatModelBytes(bytes: number): string {
   }
   return `${(bytes / 1_000_000).toFixed(1)} MB`
 }
+
+export async function writeClipboardText(text: string): Promise<boolean> {
+  if (!text || !navigator.clipboard?.writeText) return false
+  try {
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    return false
+  }
+}

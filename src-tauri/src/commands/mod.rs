@@ -2,39 +2,26 @@ pub mod ocr_accel;
 pub mod workspace;
 pub use workspace::*;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command as StdCommand, Stdio};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use folio_core::{
-    active_cloud_count, build_mineru_api_args, check_latest_github_release,
-    check_mineru_health_endpoint, clear_mineru_deleted_marker, default_app_settings,
-    delete_installed_model, download_github_release_asset, download_verified_file_with_progress,
-    effective_mineru_tier_ceiling, ensure_mineru_complete_manifests,
-    existing_download_outcome_checked, expand_user_path, fetch_github_release_text,
-    find_model_entry, inspect_local_runtime_for_mirror, is_mineru_pack, is_model_installed,
-    list_model_catalog_status_with_mineru, load_or_create_engine_config, migrate_legacy_model_id,
-    mineru_models_dir, mineru_version_near, mineru_version_supported, model_capability_meta,
-    normalize_tier_for_engine, parse_sha256sums, reclaim_mineru_listener,
-    recommended_app_safe_limit_mb, redact_proxy_credentials, required_mineru_model_ids,
-    resolve_download_url, resolve_install_command_spec, resolve_installed_model_dir,
-    resolve_model_target_path, sample_system_pressure, save_engine_config, scene_preset_config,
-    sync_mineru_packs, validate_custom_headers, validate_github_release_url,
-    validate_model_filename, validate_proxy_config, wait_mineru_ready_unlocked, AppSettings,
-    CapabilityId, DbHandle, DeleteModelOutcome, DownloadOutcome, FolioEngineConfig, HttpClient,
-    JobSnapshot, KeyStatus, LocalRuntimeStatus, LocalVlmRuntimeManager, McpServerConfig,
-    McpServerHandle, MdxDictionary, MemoryBudgetReport, MemoryGuard, MinerUError,
-    MinerUHealthStatus, MinerUInstallPlan, MinerULaunchConfig, MinerUManager, MinerUPackChoice,
-    ModelCatalogStatus, ModelSource, NativePdfBackend, OcrEngineDescriptor, ParseTier, PresetId,
-    PriorityScheduler, ProviderProfile, ProxyConfig, ProxyMode, PypiMirror, RouteTargetKind,
-    SecretVault, ServiceHubConfig, SubprocessProxyEnv, TileCache, UpdateCheckResult,
-    UpdateProgressEvent, DEFAULT_GITHUB_REPO, PROXY_PASSWORD_SECRET_ID,
+use folio_core::core::ocr_engine::ocr_engine_descriptors_for;
+use folio_core::core::presets::{
+    migrate_removed_providers, migrate_removed_providers_with_secret_ids,
+    validate_custom_cloud_gateways, RETIRED_LEGACY_PROVIDER_IDS,
 };
+use folio_core::providers::local_server::detected_host_memory_mb;
+#[cfg(unix)]
+use folio_core::providers::local_server::signal_process_group;
+use folio_core::providers::model_hub::is_disallowed_reveal_extension;
+use folio_core::*;
 use serde::Serialize;
-use tauri::{Emitter, State};
+use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_opener::OpenerExt;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
@@ -44,19 +31,19 @@ pub const SETTINGS_DB_KEY: &str = "app_settings_v1";
 pub const MCP_CONFIG_DB_KEY: &str = "mcp_config_v1";
 pub const DEFAULT_MODEL_DIR_DISPLAY: &str =
     "~/Library/Application Support/com.folio-mac.app/models";
-
-const MODEL_PROGRESS_MIN_BYTES: u64 = 256 * 1024;
-const MODEL_PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(150);
-const MAX_INSTALL_LINE_CHARS: usize = 300;
-const MAX_INSTALL_RAW_LINE_BYTES: usize = 16 * 1024;
-const MAX_INSTALL_TAIL_LINES: usize = 24;
+const PROGRESS_MIN_BYTES: u64 = 256 * 1024;
+const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(150);
+const MAX_LINE_CHARS: usize = 300;
+const MAX_RAW_LINE_BYTES: usize = 16 * 1024;
+const MAX_TAIL_LINES: usize = 24;
+const CANCELED_START: &str = "MinerU 启动已取消。";
+const CANCELED_INSTALL: &str = "已取消 MinerU 安装。";
 
 #[derive(Clone)]
 pub struct ActiveInstallControl {
     pub cancel: CancellationToken,
     pub active_pgid: Arc<Mutex<Option<u32>>>,
 }
-
 pub type MinerUTiersCache = Arc<Mutex<Option<(u64, Vec<String>)>>>;
 
 pub struct AppState {
@@ -70,26 +57,15 @@ pub struct AppState {
     pub scheduler: PriorityScheduler,
     pub mineru: Arc<tokio::sync::Mutex<MinerUManager>>,
     pub local_vlm: Arc<tokio::sync::Mutex<LocalVlmRuntimeManager>>,
-    /// Active local VLM listener port shared with `LocalVlmRuntimeManager` so shutdown
-    /// can reclaim an orphaned `llama-server` even if the `local_vlm` mutex is busy.
     pub local_vlm_port: Arc<AtomicU16>,
-    /// Per-engine concurrency gates: MinerU strictly 1 window, local VLM OCR 2 parallel Metal slots.
     pub mineru_sem: Arc<tokio::sync::Semaphore>,
     pub local_vlm_sem: Arc<tokio::sync::Semaphore>,
-    /// Cached base URL (`http://127.0.0.1:<port>/v1`) so health/tier probes never lock `mineru`.
     pub mineru_base_url: Arc<Mutex<String>>,
-    /// Cached port so shutdown can reclaim an unowned listener even if `mineru` lock is busy.
     pub mineru_port: Arc<AtomicU16>,
-    /// Serializes MinerU start/stop/restart without holding `mineru` across readiness waits.
     pub mineru_lifecycle: Arc<tokio::sync::Mutex<()>>,
-    /// Monotonic epoch bumped by stop/restart/shutdown to preempt queued starts (M1).
     pub mineru_lifecycle_epoch: Arc<AtomicU64>,
-    /// Preempts an active `wait_mineru_ready_unlocked` on stop, restart, or shutdown.
     pub mineru_start_cancel: Arc<Mutex<Option<Arc<CancellationToken>>>>,
-    /// Re-entrancy guard + cancellation + active child process group for `install_mineru`.
     pub mineru_install_state: Arc<Mutex<Option<ActiveInstallControl>>>,
-    /// Coordinates concurrent `SIGTERM`/`SIGINT`/`RunEvent::Exit` shutdown so callers wait
-    /// for cleanup completion instead of racing to `exit(0)` early (H1).
     pub shutdown_once: Arc<tokio::sync::OnceCell<()>>,
     pub pdf_backend: Arc<dyn NativePdfBackend>,
     #[cfg(target_os = "macos")]
@@ -99,73 +75,88 @@ pub struct AppState {
     pub mcp_config: Arc<Mutex<McpServerConfig>>,
     pub mcp_server: Arc<tokio::sync::Mutex<Option<McpServerHandle>>>,
     pub download_tokens: Arc<Mutex<HashMap<String, Arc<CancellationToken>>>>,
-    /// Per-model RwLock serializing concurrent model downloads (read) against `delete_model` (write).
     pub model_ops_lock: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::RwLock<()>>>>>,
-    /// Serializes MinerU pack sync so parallel downloads cannot race on hard links.
     pub pack_sync: Arc<Mutex<()>>,
-    /// book_id -> absolute source path, used by `folio://tile` to reopen PDFs after restart.
     pub book_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
-    /// Last source file read for page parse. Keyed by path, mtime, and length.
     pub source_bytes: Mutex<Option<SourceBytesCache>>,
-    /// Short-lived cache of `AppSettings` for hot OCR parse paths (invalidated on settings writes).
     pub settings_cache: Arc<tokio::sync::RwLock<Option<(AppSettings, Instant)>>>,
-    /// Cached MinerU advertised tiers keyed by `mineru_lifecycle_epoch`.
+    pub engine_cfg_cache: Arc<Mutex<Option<FolioEngineConfig>>>,
     pub mineru_tiers_cache: MinerUTiersCache,
 }
-
 #[derive(Clone)]
 pub struct SourceBytesCache {
     pub path: PathBuf,
     pub mtime_secs: u64,
     pub len: u64,
-    pub bytes: std::sync::Arc<Vec<u8>>,
+    pub bytes: Arc<Vec<u8>>,
 }
 
 pub(crate) fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
-
 pub(crate) fn to_err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
-
+pub(crate) fn ec<E: std::fmt::Display>(p: &'static str) -> impl FnOnce(E) -> String {
+    move |e| format!("{p}：{e}")
+}
+pub(crate) fn ensure(ok: bool, msg: impl Into<String>) -> Result<(), String> {
+    ok.then_some(()).ok_or_else(|| msg.into())
+}
+async fn timed<F: Future>(ms: u64, f: F) -> Result<F::Output, tokio::time::error::Elapsed> {
+    tokio::time::timeout(Duration::from_millis(ms), f).await
+}
 pub(crate) async fn run_blocking<T: Send + 'static>(
-    label: &str,
+    l: &'static str,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| format!("{label}：{e}"))
+    tokio::task::spawn_blocking(f).await.map_err(ec(l))
 }
-
 pub(crate) async fn run_blocking_res<T: Send + 'static, E: std::fmt::Display + Send + 'static>(
-    label: &str,
+    l: &'static str,
     f: impl FnOnce() -> Result<T, E> + Send + 'static,
 ) -> Result<T, String> {
-    run_blocking(label, f).await?.map_err(to_err)
+    run_blocking(l, f).await?.map_err(to_err)
 }
-
-pub(crate) fn find_route(
-    settings: &AppSettings,
-    cap: CapabilityId,
-) -> Option<&folio_core::CapabilityRoute> {
-    settings
-        .service_hub
-        .routes
-        .iter()
-        .find(|r| r.capability == cap)
+pub(crate) fn find_route(s: &AppSettings, cap: CapabilityId) -> Option<&CapabilityRoute> {
+    s.service_hub.routes.iter().find(|r| r.capability == cap)
 }
-
-pub(crate) fn find_enabled_route(
-    settings: &AppSettings,
-    cap: CapabilityId,
-) -> Option<&folio_core::CapabilityRoute> {
-    find_route(settings, cap).filter(|r| r.enabled && r.target != RouteTargetKind::Disabled)
+pub(crate) fn find_enabled_route(s: &AppSettings, cap: CapabilityId) -> Option<&CapabilityRoute> {
+    find_route(s, cap).filter(|r| r.enabled && r.target != RouteTargetKind::Disabled)
 }
-
-fn sync_packs_locked(pack_sync: &Mutex<()>, mineru_models: &Path, model_dir: &Path) {
-    let _sync = lock_unpoison(pack_sync);
-    let _ = sync_mineru_packs(mineru_models, model_dir);
+pub(crate) fn cached_engine_config(st: &AppState) -> FolioEngineConfig {
+    if let Some(cfg) = lock_unpoison(&st.engine_cfg_cache).clone() {
+        return cfg;
+    }
+    match load_or_create_engine_config(&st.data_dir) {
+        Ok(cfg) => {
+            *lock_unpoison(&st.engine_cfg_cache) = Some(cfg.clone());
+            cfg
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "folio.yaml 无效，继续使用内置 MinerU 默认值");
+            FolioEngineConfig::default()
+        }
+    }
+}
+fn sync_packs_locked(sy: &Mutex<()>, mm: &Path, md: &Path) {
+    let _g = lock_unpoison(sy);
+    let _ = sync_mineru_packs(mm, md);
+}
+fn is_local_mineru_ocr_active(s: &AppSettings) -> bool {
+    find_enabled_route(s, CapabilityId::Ocr).is_some_and(|r| {
+        r.target == RouteTargetKind::Local && r.provider_id.as_deref() == Some("mineru_local")
+    })
+}
+fn download_key(model_id: &str, filename: &str) -> String {
+    serde_json::json!([model_id, filename]).to_string()
+}
+fn delete_model_lock_keys(e: &ModelEntry) -> Vec<String> {
+    let mut ks = vec![e.id.clone()];
+    (!e.hf_repo.is_empty() && e.hf_repo != e.id).then(|| ks.push(e.hf_repo.clone()));
+    ks.sort();
+    ks.dedup();
+    ks
 }
 
 impl AppState {
@@ -174,247 +165,181 @@ impl AppState {
             .read()
             .await
             .clone()
-            .ok_or_else(|| "数据库正在恢复切换中，请稍后重试。".to_string())
+            .ok_or_else(|| "数据库正在恢复切换中，请稍后重试。".into())
     }
-
     pub fn mineru_base_url(&self) -> String {
         lock_unpoison(&self.mineru_base_url).clone()
     }
-
-    pub fn set_mineru_endpoint(&self, base_url: String, port: u16) {
+    pub fn set_mineru_endpoint(&self, url: String, port: u16) {
         self.mineru_port.store(port, Ordering::SeqCst);
-        *lock_unpoison(&self.mineru_base_url) = base_url;
+        *lock_unpoison(&self.mineru_base_url) = url;
     }
-
     pub fn cancel_mineru_start(&self) {
-        if let Some(tok) = lock_unpoison(&self.mineru_start_cancel).take() {
-            tok.cancel();
-        }
+        let _ = lock_unpoison(&self.mineru_start_cancel)
+            .take()
+            .map(|t| t.cancel());
     }
-
-    /// Bump lifecycle epoch and cancel any active readiness wait so queued starts and
-    /// in-flight probes both yield immediately (M1).
     pub fn preempt_mineru_lifecycle(&self) -> u64 {
         let next = self.mineru_lifecycle_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         *lock_unpoison(&self.mineru_tiers_cache) = None;
         self.cancel_mineru_start();
         next
     }
-
     pub async fn invalidate_settings_cache(&self) {
         *self.settings_cache.write().await = None;
     }
-
+    pub fn invalidate_engine_cfg_cache(&self) {
+        *lock_unpoison(&self.engine_cfg_cache) = None;
+    }
     pub fn cancel_mineru_install(&self) -> bool {
         let Some(ctrl) = lock_unpoison(&self.mineru_install_state).clone() else {
             return false;
         };
         ctrl.cancel.cancel();
         #[cfg(unix)]
-        if let Some(pgid) = *lock_unpoison(&ctrl.active_pgid) {
-            signal_process_group(pgid, "-TERM");
-        }
+        let _ = (*lock_unpoison(&ctrl.active_pgid)).map(|g| signal_process_group(g, "-TERM"));
         true
     }
-
     pub fn cancel_all_downloads(&self) {
-        let toks: Vec<_> = lock_unpoison(&self.download_tokens)
+        lock_unpoison(&self.download_tokens)
             .drain()
-            .map(|(_, t)| t)
-            .collect();
-        toks.into_iter().for_each(|t| t.cancel());
+            .for_each(|(_, t)| t.cancel());
     }
-
     pub fn cancel_downloads_for_model(&self, model_id: &str) -> usize {
-        let toks: Vec<_> = {
-            let mut map = lock_unpoison(&self.download_tokens);
-            let keys: Vec<_> = map
-                .keys()
-                .filter(|k| {
-                    serde_json::from_str::<(String, String)>(k).is_ok_and(|(m, _)| m == model_id)
-                })
-                .cloned()
-                .collect();
-            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
-        };
+        let mut m = lock_unpoison(&self.download_tokens);
+        let ks: Vec<_> = m
+            .keys()
+            .filter(|k| {
+                serde_json::from_str::<(String, String)>(k).is_ok_and(|(i, _)| i == model_id)
+            })
+            .cloned()
+            .collect();
+        let toks: Vec<_> = ks.into_iter().filter_map(|k| m.remove(&k)).collect();
+        drop(m);
         let n = toks.len();
         toks.into_iter().for_each(|t| t.cancel());
         n
     }
-
-    pub fn model_op_lock(&self, model_id: &str) -> Arc<tokio::sync::RwLock<()>> {
-        let mut map = lock_unpoison(&self.model_ops_lock);
-        map.retain(|_, w| w.strong_count() > 0);
-        if let Some(existing) = map.get(model_id).and_then(std::sync::Weak::upgrade) {
-            return existing;
-        }
-        let lock = Arc::new(tokio::sync::RwLock::new(()));
-        map.insert(model_id.to_string(), Arc::downgrade(&lock));
-        lock
+    pub fn model_op_lock(&self, id: &str) -> Arc<tokio::sync::RwLock<()>> {
+        let mut m = lock_unpoison(&self.model_ops_lock);
+        m.retain(|_, w| w.strong_count() > 0);
+        m.get(id)
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap_or_else(|| {
+                let l = Arc::new(tokio::sync::RwLock::new(()));
+                m.insert(id.into(), Arc::downgrade(&l));
+                l
+            })
     }
 }
 
-#[cfg(unix)]
-fn signal_process_group(pgid: u32, signal: &str) {
-    if pgid == 0 {
-        return;
-    }
-    let _ = std::process::Command::new("/bin/kill")
-        .args([signal, "--", &format!("-{pgid}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
-async fn kill_child_process_group(child: &mut tokio::process::Child, pgid: Option<u32>) {
+async fn kill_child_pg(child: &mut tokio::process::Child, pgid: Option<u32>) {
     #[cfg(unix)]
-    if let Some(g) = pgid {
-        signal_process_group(g, "-TERM");
-    }
-    let waited = tokio::time::timeout(Duration::from_millis(800), child.wait()).await;
+    let _ = pgid.map(|g| signal_process_group(g, "-TERM"));
+    let waited = timed(800, child.wait()).await;
     #[cfg(unix)]
-    if let Some(g) = pgid {
-        signal_process_group(g, "-KILL");
-    }
+    let _ = pgid.map(|g| signal_process_group(g, "-KILL"));
     #[cfg(not(unix))]
     let _ = pgid;
     if waited.is_err() {
         let _ = child.kill().await;
-        let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+        let _ = timed(300, child.wait()).await;
     }
 }
-
-/// Ordered, idempotent shutdown cleanup for `SIGTERM`, `SIGINT`, and `RunEvent::Exit` (B5 / H1):
-/// Concurrent callers await the same `OnceCell` so none exits early mid-cleanup.
-pub(crate) async fn shutdown_app_state(state: &AppState) {
-    state
-        .shutdown_once
-        .get_or_init(|| shutdown_app_state_inner(state))
+pub(crate) async fn shutdown_app_state(st: &AppState) {
+    st.shutdown_once
+        .get_or_init(|| shutdown_app_state_inner(st))
         .await;
 }
-
-async fn shutdown_app_state_inner(state: &AppState) {
-    state.cancel_all_downloads();
-    let install_ctrl = lock_unpoison(&state.mineru_install_state).clone();
-    if let Some(ctrl) = install_ctrl {
+async fn shutdown_app_state_inner(st: &AppState) {
+    st.cancel_all_downloads();
+    let ctrl = lock_unpoison(&st.mineru_install_state).clone();
+    if let Some(ctrl) = ctrl {
         ctrl.cancel.cancel();
         #[cfg(unix)]
         {
             let pgid = *lock_unpoison(&ctrl.active_pgid);
-            if let Some(pgid) = pgid {
-                signal_process_group(pgid, "-TERM");
+            if let Some(g) = pgid {
+                signal_process_group(g, "-TERM");
                 tokio::time::sleep(Duration::from_millis(150)).await;
-                signal_process_group(pgid, "-KILL");
+                signal_process_group(g, "-KILL");
             }
         }
     }
-    state.preempt_mineru_lifecycle();
-    // Stop MinerU and LocalVlmRuntimeManager concurrently within the 2s shutdown budget.
+    st.preempt_mineru_lifecycle();
     macro_rules! stop_or_reclaim {
         ($m:expr, $w:expr, $r:expr) => {
             async {
-                if let Ok(mut g) = tokio::time::timeout(Duration::from_millis(250), $m.lock()).await
-                {
-                    let _ = tokio::time::timeout(Duration::from_millis(1_500), g.stop()).await;
-                } else {
-                    tracing::warn!($w);
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(1_400),
-                        tokio::task::spawn_blocking($r),
-                    )
-                    .await;
+                match timed(250, $m.lock()).await {
+                    Ok(mut g) => {
+                        let _ = timed(1_500, g.stop()).await;
+                    }
+                    Err(_) => {
+                        tracing::warn!($w);
+                        let _ = timed(1_400, tokio::task::spawn_blocking($r)).await;
+                    }
                 }
             }
         };
     }
-    let (mp, vp) = (
-        state.mineru_port.load(Ordering::SeqCst),
-        state.local_vlm_port.load(Ordering::Acquire),
-    );
+    let mp = st.mineru_port.load(Ordering::SeqCst);
+    let vp = st.local_vlm_port.load(Ordering::Acquire);
     tokio::join!(
         stop_or_reclaim!(
-            state.mineru,
+            st.mineru,
             "退出清理时等待 MinerU 状态锁超时，改用端口进程组回收",
             move || reclaim_mineru_listener(mp)
         ),
         stop_or_reclaim!(
-            state.local_vlm,
+            st.local_vlm,
             "退出清理时等待本地 VLM 状态锁超时，改用端口进程组回收",
             move || {
-                if vp != 0 {
-                    let _ = folio_core::reclaim_listener(vp, "llama-server");
-                }
+                let _ = (vp != 0).then(|| reclaim_listener(vp, "llama-server"));
             }
         )
     );
-    if let Ok(mut g) =
-        tokio::time::timeout(Duration::from_millis(100), state.mcp_server.lock()).await
-    {
-        if let Some(h) = g.take() {
-            h.stop();
-        }
+    if let Ok(mut g) = timed(100, st.mcp_server.lock()).await {
+        let _ = g.take().map(McpServerHandle::stop);
     }
 }
 
-fn download_key(model_id: &str, filename: &str) -> String {
-    serde_json::json!([model_id, filename]).to_string()
-}
-
-fn migrate_legacy_route_models(settings: &mut AppSettings) -> bool {
-    let mut changed = false;
-    for route in &mut settings.service_hub.routes {
-        if let Some(next) = route.model_id.as_deref().and_then(migrate_legacy_model_id) {
-            route.model_id = Some(next.to_string());
-            changed = true;
-        }
-    }
-    changed
-}
-
-pub(crate) fn active_ocr_provider_id(settings: &AppSettings) -> String {
-    find_route(settings, CapabilityId::Ocr)
-        .filter(|r| r.enabled)
-        .and_then(|r| r.provider_id.clone())
-        .filter(|id| !id.trim().is_empty())
-        .unwrap_or_else(|| "mineru_local".to_string())
-}
-
-pub(crate) fn is_local_mineru_ocr_active(settings: &AppSettings) -> bool {
-    settings.service_hub.routes.iter().any(|r| {
-        r.capability == CapabilityId::Ocr
-            && r.enabled
-            && r.target == RouteTargetKind::Local
-            && r.provider_id.as_deref() == Some("mineru_local")
+fn migrate_legacy_route_models(s: &mut AppSettings) -> bool {
+    s.service_hub.routes.iter_mut().fold(false, |ch, r| {
+        ch | r
+            .model_id
+            .as_deref()
+            .and_then(migrate_legacy_model_id)
+            .map(|n| r.model_id = Some(n.into()))
+            .is_some()
     })
 }
-
-fn parse_mineru_route_tier(model_id: Option<&str>) -> Option<ParseTier> {
-    ParseTier::from_mineru_wire(model_id?.trim().strip_prefix("MinerU-4.5-")?)
-}
-
-/// Synchronize `default_parse_tier` with the active OCR engine and bidirectionally sync
-/// `mineru_local`'s `MinerU-4.5-<tier>` route model ID.
 fn sync_ocr_tier_and_route_model(s: &mut AppSettings, prev: Option<&AppSettings>) -> bool {
-    let mut changed = false;
-    let (active_ocr, mineru_active) = (active_ocr_provider_id(s), is_local_mineru_ocr_active(s));
-    if let (true, Some(prev)) = (mineru_active, prev) {
+    let mut ch = false;
+    let active = find_enabled_route(s, CapabilityId::Ocr)
+        .and_then(|r| r.provider_id.as_deref())
+        .filter(|x| !x.trim().is_empty())
+        .unwrap_or("mineru_local")
+        .to_string();
+    let mineru = is_local_mineru_ocr_active(s);
+    if let (true, Some(p)) = (mineru, prev) {
         let cur = find_route(s, CapabilityId::Ocr).and_then(|r| r.model_id.as_deref());
-        let old = find_route(prev, CapabilityId::Ocr).and_then(|r| r.model_id.as_deref());
-        if old != cur && prev.service_hub.default_parse_tier == s.service_hub.default_parse_tier {
-            if let Some(t) =
-                parse_mineru_route_tier(cur).filter(|&t| t != s.service_hub.default_parse_tier)
+        let old = find_route(p, CapabilityId::Ocr).and_then(|r| r.model_id.as_deref());
+        if old != cur && p.service_hub.default_parse_tier == s.service_hub.default_parse_tier {
+            if let Some(t) = cur
+                .and_then(|id| ParseTier::from_mineru_wire(id.trim().strip_prefix("MinerU-4.5-")?))
+                .filter(|&t| t != s.service_hub.default_parse_tier)
             {
                 s.service_hub.default_parse_tier = t;
-                changed = true;
+                ch = true;
             }
         }
     }
-    let norm = normalize_tier_for_engine(&active_ocr, s.service_hub.default_parse_tier);
+    let norm = normalize_tier_for_engine(&active, s.service_hub.default_parse_tier);
     if s.service_hub.default_parse_tier != norm {
         s.service_hub.default_parse_tier = norm;
-        changed = true;
+        ch = true;
     }
-    if mineru_active {
+    if mineru {
         let exp = format!("MinerU-4.5-{}", s.service_hub.default_parse_tier.as_str());
         for r in s.service_hub.routes.iter_mut().filter(|r| {
             r.capability == CapabilityId::Ocr
@@ -428,11 +353,11 @@ fn sync_ocr_tier_and_route_model(s: &mut AppSettings, prev: Option<&AppSettings>
                 .is_none_or(|id| id.is_empty() || id.starts_with("MinerU-4.5-"));
             if ok && r.model_id.as_deref() != Some(exp.as_str()) {
                 r.model_id = Some(exp.clone());
-                changed = true;
+                ch = true;
             }
         }
     }
-    changed
+    ch
 }
 
 struct DownloadTokenGuard {
@@ -442,38 +367,30 @@ struct DownloadTokenGuard {
 }
 impl Drop for DownloadTokenGuard {
     fn drop(&mut self) {
-        let mut map = lock_unpoison(&self.tokens);
-        if map
+        let mut m = lock_unpoison(&self.tokens);
+        let _ = m
             .get(&self.key)
-            .is_some_and(|cur| Arc::ptr_eq(cur, &self.token))
-        {
-            map.remove(&self.key);
-        }
+            .is_some_and(|c| Arc::ptr_eq(c, &self.token))
+            .then(|| m.remove(&self.key));
     }
 }
-
 struct StartCancelGuard {
     slot: Arc<Mutex<Option<Arc<CancellationToken>>>>,
     token: Arc<CancellationToken>,
 }
 impl Drop for StartCancelGuard {
     fn drop(&mut self) {
-        let mut guard = lock_unpoison(&self.slot);
-        if guard
+        let mut g = lock_unpoison(&self.slot);
+        let _ = g
             .as_ref()
-            .is_some_and(|cur| Arc::ptr_eq(cur, &self.token))
-        {
-            *guard = None;
-        }
+            .is_some_and(|c| Arc::ptr_eq(c, &self.token))
+            .then(|| *g = None);
     }
 }
-
-struct InstallStateGuard {
-    slot: Arc<Mutex<Option<ActiveInstallControl>>>,
-}
-impl Drop for InstallStateGuard {
+struct ClearInstallGuard(Arc<Mutex<Option<ActiveInstallControl>>>);
+impl Drop for ClearInstallGuard {
     fn drop(&mut self) {
-        *lock_unpoison(&self.slot) = None;
+        *lock_unpoison(&self.0) = None;
     }
 }
 
@@ -487,21 +404,18 @@ pub struct AppInfo {
     pub active_cloud_count: usize,
     pub offline_lock: bool,
 }
-
 #[derive(Debug, Clone, Serialize)]
 pub struct PresetBundle {
     pub local_offline: ServiceHubConfig,
     pub hybrid_fast: ServiceHubConfig,
     pub cloud_lite: ServiceHubConfig,
 }
-
 #[derive(Debug, Clone, Serialize)]
 pub struct MineruInstallProgressEvent {
     pub stage: String,
     pub message: String,
     pub line: Option<String>,
 }
-
 #[derive(Debug, Clone, Serialize)]
 pub struct ModelDownloadProgressEvent {
     pub model_id: String,
@@ -509,21 +423,28 @@ pub struct ModelDownloadProgressEvent {
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
 }
+#[derive(Debug, Clone, Serialize)]
+pub struct SetupStatus {
+    pub runtime: LocalRuntimeStatus,
+    pub setup: SetupPreferences,
+    pub mineru_reachable: bool,
+    pub local_ocr: bool,
+    pub show_setup: bool,
+}
 
 #[tauri::command]
 pub async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
-    load_app_settings(&state).await
+    load_app_settings_cached(&state).await
 }
-
-pub async fn load_app_settings(state: &AppState) -> Result<AppSettings, String> {
-    let db = state.db_handle().await?;
-    let retired_ids: Vec<String> = folio_core::core::presets::RETIRED_LEGACY_PROVIDER_IDS
+pub async fn load_app_settings(st: &AppState) -> Result<AppSettings, String> {
+    let db = st.db_handle().await?;
+    let retired: Vec<String> = RETIRED_LEGACY_PROVIDER_IDS
         .iter()
         .map(|&s| s.into())
         .collect();
-    let saved: Vec<String> = state
+    let saved: Vec<String> = st
         .secrets
-        .key_status(&retired_ids)
+        .key_status(&retired)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -534,15 +455,10 @@ pub async fn load_app_settings(state: &AppState) -> Result<AppSettings, String> 
         .get_setting(SETTINGS_DB_KEY.into())
         .await
         .map_err(to_err)?;
-    let (mut settings, write_back, strict) = match raw
-        .map(|r| serde_json::from_str::<AppSettings>(&r))
-    {
+    let (mut s, wb, strict) = match raw.map(|r| serde_json::from_str::<AppSettings>(&r)) {
         Some(Ok(mut p)) => {
             let mut ch = migrate_legacy_route_models(&mut p)
-                | folio_core::core::presets::migrate_removed_providers_with_secret_ids(
-                    &mut p.service_hub,
-                    &saved,
-                )
+                | migrate_removed_providers_with_secret_ids(&mut p.service_hub, &saved)
                 | sync_ocr_tier_and_route_model(&mut p, None);
             if p.service_hub.model_dir.trim().is_empty() {
                 p.service_hub.model_dir = DEFAULT_MODEL_DIR_DISPLAY.into();
@@ -552,140 +468,217 @@ pub async fn load_app_settings(state: &AppState) -> Result<AppSettings, String> 
         }
         other => {
             let is_err = matches!(other, Some(Err(_)));
-            if let Some(Err(err)) = other {
-                tracing::warn!(error = %err, "设置 JSON 损坏，回退到默认设置以免阻塞资源库加载");
-            }
-            let mut d = default_app_settings();
-            let ch = folio_core::core::presets::migrate_removed_providers_with_secret_ids(
-                &mut d.service_hub,
-                &saved,
+            let _ = other.and_then(Result::err).map(
+                |e| tracing::warn!(error = %e, "设置 JSON 损坏，回退到默认设置以免阻塞资源库加载"),
             );
+            let mut d = default_app_settings();
+            let ch = migrate_removed_providers_with_secret_ids(&mut d.service_hub, &saved);
             (d, !is_err && ch, false)
         }
     };
-    if write_back {
-        let save_res = match serde_json::to_string(&settings) {
-            Ok(j) => db
+    if wb {
+        match serde_json::to_string(&s).map_err(to_err) {
+            Ok(j) if strict => db
                 .set_setting(SETTINGS_DB_KEY.into(), j)
                 .await
-                .map_err(to_err),
-            Err(e) => Err(e.to_string()),
-        };
-        if strict {
-            save_res?;
+                .map_err(to_err)?,
+            Ok(j) => {
+                let _ = db.set_setting(SETTINGS_DB_KEY.into(), j).await;
+            }
+            Err(e) if strict => return Err(e),
+            Err(_) => {}
         }
     }
-    if let Some(total) = host_memory_mb() {
-        overlay_memory_budget_for_host(&mut settings, total);
-    }
-    overlay_engine_config(state, &mut settings);
-    *state.settings_cache.write().await = Some((settings.clone(), Instant::now()));
-    Ok(settings)
+    overlay_memory_budget_for_host(&mut s, detected_host_memory_mb());
+    let eng = cached_engine_config(st);
+    let m = &eng.mineru;
+    let b = &mut s.service_hub.memory_budget;
+    s.service_hub.image_analysis_enabled = m.image_analysis;
+    b.pdf_render_dpi = m.pdf_render_dpi;
+    b.auto_upscale = m.auto_upscale;
+    b.processing_window_size = m.processing_window_size;
+    b.max_concurrent_windows = m.max_concurrent_windows;
+    *st.settings_cache.write().await = Some((s.clone(), Instant::now()));
+    Ok(s)
 }
-
-/// Fast-path settings reader for hot per-page OCR pipelines (3s TTL, invalidated on writes).
-pub async fn load_app_settings_cached(state: &AppState) -> Result<AppSettings, String> {
-    if let Some((cached, at)) = state.settings_cache.read().await.as_ref() {
-        if at.elapsed() < Duration::from_secs(3) {
-            return Ok(cached.clone());
-        }
+pub async fn load_app_settings_cached(st: &AppState) -> Result<AppSettings, String> {
+    if let Some((c, _)) = st
+        .settings_cache
+        .read()
+        .await
+        .as_ref()
+        .filter(|(_, at)| at.elapsed() < Duration::from_secs(3))
+    {
+        return Ok(c.clone());
     }
-    load_app_settings(state).await
+    load_app_settings(st).await
 }
-
 pub(crate) fn device_profile_for_host_mb(total_mb: u32) -> String {
     if (15_000..=17_500).contains(&total_mb) {
-        "M1 Pro 16GB".to_string()
+        "M1 Pro 16GB".into()
     } else {
         format!("{:.0} GB", (total_mb as f64) / 1024.0)
     }
 }
-
-fn overlay_memory_budget_for_host(settings: &mut AppSettings, total: u32) {
-    let b = &mut settings.service_hub.memory_budget;
-    let legacy_85pct = (((total as u64) * 85 / 100) as u32).max(2_048);
+fn overlay_memory_budget_for_host(s: &mut AppSettings, total: u32) {
+    let b = &mut s.service_hub.memory_budget;
+    let legacy_85 = (((total as u64) * 85 / 100) as u32).max(2_048);
     if b.total_unified_memory_mb != total
+        || b.app_safe_limit_mb == 0
         || b.app_safe_limit_mb > total
-        || b.app_safe_limit_mb == legacy_85pct
+        || b.app_safe_limit_mb == legacy_85
     {
         b.app_safe_limit_mb = recommended_app_safe_limit_mb(total);
     }
     b.total_unified_memory_mb = total;
     b.device_profile = device_profile_for_host_mb(total);
 }
-
-fn mineru_pack_availability(
-    model_dir: &Path,
-    mineru_models: &Path,
-    engine: &FolioEngineConfig,
-) -> (bool, bool) {
-    let req = required_mineru_model_ids(engine, ParseTier::Standard, MinerUPackChoice::Recommended);
-    let ready = |id: Option<&&str>| {
-        id.and_then(|m| find_model_entry(m)).is_some_and(|e| {
-            is_model_installed(model_dir, &e) || is_model_installed(mineru_models, &e)
-        })
-    };
-    (ready(req.first()), ready(req.get(1)))
-}
-
-fn has_allowed_external_vlm_url(vlm_server_url: Option<&str>, offline_lock: bool) -> bool {
-    let Some(url) = vlm_server_url.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    if !offline_lock {
-        return true;
-    }
-    // Zero-scan probe config delegates exact loopback/unix URL validation to `build_mineru_api_args` (L1).
-    let mut probe = MinerULaunchConfig::default_m1_pro_16gb(PathBuf::new(), String::new());
-    probe.vlm_server_url = Some(url.to_string());
-    probe.offline_lock = true;
-    build_mineru_api_args(&probe)
-        .iter()
-        .any(|arg| arg == "--vlm-server-url")
-}
-
 fn compute_ceiling(
-    mineru_models_root: &Path,
-    model_dir: &Path,
-    engine: &FolioEngineConfig,
-    settings: &AppSettings,
-    target_tier: ParseTier,
-    offline_lock: bool,
-    vlm_server_url: Option<&str>,
+    mm: &Path,
+    md: &Path,
+    eng: &FolioEngineConfig,
+    s: &AppSettings,
+    tier: ParseTier,
+    off: bool,
+    vlm_url: Option<&str>,
 ) -> (ParseTier, bool, bool, bool) {
-    let (small_ok, vlm_ok) = mineru_pack_availability(model_dir, mineru_models_root, engine);
-    let ext_vlm = has_allowed_external_vlm_url(vlm_server_url, offline_lock);
-    let ceil = effective_mineru_tier_ceiling(
-        engine.mineru.tier_ceiling,
-        target_tier,
-        settings.setup.pack_choice,
-        vlm_ok,
+    let req = required_mineru_model_ids(eng, ParseTier::Standard, MinerUPackChoice::Recommended);
+    let ok = |i: usize| {
+        req.get(i)
+            .and_then(|m| find_model_entry(m))
+            .is_some_and(|e| is_model_installed(md, &e) || is_model_installed(mm, &e))
+    };
+    let small_ok = ok(0);
+    let vlm_ok = ok(1);
+    let ext = vlm_url
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .is_some_and(|u| {
+            if !off {
+                return true;
+            }
+            let mut p = MinerULaunchConfig::default_m1_pro_16gb(PathBuf::new(), String::new());
+            p.vlm_server_url = Some(u.into());
+            p.offline_lock = true;
+            build_mineru_api_args(&p)
+                .iter()
+                .any(|a| a == "--vlm-server-url")
+        });
+    (
+        effective_mineru_tier_ceiling(
+            eng.mineru.tier_ceiling,
+            tier,
+            s.setup.pack_choice,
+            vlm_ok,
+            small_ok,
+            ext,
+            off,
+        ),
         small_ok,
-        ext_vlm,
-        offline_lock,
-    );
-    (ceil, small_ok, vlm_ok, ext_vlm)
+        vlm_ok,
+        ext,
+    )
 }
-
 pub(crate) async fn compute_effective_mineru_ceiling(
-    state: &AppState,
+    st: &AppState,
     settings: &AppSettings,
-    target_tier: ParseTier,
+    tier: ParseTier,
 ) -> (ParseTier, bool, bool, bool) {
-    let vlm_url = state.mineru.lock().await.config().vlm_server_url.clone();
-    let (dd, mm, s) = (
-        state.data_dir.clone(),
-        state.mineru_models_root.clone(),
-        settings.clone(),
-    );
-    let off = s.service_hub.offline_lock || state.http.is_offline_locked();
-    tokio::task::spawn_blocking(move || {
-        let eng = load_or_create_engine_config(&dd).unwrap_or_default();
-        let md = expand_user_path(&s.service_hub.model_dir);
-        compute_ceiling(&mm, &md, &eng, &s, target_tier, off, vlm_url.as_deref())
+    let vlm_url = st.mineru.lock().await.config().vlm_server_url.clone();
+    let eng = cached_engine_config(st);
+    let mm = st.mineru_models_root.clone();
+    let s = settings.clone();
+    let off = s.service_hub.offline_lock || st.http.is_offline_locked();
+    run_blocking("计算 MinerU 档位上限失败", move || {
+        compute_ceiling(
+            &mm,
+            &expand_user_path(&s.service_hub.model_dir),
+            &eng,
+            &s,
+            tier,
+            off,
+            vlm_url.as_deref(),
+        )
     })
     .await
     .unwrap_or((ParseTier::Flash, false, false, false))
+}
+fn engine_fields_changed(a: &AppSettings, b: &AppSettings) -> bool {
+    let ab = &a.service_hub.memory_budget;
+    let bb = &b.service_hub.memory_budget;
+    (
+        ab.pdf_render_dpi,
+        ab.auto_upscale,
+        ab.processing_window_size,
+        ab.max_concurrent_windows,
+        a.service_hub.image_analysis_enabled,
+        a.service_hub.model_source,
+    ) != (
+        bb.pdf_render_dpi,
+        bb.auto_upscale,
+        bb.processing_window_size,
+        bb.max_concurrent_windows,
+        b.service_hub.image_analysis_enabled,
+        b.service_hub.model_source,
+    )
+}
+fn persist_engine_fields(
+    dd: &Path,
+    mm: &Path,
+    s: &AppSettings,
+    vlm_url: Option<String>,
+    mineru: bool,
+    strict: bool,
+) -> Result<bool, String> {
+    let mut eng = match load_or_create_engine_config(dd) {
+        Ok(e) => e,
+        Err(e) if !strict => {
+            tracing::warn!(error = %e, "folio.yaml 无效，仅更新非引擎设置时跳过写回");
+            return Ok(false);
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    if mineru {
+        eng.mineru.tier_ceiling = compute_ceiling(
+            mm,
+            &expand_user_path(&s.service_hub.model_dir),
+            &eng,
+            s,
+            s.service_hub.default_parse_tier,
+            s.service_hub.offline_lock,
+            vlm_url.as_deref(),
+        )
+        .0;
+    }
+    let b = &s.service_hub.memory_budget;
+    eng.mineru.image_analysis = s.service_hub.image_analysis_enabled;
+    eng.mineru.pdf_render_dpi = b.pdf_render_dpi;
+    eng.mineru.auto_upscale = b.auto_upscale;
+    eng.mineru.processing_window_size = b.processing_window_size;
+    eng.mineru.max_concurrent_windows = b.max_concurrent_windows;
+    save_engine_config(dd, &eng).map_err(to_err)?;
+    Ok(true)
+}
+pub(crate) async fn reload_http_proxy_from_settings(
+    st: &AppState,
+    proxy: &ProxyConfig,
+    fallback: bool,
+) -> Result<(), String> {
+    let pw = st
+        .secrets
+        .get_key(PROXY_PASSWORD_SECRET_ID)
+        .await
+        .map_err(to_err)?;
+    match st.http.set_proxy(proxy.clone(), pw) {
+        Ok(()) => Ok(()),
+        Err(e) if fallback => {
+            tracing::warn!(error = %redact_proxy_credentials(&e.to_string()), "代理配置无效，回退为系统代理模式");
+            st.http
+                .set_proxy(ProxyConfig::default(), None)
+                .map_err(to_err)
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 #[tauri::command]
@@ -695,295 +688,216 @@ pub async fn save_settings(
 ) -> Result<AppSettings, String> {
     save_settings_inner(&state, settings).await
 }
-
-pub(crate) async fn reload_http_proxy_from_settings(
-    state: &AppState,
-    proxy: &ProxyConfig,
-    fallback_to_system_on_error: bool,
-) -> Result<(), String> {
-    let proxy_password = state
-        .secrets
-        .get_key(PROXY_PASSWORD_SECRET_ID)
-        .await
-        .map_err(to_err)?;
-    match state.http.set_proxy(proxy.clone(), proxy_password) {
-        Ok(()) => Ok(()),
-        Err(err) if fallback_to_system_on_error => {
-            tracing::warn!(error = %redact_proxy_credentials(&err.to_string()), "代理配置无效，回退为系统代理模式");
-            state
-                .http
-                .set_proxy(ProxyConfig::default(), None)
-                .map_err(to_err)
-        }
-        Err(err) => Err(err.to_string()),
-    }
-}
-
 pub(crate) async fn save_settings_inner(
-    state: &AppState,
+    st: &AppState,
     mut settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    let db = state.db_handle().await?;
+    let db = st.db_handle().await?;
     let prev: AppSettings = db
         .get_setting(SETTINGS_DB_KEY.into())
         .await
         .ok()
         .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .and_then(|r| serde_json::from_str(&r).ok())
         .unwrap_or_else(default_app_settings);
-    let (was_locked, prev_proxy) = (state.http.is_offline_locked(), state.http.proxy_config());
+    let was_lock = st.http.is_offline_locked();
+    let prev_proxy = st.http.proxy_config();
     let (prev_ceil, vlm_url) = {
-        let m = state.mineru.lock().await;
+        let m = st.mineru.lock().await;
         (m.config().tier_ceiling, m.config().vlm_server_url.clone())
     };
-    let h = &mut settings.service_hub;
-    if h.model_dir.trim().is_empty() {
-        h.model_dir = DEFAULT_MODEL_DIR_DISPLAY.into();
+    if settings.service_hub.model_dir.trim().is_empty() {
+        settings.service_hub.model_dir = DEFAULT_MODEL_DIR_DISPLAY.into();
     }
     migrate_legacy_route_models(&mut settings);
-    folio_core::core::presets::migrate_removed_providers(&mut settings.service_hub);
+    migrate_removed_providers(&mut settings.service_hub);
     sync_ocr_tier_and_route_model(&mut settings, Some(&prev));
-    let mineru_active = is_local_mineru_ocr_active(&settings);
-
-    // Validate proxy, custom gateways, and override headers BEFORE any write/mutation.
     validate_proxy_config(&settings.proxy).map_err(to_err)?;
-    folio_core::core::presets::validate_custom_cloud_gateways(
-        &settings.service_hub.custom_cloud_gateways,
-    )?;
-    for (pid, ov) in &settings.service_hub.provider_overrides {
-        validate_custom_headers(&ov.custom_headers).map_err(|e| format!("供应商 {pid} {e}"))?;
-    }
-    let active_kids: std::collections::HashSet<_> = settings
+    validate_custom_cloud_gateways(&settings.service_hub.custom_cloud_gateways)?;
+    settings
+        .service_hub
+        .provider_overrides
+        .iter()
+        .try_for_each(|(id, ov)| {
+            validate_custom_headers(&ov.custom_headers).map_err(|e| format!("供应商 {id} {e}"))
+        })?;
+    let mineru = is_local_mineru_ocr_active(&settings);
+    let eng_chg = engine_fields_changed(&prev, &settings);
+    let tier_chg =
+        mineru && prev.service_hub.default_parse_tier != settings.service_hub.default_parse_tier;
+    let active_kids: HashSet<_> = settings
         .service_hub
         .resolved_providers()
         .into_iter()
         .filter_map(|p| p.secret_key_id)
         .collect();
-    let cur_gws = &settings.service_hub.custom_cloud_gateways;
-    let removed_kids: Vec<_> = prev
+    let removed: Vec<_> = prev
         .service_hub
         .custom_cloud_gateways
         .iter()
-        .filter(|old| !cur_gws.iter().any(|c| c.id == old.id))
-        .map(|old| old.effective_secret_key_id())
+        .filter(|old| {
+            !settings
+                .service_hub
+                .custom_cloud_gateways
+                .iter()
+                .any(|c| c.id == old.id)
+        })
+        .map(|o| o.effective_secret_key_id())
         .filter(|k| !active_kids.contains(k))
         .collect();
-
-    let (target_lock, json) = (
-        settings.service_hub.offline_lock,
-        serde_json::to_string(&settings).map_err(to_err)?,
-    );
-    // Validate & persist engine fields BEFORE mutating SQLite or offline-lock state.
-    let (dd, mm, s_eng) = (
-        state.data_dir.clone(),
-        state.mineru_models_root.clone(),
-        settings.clone(),
-    );
-    run_blocking("保存引擎配置任务失败", move || {
-        persist_engine_fields_from_settings(&dd, &mm, &s_eng, vlm_url, mineru_active)
+    let target_lock = settings.service_hub.offline_lock;
+    let json = serde_json::to_string(&settings).map_err(to_err)?;
+    let dd = st.data_dir.clone();
+    let mm = st.mineru_models_root.clone();
+    let se = settings.clone();
+    let yp = engine_config_path(&dd);
+    let (prev_yaml, written) = run_blocking("保存引擎配置任务失败", move || {
+        let py = std::fs::read(&yp).ok();
+        persist_engine_fields(&dd, &mm, &se, vlm_url, mineru, eng_chg || tier_chg).map(|w| (py, w))
     })
     .await??;
-
-    let proxy_pw = state
+    let pw = st
         .secrets
         .get_key(PROXY_PASSWORD_SECRET_ID)
         .await
         .map_err(to_err)?;
-    state
-        .http
-        .set_proxy(settings.proxy.clone(), proxy_pw.clone())
+    st.http
+        .set_proxy(settings.proxy.clone(), pw.clone())
         .map_err(to_err)?;
     if target_lock {
-        state.http.set_offline_lock(true);
-        state.cancel_mineru_install();
-        state.cancel_all_downloads();
+        st.http.set_offline_lock(true);
+        st.cancel_mineru_install();
+        st.cancel_all_downloads();
     }
     if let Err(err) = db.set_setting(SETTINGS_DB_KEY.into(), json).await {
-        state.http.set_offline_lock(was_locked);
-        let _ = state.http.set_proxy(prev_proxy, proxy_pw);
+        st.http.set_offline_lock(was_lock);
+        let _ = st.http.set_proxy(prev_proxy, pw);
+        if written {
+            let p = engine_config_path(&st.data_dir);
+            let _ = prev_yaml.map_or_else(|| std::fs::remove_file(&p), |b| std::fs::write(&p, b));
+            st.invalidate_engine_cfg_cache();
+        }
         return Err(err.to_string());
     }
     if !target_lock {
-        state.http.set_offline_lock(false);
+        st.http.set_offline_lock(false);
     }
-    for kid in removed_kids {
-        if let Err(err) = state.secrets.delete_key(&kid).await {
-            tracing::warn!(key_id = %kid, error = %err, "移除自定义云端网关后清理关联密钥失败");
-        }
+    for kid in removed {
+        let _ = st.secrets.delete_key(&kid).await.map_err(
+            |e| tracing::warn!(key_id = %kid, error = %e, "移除自定义云端网关后清理关联密钥失败"),
+        );
     }
-    apply_runtime_settings(state, &settings).await;
-    state.invalidate_settings_cache().await;
-    let next_ceil = state.mineru.lock().await.config().tier_ceiling;
-    if (!was_locked && target_lock)
-        || (mineru_active && next_ceil != prev_ceil)
+    st.invalidate_engine_cfg_cache();
+    apply_runtime_settings(st, &settings).await;
+    st.invalidate_settings_cache().await;
+    if was_lock != target_lock
+        || eng_chg
+        || (mineru && st.mineru.lock().await.config().tier_ceiling != prev_ceil)
         || settings.proxy != prev_proxy
     {
-        restart_running_mineru_if_active(state).await;
+        restart_running_mineru_if_active(st).await;
     }
     Ok(settings)
 }
-
-pub async fn apply_runtime_settings(state: &AppState, settings: &AppSettings) {
-    state
-        .scheduler
-        .set_preload_radius(u32::from(settings.typography.preload_pages));
-    let vlm_url = state.mineru.lock().await.config().vlm_server_url.clone();
-    let proxy_env = state.http.subprocess_proxy_env();
-    state
-        .local_vlm
+pub async fn apply_runtime_settings(st: &AppState, s: &AppSettings) {
+    st.scheduler
+        .set_preload_radius(u32::from(s.typography.preload_pages));
+    let vlm_url = st.mineru.lock().await.config().vlm_server_url.clone();
+    let proxy = st.http.subprocess_proxy_env();
+    st.local_vlm
         .lock()
         .await
-        .set_network_policy(settings.service_hub.offline_lock, proxy_env.clone());
-    let (home, dd, mm, s_own) = (
-        state.data_dir.join("mineru"),
-        state.data_dir.clone(),
-        state.mineru_models_root.clone(),
-        settings.clone(),
-    );
+        .set_network_policy(s.service_hub.offline_lock, proxy.clone());
+    let home = st.data_dir.join("mineru");
+    let dd = st.data_dir.clone();
+    let mm = st.mineru_models_root.clone();
+    let sc = s.clone();
     let Ok(cfg) = run_blocking("构建 MinerU 运行配置任务失败", move || {
-        let mut c = mineru_launch_config_with_context(home, &s_own, &dd, vlm_url, &mm);
-        c.proxy_env = proxy_env;
+        let mut c = mineru_launch_config_with_context(home, &sc, &dd, vlm_url, &mm);
+        c.proxy_env = proxy;
         c
     })
     .await
-    .map_err(|err| tracing::warn!(error = %err, "构建 MinerU 运行配置任务失败")) else {
+    .map_err(|e| tracing::warn!(error = %e, "构建 MinerU 运行配置任务失败")) else {
         return;
     };
-    state.set_mineru_endpoint(cfg.base_url(), cfg.port);
-    state.mineru.lock().await.set_config(cfg);
+    st.set_mineru_endpoint(cfg.base_url(), cfg.port);
+    st.mineru.lock().await.set_config(cfg);
 }
-
-pub(crate) async fn restart_running_mineru_if_active(state: &AppState) {
-    state.preempt_mineru_lifecycle();
-    let _lifecycle = state.mineru_lifecycle.lock().await;
+pub(crate) async fn restart_running_mineru_if_active(st: &AppState) {
+    st.preempt_mineru_lifecycle();
+    let _lc = st.mineru_lifecycle.lock().await;
     let running = {
-        let mut mgr = state.mineru.lock().await;
-        if mgr.is_running() {
-            mgr.stop().await;
-            true
-        } else {
-            false
+        let mut m = st.mineru.lock().await;
+        let r = m.is_running();
+        if r {
+            m.stop().await;
         }
+        r
     };
     if running {
-        if let Err(err) = start_mineru_subprocess_blocking(state).await {
-            tracing::warn!(error = %err, "配置变更后重启本地 MinerU 失败");
-        }
+        let _ = start_mineru_subprocess_blocking(st)
+            .await
+            .map_err(|e| tracing::warn!(error = %e, "配置变更后重启本地 MinerU 失败"));
     }
 }
-
-fn overlay_engine_config(state: &AppState, settings: &mut AppSettings) {
-    let Ok(engine) = load_or_create_engine_config(&state.data_dir) else {
-        return;
-    };
-    let b = &mut settings.service_hub.memory_budget;
-    settings.service_hub.image_analysis_enabled = engine.mineru.image_analysis;
-    b.pdf_render_dpi = engine.mineru.pdf_render_dpi;
-    b.auto_upscale = engine.mineru.auto_upscale;
-    b.processing_window_size = engine.mineru.processing_window_size;
-    b.max_concurrent_windows = engine.mineru.max_concurrent_windows;
+pub fn mineru_launch_config(home: PathBuf, s: &AppSettings, dd: &Path) -> MinerULaunchConfig {
+    mineru_launch_config_with_context(home, s, dd, None, &mineru_models_dir())
 }
-
-fn persist_engine_fields_from_settings(
-    data_dir: &Path,
-    mineru_models_root: &Path,
-    settings: &AppSettings,
-    existing_vlm_url: Option<String>,
-    mineru_active: bool,
-) -> Result<(), String> {
-    let mut eng = load_or_create_engine_config(data_dir).map_err(to_err)?;
-    if mineru_active {
-        let md = expand_user_path(&settings.service_hub.model_dir);
-        let (ceil, _, _, _) = compute_ceiling(
-            mineru_models_root,
-            &md,
-            &eng,
-            settings,
-            settings.service_hub.default_parse_tier,
-            settings.service_hub.offline_lock,
-            existing_vlm_url.as_deref(),
-        );
-        eng.mineru.tier_ceiling = ceil;
-    }
-    let b = &settings.service_hub.memory_budget;
-    eng.mineru.image_analysis = settings.service_hub.image_analysis_enabled;
-    eng.mineru.pdf_render_dpi = b.pdf_render_dpi;
-    eng.mineru.auto_upscale = b.auto_upscale;
-    eng.mineru.processing_window_size = b.processing_window_size;
-    eng.mineru.max_concurrent_windows = b.max_concurrent_windows;
-    save_engine_config(data_dir, &eng).map_err(to_err)
-}
-
-pub fn mineru_launch_config(
-    mineru_home: std::path::PathBuf,
-    settings: &AppSettings,
-    data_dir: &std::path::Path,
-) -> MinerULaunchConfig {
-    mineru_launch_config_with_context(mineru_home, settings, data_dir, None, &mineru_models_dir())
-}
-
 pub(crate) fn mineru_launch_config_with_context(
-    mineru_home: std::path::PathBuf,
-    settings: &AppSettings,
-    data_dir: &std::path::Path,
-    vlm_server_url: Option<String>,
-    mineru_models_root: &std::path::Path,
+    home: PathBuf,
+    s: &AppSettings,
+    dd: &Path,
+    vlm_url: Option<String>,
+    mm: &Path,
 ) -> MinerULaunchConfig {
-    let mut cfg = MinerULaunchConfig::default_m1_pro_16gb(mineru_home, String::new());
-    let (h, b) = (&settings.service_hub, &settings.service_hub.memory_budget);
+    let mut cfg = MinerULaunchConfig::default_m1_pro_16gb(home, String::new());
+    let h = &s.service_hub;
+    let b = &h.memory_budget;
     cfg.tier = h.default_parse_tier;
     cfg.model_dir = expand_user_path(&h.model_dir);
     cfg.model_source = h.model_source;
     cfg.offline_lock = h.offline_lock;
-    cfg.vlm_server_url = vlm_server_url;
+    cfg.vlm_server_url = vlm_url;
     cfg.disable_image_analysis = !h.image_analysis_enabled;
     cfg.pdf_render_dpi = b.pdf_render_dpi;
     cfg.auto_upscale = b.auto_upscale;
     cfg.processing_window_size = b.processing_window_size;
     cfg.max_concurrent_windows = b.max_concurrent_windows;
-
-    let engine = load_or_create_engine_config(data_dir)
-        .inspect(|e| {
-            cfg.apply_engine_config(e);
-        })
-        .unwrap_or_else(|err| {
-            tracing::warn!(error = %err, "folio.yaml 无效，继续使用内置 MinerU 默认值");
+    let eng = load_or_create_engine_config(dd)
+        .inspect(|e| cfg.apply_engine_config(e))
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "folio.yaml 无效，继续使用内置 MinerU 默认值");
             FolioEngineConfig::default()
         });
-
-    let (effective_ceiling, _, _, _) = compute_ceiling(
-        mineru_models_root,
+    cfg.tier_ceiling = compute_ceiling(
+        mm,
         &cfg.model_dir,
-        &engine,
-        settings,
-        settings.service_hub.default_parse_tier,
+        &eng,
+        s,
+        h.default_parse_tier,
         cfg.offline_lock,
         cfg.vlm_server_url.as_deref(),
-    );
-    cfg.tier_ceiling = effective_ceiling;
-    cfg.tier = settings
-        .service_hub
-        .default_parse_tier
-        .min(effective_ceiling);
+    )
+    .0;
+    cfg.tier = h.default_parse_tier.min(cfg.tier_ceiling);
     cfg
 }
 
-async fn update_settings_hub(
-    state: &AppState,
+async fn update_hub(
+    st: &AppState,
     f: impl FnOnce(&mut ServiceHubConfig),
 ) -> Result<ServiceHubConfig, String> {
-    let mut settings = load_app_settings(state).await?;
-    f(&mut settings.service_hub);
-    Ok(save_settings_inner(state, settings).await?.service_hub)
+    let mut s = load_app_settings(st).await?;
+    f(&mut s.service_hub);
+    Ok(save_settings_inner(st, s).await?.service_hub)
 }
-
 #[tauri::command]
 pub async fn set_offline_lock(state: State<'_, AppState>, locked: bool) -> Result<bool, String> {
-    Ok(update_settings_hub(&state, |h| h.offline_lock = locked)
+    Ok(update_hub(&state, |h| h.offline_lock = locked)
         .await?
         .offline_lock)
 }
-
 #[tauri::command]
 pub fn get_presets() -> PresetBundle {
     PresetBundle {
@@ -992,74 +906,59 @@ pub fn get_presets() -> PresetBundle {
         cloud_lite: scene_preset_config(PresetId::CloudLite),
     }
 }
-
 #[tauri::command]
 pub async fn list_providers(state: State<'_, AppState>) -> Result<Vec<ProviderProfile>, String> {
-    let settings = load_app_settings(&state).await?;
-    Ok(settings.service_hub.resolved_providers())
+    Ok(load_app_settings_cached(&state)
+        .await?
+        .service_hub
+        .resolved_providers())
 }
-
 #[tauri::command]
 pub async fn list_ocr_engine_descriptors(
     state: State<'_, AppState>,
 ) -> Result<Vec<OcrEngineDescriptor>, String> {
-    let settings = load_app_settings(&state).await?;
-    let providers = settings.service_hub.resolved_providers();
-    Ok(folio_core::core::ocr_engine::ocr_engine_descriptors_for(
-        &providers,
+    Ok(ocr_engine_descriptors_for(
+        &load_app_settings_cached(&state)
+            .await?
+            .service_hub
+            .resolved_providers(),
     ))
 }
-
 #[tauri::command]
 pub async fn get_secret_status(
     state: State<'_, AppState>,
     key_ids: Vec<String>,
 ) -> Result<Vec<KeyStatus>, String> {
-    state
-        .secrets
-        .key_status(&key_ids)
-        .await
-        .map_err(|e| e.to_string())
+    state.secrets.key_status(&key_ids).await.map_err(to_err)
 }
-
-async fn reload_proxy_after_secret_change(state: &AppState, key_id: &str) -> Result<(), String> {
-    state.invalidate_settings_cache().await;
-    if key_id != PROXY_PASSWORD_SECRET_ID {
+async fn after_secret_change(st: &AppState, id: &str) -> Result<(), String> {
+    st.invalidate_settings_cache().await;
+    if id != PROXY_PASSWORD_SECRET_ID {
         return Ok(());
     }
-    let settings = load_app_settings(state).await?;
-    reload_http_proxy_from_settings(state, &settings.proxy, true).await?;
-    apply_runtime_settings(state, &settings).await;
-    if settings.proxy.mode == ProxyMode::Custom {
-        restart_running_mineru_if_active(state).await;
+    let s = load_app_settings(st).await?;
+    reload_http_proxy_from_settings(st, &s.proxy, true).await?;
+    apply_runtime_settings(st, &s).await;
+    if s.proxy.mode == ProxyMode::Custom {
+        restart_running_mineru_if_active(st).await;
     }
     Ok(())
 }
-
 pub(crate) async fn set_secret_inner(
-    state: &AppState,
+    st: &AppState,
     key_id: &str,
     value: &str,
 ) -> Result<KeyStatus, String> {
-    let trimmed_id = key_id.trim();
-    if trimmed_id.is_empty() {
-        return Err("密钥标识不能为空。".to_string());
-    }
-    if value.trim().is_empty() {
-        return Err("密钥值不能为空。".to_string());
-    }
-    state
-        .secrets
-        .set_key(trimmed_id, value)
-        .await
-        .map_err(|e| e.to_string())?;
-    reload_proxy_after_secret_change(state, trimmed_id).await?;
+    let id = key_id.trim();
+    ensure(!id.is_empty(), "密钥标识不能为空。")?;
+    ensure(!value.trim().is_empty(), "密钥值不能为空。")?;
+    st.secrets.set_key(id, value).await.map_err(to_err)?;
+    after_secret_change(st, id).await?;
     Ok(KeyStatus {
-        key_id: trimmed_id.to_string(),
+        key_id: id.into(),
         configured: true,
     })
 }
-
 #[tauri::command]
 pub async fn set_secret(
     state: State<'_, AppState>,
@@ -1068,43 +967,36 @@ pub async fn set_secret(
 ) -> Result<KeyStatus, String> {
     set_secret_inner(&state, &key_id, &value).await
 }
-
-pub(crate) async fn delete_secret_inner(state: &AppState, key_id: &str) -> Result<bool, String> {
-    let trimmed_id = key_id.trim();
-    let deleted = state
-        .secrets
-        .delete_key(trimmed_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    reload_proxy_after_secret_change(state, trimmed_id).await?;
-    Ok(deleted)
+pub(crate) async fn delete_secret_inner(st: &AppState, key_id: &str) -> Result<bool, String> {
+    let id = key_id.trim();
+    let del = st.secrets.delete_key(id).await.map_err(to_err)?;
+    after_secret_change(st, id).await?;
+    Ok(del)
 }
-
 #[tauri::command]
 pub async fn delete_secret(state: State<'_, AppState>, key_id: String) -> Result<bool, String> {
     delete_secret_inner(&state, &key_id).await
 }
-
 #[tauri::command]
 pub async fn get_app_info(state: State<'_, AppState>) -> Result<AppInfo, String> {
-    let settings = load_app_settings(&state).await?;
+    let s = load_app_settings_cached(&state).await?;
     Ok(AppInfo {
-        name: "Folio".to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        platform: std::env::consts::OS.to_string(),
-        arch: std::env::consts::ARCH.to_string(),
-        target_baseline: "M1 Pro 16GB".to_string(),
-        active_cloud_count: active_cloud_count(&settings.service_hub),
+        name: "Folio".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        platform: std::env::consts::OS.into(),
+        arch: std::env::consts::ARCH.into(),
+        target_baseline: "M1 Pro 16GB".into(),
+        active_cloud_count: active_cloud_count(&s.service_hub),
         offline_lock: state.http.is_offline_locked(),
     })
 }
 
-fn emit_update_progress(
-    app: &tauri::AppHandle,
+fn emit_update(
+    app: &AppHandle,
     stage: &str,
     downloaded_bytes: u64,
     total_bytes: Option<u64>,
-    message: impl Into<String>,
+    msg: impl Into<String>,
 ) {
     let _ = app.emit(
         "app-update-progress",
@@ -1112,93 +1004,103 @@ fn emit_update_progress(
             stage: stage.into(),
             downloaded_bytes,
             total_bytes,
-            message: message.into(),
+            message: msg.into(),
         },
     );
 }
-
 #[tauri::command]
 pub async fn check_app_update(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
     check_latest_github_release(&state.http, env!("CARGO_PKG_VERSION"), DEFAULT_GITHUB_REPO).await
 }
-
 #[tauri::command]
-pub async fn open_release_page(app: tauri::AppHandle, url: String) -> Result<(), String> {
+pub async fn open_release_page(app: AppHandle, url: String) -> Result<(), String> {
     validate_github_release_url(&url, DEFAULT_GITHUB_REPO)?;
     app.opener()
         .open_url(&url, None::<&str>)
-        .map_err(|e| format!("无法打开发布页面：{e}"))
+        .map_err(ec("无法打开发布页面"))
 }
-
 #[cfg(target_os = "macos")]
 fn running_app_bundle_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
-    let macos_dir = exe
+    let ok = |p: &Path, n: &str| p.file_name().and_then(|x| x.to_str()) == Some(n);
+    exe.parent()
+        .filter(|p| ok(p, "MacOS"))?
         .parent()
-        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("MacOS"))?;
-    let contents = macos_dir
-        .parent()
-        .filter(|p| p.file_name().and_then(|n| n.to_str()) == Some("Contents"))?;
-    contents
+        .filter(|p| ok(p, "Contents"))?
         .parent()
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
         .map(Path::to_path_buf)
 }
-
-fn unpack_and_verify_app(tarball: &Path, staging: &Path) -> Result<PathBuf, String> {
-    if !std::process::Command::new("/usr/bin/tar")
-        .args(["-xzf"])
-        .arg(tarball)
-        .arg("-C")
-        .arg(staging)
-        .status()
-        .map_err(|e| format!("执行 tar 解压失败：{e}"))?
-        .success()
-    {
-        return Err("解压更新包失败。".into());
-    }
+fn unpack_and_verify_app(tb: &Path, staging: &Path) -> Result<PathBuf, String> {
+    ensure(
+        StdCommand::new("/usr/bin/tar")
+            .arg("-xzf")
+            .arg(tb)
+            .arg("-C")
+            .arg(staging)
+            .status()
+            .map_err(ec("执行 tar 解压失败"))?
+            .success(),
+        "解压更新包失败。",
+    )?;
     let app_dir = staging.join("Folio.app");
-    let plist_raw = std::fs::read_to_string(app_dir.join("Contents/Info.plist"))
-        .map_err(|_| "更新包缺少有效的 Folio.app/Contents/Info.plist。".to_string())?;
-    if !plist_raw.contains("com.folio-mac.app") {
-        return Err("更新包 Bundle ID 校验不匹配。".into());
-    }
+    let plist = app_dir.join("Contents/Info.plist");
+    ensure(
+        plist.is_file(),
+        "更新包缺少有效的 Folio.app/Contents/Info.plist。",
+    )?;
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("/usr/bin/xattr")
+        let out = StdCommand::new("/usr/bin/plutil")
+            .args(["-extract", "CFBundleIdentifier", "raw", "-o", "-"])
+            .arg(&plist)
+            .output()
+            .map_err(ec("读取更新包 Bundle ID 失败"))?;
+        ensure(
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout).trim() == "com.folio-mac.app",
+            "更新包 Bundle ID 校验不匹配。",
+        )?;
+        let _ = StdCommand::new("/usr/bin/xattr")
             .args(["-dr", "com.apple.quarantine"])
             .arg(&app_dir)
             .status();
-        if !std::process::Command::new("/usr/bin/codesign")
-            .args(["--verify", "--deep", "--strict"])
-            .arg(&app_dir)
-            .status()
-            .map_err(|e| format!("更新包代码签名校验未通过：{e}"))?
-            .success()
-        {
-            return Err("更新包代码签名校验未通过。".into());
-        }
+        ensure(
+            StdCommand::new("/usr/bin/codesign")
+                .args(["--verify", "--deep", "--strict"])
+                .arg(&app_dir)
+                .status()
+                .map_err(ec("更新包代码签名校验未通过"))?
+                .success(),
+            "更新包代码签名校验未通过。",
+        )?;
     }
+    #[cfg(not(target_os = "macos"))]
+    ensure(
+        std::fs::read_to_string(&plist)
+            .is_ok_and(|r| r.contains("<string>com.folio-mac.app</string>")),
+        "更新包 Bundle ID 校验不匹配。",
+    )?;
     Ok(app_dir)
 }
-
 #[tauri::command]
 pub async fn install_app_update(
-    app: tauri::AppHandle,
+    app: AppHandle,
     state: State<'_, AppState>,
     tag: Option<String>,
 ) -> Result<String, String> {
     let info =
         check_latest_github_release(&state.http, env!("CARGO_PKG_VERSION"), DEFAULT_GITHUB_REPO)
             .await?;
-    if let Some(req_tag) = tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if req_tag != info.latest_tag {
-            return Err(format!(
-                "最新版本已更新为 {}（请求版本为 {req_tag}），请重新检查后再安装。",
-                info.latest_tag
-            ));
-        }
-    }
+    let req = tag.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    ensure(
+        req.is_none_or(|r| r == info.latest_tag),
+        format!(
+            "最新版本已更新为 {}（请求版本为 {}），请重新检查后再安装。",
+            info.latest_tag,
+            req.unwrap_or("")
+        ),
+    )?;
     if !info.has_update {
         return Ok(format!("当前已是最新版本 v{}。", info.current_version));
     }
@@ -1207,67 +1109,64 @@ pub async fn install_app_update(
         .as_deref()
         .ok_or("该版本未包含 macOS arm64 更新包（.app.tar.gz），请前往发布页手动下载。")?;
     let name = info.tarball_name.as_deref().ok_or("更新包文件名缺失。")?;
-    let sums_url = info
+    let sums = info
         .checksums_url
         .as_deref()
         .ok_or("该版本缺少 SHA256SUMS.txt 校验文件，为保障安全已中止自动更新。")?;
     validate_github_release_url(url, DEFAULT_GITHUB_REPO)?;
-    validate_github_release_url(sums_url, DEFAULT_GITHUB_REPO)?;
+    validate_github_release_url(sums, DEFAULT_GITHUB_REPO)?;
     let safe_tag: String = info
         .latest_tag
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         .collect();
-    if safe_tag.is_empty() {
-        return Err("发布版本号格式无效。".into());
-    }
-    let update_dir = state.data_dir.join("updates").join(&safe_tag);
-    let staging_dir = update_dir.join("staging");
-    let _ = tokio::fs::remove_dir_all(&staging_dir).await;
-    tokio::fs::create_dir_all(&staging_dir)
-        .await
-        .map_err(|e| format!("创建更新目录失败：{e}"))?;
-
+    ensure(!safe_tag.is_empty(), "发布版本号格式无效。")?;
+    let udir = state.data_dir.join("updates").join(&safe_tag);
+    let staging = udir.join("staging");
     let ua = format!("folio-mac/{}", env!("CARGO_PKG_VERSION"));
-    let emit = |s: &str, d, t, m: &str| emit_update_progress(&app, s, d, t, m);
-    emit(
+    let _ = tokio::fs::remove_dir_all(&staging).await;
+    tokio::fs::create_dir_all(&staging)
+        .await
+        .map_err(ec("创建更新目录失败"))?;
+    emit_update(
+        &app,
         "downloading",
         0,
         info.tarball_size,
         "正在获取 SHA-256 校验清单…",
     );
-    let sums = fetch_github_release_text(&state.http, sums_url, &ua).await?;
-    let expected = parse_sha256sums(&sums, name)
-        .ok_or_else(|| format!("SHA256SUMS.txt 中未找到 {name} 的校验值。"))?;
-    let (tb_path, ltag, app_evt) = (update_dir.join(name), info.latest_tag.clone(), app.clone());
+    let expected = parse_sha256sums(
+        &fetch_github_release_text(&state.http, sums, &ua).await?,
+        name,
+    )
+    .ok_or_else(|| format!("SHA256SUMS.txt 中未找到 {name} 的校验值。"))?;
+    let tb = udir.join(name);
+    let lt = info.latest_tag.clone();
+    let ae = app.clone();
     let dl = download_github_release_asset(
         &state.http,
         url,
         &ua,
-        &tb_path,
+        &tb,
         info.tarball_size,
-        move |d, t| {
-            emit_update_progress(&app_evt, "downloading", d, t, format!("正在下载 {ltag}…"));
-        },
+        move |d, t| emit_update(&ae, "downloading", d, t, format!("正在下载 {lt}…")),
     )
     .await?;
     let total = info.tarball_size.or(Some(dl));
-    emit("verifying", dl, total, "正在校验 SHA-256 与应用签名…");
-    let tp = tb_path.clone();
-    let sha = run_blocking_res("校验任务失败", move || {
-        folio_core::sha256_file_hex(&tp)
-    })
-    .await
-    .map_err(|e| format!("计算 SHA-256 失败：{e}"))?;
+    emit_update(&app, "verifying", dl, total, "正在校验 SHA-256 与应用签名…");
+    let tp = tb.clone();
+    let sha = run_blocking_res("校验任务失败", move || sha256_file_hex(&tp))
+        .await
+        .map_err(ec("计算 SHA-256 失败"))?;
     if !sha.eq_ignore_ascii_case(&expected) {
-        let _ = tokio::fs::remove_file(&tb_path).await;
-        emit("failed", dl, total, "SHA-256 校验不匹配");
+        let _ = tokio::fs::remove_file(&tb).await;
+        emit_update(&app, "failed", dl, total, "SHA-256 校验不匹配");
         return Err("更新包 SHA-256 校验失败，已删除损坏文件。".into());
     }
-    emit("extracting", dl, total, "正在解压更新包…");
-    let sd = staging_dir.clone();
+    emit_update(&app, "extracting", dl, total, "正在解压更新包…");
+    let sd = staging.clone();
     let staged = run_blocking("解压校验任务失败", move || {
-        unpack_and_verify_app(&tb_path, &sd)
+        unpack_and_verify_app(&tb, &sd)
     })
     .await??;
     #[cfg(target_os = "macos")]
@@ -1277,12 +1176,12 @@ pub async fn install_app_update(
                 .and_then(|d| std::fs::metadata(d).ok())
                 .is_some_and(|m| !m.permissions().readonly())
     }) {
-        emit("installing", dl, total, "正在替换应用并准备重启…");
-        let backup = update_dir.join("Folio.prev.app");
+        emit_update(&app, "installing", dl, total, "正在替换应用并准备重启…");
+        let backup = udir.join("Folio.prev.app");
         let _ = tokio::fs::remove_dir_all(&backup).await;
         shutdown_app_state(&state).await;
         let script = "PID=\"$1\"; TARGET=\"$2\"; BACKUP=\"$3\"; STAGED=\"$4\"; i=0\nwhile kill -0 \"$PID\" 2>/dev/null && [ \"$i\" -lt 100 ]; do sleep 0.1; i=$((i+1)); done\nif mv \"$TARGET\" \"$BACKUP\" && mv \"$STAGED\" \"$TARGET\"; then\n  rm -rf \"$BACKUP\"; /usr/bin/xattr -dr com.apple.quarantine \"$TARGET\" 2>/dev/null || true; /usr/bin/open -n \"$TARGET\"\nelse\n  [ -d \"$BACKUP\" ] && [ ! -d \"$TARGET\" ] && mv \"$BACKUP\" \"$TARGET\"; exit 1\nfi";
-        std::process::Command::new("/bin/sh")
+        StdCommand::new("/bin/sh")
             .args(["-c", script, "folio-updater"])
             .arg(std::process::id().to_string())
             .arg(&target_app)
@@ -1292,16 +1191,17 @@ pub async fn install_app_update(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| format!("启动更新替换脚本失败：{e}"))?;
-        emit("restarting", dl, total, "正在重启至新版本…");
+            .map_err(ec("启动更新替换脚本失败"))?;
+        emit_update(&app, "restarting", dl, total, "正在重启至新版本…");
         app.exit(0);
         return Ok(format!("已安装 {}，正在重启 Folio。", info.latest_tag));
     }
-    emit(
+    emit_update(
+        &app,
         "completed",
         dl,
         total,
-        &format!("更新包 {} 已校验解压，请手动替换应用。", info.latest_tag),
+        format!("更新包 {} 已校验解压，请手动替换应用。", info.latest_tag),
     );
     let _ = app.opener().reveal_item_in_dir(&staged);
     Ok(format!("已完成 {} 的 SHA-256 与签名校验（当前运行在开发目录或只读卷，已在访达中打开新版本 Folio.app）。", info.latest_tag))
@@ -1309,160 +1209,125 @@ pub async fn install_app_update(
 
 #[tauri::command]
 pub async fn get_memory_budget(state: State<'_, AppState>) -> Result<MemoryBudgetReport, String> {
-    let settings = load_app_settings(&state).await?;
-    let providers = settings.service_hub.resolved_providers();
-    let host_mb =
-        host_memory_mb().unwrap_or(settings.service_hub.memory_budget.total_unified_memory_mb);
-    let pressure = tokio::task::spawn_blocking(move || sample_system_pressure(host_mb))
+    let s = load_app_settings_cached(&state).await?;
+    let providers = s.service_hub.resolved_providers();
+    let host = detected_host_memory_mb();
+    let p = tokio::task::spawn_blocking(move || sample_system_pressure(host))
         .await
-        .unwrap_or(folio_core::MemoryPressureLevel::Normal);
-    let mut guard = state.memory_guard.lock().unwrap_or_else(|e| e.into_inner());
-    guard.set_pressure_level(pressure);
-    Ok(guard.calculate_budget_report(&settings.service_hub, &providers))
+        .unwrap_or(MemoryPressureLevel::Normal);
+    let mut g = lock_unpoison(&state.memory_guard);
+    g.set_pressure_level(p);
+    Ok(g.calculate_budget_report(&s.service_hub, &providers))
 }
-
-pub fn host_memory_mb() -> Option<u32> {
-    static CACHED: OnceLock<Option<u32>> = OnceLock::new();
-    *CACHED.get_or_init(|| {
-        #[cfg(target_os = "macos")]
-        {
-            let output = std::process::Command::new("sysctl")
-                .args(["-n", "hw.memsize"])
-                .output()
-                .ok()?;
-            let raw = String::from_utf8_lossy(&output.stdout);
-            let bytes: u64 = raw.trim().parse().ok()?;
-            Some((bytes / (1024 * 1024)) as u32)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            None
-        }
-    })
-}
-
 #[tauri::command]
 pub async fn list_model_catalog(
     state: State<'_, AppState>,
 ) -> Result<Vec<ModelCatalogStatus>, String> {
-    let settings = load_app_settings(&state).await?;
-    let dir = expand_user_path(&settings.service_hub.model_dir);
-    let mineru_models = state.mineru_models_root.clone();
-    let pack_sync = Arc::clone(&state.pack_sync);
-    let source = settings.service_hub.model_source;
-    tokio::task::spawn_blocking(move || {
-        sync_packs_locked(&pack_sync, &mineru_models, &dir);
-        list_model_catalog_status_with_mineru(&dir, &mineru_models, source)
+    let s = load_app_settings_cached(&state).await?;
+    let dir = expand_user_path(&s.service_hub.model_dir);
+    let mm = state.mineru_models_root.clone();
+    let sy = Arc::clone(&state.pack_sync);
+    let src = s.service_hub.model_source;
+    run_blocking("读取模型目录失败", move || {
+        sync_packs_locked(&sy, &mm, &dir);
+        list_model_catalog_status_with_mineru(&dir, &mm, src)
     })
     .await
-    .map_err(|e| format!("读取模型目录失败：{e}"))
 }
-
 #[tauri::command]
 pub async fn set_model_source(
     state: State<'_, AppState>,
     source: ModelSource,
 ) -> Result<ServiceHubConfig, String> {
-    update_settings_hub(&state, |h| h.model_source = source).await
+    update_hub(&state, |h| h.model_source = source).await
 }
-
 #[tauri::command]
 pub async fn set_pypi_mirror(
     state: State<'_, AppState>,
     mirror: PypiMirror,
 ) -> Result<ServiceHubConfig, String> {
-    update_settings_hub(&state, |h| h.pypi_mirror = mirror).await
+    update_hub(&state, |h| h.pypi_mirror = mirror).await
 }
 
-fn is_disallowed_bundle_extension(path: &Path) -> bool {
-    const EXTS: &[&str] = &[
-        "app", "bundle", "workflow", "pkg", "mpkg", "command", "action", "prefpane", "scpt",
-        "scptd", "dmg", "tool", "sh",
-    ];
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| EXTS.contains(&e.to_ascii_lowercase().as_str()))
-}
-
-fn prepare_safe_model_dir(raw_model_dir: &str) -> Result<PathBuf, String> {
-    let trimmed = raw_model_dir.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
-        return Err("模型目录路径无效。".into());
-    }
-    let dir = if trimmed == "~" {
+fn prepare_safe_model_dir(raw: &str) -> Result<PathBuf, String> {
+    let t = raw.trim();
+    ensure(!t.is_empty() && !t.contains('\0'), "模型目录路径无效。")?;
+    let dir = if t == "~" {
         PathBuf::from(std::env::var_os("HOME").ok_or("无法解析用户主目录。")?)
     } else {
-        expand_user_path(trimmed)
+        expand_user_path(t)
     };
-    if !dir.is_absolute() {
-        return Err("模型目录必须是绝对路径（或以 ~/ 开头）。".into());
-    }
-    let check = |p: &Path| {
-        (!is_disallowed_bundle_extension(p))
-            .then_some(())
-            .ok_or_else(|| "出于安全限制，拒绝打开应用程序包或可执行脚本目录。".to_string())
+    ensure(
+        dir.is_absolute(),
+        "模型目录必须是绝对路径（或以 ~/ 开头）。",
+    )?;
+    let no_exec = |p: &Path| {
+        ensure(
+            !is_disallowed_reveal_extension(p),
+            "出于安全限制，拒绝打开应用程序包或可执行脚本目录。",
+        )
     };
-    check(&dir)?;
+    no_exec(&dir)?;
     if let Ok(m) = std::fs::symlink_metadata(&dir) {
-        if m.file_type().is_symlink() {
-            return Err("出于安全限制，拒绝直接打开符号链接作为模型目录。".into());
-        }
-        if !m.is_dir() {
-            return Err("模型目录路径指向普通文件而非目录。".into());
-        }
+        ensure(
+            !m.file_type().is_symlink(),
+            "出于安全限制，拒绝直接打开符号链接作为模型目录。",
+        )?;
+        ensure(m.is_dir(), "模型目录路径指向普通文件而非目录。")?;
     }
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建模型目录失败：{e}"))?;
-    let m = std::fs::symlink_metadata(&dir).map_err(|e| format!("校验模型目录失败：{e}"))?;
-    if m.file_type().is_symlink() || !m.is_dir() {
-        return Err("模型目录校验失败：目标不是常规目录。".into());
-    }
-    let canon = std::fs::canonicalize(&dir).map_err(|e| format!("解析模型目录失败：{e}"))?;
-    check(&canon)?;
+    std::fs::create_dir_all(&dir).map_err(ec("创建模型目录失败"))?;
+    let m = std::fs::symlink_metadata(&dir).map_err(ec("校验模型目录失败"))?;
+    ensure(
+        !m.file_type().is_symlink() && m.is_dir(),
+        "模型目录校验失败：目标不是常规目录。",
+    )?;
+    let canon = std::fs::canonicalize(&dir).map_err(ec("解析模型目录失败"))?;
+    no_exec(&canon)?;
     Ok(canon)
 }
-
 #[tauri::command]
-pub async fn open_model_dir(
-    app: tauri::AppHandle,
-    state: State<'_, AppState>,
-) -> Result<String, String> {
-    let raw_dir = load_app_settings(&state).await?.service_hub.model_dir;
-    let dir = run_blocking("校验模型目录任务失败", move || {
-        prepare_safe_model_dir(&raw_dir)
+pub async fn open_model_dir(app: AppHandle, state: State<'_, AppState>) -> Result<String, String> {
+    let raw = load_app_settings_cached(&state)
+        .await?
+        .service_hub
+        .model_dir;
+    let s = run_blocking("校验模型目录任务失败", move || {
+        prepare_safe_model_dir(&raw)
     })
-    .await??;
-    let dir_str = dir.to_string_lossy().into_owned();
-    #[cfg(target_os = "macos")]
-    let open_res = app.opener().open_path(&dir_str, Some("Finder"));
-    #[cfg(not(target_os = "macos"))]
-    let open_res = app.opener().open_path(&dir_str, None::<&str>);
-    open_res.map_err(|e| format!("无法在访达中打开模型目录：{e}"))?;
-    Ok(dir_str)
+    .await??
+    .to_string_lossy()
+    .into_owned();
+    app.opener()
+        .open_path(
+            &s,
+            if cfg!(target_os = "macos") {
+                Some("Finder")
+            } else {
+                None
+            },
+        )
+        .map_err(ec("无法在访达中打开模型目录"))?;
+    Ok(s)
 }
-
 #[tauri::command]
 pub async fn reveal_model_in_finder(
-    app: tauri::AppHandle,
+    app: AppHandle,
     state: State<'_, AppState>,
     model_id: String,
 ) -> Result<String, String> {
-    let settings = load_app_settings(&state).await?;
-    let (model_dir, mineru_models, pack_sync) = (
-        expand_user_path(&settings.service_hub.model_dir),
-        state.mineru_models_root.clone(),
-        Arc::clone(&state.pack_sync),
-    );
-    let canonical = run_blocking_res("解析模型目录任务失败", move || {
-        if is_mineru_pack(&model_id) {
-            sync_packs_locked(&pack_sync, &mineru_models, &model_dir);
-        }
-        resolve_installed_model_dir(&model_dir, &mineru_models, &model_id)
+    let s = load_app_settings_cached(&state).await?;
+    let md = expand_user_path(&s.service_hub.model_dir);
+    let mm = state.mineru_models_root.clone();
+    let sy = Arc::clone(&state.pack_sync);
+    let canon = run_blocking_res("解析模型目录任务失败", move || {
+        let _ = is_mineru_pack(&model_id).then(|| sync_packs_locked(&sy, &mm, &md));
+        resolve_installed_model_dir(&md, &mm, &model_id)
     })
     .await?;
     app.opener()
-        .reveal_item_in_dir(&canonical)
-        .map_err(|e| format!("无法在访达中显示模型目录：{e}"))?;
-    Ok(canonical.to_string_lossy().into_owned())
+        .reveal_item_in_dir(&canon)
+        .map_err(ec("无法在访达中显示模型目录"))?;
+    Ok(canon.to_string_lossy().into_owned())
 }
 
 struct TrackedDownloadSpec<'a> {
@@ -1477,239 +1342,204 @@ struct TrackedDownloadSpec<'a> {
     model_dir: PathBuf,
     force: bool,
 }
-
 fn dl_evt(
     model_id: &str,
     filename: &str,
-    done: u64,
-    total: Option<u64>,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
 ) -> ModelDownloadProgressEvent {
     ModelDownloadProgressEvent {
         model_id: model_id.into(),
         filename: filename.into(),
-        downloaded_bytes: done,
-        total_bytes: total,
+        downloaded_bytes,
+        total_bytes,
     }
 }
-
-fn finish_mineru_marker(dir: &Path, mid: &str, sync: &Mutex<()>, manifest: bool) {
-    let _s = lock_unpoison(sync);
-    let _ = clear_mineru_deleted_marker(dir, mid);
-    if manifest {
-        let _ = ensure_mineru_complete_manifests(dir);
-    }
+async fn mark_mineru_bg(st: &AppState, dir: PathBuf, mid: &str, manifest: bool) {
+    let m = mid.to_string();
+    let sy = Arc::clone(&st.pack_sync);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _g = lock_unpoison(&sy);
+        let _ = clear_mineru_deleted_marker(&dir, &m);
+        let _ = manifest.then(|| ensure_mineru_complete_manifests(&dir));
+    })
+    .await;
 }
-
-async fn finish_mineru_marker_bg(state: &AppState, dir: PathBuf, mid: &str, manifest: bool) {
-    let (m, s) = (mid.to_string(), Arc::clone(&state.pack_sync));
-    let _ = tokio::task::spawn_blocking(move || finish_mineru_marker(&dir, &m, &s, manifest)).await;
-}
-
 async fn run_tracked_download<F: Fn(ModelDownloadProgressEvent) + Send + Sync + 'static>(
-    state: &AppState,
-    spec: TrackedDownloadSpec<'_>,
-    emit_progress: F,
+    st: &AppState,
+    sp: TrackedDownloadSpec<'_>,
+    emit: F,
 ) -> Result<DownloadOutcome, String> {
-    let _op_guard = state.model_op_lock(spec.token_model_id).read_owned().await;
-    if spec.is_mineru {
-        finish_mineru_marker_bg(state, spec.model_dir.clone(), spec.token_model_id, false).await;
+    let _op = st.model_op_lock(sp.token_model_id).read_owned().await;
+    if sp.is_mineru {
+        mark_mineru_bg(st, sp.model_dir.clone(), sp.token_model_id, false).await;
     }
-    if !spec.force {
-        let (t, sz, sha, is_m, d, mm, s) = (
-            spec.target.clone(),
-            spec.expected_size,
-            spec.expected_sha256.clone(),
-            spec.is_mineru,
-            spec.model_dir.clone(),
-            state.mineru_models_root.clone(),
-            Arc::clone(&state.pack_sync),
-        );
-        let existing = run_blocking("检查本地模型文件失败", move || {
-            if is_m {
-                sync_packs_locked(&s, &mm, &d);
-            }
+    if !sp.force {
+        let t = sp.target.clone();
+        let sz = sp.expected_size;
+        let sha = sp.expected_sha256.clone();
+        let is_m = sp.is_mineru;
+        let d = sp.model_dir.clone();
+        let mm = st.mineru_models_root.clone();
+        let sy = Arc::clone(&st.pack_sync);
+        if let Some(ex) = run_blocking("检查本地模型文件失败", move || {
+            let _ = is_m.then(|| sync_packs_locked(&sy, &mm, &d));
             let out = existing_download_outcome_checked(&t, sz, sha.as_deref());
-            if out.is_some() && is_m {
-                let _g = lock_unpoison(&s);
-                let _ = ensure_mineru_complete_manifests(&d);
-            }
+            let _ = (out.is_some() && is_m).then(|| {
+                let _g = lock_unpoison(&sy);
+                ensure_mineru_complete_manifests(&d)
+            });
             out
         })
-        .await?;
-        if let Some(ex) = existing {
-            emit_progress(dl_evt(
-                spec.token_model_id,
-                spec.filename,
+        .await?
+        {
+            emit(dl_evt(
+                sp.token_model_id,
+                sp.filename,
                 ex.bytes_written,
-                spec.expected_size.or(Some(ex.bytes_written)),
+                sp.expected_size.or(Some(ex.bytes_written)),
             ));
             return Ok(ex);
         }
     }
-
-    let (key, cancel) = (
-        download_key(spec.token_model_id, spec.filename),
-        Arc::new(CancellationToken::new()),
-    );
-    if let Some(prev) =
-        lock_unpoison(&state.download_tokens).insert(key.clone(), Arc::clone(&cancel))
-    {
-        prev.cancel();
-    }
+    let key = download_key(sp.token_model_id, sp.filename);
+    let token = Arc::new(CancellationToken::new());
+    let _ = lock_unpoison(&st.download_tokens)
+        .insert(key.clone(), Arc::clone(&token))
+        .map(|p| p.cancel());
     let _guard = DownloadTokenGuard {
-        tokens: Arc::clone(&state.download_tokens),
+        tokens: Arc::clone(&st.download_tokens),
         key,
-        token: Arc::clone(&cancel),
+        token: Arc::clone(&token),
     };
-
-    let emit_arc = Arc::new(emit_progress);
-    let (emit_cb, mid, fname, exp_sz) = (
-        Arc::clone(&emit_arc),
-        spec.token_model_id.to_string(),
-        spec.filename.to_string(),
-        spec.expected_size,
-    );
-    let (mut last_bytes, mut last_at) = (0_u64, None::<Instant>);
-    let outcome = download_verified_file_with_progress(
-        &state.http,
-        spec.source,
-        spec.url,
-        &spec.target,
-        spec.expected_size,
-        spec.expected_sha256.as_deref(),
-        (*cancel).clone(),
-        move |done, total| {
+    let emit_arc = Arc::new(emit);
+    let cb = Arc::clone(&emit_arc);
+    let mid = sp.token_model_id.to_string();
+    let fname = sp.filename.to_string();
+    let esz = sp.expected_size;
+    let mut lb = 0_u64;
+    let mut la = None::<Instant>;
+    let out = download_verified_file_with_progress(
+        &st.http,
+        sp.source,
+        sp.url,
+        &sp.target,
+        sp.expected_size,
+        sp.expected_sha256.as_deref(),
+        (*token).clone(),
+        move |done, tot| {
             let now = Instant::now();
-            if last_at.is_none()
-                || total.is_some_and(|tot| done >= tot)
-                || done.saturating_sub(last_bytes) >= MODEL_PROGRESS_MIN_BYTES
-                || last_at
-                    .is_some_and(|prev| now.duration_since(prev) >= MODEL_PROGRESS_MIN_INTERVAL)
+            if la.is_none()
+                || tot.is_some_and(|x| done >= x)
+                || done.saturating_sub(lb) >= PROGRESS_MIN_BYTES
+                || la.is_some_and(|p| now.duration_since(p) >= PROGRESS_MIN_INTERVAL)
             {
-                last_bytes = done;
-                last_at = Some(now);
-                emit_cb(dl_evt(&mid, &fname, done, total.or(exp_sz)));
+                lb = done;
+                la = Some(now);
+                cb(dl_evt(&mid, &fname, done, tot.or(esz)));
             }
         },
     )
     .await
     .map_err(to_err)?;
-    if spec.is_mineru {
-        finish_mineru_marker_bg(state, spec.model_dir, spec.token_model_id, true).await;
+    if sp.is_mineru {
+        mark_mineru_bg(st, sp.model_dir, sp.token_model_id, true).await;
     }
     emit_arc(dl_evt(
-        spec.token_model_id,
-        spec.filename,
-        outcome.bytes_written,
-        spec.expected_size.or(Some(outcome.bytes_written)),
+        sp.token_model_id,
+        sp.filename,
+        out.bytes_written,
+        sp.expected_size.or(Some(out.bytes_written)),
     ));
-    Ok(outcome)
+    Ok(out)
 }
-
 #[tauri::command]
 pub async fn download_model(
-    app: tauri::AppHandle,
+    app: AppHandle,
     state: State<'_, AppState>,
     model_id: String,
     filename: String,
     force: Option<bool>,
 ) -> Result<DownloadOutcome, String> {
-    let _validated = validate_model_filename(&filename).map_err(to_err)?;
-    let settings = load_app_settings(&state).await?;
+    validate_model_filename(&filename).map_err(to_err)?;
+    let s = load_app_settings(&state).await?;
     let entry = find_model_entry(&model_id).ok_or_else(|| format!("未知模型标识：{model_id}。"))?;
-    let (downloadable, _, reason, _) = model_capability_meta(&entry.id);
-    if !downloadable {
-        return Err(reason.unwrap_or_else(|| format!("模型 {model_id} 当前不支持应用内下载。")));
-    }
-    let url = resolve_download_url(&entry, &filename, settings.service_hub.model_source)
-        .map_err(to_err)?;
+    let (ok, _, reason, _) = model_capability_meta(&entry.id);
+    ensure(
+        ok,
+        reason.unwrap_or_else(|| format!("模型 {model_id} 当前不支持应用内下载。")),
+    )?;
+    let url =
+        resolve_download_url(&entry, &filename, s.service_hub.model_source).map_err(to_err)?;
     let spec = entry.default_files.iter().find(|f| f.filename == filename);
-    let model_dir = expand_user_path(&settings.service_hub.model_dir);
-    let target = resolve_model_target_path(&model_dir, &entry.id, &filename).map_err(to_err)?;
+    let md = expand_user_path(&s.service_hub.model_dir);
+    let target = resolve_model_target_path(&md, &entry.id, &filename).map_err(to_err)?;
     run_tracked_download(
         &state,
         TrackedDownloadSpec {
-            source: settings.service_hub.model_source,
+            source: s.service_hub.model_source,
             token_model_id: &model_id,
             filename: &filename,
             url: &url,
             target,
-            expected_size: spec.and_then(|s| s.size_bytes),
-            expected_sha256: spec.and_then(|s| s.sha256.clone()),
+            expected_size: spec.and_then(|f| f.size_bytes),
+            expected_sha256: spec.and_then(|f| f.sha256.clone()),
             is_mineru: is_mineru_pack(&entry.id),
-            model_dir,
+            model_dir: md,
             force: force.unwrap_or(false),
         },
-        move |evt| {
-            let _ = app.emit("model-download-progress", evt);
+        move |e| {
+            let _ = app.emit("model-download-progress", e);
         },
     )
     .await
 }
-
-fn delete_model_lock_keys(entry: &folio_core::ModelEntry) -> Vec<String> {
-    let mut keys = vec![entry.id.clone()];
-    if !entry.hf_repo.is_empty() && entry.hf_repo != entry.id {
-        keys.push(entry.hf_repo.clone());
-    }
-    keys.sort();
-    keys.dedup();
-    keys
-}
-
 pub(crate) async fn delete_model_inner(
-    state: &AppState,
+    st: &AppState,
     model_id: &str,
 ) -> Result<DeleteModelOutcome, String> {
     let entry = find_model_entry(model_id).ok_or_else(|| format!("未知模型标识：{model_id}。"))?;
-    // 1. Cancel active downloads for both catalog ID and HF repo ID, then write-lock in sorted order.
-    let lock_keys = delete_model_lock_keys(&entry);
-    for key in &lock_keys {
-        state.cancel_downloads_for_model(key);
+    let ks = delete_model_lock_keys(&entry);
+    ks.iter().for_each(|k| {
+        st.cancel_downloads_for_model(k);
+    });
+    let mut _gs = Vec::with_capacity(ks.len());
+    for k in &ks {
+        _gs.push(st.model_op_lock(k).write_owned().await);
     }
-    let mut _op_guards = Vec::with_capacity(lock_keys.len());
-    for key in &lock_keys {
-        _op_guards.push(state.model_op_lock(key).write_owned().await);
-    }
-
-    // 2. Stop managed local runtime holding weights (refuse if active parse is in flight).
     if is_mineru_pack(&entry.id) {
-        if state.mineru_sem.available_permits() == 0 {
-            return Err("MinerU 正在解析文档，请等待当前页面完成后再删除模型。".to_string());
-        }
-        stop_mineru_inner(state).await;
+        ensure(
+            st.mineru_sem.available_permits() > 0,
+            "MinerU 正在解析文档，请等待当前页面完成后再删除模型。",
+        )?;
+        stop_mineru_inner(st).await;
     } else if entry.id == "OvisOCR3-GGUF" {
-        let mut vlm = state.local_vlm.lock().await;
-        if vlm.in_flight_count() > 0 {
-            return Err("OvisOCR 3.0 正在解析文档，请等待当前页面完成后再删除模型。".to_string());
-        }
+        let mut vlm = st.local_vlm.lock().await;
+        ensure(
+            vlm.in_flight_count() == 0,
+            "OvisOCR 3.0 正在解析文档，请等待当前页面完成后再删除模型。",
+        )?;
         if vlm.is_running() {
             vlm.stop().await;
         }
     }
-
-    // 3. Delete strictly inside configured model_dir while holding `pack_sync`.
-    let settings = load_app_settings(state).await?;
-    let (model_dir, mineru_models, pack_sync, mid) = (
-        expand_user_path(&settings.service_hub.model_dir),
-        state.mineru_models_root.clone(),
-        Arc::clone(&state.pack_sync),
-        entry.id.clone(),
-    );
+    let s = load_app_settings(st).await?;
+    let md = expand_user_path(&s.service_hub.model_dir);
+    let mm = st.mineru_models_root.clone();
+    let sy = Arc::clone(&st.pack_sync);
+    let mid = entry.id.clone();
     run_blocking_res(
         "删除本地模型任务失败",
         move || -> Result<DeleteModelOutcome, String> {
-            let _sync = lock_unpoison(&pack_sync);
-            let mut outcome = delete_installed_model(&model_dir, &mid).map_err(to_err)?;
-            if is_mineru_pack(&mid) && mineru_models != model_dir {
-                outcome.external_copy_present = is_model_installed(&mineru_models, &entry);
-            }
-            Ok(outcome)
+            let _g = lock_unpoison(&sy);
+            let mut out = delete_installed_model(&md, &mid).map_err(to_err)?;
+            out.external_copy_present =
+                is_mineru_pack(&mid) && mm != md && is_model_installed(&mm, &entry);
+            Ok(out)
         },
     )
     .await
 }
-
 #[tauri::command]
 pub async fn delete_model(
     state: State<'_, AppState>,
@@ -1717,7 +1547,6 @@ pub async fn delete_model(
 ) -> Result<DeleteModelOutcome, String> {
     delete_model_inner(&state, &model_id).await
 }
-
 #[tauri::command]
 pub fn cancel_model_download(
     state: State<'_, AppState>,
@@ -1726,20 +1555,17 @@ pub fn cancel_model_download(
 ) -> bool {
     lock_unpoison(&state.download_tokens)
         .remove(&download_key(&model_id, &filename))
-        .inspect(|token| token.cancel())
+        .inspect(|t| t.cancel())
         .is_some()
 }
-
 #[tauri::command]
 pub fn list_parse_jobs(state: State<'_, AppState>) -> Vec<JobSnapshot> {
     state.scheduler.list_jobs()
 }
-
 #[tauri::command]
 pub fn cancel_parse_job(state: State<'_, AppState>, job_id: String) -> bool {
     state.scheduler.cancel(&job_id)
 }
-
 #[tauri::command]
 pub fn update_viewport_priority(
     state: State<'_, AppState>,
@@ -1749,15 +1575,6 @@ pub fn update_viewport_priority(
     state.scheduler.update_viewport(&book_id, &visible_pages);
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct SetupStatus {
-    pub runtime: LocalRuntimeStatus,
-    pub setup: folio_core::SetupPreferences,
-    pub mineru_reachable: bool,
-    pub local_ocr: bool,
-    pub show_setup: bool,
-}
-
 #[tauri::command]
 pub async fn get_setup_status(
     state: State<'_, AppState>,
@@ -1765,175 +1582,51 @@ pub async fn get_setup_status(
 ) -> Result<SetupStatus, String> {
     get_setup_status_inner(&state, pack_choice).await
 }
-
 pub(crate) async fn get_setup_status_inner(
-    state: &AppState,
+    st: &AppState,
     pack_choice: Option<MinerUPackChoice>,
 ) -> Result<SetupStatus, String> {
-    let (settings, base_url) = (load_app_settings(state).await?, state.mineru_base_url());
-    let pack = pack_choice.unwrap_or(settings.setup.pack_choice);
-    let (dd, md, mm, sync) = (
-        state.data_dir.clone(),
-        expand_user_path(&settings.service_hub.model_dir),
-        state.mineru_models_root.clone(),
-        Arc::clone(&state.pack_sync),
+    let s = load_app_settings_cached(st).await?;
+    let url = st.mineru_base_url();
+    let eng = cached_engine_config(st);
+    let md = expand_user_path(&s.service_hub.model_dir);
+    let mm = st.mineru_models_root.clone();
+    let sy = Arc::clone(&st.pack_sync);
+    let pack = pack_choice.unwrap_or(s.setup.pack_choice);
+    let tier = s.service_hub.default_parse_tier;
+    let mir = s.service_hub.pypi_mirror;
+    let (rt, health) = tokio::join!(
+        run_blocking("检查本地运行环境失败", move || {
+            sync_packs_locked(&sy, &mm, &md);
+            inspect_local_runtime_for_mirror(&md, &eng, tier, pack, mir, false)
+        }),
+        check_mineru_health_endpoint(&st.http, &url)
     );
-    let (tier, mirror) = (
-        settings.service_hub.default_parse_tier,
-        settings.service_hub.pypi_mirror,
-    );
-    let rt_fut = tokio::task::spawn_blocking(move || {
-        let eng = load_or_create_engine_config(&dd).unwrap_or_default();
-        sync_packs_locked(&sync, &mm, &md);
-        inspect_local_runtime_for_mirror(&md, &eng, tier, pack, mirror, false)
-    });
-    let (rt_res, health) =
-        tokio::join!(rt_fut, check_mineru_health_endpoint(&state.http, &base_url));
-    let runtime = rt_res.map_err(|e| format!("检查本地运行环境失败：{e}"))?;
-    let local_ocr = find_route(&settings, CapabilityId::Ocr)
-        .is_some_and(|r| r.enabled && r.provider_id.as_deref() == Some("mineru_local"));
-    let show_setup = local_ocr
-        && !runtime.runtime_ready
-        && !settings.setup.completed
-        && !settings.setup.deferred;
+    let runtime = rt?;
+    let local_ocr = find_enabled_route(&s, CapabilityId::Ocr)
+        .is_some_and(|r| r.provider_id.as_deref() == Some("mineru_local"));
+    let show_setup = local_ocr && !runtime.runtime_ready && !s.setup.completed && !s.setup.deferred;
     Ok(SetupStatus {
         runtime,
-        setup: settings.setup,
+        setup: s.setup,
         mineru_reachable: health.reachable,
         local_ocr,
         show_setup,
     })
 }
-
 #[tauri::command]
 pub async fn check_mineru_health(state: State<'_, AppState>) -> Result<MinerUHealthStatus, String> {
-    let mut health = check_mineru_health_endpoint(&state.http, &state.mineru_base_url()).await;
-    if !health.reachable {
-        health.status = localize_mineru_status(&health.status);
+    let mut h = check_mineru_health_endpoint(&state.http, &state.mineru_base_url()).await;
+    if !h.reachable {
+        h.status = localize_mineru_status(&h.status);
     }
-    Ok(health)
+    Ok(h)
 }
 
 enum InstallStepError {
     Canceled,
     Failed(String),
 }
-
-fn mirror_display_name(mirror: PypiMirror) -> &'static str {
-    match mirror {
-        PypiMirror::Aliyun => "阿里云 PyPI 镜像",
-        PypiMirror::Tsinghua => "清华 TUNA PyPI 镜像",
-        PypiMirror::Official => "PyPI 官方源",
-    }
-}
-
-fn sanitize_install_line(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_matches('\r').trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let redacted = redact_proxy_credentials(trimmed);
-    Some(if redacted.chars().count() > MAX_INSTALL_LINE_CHARS {
-        let mut s: String = redacted.chars().take(MAX_INSTALL_LINE_CHARS).collect();
-        s.push('…');
-        s
-    } else {
-        redacted
-    })
-}
-
-fn spawn_install_output_reader<R, F>(
-    reader: R,
-    stage: &'static str,
-    stage_message: String,
-    tail: Arc<Mutex<VecDeque<String>>>,
-    emit: Arc<F>,
-) -> tokio::task::JoinHandle<()>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    F: Fn(MineruInstallProgressEvent) + Send + Sync + 'static,
-{
-    tokio::spawn(async move {
-        let mut buf_reader = BufReader::new(reader);
-        let (mut raw, mut discarding) = (Vec::with_capacity(256), false);
-        let push_line = |bytes: &[u8]| {
-            if let Some(clean) = sanitize_install_line(&String::from_utf8_lossy(bytes)) {
-                let mut buf = lock_unpoison(&tail);
-                if buf.len() >= MAX_INSTALL_TAIL_LINES {
-                    buf.pop_front();
-                }
-                buf.push_back(clean.clone());
-                drop(buf);
-                emit(install_evt(stage, &stage_message, Some(clean)));
-            }
-        };
-        // Drain pipe lossily to EOF with bounded buffering so non-UTF-8 or huge lines never cause child SIGPIPE (M5).
-        while let Ok(avail) = buf_reader.fill_buf().await {
-            if avail.is_empty() {
-                break;
-            }
-            let nl = avail.iter().position(|&b| b == b'\n');
-            let slice = &avail[..nl.unwrap_or(avail.len())];
-            if !discarding {
-                let room = MAX_INSTALL_RAW_LINE_BYTES.saturating_sub(raw.len());
-                raw.extend_from_slice(&slice[..room.min(slice.len())]);
-                discarding = nl.is_none() && raw.len() >= MAX_INSTALL_RAW_LINE_BYTES;
-            }
-            if nl.is_some() {
-                push_line(&raw);
-                raw.clear();
-                discarding = false;
-            }
-            let consumed = nl.map_or(avail.len(), |i| i + 1);
-            buf_reader.consume(consumed);
-        }
-        if !raw.is_empty() {
-            push_line(&raw);
-        }
-    })
-}
-
-async fn drain_handles(handles: &mut [tokio::task::JoinHandle<()>]) {
-    for h in handles {
-        let _ = tokio::time::timeout(Duration::from_millis(300), h).await;
-    }
-}
-
-fn plan_install_cmds(
-    plan: &MinerUInstallPlan,
-    py: &Path,
-) -> ((PathBuf, Vec<String>), (PathBuf, Vec<String>)) {
-    let s = |p: &Path| p.to_string_lossy().into_owned();
-    let (venv_s, py_s, vp) = (
-        s(&plan.venv_dir),
-        s(py),
-        s(&plan.venv_dir.join("bin/python")),
-    );
-    let vec_s = |xs: &[&str]| -> Vec<String> { xs.iter().map(|&x| x.into()).collect() };
-    let (venv_cmd, (prog, mut args)) = if let Some(ref uv) = plan.uv_bin {
-        let vc = vec_s(&[
-            "venv",
-            "--clear",
-            "--python",
-            &py_s,
-            "--no-python-downloads",
-            &venv_s,
-        ]);
-        let pa = vec_s(&["pip", "install", "--python", &vp]);
-        ((uv.clone(), vc), (uv.clone(), pa))
-    } else {
-        (
-            (py.to_path_buf(), vec_s(&["-m", "venv", "--clear", &venv_s])),
-            (plan.venv_dir.join("bin/pip"), vec_s(&["install"])),
-        )
-    };
-    if plan.pypi_mirror != PypiMirror::Official {
-        args.extend(["-i".into(), plan.pypi_mirror.index_url().into()]);
-    }
-    args.extend(["-U".into(), format!("mineru=={}", plan.mineru_version)]);
-    (venv_cmd, (prog, args))
-}
-
 fn install_evt(stage: &str, msg: &str, line: Option<String>) -> MineruInstallProgressEvent {
     MineruInstallProgressEvent {
         stage: stage.into(),
@@ -1941,25 +1634,86 @@ fn install_evt(stage: &str, msg: &str, line: Option<String>) -> MineruInstallPro
         line,
     }
 }
-
-#[allow(clippy::too_many_arguments)]
+fn spawn_install_output_reader<
+    R: AsyncRead + Unpin + Send + 'static,
+    F: Fn(MineruInstallProgressEvent) + Send + Sync + 'static,
+>(
+    reader: R,
+    stage: &'static str,
+    msg: String,
+    tail: Arc<Mutex<VecDeque<String>>>,
+    emit: Arc<F>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut br = BufReader::new(reader);
+        let mut raw = Vec::with_capacity(256);
+        let mut disc = false;
+        let push = |bytes: &[u8]| {
+            let t = String::from_utf8_lossy(bytes)
+                .trim()
+                .trim_matches('\r')
+                .trim()
+                .to_string();
+            if t.is_empty() {
+                return;
+            }
+            let r = redact_proxy_credentials(&t);
+            let clean = if r.chars().count() > MAX_LINE_CHARS {
+                format!("{}…", r.chars().take(MAX_LINE_CHARS).collect::<String>())
+            } else {
+                r
+            };
+            {
+                let mut buf = lock_unpoison(&tail);
+                if buf.len() >= MAX_TAIL_LINES {
+                    buf.pop_front();
+                }
+                buf.push_back(clean.clone());
+            }
+            emit(install_evt(stage, &msg, Some(clean)));
+        };
+        while let Ok(avail) = br.fill_buf().await {
+            let len = avail.len();
+            if len == 0 {
+                break;
+            }
+            let nl = avail.iter().position(|&b| b == b'\n');
+            if !disc {
+                let sl = &avail[..nl.unwrap_or(len)];
+                raw.extend_from_slice(
+                    &sl[..MAX_RAW_LINE_BYTES.saturating_sub(raw.len()).min(sl.len())],
+                );
+                disc = nl.is_none() && raw.len() >= MAX_RAW_LINE_BYTES;
+            }
+            if nl.is_some() {
+                push(&raw);
+                raw.clear();
+                disc = false;
+            }
+            br.consume(nl.map_or(len, |i| i + 1));
+        }
+        if !raw.is_empty() {
+            push(&raw);
+        }
+    })
+}
 async fn run_install_step<F: Fn(MineruInstallProgressEvent) + Send + Sync + 'static>(
-    control: &ActiveInstallControl,
+    ctrl: &ActiveInstallControl,
     stage: &'static str,
     msg: &str,
-    program: &Path,
+    prog: &Path,
     args: &[String],
-    proxy_env: &SubprocessProxyEnv,
+    proxy: &SubprocessProxyEnv,
     emit: &Arc<F>,
 ) -> Result<(), InstallStepError> {
-    if control.cancel.is_cancelled() {
+    if ctrl.cancel.is_cancelled() {
         return Err(InstallStepError::Canceled);
     }
     emit(install_evt(stage, msg, None));
-    let mut cmd = Command::new(program);
-    for var in &proxy_env.remove_vars {
-        cmd.env_remove(var);
-    }
+    let mut cmd = Command::new(prog);
+    proxy.remove_vars.iter().for_each(|v| {
+        cmd.env_remove(v);
+    });
     cmd.args(args)
         .envs([
             ("MINERU_TELEMETRY_DISABLED", "1"),
@@ -1967,179 +1721,197 @@ async fn run_install_step<F: Fn(MineruInstallProgressEvent) + Send + Sync + 'sta
             ("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
             ("UV_PYTHON_DOWNLOADS", "never"),
         ])
-        .envs(
-            proxy_env
-                .set_vars
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str())),
-        )
+        .envs(proxy.set_vars.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|e| {
-        InstallStepError::Failed(format!("无法启动安装进程（{}）：{e}", program.display()))
+        InstallStepError::Failed(format!("无法启动安装进程（{}）：{e}", prog.display()))
     })?;
     let pgid = child.id();
-    *lock_unpoison(&control.active_pgid) = pgid;
-    // Close the race window if cancel arrived right as `spawn()` returned.
-    if control.cancel.is_cancelled() {
-        kill_child_process_group(&mut child, pgid).await;
-        *lock_unpoison(&control.active_pgid) = None;
+    *lock_unpoison(&ctrl.active_pgid) = pgid;
+    if ctrl.cancel.is_cancelled() {
+        kill_child_pg(&mut child, pgid).await;
+        *lock_unpoison(&ctrl.active_pgid) = None;
         return Err(InstallStepError::Canceled);
     }
     let tail = Arc::new(Mutex::new(VecDeque::new()));
-    let mut handles = Vec::new();
-    macro_rules! tap {
-        ($pipe:expr) => {
-            if let Some(s) = $pipe {
-                handles.push(spawn_install_output_reader(
-                    s,
-                    stage,
-                    msg.into(),
-                    Arc::clone(&tail),
-                    Arc::clone(emit),
-                ));
-            }
-        };
+    let mut hs = Vec::new();
+    if let Some(s) = child.stdout.take() {
+        hs.push(spawn_install_output_reader(
+            s,
+            stage,
+            msg.into(),
+            Arc::clone(&tail),
+            Arc::clone(emit),
+        ));
     }
-    tap!(child.stdout.take());
-    tap!(child.stderr.take());
-
-    let wait_res = tokio::select! {
+    if let Some(s) = child.stderr.take() {
+        hs.push(spawn_install_output_reader(
+            s,
+            stage,
+            msg.into(),
+            Arc::clone(&tail),
+            Arc::clone(emit),
+        ));
+    }
+    let res = tokio::select! {
         biased;
-        _ = control.cancel.cancelled() => { kill_child_process_group(&mut child, pgid).await; Err(InstallStepError::Canceled) }
-        status = child.wait() => if control.cancel.is_cancelled() {
-            #[cfg(unix)]
-            if let Some(g) = pgid { signal_process_group(g, "-KILL"); }
-            Err(InstallStepError::Canceled)
-        } else {
-            match status {
-                Ok(exit) if exit.success() => Ok(()),
-                Ok(exit) => {
-                    drain_handles(&mut handles).await;
-                    let buf = lock_unpoison(&tail);
-                    let lines: Vec<_> = buf.iter().skip(buf.len().saturating_sub(4)).cloned().collect();
-                    let suffix = if lines.is_empty() { String::new() } else { format!("：{}", lines.join(" | ")) };
-                    Err(InstallStepError::Failed(format!("安装命令退出异常（{exit}）{suffix}。")))
-                }
-                Err(e) => Err(InstallStepError::Failed(format!("等待安装进程失败：{e}"))),
+        _ = ctrl.cancel.cancelled() => { kill_child_pg(&mut child, pgid).await; Err(InstallStepError::Canceled) }
+        st = child.wait() => if ctrl.cancel.is_cancelled() { #[cfg(unix)] let _ = pgid.map(|g| signal_process_group(g, "-KILL")); Err(InstallStepError::Canceled) }
+        else { match st {
+            Ok(ex) if ex.success() => Ok(()),
+            Ok(ex) => {
+                for h in &mut hs { let _ = timed(300, h).await; }
+                let b = lock_unpoison(&tail); let ls: Vec<_> = b.iter().skip(b.len().saturating_sub(4)).cloned().collect();
+                Err(InstallStepError::Failed(format!("安装命令退出异常（{ex}）{}。", if ls.is_empty() { String::new() } else { format!("：{}", ls.join(" | ")) })))
             }
-        }
+            Err(e) => Err(InstallStepError::Failed(format!("等待安装进程失败：{e}"))),
+        } }
     };
-    *lock_unpoison(&control.active_pgid) = None;
-    if wait_res.is_ok() {
-        drain_handles(&mut handles).await;
+    *lock_unpoison(&ctrl.active_pgid) = None;
+    if res.is_ok() {
+        for h in &mut hs {
+            let _ = timed(300, h).await;
+        }
     } else {
-        handles.iter().for_each(|h| h.abort());
+        hs.iter().for_each(|h| h.abort());
     }
-    wait_res
+    res
 }
-
 async fn install_mineru_with_plan<F: Fn(MineruInstallProgressEvent) + Send + Sync + 'static>(
-    state: &AppState,
+    st: &AppState,
     plan: MinerUInstallPlan,
     emit: F,
 ) -> Result<(), String> {
     let emit = Arc::new(emit);
-    let fail = |stage: &str, msg: String| {
-        emit(install_evt(stage, &msg, None));
-        Err(msg)
+    let fail = |s: &str, m: String| {
+        emit(install_evt(s, &m, None));
+        Err::<(), String>(m)
     };
-    let step_err = |e| match e {
-        InstallStepError::Canceled => fail("canceled", "已取消 MinerU 安装。".into()).unwrap_err(),
+    let map_e = |e| match e {
+        InstallStepError::Canceled => fail("canceled", CANCELED_INSTALL.into()).unwrap_err(),
         InstallStepError::Failed(m) => fail("failed", m).unwrap_err(),
     };
-    if load_app_settings(state)
+    if load_app_settings_cached(st)
         .await
         .is_ok_and(|s| s.service_hub.offline_lock)
-        || state.http.is_offline_locked()
+        || st.http.is_offline_locked()
     {
         return fail("failed", "离线锁已开启，无法联网安装 MinerU。".into());
     }
-    let control = ActiveInstallControl {
+    let ctrl = ActiveInstallControl {
         cancel: CancellationToken::new(),
         active_pgid: Arc::new(Mutex::new(None)),
     };
     {
-        let mut slot = lock_unpoison(&state.mineru_install_state);
-        if slot.is_some() {
-            return Err("MinerU 正在安装中，请等待当前安装完成或先取消。".into());
-        }
-        *slot = Some(control.clone());
+        let mut slot = lock_unpoison(&st.mineru_install_state);
+        ensure(
+            slot.is_none(),
+            "MinerU 正在安装中，请等待当前安装完成或先取消。",
+        )?;
+        *slot = Some(ctrl.clone());
     }
-    let _install_guard = InstallStateGuard {
-        slot: Arc::clone(&state.mineru_install_state),
-    };
+    let _ig = ClearInstallGuard(Arc::clone(&st.mineru_install_state));
     let Some(py) = plan.python_bin.clone().filter(|_| plan.python_ok) else {
         return fail("failed", "未找到受支持的宿主 Python（需要 3.11–3.14，推荐 3.12）。请先运行 brew install python@3.12 安装后重新检查。".into());
     };
-    if let Err(err) = state.http.parse_and_check(plan.pypi_mirror.index_url()) {
-        return fail("failed", err.to_string());
+    if let Err(e) = st.http.parse_and_check(plan.pypi_mirror.index_url()) {
+        return fail("failed", e.to_string());
     }
-    stop_mineru_inner(state).await;
-
-    let ((venv_prog, venv_args), (pip_prog, pip_args)) = plan_install_cmds(&plan, &py);
-    let (proxy, pip_msg) = (
-        state.http.subprocess_proxy_env(),
-        format!(
-            "正在通过{}安装 mineru=={}…",
-            mirror_display_name(plan.pypi_mirror),
-            plan.mineru_version
+    stop_mineru_inner(st).await;
+    let v = |xs: &[&str]| xs.iter().map(|&x| x.into()).collect::<Vec<String>>();
+    let vs = plan.venv_dir.to_string_lossy().into_owned();
+    let ps = py.to_string_lossy().into_owned();
+    let vp_s = plan
+        .venv_dir
+        .join("bin/python")
+        .to_string_lossy()
+        .into_owned();
+    let ((vp, va), (pp, mut pa)) = match plan.uv_bin {
+        Some(ref uv) => (
+            (
+                uv.clone(),
+                v(&[
+                    "venv",
+                    "--clear",
+                    "--python",
+                    &ps,
+                    "--no-python-downloads",
+                    &vs,
+                ]),
+            ),
+            (uv.clone(), v(&["pip", "install", "--python", &vp_s])),
         ),
-    );
-    let steps = [
-        (
-            "creating_venv",
-            "正在创建独立 Python 虚拟环境 ~/mineru-venv…",
-            &venv_prog,
-            &venv_args,
+        None => (
+            (py.clone(), v(&["-m", "venv", "--clear", &vs])),
+            (plan.venv_dir.join("bin/pip"), v(&["install"])),
         ),
-        (
-            "installing_packages",
-            pip_msg.as_str(),
-            &pip_prog,
-            &pip_args,
-        ),
-    ];
-    for (i, (stage, msg, prog, args)) in steps.into_iter().enumerate() {
-        if i == 1 && state.http.is_offline_locked() {
-            return fail("canceled", "离线锁已开启，已中止联网安装 MinerU。".into());
-        }
-        run_install_step(&control, stage, msg, prog, args, &proxy, &emit)
-            .await
-            .map_err(step_err)?;
-        if control.cancel.is_cancelled() {
-            return fail("canceled", "已取消 MinerU 安装。".into());
-        }
+    };
+    if plan.pypi_mirror != PypiMirror::Official {
+        pa.extend(["-i".into(), plan.pypi_mirror.index_url().into()]);
     }
+    pa.extend(["-U".into(), format!("mineru=={}", plan.mineru_version)]);
+    let mir = match plan.pypi_mirror {
+        PypiMirror::Aliyun => "阿里云 PyPI 镜像",
+        PypiMirror::Tsinghua => "清华 TUNA PyPI 镜像",
+        PypiMirror::Official => "PyPI 官方源",
+    };
+    let proxy = st.http.subprocess_proxy_env();
+    run_install_step(
+        &ctrl,
+        "creating_venv",
+        "正在创建独立 Python 虚拟环境 ~/mineru-venv…",
+        &vp,
+        &va,
+        &proxy,
+        &emit,
+    )
+    .await
+    .map_err(map_e)?;
+    if st.http.is_offline_locked() {
+        return fail("canceled", "离线锁已开启，已中止联网安装 MinerU。".into());
+    }
+    run_install_step(
+        &ctrl,
+        "installing_packages",
+        &format!("正在通过{mir}安装 mineru=={}…", plan.mineru_version),
+        &pp,
+        &pa,
+        &proxy,
+        &emit,
+    )
+    .await
+    .map_err(map_e)?;
     emit(install_evt(
         "verifying",
         "正在校验 mineru-api 与安装版本…",
         None,
     ));
-    let api_bin = plan.venv_dir.join("bin/mineru-api");
-    let verified = run_blocking("校验 MinerU 安装任务失败", move || {
-        if !api_bin.is_file() {
-            return Err("安装完成，但未在目标虚拟环境中找到 mineru-api。".into());
-        }
-        let v = mineru_version_near(&api_bin);
-        if !mineru_version_supported(v.as_deref()) {
-            return Err(format!(
+    let api = plan.venv_dir.join("bin/mineru-api");
+    let ver = run_blocking("校验 MinerU 安装任务失败", move || {
+        ensure(
+            api.is_file(),
+            "安装完成，但未在目标虚拟环境中找到 mineru-api。",
+        )?;
+        let v = mineru_version_near(&api);
+        ensure(
+            mineru_version_supported(v.as_deref()),
+            format!(
                 "已安装 mineru-api，但版本不受支持（检测到：{}，需要 4.5.0 及以上）。",
                 v.as_deref().unwrap_or("未知")
-            ));
-        }
-        Ok(())
+            ),
+        )
     })
     .await?;
-    if let Err(m) = verified {
+    if let Err(m) = ver {
         return fail("failed", m);
     }
-    // Reload latest settings after the long install so user edits during install are preserved (M3).
-    if let Ok(latest) = load_app_settings(state).await {
-        apply_runtime_settings(state, &latest).await;
+    invalidate_runtime_probe_cache();
+    if let Ok(latest) = load_app_settings(st).await {
+        apply_runtime_settings(st, &latest).await;
     }
     emit(install_evt(
         "done",
@@ -2148,202 +1920,174 @@ async fn install_mineru_with_plan<F: Fn(MineruInstallProgressEvent) + Send + Syn
     ));
     Ok(())
 }
-
 #[tauri::command]
 pub async fn install_mineru(
-    app: tauri::AppHandle,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SetupStatus, String> {
-    let mirror = load_app_settings(&state).await?.service_hub.pypi_mirror;
+    let mir = load_app_settings_cached(&state)
+        .await?
+        .service_hub
+        .pypi_mirror;
     let plan = run_blocking("解析 MinerU 安装方案失败", move || {
-        resolve_install_command_spec(mirror)
+        resolve_install_command_spec(mir)
     })
     .await?;
-    let app_for_evt = app.clone();
-    install_mineru_with_plan(&state, plan, move |evt| {
-        let _ = app_for_evt.emit("mineru-install-progress", evt);
+    install_mineru_with_plan(&state, plan, move |e| {
+        let _ = app.emit("mineru-install-progress", e);
     })
     .await?;
     get_setup_status_inner(&state, None).await
 }
-
 #[tauri::command]
 pub fn cancel_mineru_install(state: State<'_, AppState>) -> Result<bool, String> {
     Ok(state.cancel_mineru_install())
 }
 
 pub(crate) fn format_mineru_start_error(err: &MinerUError) -> String {
-    let msg = err.to_string();
-    if msg.contains("No such file") || msg.contains("not found") || msg.contains("os error 2") {
-        "未找到 mineru-api。请先安装 MinerU 4.5.6，并确认 mineru-api 在 PATH 中。".to_string()
+    let m = err.to_string();
+    if ["No such file", "not found", "os error 2"]
+        .iter()
+        .any(|k| m.contains(k))
+    {
+        "未找到 mineru-api。请先安装 MinerU 4.5.6，并确认 mineru-api 在 PATH 中。".into()
     } else {
-        format!("MinerU 启动失败：{msg}")
+        format!("MinerU 启动失败：{m}")
     }
 }
-
-pub(crate) fn localize_mineru_status(status: &str) -> String {
-    if status.contains("error sending request") || status.contains("Connection refused") {
-        "本地服务未响应，请确认 MinerU 已安装并成功启动。".to_string()
+pub(crate) fn localize_mineru_status(s: &str) -> String {
+    if s.contains("error sending request") || s.contains("Connection refused") {
+        "本地服务未响应，请确认 MinerU 已安装并成功启动。".into()
     } else {
-        status.to_string()
+        s.into()
     }
 }
-
-async fn start_mineru_subprocess_blocking(state: &AppState) -> Result<String, String> {
-    let (pack_sync, mineru) = (Arc::clone(&state.pack_sync), Arc::clone(&state.mineru));
-    let (base_url, port) = run_blocking(
+async fn start_mineru_subprocess_blocking(st: &AppState) -> Result<String, String> {
+    let sy = Arc::clone(&st.pack_sync);
+    let mineru = Arc::clone(&st.mineru);
+    let (url, port) = run_blocking(
         "MinerU 启动任务异常",
         move || -> Result<(String, u16), MinerUError> {
-            let _sync = lock_unpoison(&pack_sync);
-            let mut mgr = mineru.blocking_lock();
-            mgr.start()?;
-            let cfg = mgr.config();
-            Ok((cfg.base_url(), cfg.port))
+            let _g = lock_unpoison(&sy);
+            let mut m = mineru.blocking_lock();
+            m.start()?;
+            Ok((m.config().base_url(), m.config().port))
         },
     )
     .await?
     .map_err(|e| format_mineru_start_error(&e))?;
-    state.set_mineru_endpoint(base_url.clone(), port);
-    Ok(base_url)
+    st.set_mineru_endpoint(url.clone(), port);
+    Ok(url)
 }
-
-async fn wait_for_mineru_ready(
-    state: &AppState,
-    base_url: &str,
-    timeout: Duration,
-    fail_prefix: &str,
-    cancel: CancellationToken,
-) -> Result<MinerUHealthStatus, String> {
-    let run_res =
-        match wait_mineru_ready_unlocked(&state.mineru, &state.http, base_url, timeout, cancel)
-            .await
-        {
-            Ok(h) => return Ok(h),
-            Err(MinerUError::Canceled) => return Err("MinerU 启动已取消。".into()),
-            Err(err) => err,
-        };
-    let health = check_mineru_health_endpoint(&state.http, base_url).await;
-    if health.reachable {
-        return Ok(health);
-    }
-    let tail = state.mineru.lock().await.last_stderr_tail();
-    let note = if tail.is_empty() {
-        String::new()
-    } else {
-        format!("；{}", tail.join(" | "))
-    };
-    Err(format!(
-        "{fail_prefix}：{}{}（{run_res}）",
-        localize_mineru_status(&health.status),
-        note
-    ))
-}
-
 async fn launch_mineru_and_wait(
-    state: &AppState,
+    st: &AppState,
     stop_first: bool,
     next_cfg: Option<MinerULaunchConfig>,
     timeout: Duration,
-    fail_prefix: &str,
+    fail: &str,
 ) -> Result<MinerUHealthStatus, String> {
-    let (expected_epoch, _lifecycle) = (
-        if stop_first {
-            state.preempt_mineru_lifecycle()
-        } else {
-            state.mineru_lifecycle_epoch.load(Ordering::SeqCst)
-        },
-        state.mineru_lifecycle.lock().await,
-    );
-    let stale = || state.mineru_lifecycle_epoch.load(Ordering::SeqCst) != expected_epoch;
-    if stale() {
-        return Err("MinerU 启动已取消。".into());
-    }
+    let epoch = if stop_first {
+        st.preempt_mineru_lifecycle()
+    } else {
+        st.mineru_lifecycle_epoch.load(Ordering::SeqCst)
+    };
+    let _lc = st.mineru_lifecycle.lock().await;
+    let stale = || st.mineru_lifecycle_epoch.load(Ordering::SeqCst) != epoch;
+    ensure(!stale(), CANCELED_START)?;
     if stop_first || next_cfg.is_some() {
-        let mut mgr = state.mineru.lock().await;
+        let mut m = st.mineru.lock().await;
         if let Some(cfg) = next_cfg {
-            state.set_mineru_endpoint(cfg.base_url(), cfg.port);
-            mgr.set_config(cfg);
+            st.set_mineru_endpoint(cfg.base_url(), cfg.port);
+            m.set_config(cfg);
         }
         if stop_first {
-            mgr.stop().await;
+            m.stop().await;
         }
     }
     let cancel = Arc::new(CancellationToken::new());
-    if let Some(prev) = lock_unpoison(&state.mineru_start_cancel).replace(Arc::clone(&cancel)) {
-        prev.cancel();
-    }
-    let _cancel_guard = StartCancelGuard {
-        slot: Arc::clone(&state.mineru_start_cancel),
+    let _ = lock_unpoison(&st.mineru_start_cancel)
+        .replace(Arc::clone(&cancel))
+        .map(|p| p.cancel());
+    let _cg = StartCancelGuard {
+        slot: Arc::clone(&st.mineru_start_cancel),
         token: Arc::clone(&cancel),
     };
-    // Re-check epoch AFTER registering `mineru_start_cancel` to close the preemption window (M1).
-    if stale() {
-        return Err("MinerU 启动已取消。".into());
-    }
-    stop_idle_local_vlm_for_16gb(state).await;
-    let base_url = start_mineru_subprocess_blocking(state).await?;
+    ensure(!stale(), CANCELED_START)?;
+    stop_idle_local_vlm_for_16gb(st).await;
+    let url = start_mineru_subprocess_blocking(st).await?;
     if stale() || cancel.is_cancelled() {
-        state.mineru.lock().await.stop().await;
-        return Err("MinerU 启动已取消。".into());
+        st.mineru.lock().await.stop().await;
+        return Err(CANCELED_START.into());
     }
-    wait_for_mineru_ready(state, &base_url, timeout, fail_prefix, (*cancel).clone()).await
+    let err =
+        match wait_mineru_ready_unlocked(&st.mineru, &st.http, &url, timeout, (*cancel).clone())
+            .await
+        {
+            Ok(h) => return Ok(h),
+            Err(MinerUError::Canceled) => return Err(CANCELED_START.into()),
+            Err(e) => e,
+        };
+    let h = check_mineru_health_endpoint(&st.http, &url).await;
+    if h.reachable {
+        return Ok(h);
+    }
+    let tail = st.mineru.lock().await.last_stderr_tail();
+    Err(format!(
+        "{fail}：{}{}（{err}）",
+        localize_mineru_status(&h.status),
+        if tail.is_empty() {
+            String::new()
+        } else {
+            format!("；{}", tail.join(" | "))
+        }
+    ))
 }
-
 pub(crate) async fn start_mineru_and_wait(
-    state: &AppState,
+    st: &AppState,
     timeout: Duration,
-    fail_prefix: &str,
+    fail: &str,
 ) -> Result<MinerUHealthStatus, String> {
-    launch_mineru_and_wait(state, false, None, timeout, fail_prefix).await
+    launch_mineru_and_wait(st, false, None, timeout, fail).await
 }
-
 pub(crate) async fn restart_mineru_and_wait(
-    state: &AppState,
-    next_cfg: Option<MinerULaunchConfig>,
+    st: &AppState,
+    cfg: Option<MinerULaunchConfig>,
     timeout: Duration,
-    fail_prefix: &str,
+    fail: &str,
 ) -> Result<MinerUHealthStatus, String> {
-    launch_mineru_and_wait(state, true, next_cfg, timeout, fail_prefix).await
+    launch_mineru_and_wait(st, true, cfg, timeout, fail).await
 }
-
-pub(crate) async fn stop_mineru_inner(state: &AppState) {
-    state.preempt_mineru_lifecycle();
-    let _lifecycle = state.mineru_lifecycle.lock().await;
-    state.mineru.lock().await.stop().await;
+pub(crate) async fn stop_mineru_inner(st: &AppState) {
+    st.preempt_mineru_lifecycle();
+    let _lc = st.mineru_lifecycle.lock().await;
+    st.mineru.lock().await.stop().await;
 }
-
-pub(crate) fn is_constrained_16gb_host(state: &AppState) -> bool {
-    host_memory_mb().unwrap_or_else(|| lock_unpoison(&state.memory_guard).total_unified_memory_mb)
-        <= 16_384
+pub(crate) fn is_constrained_16gb_host(_st: &AppState) -> bool {
+    detected_host_memory_mb() <= DEFAULT_TOTAL_UNIFIED_MEMORY_MB
 }
-
-pub(crate) async fn stop_idle_local_vlm_for_16gb(state: &AppState) {
-    if !is_constrained_16gb_host(state) {
+pub(crate) async fn stop_idle_local_vlm_for_16gb(st: &AppState) {
+    if !is_constrained_16gb_host(st) {
         return;
     }
-    let mut vlm = state.local_vlm.lock().await;
+    let mut vlm = st.local_vlm.lock().await;
     if vlm.is_running() && vlm.in_flight_count() == 0 {
         tracing::info!("<= 16GB 内存互斥：启动 MinerU 前卸载空闲本地 VLM OCR 进程");
         vlm.stop().await;
     }
 }
-
-pub(crate) async fn stop_idle_mineru_for_16gb(state: &AppState) {
-    if !is_constrained_16gb_host(state) {
-        return;
-    }
-    if let Ok(_permit) = state.mineru_sem.try_acquire() {
-        if state.mineru.lock().await.is_running() {
-            tracing::info!("<= 16GB 内存互斥：启动本地 VLM OCR 前停止空闲 MinerU 进程");
-            stop_mineru_inner(state).await;
-        }
+pub(crate) async fn stop_idle_mineru_for_16gb(st: &AppState) {
+    if is_constrained_16gb_host(st)
+        && st.mineru_sem.try_acquire().is_ok()
+        && st.mineru.lock().await.is_running()
+    {
+        tracing::info!("<= 16GB 内存互斥：启动本地 VLM OCR 前停止空闲 MinerU 进程");
+        stop_mineru_inner(st).await;
     }
 }
-
 #[tauri::command]
 pub async fn start_mineru(state: State<'_, AppState>) -> Result<MinerUHealthStatus, String> {
-    if let Ok(settings) = load_app_settings(&state).await {
-        apply_runtime_settings(&state, &settings).await;
+    if let Ok(s) = load_app_settings(&state).await {
+        apply_runtime_settings(&state, &s).await;
     }
     start_mineru_and_wait(
         &state,
@@ -2352,7 +2096,6 @@ pub async fn start_mineru(state: State<'_, AppState>) -> Result<MinerUHealthStat
     )
     .await
 }
-
 #[tauri::command]
 pub async fn stop_mineru(state: State<'_, AppState>) -> Result<(), String> {
     stop_mineru_inner(&state).await;
@@ -2415,6 +2158,7 @@ mod tests {
             book_paths: Arc::new(Mutex::new(HashMap::new())),
             source_bytes: Mutex::new(None),
             settings_cache: Arc::new(tokio::sync::RwLock::new(None)),
+            engine_cfg_cache: Arc::new(Mutex::new(None)),
             mineru_tiers_cache: Arc::new(Mutex::new(None)),
         }
     }

@@ -13,12 +13,8 @@ import {
 } from '@/features/settings/defaults'
 import { ServiceHub } from '@/features/settings/ServiceHub'
 import { SetupDialog } from '@/features/setup/SetupDialog'
-import {
-  BANNED_COPY_WORDS,
-  EXCLUDED_SCOPE_TERMS,
-  SERVICE_HUB_COPY,
-  SETUP_COPY,
-} from '@/lib/copy'
+import { SERVICE_HUB_COPY, SETUP_COPY } from '@/lib/copy'
+import { BANNED_COPY_WORDS, EXCLUDED_SCOPE_TERMS } from '@/test/copyPolicies'
 import {
   ipc,
   type AppSettings,
@@ -760,7 +756,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.4',
+      version: '0.1.1-alpha.5',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -876,7 +872,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.4',
+      version: '0.1.1-alpha.5',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1082,7 +1078,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.4',
+      version: '0.1.1-alpha.5',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1216,7 +1212,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.4',
+      version: '0.1.1-alpha.5',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1368,7 +1364,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.4',
+      version: '0.1.1-alpha.5',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1491,7 +1487,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.4',
+      version: '0.1.1-alpha.5',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1901,7 +1897,7 @@ describe('Challenger Suite 3: ExcerptsView, ReaderView & CommandPalette boundary
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.4',
+      version: '0.1.1-alpha.5',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -2294,16 +2290,14 @@ describe('Challenger Suite 4: Build artifacts, IPC contract & copy hygiene regre
       }
     }
 
-    // 1. copy.ts (excluding the BANNED_COPY_WORDS / EXCLUDED_SCOPE_TERMS definitions)
+    // 1. copy.ts
     const copyContent = fs.readFileSync(path.join(REPO_ROOT, 'src/lib/copy.ts'), 'utf8')
-    const cutoff = copyContent.indexOf('export const BANNED_COPY_WORDS')
-    expect(cutoff).toBeGreaterThan(0)
-    checkText('src/lib/copy.ts', copyContent.slice(0, cutoff))
+    checkText('src/lib/copy.ts', copyContent)
 
     // 2. All non-test TS/TSX source files
     for (const file of walkFiles(
       path.join(REPO_ROOT, 'src'),
-      (f) => /\.(ts|tsx)$/.test(f) && !f.includes('.test.') && !f.endsWith('/copy.ts'),
+      (f) => /\.(ts|tsx)$/.test(f) && !f.includes('.test.') && !f.includes('/test/') && !f.endsWith('/copy.ts'),
     )) {
       checkText(path.relative(REPO_ROOT, file), fs.readFileSync(file, 'utf8'))
     }

@@ -22,25 +22,22 @@ pub struct MarginCropTransform {
     pub crop_h: u32,
     pub saved_area_ratio: f32,
 }
-
 impl MarginCropTransform {
     /// Map a normalized `[0, 1]` rect in cropped-image space back to full-page `[0, 1]` space.
     pub fn map_rect_to_full_page(&self, r: NormalizedRect) -> NormalizedRect {
-        let w = (self.x1 - self.x0).max(1e-4);
-        let h = (self.y1 - self.y0).max(1e-4);
-        let x0 = (self.x0 + r.x0 * w).clamp(0.0, 1.0);
-        let y0 = (self.y0 + r.y0 * h).clamp(0.0, 1.0);
-        let mut x1 = (self.x0 + r.x1 * w).clamp(0.0, 1.0);
-        let mut y1 = (self.y0 + r.y1 * h).clamp(0.0, 1.0);
-        if x1 <= x0 {
-            x1 = (x0 + 0.001).min(1.0);
-        }
-        if y1 <= y0 {
-            y1 = (y0 + 0.001).min(1.0);
-        }
+        let (w, h) = ((self.x1 - self.x0).max(1e-4), (self.y1 - self.y0).max(1e-4));
+        let (x0, y0) = (
+            (self.x0 + r.x0 * w).clamp(0.0, 1.0),
+            (self.y0 + r.y0 * h).clamp(0.0, 1.0),
+        );
+        let x1 = (self.x0 + r.x1 * w)
+            .clamp(0.0, 1.0)
+            .max((x0 + 0.001).min(1.0));
+        let y1 = (self.y0 + r.y1 * h)
+            .clamp(0.0, 1.0)
+            .max((y0 + 0.001).min(1.0));
         NormalizedRect::clamped(x0, y0, x1, y1).unwrap_or(r)
     }
-
     pub fn map_blocks_to_full_page(&self, blocks: &mut [DocumentBlock]) {
         for blk in blocks {
             blk.bbox = self.map_rect_to_full_page(blk.bbox);
@@ -64,61 +61,49 @@ mod macos_imageio {
 
     type Ref = *const c_void;
     type MutRef = *mut c_void;
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CGPoint {
-        x: f64,
-        y: f64,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CGSize {
-        width: f64,
-        height: f64,
-    }
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct CGRect {
-        origin: CGPoint,
-        size: CGSize,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         fn CFRelease(cf: Ref);
-        fn CFDataCreate(alloc: Ref, bytes: *const u8, length: isize) -> Ref;
-        fn CFDataCreateMutable(alloc: Ref, capacity: isize) -> MutRef;
-        fn CFDataGetLength(data: Ref) -> isize;
-        fn CFDataGetBytePtr(data: Ref) -> *const u8;
-        fn CFStringCreateWithCString(alloc: Ref, s: *const c_char, enc: u32) -> Ref;
-        fn CFNumberCreate(alloc: Ref, ty: isize, val: Ref) -> Ref;
-        fn CFNumberGetValue(num: Ref, ty: isize, val: MutRef) -> bool;
+        fn CFDataCreate(a: Ref, b: *const u8, n: isize) -> Ref;
+        fn CFDataCreateMutable(a: Ref, c: isize) -> MutRef;
+        fn CFDataGetLength(d: Ref) -> isize;
+        fn CFDataGetBytePtr(d: Ref) -> *const u8;
+        fn CFStringCreateWithCString(a: Ref, s: *const c_char, e: u32) -> Ref;
+        fn CFNumberCreate(a: Ref, t: isize, v: Ref) -> Ref;
+        fn CFNumberGetValue(n: Ref, t: isize, v: MutRef) -> bool;
         fn CFDictionaryCreate(
-            alloc: Ref,
-            keys: *const Ref,
-            vals: *const Ref,
+            a: Ref,
+            k: *const Ref,
+            v: *const Ref,
             n: isize,
             kc: Ref,
             vc: Ref,
         ) -> Ref;
-        fn CFDictionaryGetValue(dict: Ref, key: Ref) -> Ref;
+        fn CFDictionaryGetValue(d: Ref, k: Ref) -> Ref;
         static kCFTypeDictionaryKeyCallBacks: c_void;
         static kCFTypeDictionaryValueCallBacks: c_void;
     }
-
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
-        fn CGImageGetWidth(image: Ref) -> usize;
-        fn CGImageGetHeight(image: Ref) -> usize;
-        fn CGImageCreateWithImageInRect(image: Ref, rect: CGRect) -> Ref;
-        fn CGImageRelease(image: Ref);
+        fn CGImageGetWidth(i: Ref) -> usize;
+        fn CGImageGetHeight(i: Ref) -> usize;
+        fn CGImageCreateWithImageInRect(i: Ref, r: CGRect) -> Ref;
+        fn CGImageRelease(i: Ref);
         fn CGColorSpaceCreateDeviceGray() -> Ref;
-        fn CGColorSpaceCreateWithName(name: Ref) -> Ref;
+        fn CGColorSpaceCreateWithName(n: Ref) -> Ref;
         fn CGColorSpaceCreateDeviceRGB() -> Ref;
-        fn CGColorSpaceRelease(space: Ref);
+        fn CGColorSpaceRelease(s: Ref);
         fn CGBitmapContextCreate(
-            data: MutRef,
+            d: MutRef,
             w: usize,
             h: usize,
             bpc: usize,
@@ -127,33 +112,32 @@ mod macos_imageio {
             info: u32,
         ) -> MutRef;
         fn CGBitmapContextCreateImage(c: MutRef) -> Ref;
-        fn CGContextSetGrayFillColor(c: MutRef, gray: f64, alpha: f64);
-        fn CGContextSetRGBFillColor(c: MutRef, r: f64, g: f64, b: f64, alpha: f64);
-        fn CGContextFillRect(c: MutRef, rect: CGRect);
-        fn CGContextDrawImage(c: MutRef, rect: CGRect, image: Ref);
+        fn CGContextSetGrayFillColor(c: MutRef, g: f64, a: f64);
+        fn CGContextSetRGBFillColor(c: MutRef, r: f64, g: f64, b: f64, a: f64);
+        fn CGContextFillRect(c: MutRef, r: CGRect);
+        fn CGContextDrawImage(c: MutRef, r: CGRect, i: Ref);
         fn CGContextTranslateCTM(c: MutRef, tx: f64, ty: f64);
         fn CGContextScaleCTM(c: MutRef, sx: f64, sy: f64);
-        fn CGContextRotateCTM(c: MutRef, angle: f64);
+        fn CGContextRotateCTM(c: MutRef, a: f64);
         fn CGContextRelease(c: MutRef);
         static kCGColorSpaceSRGB: Ref;
     }
-
     #[link(name = "ImageIO", kind = "framework")]
     extern "C" {
-        fn CGImageSourceCreateWithData(data: Ref, opts: Ref) -> Ref;
-        fn CGImageSourceCreateImageAtIndex(src: Ref, idx: usize, opts: Ref) -> Ref;
-        fn CGImageSourceCopyPropertiesAtIndex(src: Ref, idx: usize, opts: Ref) -> Ref;
-        fn CGImageDestinationCreateWithData(data: MutRef, uti: Ref, n: usize, opts: Ref) -> MutRef;
-        fn CGImageDestinationAddImage(dst: MutRef, img: Ref, props: Ref);
-        fn CGImageDestinationFinalize(dst: MutRef) -> bool;
+        fn CGImageSourceCreateWithData(d: Ref, o: Ref) -> Ref;
+        fn CGImageSourceCreateImageAtIndex(s: Ref, i: usize, o: Ref) -> Ref;
+        fn CGImageSourceCopyPropertiesAtIndex(s: Ref, i: usize, o: Ref) -> Ref;
+        fn CGImageDestinationCreateWithData(d: MutRef, u: Ref, n: usize, o: Ref) -> MutRef;
+        fn CGImageDestinationAddImage(d: MutRef, i: Ref, p: Ref);
+        fn CGImageDestinationFinalize(d: MutRef) -> bool;
         static kCGImageDestinationLossyCompressionQuality: Ref;
         static kCGImagePropertyOrientation: Ref;
     }
 
     macro_rules! cf_guard {
-        ($name:ident, $ty:ty, $rel:ident) => {
-            struct $name($ty);
-            impl Drop for $name {
+        ($n:ident, $t:ty, $rel:ident) => {
+            struct $n($t);
+            impl Drop for $n {
                 fn drop(&mut self) {
                     if !self.0.is_null() {
                         unsafe { $rel(self.0) };
@@ -162,34 +146,29 @@ mod macos_imageio {
             }
         };
     }
-    cf_guard!(CfGuard, Ref, CFRelease);
-    cf_guard!(CgImageGuard, Ref, CGImageRelease);
-    cf_guard!(CgContextGuard, MutRef, CGContextRelease);
-    cf_guard!(CgColorSpaceGuard, Ref, CGColorSpaceRelease);
+    cf_guard!(Cf, Ref, CFRelease);
+    cf_guard!(CgImg, Ref, CGImageRelease);
+    cf_guard!(CgCtx, MutRef, CGContextRelease);
+    cf_guard!(CgCs, Ref, CGColorSpaceRelease);
 
-    fn non_null(p: Ref) -> Option<Ref> {
+    fn nn<T>(p: *const T) -> Option<*const T> {
         (!p.is_null()).then_some(p)
     }
-    fn non_null_mut(p: MutRef) -> Option<MutRef> {
+    fn nnm<T>(p: *mut T) -> Option<*mut T> {
         (!p.is_null()).then_some(p)
     }
-    fn cg_rect(x: f64, y: f64, width: f64, height: f64) -> CGRect {
-        CGRect {
-            origin: CGPoint { x, y },
-            size: CGSize { width, height },
-        }
-    }
 
-    unsafe fn read_exif_orientation(src: Ref) -> u32 {
-        let Some(props) = non_null(CGImageSourceCopyPropertiesAtIndex(src, 0, std::ptr::null()))
-        else {
+    unsafe fn exif_orient(src: Ref) -> u32 {
+        let Some(p) = nn(CGImageSourceCopyPropertiesAtIndex(src, 0, std::ptr::null())) else {
             return 1;
         };
-        let _g = CfGuard(props);
-        let val = CFDictionaryGetValue(props, kCGImagePropertyOrientation);
-        let mut o = 1i32;
-        if !val.is_null()
-            && CFNumberGetValue(val, 3, (&mut o as *mut i32).cast())
+        let (_g, v, mut o) = (
+            Cf(p),
+            CFDictionaryGetValue(p, kCGImagePropertyOrientation),
+            1i32,
+        );
+        if !v.is_null()
+            && CFNumberGetValue(v, 3, (&mut o as *mut i32).cast())
             && (1..=8).contains(&o)
         {
             o as u32
@@ -197,56 +176,8 @@ mod macos_imageio {
             1
         }
     }
-
-    unsafe fn draw_on_white(
-        data: MutRef,
-        dst: (usize, usize, usize),
-        cs: Ref,
-        info: u32,
-        img: Ref,
-        src: (usize, usize),
-        orient: u32,
-    ) -> Option<CgContextGuard> {
-        let ((dw, dh, bpr), (sw, sh)) = (dst, src);
-        let ctx = non_null_mut(CGBitmapContextCreate(data, dw, dh, 8, bpr, cs, info))?;
-        let dr = cg_rect(0.0, 0.0, dw as f64, dh as f64);
-        if info == 0 {
-            CGContextSetGrayFillColor(ctx, 1.0, 1.0);
-        } else {
-            CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
-        }
-        CGContextFillRect(ctx, dr);
-        apply_exif_orientation_ctm(ctx, orient, dw as f64, dh as f64);
-        CGContextDrawImage(ctx, cg_rect(0.0, 0.0, sw as f64, sh as f64), img);
-        Some(CgContextGuard(ctx))
-    }
-
-    fn decode_cg_image_with_orientation(bytes: &[u8]) -> Option<(CgImageGuard, u32)> {
-        if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
-            return None;
-        }
-        unsafe {
-            let cf_data = non_null(CFDataCreate(
-                std::ptr::null(),
-                bytes.as_ptr(),
-                bytes.len() as isize,
-            ))?;
-            let _dg = CfGuard(cf_data);
-            let src = non_null(CGImageSourceCreateWithData(cf_data, std::ptr::null()))?;
-            let _sg = CfGuard(src);
-            let orient = read_exif_orientation(src);
-            let img = non_null(CGImageSourceCreateImageAtIndex(src, 0, std::ptr::null()))?;
-            Some((CgImageGuard(img), orient))
-        }
-    }
-
-    #[cfg(test)]
-    pub fn image_exif_orientation(bytes: &[u8]) -> Option<u32> {
-        decode_cg_image_with_orientation(bytes).map(|(_, o)| o)
-    }
-
-    unsafe fn apply_exif_orientation_ctm(ctx: MutRef, orient: u32, w: f64, h: f64) {
-        let (tx, ty, ang, sx, sy) = match orient {
+    unsafe fn apply_ctm(c: MutRef, orient: u32, w: f64, h: f64) {
+        let (tx, ty, a, sx, sy) = match orient {
             2 => (w, 0.0, 0.0, -1.0, 1.0),
             3 => (w, h, PI, 1.0, 1.0),
             4 => (0.0, h, 0.0, 1.0, -1.0),
@@ -257,17 +188,73 @@ mod macos_imageio {
             _ => return,
         };
         if tx != 0.0 || ty != 0.0 {
-            CGContextTranslateCTM(ctx, tx, ty);
+            CGContextTranslateCTM(c, tx, ty);
         }
-        if ang != 0.0 {
-            CGContextRotateCTM(ctx, ang);
+        if a != 0.0 {
+            CGContextRotateCTM(c, a);
         }
         if sx != 1.0 || sy != 1.0 {
-            CGContextScaleCTM(ctx, sx, sy);
+            CGContextScaleCTM(c, sx, sy);
         }
     }
-
-    fn decode_grayscale_from_cg(img: Ref, orient: u32) -> Option<super::GrayImage> {
+    unsafe fn draw_on_white(
+        data: MutRef,
+        (dw, dh, bpr): (usize, usize, usize),
+        cs: Ref,
+        info: u32,
+        img: Ref,
+        (sw, sh): (usize, usize),
+        orient: u32,
+    ) -> Option<CgCtx> {
+        let c = nnm(CGBitmapContextCreate(data, dw, dh, 8, bpr, cs, info))?;
+        if info == 0 {
+            CGContextSetGrayFillColor(c, 1.0, 1.0);
+        } else {
+            CGContextSetRGBFillColor(c, 1.0, 1.0, 1.0, 1.0);
+        }
+        CGContextFillRect(
+            c,
+            CGRect {
+                x: 0.0,
+                y: 0.0,
+                w: dw as f64,
+                h: dh as f64,
+            },
+        );
+        apply_ctm(c, orient, dw as f64, dh as f64);
+        CGContextDrawImage(
+            c,
+            CGRect {
+                x: 0.0,
+                y: 0.0,
+                w: sw as f64,
+                h: sh as f64,
+            },
+            img,
+        );
+        Some(CgCtx(c))
+    }
+    fn decode_cg(bytes: &[u8]) -> Option<(CgImg, u32)> {
+        if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
+            return None;
+        }
+        unsafe {
+            let d = nn(CFDataCreate(
+                std::ptr::null(),
+                bytes.as_ptr(),
+                bytes.len() as isize,
+            ))?;
+            let _dg = Cf(d);
+            let s = nn(CGImageSourceCreateWithData(d, std::ptr::null()))?;
+            let _sg = Cf(s);
+            let orient = exif_orient(s);
+            Some((
+                CgImg(nn(CGImageSourceCreateImageAtIndex(s, 0, std::ptr::null()))?),
+                orient,
+            ))
+        }
+    }
+    fn decode_gray_cg(img: Ref, orient: u32) -> Option<super::GrayImage> {
         unsafe {
             let (sw, sh) = (CGImageGetWidth(img), CGImageGetHeight(img));
             if sw == 0 || sh == 0 || sw > 8192 || sh > 8192 {
@@ -278,10 +265,12 @@ mod macos_imageio {
             } else {
                 (sw, sh)
             };
-            let mut pixels = vec![255u8; dw.checked_mul(dh)?];
-            let cs = non_null(CGColorSpaceCreateDeviceGray())?;
-            let _csg = CgColorSpaceGuard(cs);
-            let _ctxg = draw_on_white(
+            let (mut pixels, cs) = (
+                vec![255u8; dw.checked_mul(dh)?],
+                nn(CGColorSpaceCreateDeviceGray())?,
+            );
+            let _cs = CgCs(cs);
+            let _ctx = draw_on_white(
                 pixels.as_mut_ptr().cast(),
                 (dw, dh, dw),
                 cs,
@@ -297,13 +286,6 @@ mod macos_imageio {
             })
         }
     }
-
-    pub fn decode_grayscale(bytes: &[u8]) -> Option<super::GrayImage> {
-        let (img, orient) = decode_cg_image_with_orientation(bytes)?;
-        decode_grayscale_from_cg(img.0, orient)
-    }
-
-    /// Crop upright (EXIF == 1) `CGImageRef` to 8-bit sRGB JPEG over opaque white.
     fn crop_cg_to_jpeg(
         img: Ref,
         orient: u32,
@@ -327,104 +309,101 @@ mod macos_imageio {
             {
                 return None;
             }
-            let cropped = non_null(CGImageCreateWithImageInRect(
+            let cr = CgImg(nn(CGImageCreateWithImageInRect(
                 img,
-                cg_rect(f64::from(x), f64::from(y), f64::from(w), f64::from(h)),
-            ))?;
-            let _cg = CgImageGuard(cropped);
-            let (wu, hu) = (w as usize, h as usize);
-            let bpr = wu.checked_mul(4)?;
+                CGRect {
+                    x: x as f64,
+                    y: y as f64,
+                    w: w as f64,
+                    h: h as f64,
+                },
+            ))?);
+            let ((wu, hu), bpr) = ((w as usize, h as usize), (w as usize).checked_mul(4)?);
             let mut rgbx = vec![255u8; bpr.checked_mul(hu)?];
             let srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            let cs = non_null(if !srgb.is_null() {
-                srgb
-            } else {
+            let cs = CgCs(nn(if srgb.is_null() {
                 CGColorSpaceCreateDeviceRGB()
-            })?;
-            let _csg = CgColorSpaceGuard(cs);
-            let ctxg = draw_on_white(
+            } else {
+                srgb
+            })?);
+            let ctx = draw_on_white(
                 rgbx.as_mut_ptr().cast(),
                 (wu, hu, bpr),
-                cs,
+                cs.0,
                 5,
-                cropped,
+                cr.0,
                 (wu, hu),
                 1,
             )?;
-            let norm = non_null(CGBitmapContextCreateImage(ctxg.0))?;
-            let _ng = CgImageGuard(norm);
-            let out_data = non_null_mut(CFDataCreateMutable(std::ptr::null(), 0))?;
-            let _og = CfGuard(out_data as Ref);
-            let uti = non_null(CFStringCreateWithCString(
+            let norm = CgImg(nn(CGBitmapContextCreateImage(ctx.0))?);
+            let out = nnm(CFDataCreateMutable(std::ptr::null(), 0))?;
+            let _og = Cf(out as Ref);
+            let uti = Cf(nn(CFStringCreateWithCString(
                 std::ptr::null(),
                 c"public.jpeg".as_ptr(),
                 0x0800_0100,
-            ))?;
-            let _ug = CfGuard(uti);
-            let dst = non_null_mut(CGImageDestinationCreateWithData(
-                out_data,
-                uti,
+            ))?);
+            let dst = nnm(CGImageDestinationCreateWithData(
+                out,
+                uti.0,
                 1,
                 std::ptr::null(),
             ))?;
-            let _dg = CfGuard(dst as Ref);
+            let _dg = Cf(dst as Ref);
             let q = quality.clamp(0.1, 1.0);
-            let num = CFNumberCreate(std::ptr::null(), 13, (&q as *const f64).cast());
-            let _numg = CfGuard(num);
-            let props = if !num.is_null() {
+            let num = Cf(CFNumberCreate(
+                std::ptr::null(),
+                13,
+                (&q as *const f64).cast(),
+            ));
+            let props = Cf(if num.0.is_null() {
+                std::ptr::null()
+            } else {
                 CFDictionaryCreate(
                     std::ptr::null(),
                     [kCGImageDestinationLossyCompressionQuality].as_ptr(),
-                    [num].as_ptr(),
+                    [num.0].as_ptr(),
                     1,
                     &raw const kCFTypeDictionaryKeyCallBacks,
                     &raw const kCFTypeDictionaryValueCallBacks,
                 )
-            } else {
-                std::ptr::null()
-            };
-            let _pg = CfGuard(props);
-            CGImageDestinationAddImage(dst, norm, props);
+            });
+            CGImageDestinationAddImage(dst, norm.0, props.0);
             if !CGImageDestinationFinalize(dst) {
                 return None;
             }
-            let (len, ptr) = (
-                CFDataGetLength(out_data as Ref),
-                CFDataGetBytePtr(out_data as Ref),
-            );
+            let (len, ptr) = (CFDataGetLength(out as Ref), CFDataGetBytePtr(out as Ref));
             (!ptr.is_null() && len > 0)
                 .then(|| std::slice::from_raw_parts(ptr, len as usize).to_vec())
         }
     }
-
     #[cfg(test)]
-    pub fn crop_to_jpeg(
-        bytes: &[u8],
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-        quality: f64,
-    ) -> Option<Vec<u8>> {
-        let (img, orient) = decode_cg_image_with_orientation(bytes)?;
-        crop_cg_to_jpeg(img.0, orient, x, y, w, h, quality)
+    pub fn image_exif_orientation(bytes: &[u8]) -> Option<u32> {
+        decode_cg(bytes).map(|(_, o)| o)
     }
-
+    #[cfg(test)]
+    pub fn crop_to_jpeg(bytes: &[u8], x: u32, y: u32, w: u32, h: u32, q: f64) -> Option<Vec<u8>> {
+        let (i, o) = decode_cg(bytes)?;
+        crop_cg_to_jpeg(i.0, o, x, y, w, h, q)
+    }
+    pub fn decode_grayscale(bytes: &[u8]) -> Option<super::GrayImage> {
+        let (i, o) = decode_cg(bytes)?;
+        decode_gray_cg(i.0, o)
+    }
     pub fn auto_crop_margins(
         bytes: &[u8],
-        pad_px: u32,
-        min_save_ratio: f32,
+        pad: u32,
+        min_save: f32,
     ) -> Option<(Vec<u8>, super::MarginCropTransform)> {
-        let (img, orient) = decode_cg_image_with_orientation(bytes)?;
-        if orient != 1 {
+        let (i, o) = decode_cg(bytes)?;
+        if o != 1 {
             return None;
         }
-        let gray = decode_grayscale_from_cg(img.0, orient)?;
-        let tf = super::detect_whitespace_margin_crop(&gray, pad_px, min_save_ratio)?;
-        let jpeg = crop_cg_to_jpeg(
-            img.0, orient, tf.crop_x, tf.crop_y, tf.crop_w, tf.crop_h, 0.88,
-        )?;
-        Some((jpeg, tf))
+        let tf = super::detect_whitespace_margin_crop(&decode_gray_cg(i.0, o)?, pad, min_save)?;
+        Some((
+            crop_cg_to_jpeg(i.0, o, tf.crop_x, tf.crop_y, tf.crop_w, tf.crop_h, 0.88)?,
+            tf,
+        ))
     }
 }
 
@@ -441,21 +420,24 @@ pub fn decode_image_grayscale(bytes: &[u8]) -> Option<GrayImage> {
     }
 }
 
-/// Estimate page background luminance from border pixels and build an ink mask
-/// (`1` = foreground ink, `0` = background).
 fn build_foreground_mask(gray: &GrayImage) -> (Vec<u8>, u8) {
-    let (w, h) = (gray.width as usize, gray.height as usize);
-    let (mut hist, mut cnt) = ([0u32; 256], 0u32);
+    let ((w, h), mut hist, mut cnt) = (
+        (gray.width as usize, gray.height as usize),
+        [0u32; 256],
+        0u32,
+    );
+    let mut add = |i: usize| {
+        hist[gray.pixels[i] as usize] += 1;
+        cnt += 1;
+    };
     if w > 0 && h > 0 {
         for x in 0..w {
-            hist[gray.pixels[x] as usize] += 1;
-            hist[gray.pixels[(h - 1) * w + x] as usize] += 1;
-            cnt += 2;
+            add(x);
+            add((h - 1) * w + x);
         }
         for y in 1..h.saturating_sub(1) {
-            hist[gray.pixels[y * w] as usize] += 1;
-            hist[gray.pixels[y * w + w - 1] as usize] += 1;
-            cnt += 2;
+            add(y * w);
+            add(y * w + w - 1);
         }
     }
     let (mut acc, mut bg) = (0u32, 255u8);
@@ -467,12 +449,13 @@ fn build_foreground_mask(gray: &GrayImage) -> (Vec<u8>, u8) {
         }
     }
     let (bg_i, thresh) = (i16::from(bg), if bg >= 230 { 18 } else { 15 });
-    let mask = gray
-        .pixels
-        .iter()
-        .map(|&px| u8::from((i16::from(px) - bg_i).abs() > thresh))
-        .collect();
-    (mask, bg)
+    (
+        gray.pixels
+            .iter()
+            .map(|&px| u8::from((i16::from(px) - bg_i).abs() > thresh))
+            .collect(),
+        bg,
+    )
 }
 
 pub fn detect_whitespace_margin_crop(
@@ -484,25 +467,27 @@ pub fn detect_whitespace_margin_crop(
     if w < 128 || h < 128 || gray.pixels.len() < w * h {
         return None;
     }
-    let (mask, _) = build_foreground_mask(gray);
-    let (min_row, min_col) = ((w / 500).max(2), (h / 500).max(2));
-    let (mut y0, mut y1) = (None, 0usize);
+    let ((mask, _), min_row, min_col) = (
+        build_foreground_mask(gray),
+        (w / 500).max(2),
+        (h / 500).max(2),
+    );
+    let (mut y0, mut y1, mut cols) = (None, 0usize, vec![0usize; w]);
     for y in 0..h {
-        let sum: usize = mask[y * w..(y + 1) * w].iter().map(|&v| v as usize).sum();
-        if sum > min_row {
+        let row = &mask[y * w..(y + 1) * w];
+        if row.iter().map(|&v| v as usize).sum::<usize>() > min_row {
             y0.get_or_insert(y);
             y1 = y + 1;
+            for (c, &v) in cols.iter_mut().zip(row) {
+                *c += v as usize;
+            }
         }
     }
-    let y0 = y0?;
-    let mut cols = vec![0usize; w];
-    for y in y0..y1 {
-        for (x, &v) in mask[y * w..(y + 1) * w].iter().enumerate() {
-            cols[x] += v as usize;
-        }
-    }
-    let x0 = cols.iter().position(|&c| c > min_col)?;
-    let x1 = cols.iter().rposition(|&c| c > min_col)? + 1;
+    let (y0, x0, x1) = (
+        y0?,
+        cols.iter().position(|&c| c > min_col)?,
+        cols.iter().rposition(|&c| c > min_col)? + 1,
+    );
     let pad = pad_px as usize;
     let (cx0, cy0, cx1, cy1) = (
         x0.saturating_sub(pad),
@@ -510,8 +495,10 @@ pub fn detect_whitespace_margin_crop(
         (x1 + pad).min(w),
         (y1 + pad).min(h),
     );
-    let (cw, ch) = (cx1 - cx0, cy1 - cy0);
-    let saved = 1.0 - (cw * ch) as f32 / (w * h) as f32;
+    let ((cw, ch), saved) = (
+        (cx1 - cx0, cy1 - cy0),
+        1.0 - ((cx1 - cx0) * (cy1 - cy0)) as f32 / (w * h) as f32,
+    );
     (cw >= 64 && ch >= 64 && saved >= min_save_ratio).then_some(MarginCropTransform {
         x0: cx0 as f32 / w as f32,
         y0: cy0 as f32 / h as f32,
@@ -547,37 +534,33 @@ pub fn auto_crop_image_margins(
 /// Fast table-grid detector (`h_rules >= 3 || (h_rules >= 2 && v_rules >= 3)`).
 #[allow(dead_code)]
 pub fn has_visual_table_grid(bytes: &[u8]) -> bool {
-    let Some(gray) = decode_image_grayscale(bytes) else {
+    let Some(g) = decode_image_grayscale(bytes) else {
         return false;
     };
-    let (w, h) = (gray.width as usize, gray.height as usize);
-    if w < 32 || h < 32 || gray.pixels.len() < w * h {
+    let (w, h) = (g.width as usize, g.height as usize);
+    if w < 32 || h < 32 || g.pixels.len() < w * h {
         return false;
     }
-    let (mask, _) = build_foreground_mask(&gray);
-    fn count_rules(len: usize, max_t: usize, mut is_rule: impl FnMut(usize) -> bool) -> usize {
-        let (mut n, mut i) = (0usize, 0usize);
+    let (mask, _) = build_foreground_mask(&g);
+    let count = |len: usize, max_t: usize, is_r: &mut dyn FnMut(usize) -> bool| {
+        let (mut n, mut i) = (0, 0);
         while i < len {
-            if !is_rule(i) {
+            if !is_r(i) {
                 i += 1;
                 continue;
             }
             let s = i;
-            while i + 1 < len && is_rule(i + 1) {
+            while i + 1 < len && is_r(i + 1) {
                 i += 1;
             }
-            let end = i + 1;
-            if end - s <= max_t {
-                n += 1;
-                i = end + 6;
-            } else {
-                i = end;
-            }
+            let ok = i + 1 - s <= max_t;
+            n += usize::from(ok);
+            i += if ok { 7 } else { 1 };
         }
         n
-    }
-    fn has_run(len: usize, min_r: usize, mut at: impl FnMut(usize) -> u8) -> bool {
-        let (mut run, mut gap) = (0usize, 0usize);
+    };
+    fn has_run(len: usize, min_r: usize, at: impl Fn(usize) -> u8) -> bool {
+        let (mut run, mut gap) = (0, 0);
         for k in 0..len {
             if at(k) != 0 {
                 run += 1 + gap;
@@ -588,23 +571,91 @@ pub fn has_visual_table_grid(bytes: &[u8]) -> bool {
             } else if run > 0 && gap < 2 {
                 gap += 1;
             } else {
-                run = 0;
-                gap = 0;
+                (run, gap) = (0, 0);
             }
         }
         false
     }
     let (min_h, min_v) = ((w * 25 / 100).max(16), (h * 10 / 100).max(16));
-    let h_rules = count_rules(h, (h / 40).clamp(10, 24), |y| {
+    let hr = count(h, (h / 40).clamp(10, 24), &mut |y| {
         has_run(w, min_h, |x| mask[y * w + x])
     });
-    if h_rules >= 3 {
-        return true;
+    hr >= 3
+        || (hr >= 2
+            && count(w, (w / 40).clamp(10, 24), &mut |x| {
+                has_run(h, min_v, |y| mask[y * w + x])
+            }) >= 3)
+}
+
+/// Detects whether significant text-like ink regions (e.g., display equations silently omitted by
+/// Apple Vision) lie interior to the document's text span outside all `covered` boxes.
+pub fn has_uncovered_ink_region(bytes: &[u8], covered: &[[f32; 4]]) -> bool {
+    let Some(gray) = decode_image_grayscale(bytes) else {
+        return false;
+    };
+    let (w, h) = (gray.width as usize, gray.height as usize);
+    if w < 64 || h < 64 || gray.pixels.len() < w * h || covered.is_empty() {
+        return false;
     }
-    h_rules >= 2
-        && count_rules(w, (w / 40).clamp(10, 24), |x| {
-            has_run(h, min_v, |y| mask[y * w + x])
-        }) >= 3
+    let (y_min, y_max) = (
+        covered.iter().map(|b| b[1]).fold(1.0_f32, f32::min),
+        covered.iter().map(|b| b[3]).fold(0.0_f32, f32::max),
+    );
+    if y_max - y_min < 0.15 {
+        return false;
+    }
+    const GW: usize = 32;
+    const GH: usize = 96;
+    let ((mask, _), pad_x, pad_y) = (build_foreground_mask(&gray), 0.010_f32, 0.005_f32);
+    let (mut grid, mut row_hits, mut cov) = ([0u32; GW * GH], [0u32; GW * GH], [false; GW * GH]);
+    for gy in 0..GH {
+        let (cy0, cy1) = (gy as f32 / GH as f32, (gy + 1) as f32 / GH as f32);
+        let out_int = cy1 <= y_min + 0.01 || cy0 >= y_max - 0.01;
+        for gx in 0..GW {
+            let (cx0, cx1) = (gx as f32 / GW as f32, (gx + 1) as f32 / GW as f32);
+            cov[gy * GW + gx] = out_int
+                || covered.iter().any(|b| {
+                    cx0 <= b[2] + pad_x
+                        && cx1 >= b[0] - pad_x
+                        && cy0 <= b[3] + pad_y
+                        && cy1 >= b[1] - pad_y
+                });
+        }
+    }
+    for y in 0..h {
+        let (gy, mut seen) = ((y * GH / h).min(GH - 1), 0u32);
+        for (x, &m) in mask[y * w..(y + 1) * w].iter().enumerate() {
+            let gx = (x * GW / w).min(GW - 1);
+            let idx = gy * GW + gx;
+            if m == 0 || cov[idx] {
+                continue;
+            }
+            grid[idx] += 1;
+            if seen & (1u32 << gx) == 0 {
+                seen |= 1u32 << gx;
+                row_hits[idx] += 1;
+            }
+        }
+    }
+    let cell_px = ((w / GW).max(1) * (h / GH).max(1)) as u32;
+    let (min_cell_ink, max_cell_ink) = ((cell_px / 22).max(8), (cell_px * 60 / 100).max(20));
+    for gy in 0..GH {
+        let (mut run, mut run_ink) = (0usize, 0u32);
+        for gx in 0..GW {
+            let idx = gy * GW + gx;
+            let ink = grid[idx];
+            if ink >= min_cell_ink && ink <= max_cell_ink && row_hits[idx] >= 4 {
+                run += 1;
+                run_ink += ink;
+                if run >= 4 && run_ink >= 80 {
+                    return true;
+                }
+            } else {
+                (run, run_ink) = (0, 0);
+            }
+        }
+    }
+    false
 }
 
 /// Visual ink region detected in image space via recursive XY-cut projection profiles.
@@ -615,45 +666,42 @@ pub struct VisualRegion {
     pub is_wide_grid: bool,
 }
 
-fn split_projection_runs(proj: &[usize], min_gap: usize, min_run: usize) -> Vec<(usize, usize)> {
-    let n = proj.len();
-    let mut spans = Vec::new();
-    let mut i = 0;
+fn split_runs(proj: &[usize], min_gap: usize, min_run: usize) -> Vec<(usize, usize)> {
+    let (n, mut out, mut i) = (proj.len(), vec![], 0);
     while i < n {
         if proj[i] == 0 {
             i += 1;
             continue;
         }
-        let s = i;
-        let mut end = i;
+        let (s, mut end) = (i, i);
         while i < n {
             if proj[i] > 0 {
                 i += 1;
                 end = i;
             } else {
-                let g0 = i;
+                let g = i;
                 while i < n && proj[i] == 0 {
                     i += 1;
                 }
-                if i - g0 >= min_gap || i == n {
-                    end = g0;
+                if i - g >= min_gap || i == n {
+                    end = g;
                     break;
                 }
             }
         }
         if end.saturating_sub(s) >= min_run {
-            spans.push((s, end));
+            out.push((s, end));
         }
     }
-    spans
+    out
 }
-
-fn median_usize(vals: &mut [usize]) -> usize {
+fn med(vals: &mut [usize]) -> usize {
     if vals.is_empty() {
-        return 0;
+        0
+    } else {
+        vals.sort_unstable();
+        vals[vals.len() / 2]
     }
-    vals.sort_unstable();
-    vals[vals.len() / 2]
 }
 
 struct XyCtx<'a> {
@@ -662,7 +710,6 @@ struct XyCtx<'a> {
     fh: usize,
     out: Vec<(usize, usize, usize, usize, usize)>,
 }
-
 impl<'a> XyCtx<'a> {
     fn tight(
         &self,
@@ -671,25 +718,25 @@ impl<'a> XyCtx<'a> {
         x1: usize,
         y1: usize,
     ) -> Option<(usize, usize, usize, usize, usize)> {
-        let (mut mx0, mut mx1, mut my0, mut my1, mut ink) = (x1, x0, y1, y0, 0usize);
+        let (mut a, mut b, mut c, mut d, mut ink) = (x1, x0, y1, y0, 0usize);
         for y in y0..y1 {
             for (dx, &v) in self.mask[y * self.fw + x0..y * self.fw + x1]
                 .iter()
                 .enumerate()
             {
                 if v != 0 {
-                    let ax = x0 + dx;
-                    mx0 = mx0.min(ax);
-                    mx1 = mx1.max(ax + 1);
-                    my0 = my0.min(y);
-                    my1 = my1.max(y + 1);
-                    ink += 1;
+                    (a, b, c, d, ink) = (
+                        a.min(x0 + dx),
+                        b.max(x0 + dx + 1),
+                        c.min(y),
+                        d.max(y + 1),
+                        ink + 1,
+                    );
                 }
             }
         }
-        (ink > 0 && mx1 > mx0 && my1 > my0).then_some((mx0, my0, mx1, my1, ink))
+        (ink > 0 && b > a && d > c).then_some((a, c, b, d, ink))
     }
-
     fn split_h(
         &mut self,
         tx0: usize,
@@ -702,7 +749,6 @@ impl<'a> XyCtx<'a> {
             self.recurse(tx0, ty0 + a, tx1, ty0 + b, depth + 1);
         }
     }
-
     fn recurse(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, depth: u8) {
         let Some((tx0, ty0, tx1, ty1, ink)) = self.tight(x0, y0, x1, y1) else {
             return;
@@ -712,50 +758,52 @@ impl<'a> XyCtx<'a> {
             self.out.push((tx0, ty0, tx1, ty1, ink));
             return;
         }
-        let (mut rproj, mut cproj) = (vec![0usize; bh], vec![0usize; bw]);
-        for (y, rp) in rproj.iter_mut().enumerate() {
+        let (mut rp, mut cp) = (vec![0usize; bh], vec![0usize; bw]);
+        for (y, r) in rp.iter_mut().enumerate() {
             for (x, &v) in self.mask[(ty0 + y) * self.fw + tx0..(ty0 + y) * self.fw + tx1]
                 .iter()
                 .enumerate()
             {
                 if v != 0 {
-                    *rp += 1;
-                    cproj[x] += 1;
+                    *r += 1;
+                    cp[x] += 1;
                 }
             }
         }
         if depth == 0 {
-            let hs = split_projection_runs(&rproj, (bh / 40).max(14), 6);
+            let hs = split_runs(&rp, (bh / 40).max(14), 6);
             if hs.len() > 1 {
                 return self.split_h(tx0, ty0, tx1, hs, depth);
             }
         }
-        let vs = split_projection_runs(&cproj, (bw / 33).max(24), (bw * 15 / 100).max(40));
+        let vs = split_runs(&cp, (bw / 33).max(24), (bw * 15 / 100).max(40));
         if vs.len() > 1 && bw * 100 > self.fw * 45 && bh * 100 > self.fh * 12 {
             for (a, b) in vs {
                 self.recurse(tx0 + a, ty0, tx0 + b, ty1, depth + 1);
             }
             return;
         }
-        let h_lines = split_projection_runs(&rproj, 2, 4);
-        if h_lines.len() >= 2 {
-            let mut gaps: Vec<usize> = h_lines.windows(2).map(|w| w[1].0 - w[0].1).collect();
-            let mut lhs: Vec<usize> = h_lines.iter().map(|&(a, b)| b - a).collect();
-            let para_gap = ((median_usize(&mut gaps) * 165 / 100) + 2)
-                .max(median_usize(&mut lhs) * 3 / 4)
-                .max(10);
-            let ps = split_projection_runs(&rproj, para_gap, 4);
+        let hl = split_runs(&rp, 2, 4);
+        if hl.len() >= 2 {
+            let mut g: Vec<usize> = hl.windows(2).map(|w| w[1].0 - w[0].1).collect();
+            let mut lh: Vec<usize> = hl.iter().map(|&(a, b)| b - a).collect();
+            let ps = split_runs(
+                &rp,
+                ((med(&mut g) * 165 / 100) + 2)
+                    .max(med(&mut lh) * 3 / 4)
+                    .max(10),
+                4,
+            );
             if ps.len() > 1 {
                 return self.split_h(tx0, ty0, tx1, ps, depth);
             }
         }
         if bh * 100 > bw * 115 {
-            let v_lines = split_projection_runs(&cproj, 3, 6);
-            if v_lines.len() >= 2 {
-                let mut vg: Vec<usize> = v_lines.windows(2).map(|w| w[1].0 - w[0].1).collect();
-                let vp =
-                    split_projection_runs(&cproj, (median_usize(&mut vg) * 140 / 100).max(10), 6);
-                for (a, b) in if vp.len() >= 2 { vp } else { v_lines } {
+            let vl = split_runs(&cp, 3, 6);
+            if vl.len() >= 2 {
+                let mut vg: Vec<usize> = vl.windows(2).map(|w| w[1].0 - w[0].1).collect();
+                let vp = split_runs(&cp, (med(&mut vg) * 140 / 100).max(10), 6);
+                for (a, b) in if vp.len() >= 2 { vp } else { vl } {
                     if let Some(tb) = self.tight(tx0 + a, ty0, tx0 + b, ty1) {
                         self.out.push(tb);
                     }
@@ -771,14 +819,14 @@ impl<'a> XyCtx<'a> {
 pub fn detect_visual_layout_regions(gray: &GrayImage) -> Vec<VisualRegion> {
     let (w, h) = (gray.width as usize, gray.height as usize);
     if w < 16 || h < 16 || gray.pixels.len() < w * h {
-        return Vec::new();
+        return vec![];
     }
     let (mask, _) = build_foreground_mask(gray);
     let mut ctx = XyCtx {
         mask: &mask,
         fw: w,
         fh: h,
-        out: Vec::new(),
+        out: vec![],
     };
     ctx.recurse(0, 0, w, h, 0);
     let (wf, hf) = (w as f32, h as f32);
@@ -789,7 +837,7 @@ pub fn detect_visual_layout_regions(gray: &GrayImage) -> Vec<VisualRegion> {
                 return None;
             }
             let (bw, bh) = (x1 - x0, y1 - y0);
-            let rule_rows = (y0..y1)
+            let rules = (y0..y1)
                 .filter(|&y| {
                     mask[y * w + x0..y * w + x1]
                         .iter()
@@ -799,35 +847,33 @@ pub fn detect_visual_layout_regions(gray: &GrayImage) -> Vec<VisualRegion> {
                         >= bw * 65
                 })
                 .count();
-            let nx0 = (x0 as f32 / wf).clamp(0.0, 0.998);
-            let ny0 = (y0 as f32 / hf).clamp(0.0, 0.998);
-            let bbox = NormalizedRect::clamped(
-                nx0,
-                ny0,
-                (x1 as f32 / wf).clamp(nx0 + 0.001, 1.0),
-                (y1 as f32 / hf).clamp(ny0 + 0.001, 1.0),
-            )
-            .ok()?;
+            let (nx0, ny0) = (
+                (x0 as f32 / wf).clamp(0.0, 0.998),
+                (y0 as f32 / hf).clamp(0.0, 0.998),
+            );
             Some(VisualRegion {
-                bbox,
+                bbox: NormalizedRect::clamped(
+                    nx0,
+                    ny0,
+                    (x1 as f32 / wf).clamp(nx0 + 0.001, 1.0),
+                    (y1 as f32 / hf).clamp(ny0 + 0.001, 1.0),
+                )
+                .ok()?,
                 ink_pixels: ink,
-                is_wide_grid: rule_rows >= 2 && bw * 100 >= w * 35 && bh >= 40,
+                is_wide_grid: rules >= 2 && bw * 100 >= w * 35 && bh >= 40,
             })
         })
         .collect()
 }
 
 pub fn is_placeholder_rect(r: NormalizedRect) -> bool {
-    (r.x0 - 0.05).abs() < 1e-4
-        && (r.y0 - 0.05).abs() < 1e-4
-        && (r.x1 - 0.95).abs() < 1e-4
-        && (r.y1 - 0.95).abs() < 1e-4
+    [(r.x0, 0.05), (r.y0, 0.05), (r.x1, 0.95), (r.y1, 0.95)]
+        .into_iter()
+        .all(|(a, b)| (a - b).abs() < 1e-4)
 }
-
 fn is_fixed_image_block(b: &DocumentBlock) -> bool {
     matches!(b.block_type, BlockType::Image | BlockType::Chart) && !is_placeholder_rect(b.bbox)
 }
-
 fn merge_rects(rects: &[NormalizedRect]) -> Option<NormalizedRect> {
     let f = *rects.first()?;
     let (x0, y0, x1, y1) = rects[1..].iter().fold((f.x0, f.y0, f.x1, f.y1), |a, r| {
@@ -835,8 +881,7 @@ fn merge_rects(rects: &[NormalizedRect]) -> Option<NormalizedRect> {
     });
     NormalizedRect::clamped(x0, y0, x1, y1).ok()
 }
-
-fn block_visual_weight(blk: &DocumentBlock) -> f32 {
+fn block_weight(blk: &DocumentBlock) -> f32 {
     let n = blk.text.chars().count() as f32;
     match blk.block_type {
         BlockType::Table => (n * 1.4).max(120.0),
@@ -845,16 +890,16 @@ fn block_visual_weight(blk: &DocumentBlock) -> f32 {
         _ => n.max(20.0),
     }
 }
-
 fn split_rect_proportionally(rect: NormalizedRect, weights: &[f32]) -> Vec<NormalizedRect> {
-    let n = weights.len();
-    let (rw, rh) = (rect.x1 - rect.x0, rect.y1 - rect.y0);
+    let (n, rw, rh) = (weights.len(), rect.x1 - rect.x0, rect.y1 - rect.y0);
     if n <= 1 || rw <= 2e-4 || rh <= 2e-4 {
         return vec![rect; n];
     }
-    let total = weights.iter().sum::<f32>().max(1.0);
-    let vertical = rh > rw * 1.35 && rw < 0.45;
-    let mut acc = 0.0_f32;
+    let (total, vert, mut acc) = (
+        weights.iter().sum::<f32>().max(1.0),
+        rh > rw * 1.35 && rw < 0.45,
+        0.0_f32,
+    );
     weights
         .iter()
         .enumerate()
@@ -862,7 +907,7 @@ fn split_rect_proportionally(rect: NormalizedRect, weights: &[f32]) -> Vec<Norma
             let f0 = acc / total;
             acc += w;
             let f1 = if i + 1 == n { 1.0 } else { acc / total };
-            let r = if vertical {
+            if vert {
                 let x0 = (rect.x0 + rw * f0).clamp(rect.x0, rect.x1);
                 NormalizedRect::clamped(
                     x0,
@@ -878,15 +923,15 @@ fn split_rect_proportionally(rect: NormalizedRect, weights: &[f32]) -> Vec<Norma
                     rect.x1,
                     (rect.y0 + rh * f1).clamp(y0, rect.y1),
                 )
-            };
-            r.unwrap_or(rect)
+            }
+            .unwrap_or(rect)
         })
         .collect()
 }
-
-fn partition_by_cumulative_weights(src: &[f32], dst: &[f32]) -> Vec<(usize, usize)> {
-    let (m, n) = (src.len(), dst.len());
-    let (s_tot, d_tot) = (
+fn partition_weights(src: &[f32], dst: &[f32]) -> Vec<(usize, usize)> {
+    let (m, n, s_tot, d_tot) = (
+        src.len(),
+        dst.len(),
         src.iter().sum::<f32>().max(1.0),
         dst.iter().sum::<f32>().max(1.0),
     );
@@ -897,14 +942,13 @@ fn partition_by_cumulative_weights(src: &[f32], dst: &[f32]) -> Vec<(usize, usiz
         let end = if idx + 1 == m {
             n
         } else {
-            let target = s_cum / s_tot;
-            let (mut best, mut best_err, mut d_cum) = ((start + 1).min(max_end), f32::MAX, d_pre);
+            let (target, mut best, mut best_err, mut d_cum) =
+                (s_cum / s_tot, (start + 1).min(max_end), f32::MAX, d_pre);
             for cand in (start + 1)..=max_end {
                 d_cum += dst[cand - 1];
                 let err = (d_cum / d_tot - target).abs();
                 if err < best_err {
-                    best_err = err;
-                    best = cand;
+                    (best, best_err) = (cand, err);
                 }
             }
             best
@@ -915,26 +959,17 @@ fn partition_by_cumulative_weights(src: &[f32], dst: &[f32]) -> Vec<(usize, usiz
     }
     out
 }
-
-fn place_adjacent_to_anchor(
-    blocks: &mut [DocumentBlock],
-    t_slice: &[usize],
-    anchor: NormalizedRect,
-    above: bool,
-) {
+fn place_adj(blocks: &mut [DocumentBlock], ts: &[usize], anchor: NormalizedRect, above: bool) {
     let (y0, y1) = if above {
-        let top = anchor.y0.max(0.02);
-        ((top - 0.08).max(0.01), top)
+        let t = anchor.y0.max(0.02);
+        ((t - 0.08).max(0.01), t)
     } else {
-        let bot = anchor.y1.min(0.98);
-        (bot, (bot + 0.08).min(0.99))
+        let b = anchor.y1.min(0.98);
+        (b, (b + 0.08).min(0.99))
     };
     let rect = NormalizedRect::clamped(anchor.x0, y0, anchor.x1, y1).unwrap_or(anchor);
-    let ws: Vec<f32> = t_slice
-        .iter()
-        .map(|&bi| block_visual_weight(&blocks[bi]))
-        .collect();
-    for (&bi, r) in t_slice.iter().zip(split_rect_proportionally(rect, &ws)) {
+    let ws: Vec<f32> = ts.iter().map(|&bi| block_weight(&blocks[bi])).collect();
+    for (&bi, r) in ts.iter().zip(split_rect_proportionally(rect, &ws)) {
         blocks[bi].bbox = r;
     }
 }
@@ -953,7 +988,7 @@ pub fn localize_markdown_blocks_from_image(
     if regions.is_empty() || targets.is_empty() {
         return 0;
     }
-    let fixed_imgs: Vec<NormalizedRect> = blocks
+    let imgs: Vec<NormalizedRect> = blocks
         .iter()
         .filter(|b| is_fixed_image_block(b))
         .map(|b| b.bbox)
@@ -962,11 +997,12 @@ pub fn localize_markdown_blocks_from_image(
         .iter()
         .copied()
         .filter(|reg| {
-            !fixed_imgs.iter().any(|im| {
+            !imgs.iter().any(|im| {
                 let b = reg.bbox;
-                let inter = (b.x1.min(im.x1) - b.x0.max(im.x0)).max(0.0)
-                    * (b.y1.min(im.y1) - b.y0.max(im.y0)).max(0.0);
-                inter / ((b.x1 - b.x0) * (b.y1 - b.y0)).max(1e-6) > 0.65
+                ((b.x1.min(im.x1) - b.x0.max(im.x0)).max(0.0)
+                    * (b.y1.min(im.y1) - b.y0.max(im.y0)).max(0.0))
+                    / ((b.x1 - b.x0) * (b.y1 - b.y0)).max(1e-6)
+                    > 0.65
             })
         })
         .collect();
@@ -981,69 +1017,66 @@ pub fn localize_markdown_blocks_from_image(
             return;
         }
         if ts.len() == rs.len() {
-            for (&bi, reg) in ts.iter().zip(rs) {
-                blocks[bi].bbox = reg.bbox;
+            for (&bi, r) in ts.iter().zip(rs) {
+                blocks[bi].bbox = r.bbox;
             }
             return;
         }
-        let bw: Vec<f32> = ts
-            .iter()
-            .map(|&bi| block_visual_weight(&blocks[bi]))
-            .collect();
-        let rw: Vec<f32> = rs.iter().map(|r| (r.ink_pixels as f32).max(1.0)).collect();
+        let (bw, rw): (Vec<f32>, Vec<f32>) = (
+            ts.iter().map(|&bi| block_weight(&blocks[bi])).collect(),
+            rs.iter().map(|r| (r.ink_pixels as f32).max(1.0)).collect(),
+        );
         if rs.len() > ts.len() {
-            for (&bi, (a, b)) in ts.iter().zip(partition_by_cumulative_weights(&bw, &rw)) {
-                let rects: Vec<NormalizedRect> = rs[a..b].iter().map(|r| r.bbox).collect();
-                if let Some(merged) = merge_rects(&rects) {
-                    blocks[bi].bbox = merged;
+            for (&bi, (a, b)) in ts.iter().zip(partition_weights(&bw, &rw)) {
+                if let Some(mg) = merge_rects(&rs[a..b].iter().map(|r| r.bbox).collect::<Vec<_>>())
+                {
+                    blocks[bi].bbox = mg;
                 }
             }
         } else {
-            for (reg, (a, b)) in rs.iter().zip(partition_by_cumulative_weights(&rw, &bw)) {
+            for (r, (a, b)) in rs.iter().zip(partition_weights(&rw, &bw)) {
                 for (&bi, sub) in ts[a..b]
                     .iter()
-                    .zip(split_rect_proportionally(reg.bbox, &bw[a..b]))
+                    .zip(split_rect_proportionally(r.bbox, &bw[a..b]))
                 {
                     blocks[bi].bbox = sub;
                 }
             }
         }
     };
-    let table_t: Vec<usize> = targets
+    let tbls: Vec<usize> = targets
         .iter()
         .enumerate()
-        .filter_map(|(pos, &bi)| (blocks[bi].block_type == BlockType::Table).then_some(pos))
+        .filter_map(|(p, &bi)| (blocks[bi].block_type == BlockType::Table).then_some(p))
         .collect();
-    let grid_r: Vec<usize> = avail
+    let grids: Vec<usize> = avail
         .iter()
         .enumerate()
         .filter_map(|(ri, r)| r.is_wide_grid.then_some(ri))
         .collect();
-    if table_t.is_empty() || table_t.len() != grid_r.len() {
+    if tbls.is_empty() || tbls.len() != grids.len() {
         assign(blocks, &targets, &avail);
         return m;
     }
-    let (mut t_cur, mut r_cur) = (0usize, 0usize);
-    for (tp, gr) in table_t.into_iter().zip(grid_r) {
-        if tp > t_cur && gr > r_cur {
-            assign(blocks, &targets[t_cur..tp], &avail[r_cur..gr]);
-        } else if tp > t_cur {
-            place_adjacent_to_anchor(blocks, &targets[t_cur..tp], avail[gr].bbox, true);
+    let (mut tc, mut rc) = (0, 0);
+    for (tp, gr) in tbls.into_iter().zip(grids) {
+        if tp > tc && gr > rc {
+            assign(blocks, &targets[tc..tp], &avail[rc..gr]);
+        } else if tp > tc {
+            place_adj(blocks, &targets[tc..tp], avail[gr].bbox, true);
         }
         blocks[targets[tp]].bbox = avail[gr].bbox;
-        t_cur = tp + 1;
-        r_cur = gr + 1;
+        (tc, rc) = (tp + 1, gr + 1);
     }
-    if t_cur < m {
-        if r_cur < k {
-            assign(blocks, &targets[t_cur..], &avail[r_cur..]);
+    if tc < m {
+        if rc < k {
+            assign(blocks, &targets[tc..], &avail[rc..]);
         } else {
-            place_adjacent_to_anchor(blocks, &targets[t_cur..], avail[k - 1].bbox, false);
+            place_adj(blocks, &targets[tc..], avail[k - 1].bbox, false);
         }
     }
     m
 }
-
 pub fn localize_markdown_blocks_from_image_bytes(
     blocks: &mut [DocumentBlock],
     img_bytes: &[u8],
@@ -1060,49 +1093,43 @@ pub struct NativeLineRect {
 fn is_han(c: char) -> bool {
     matches!(c, '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}')
 }
-
 fn is_cjk(c: char) -> bool {
     is_han(c)
-        || matches!(
-            c,
-            '\u{3000}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{1100}'..='\u{11FF}' | '\u{AC00}'..='\u{D7AF}'
-        )
+        || matches!(c, '\u{3000}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{1100}'..='\u{11FF}' | '\u{AC00}'..='\u{D7AF}')
 }
 
 fn tokenize_normalized(s: &str) -> HashSet<String> {
-    let (mut tokens, mut latin, mut prev_cjk) = (HashSet::new(), String::new(), None::<char>);
+    let (mut toks, mut lat, mut prev) = (HashSet::new(), String::new(), None::<char>);
     for ch in s.chars() {
         if is_cjk(ch) && !('\u{3000}'..='\u{303F}').contains(&ch) {
-            if !latin.is_empty() {
-                tokens.insert(std::mem::take(&mut latin));
+            if !lat.is_empty() {
+                toks.insert(std::mem::take(&mut lat));
             }
-            tokens.insert(ch.to_string());
-            if let Some(prev) = prev_cjk {
-                tokens.insert(format!("{prev}{ch}"));
+            toks.insert(ch.to_string());
+            if let Some(p) = prev {
+                toks.insert(format!("{p}{ch}"));
             }
-            prev_cjk = Some(ch);
+            prev = Some(ch);
         } else if ch.is_alphanumeric() {
-            prev_cjk = None;
-            latin.extend(ch.to_lowercase());
+            prev = None;
+            lat.extend(ch.to_lowercase());
         } else {
-            prev_cjk = None;
-            if !latin.is_empty() {
-                tokens.insert(std::mem::take(&mut latin));
+            prev = None;
+            if !lat.is_empty() {
+                toks.insert(std::mem::take(&mut lat));
             }
         }
     }
-    if !latin.is_empty() {
-        tokens.insert(latin);
+    if !lat.is_empty() {
+        toks.insert(lat);
     }
-    tokens
+    toks
 }
-
 fn token_overlap(a: &HashSet<String>, b: &HashSet<String>) -> f32 {
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
-    let inter = a.intersection(b).count() as f32;
-    let m = a.len().min(b.len());
+    let (inter, m) = (a.intersection(b).count() as f32, a.len().min(b.len()));
     if m < 2 {
         inter / (a.len() as f32 + b.len() as f32 - inter).max(1.0)
     } else {
@@ -1111,99 +1138,93 @@ fn token_overlap(a: &HashSet<String>, b: &HashSet<String>) -> f32 {
 }
 
 pub struct BboxAligner;
-
 impl BboxAligner {
-    pub fn align_texts(
-        texts: &[&str],
-        native_lines: &[NativeLineRect],
-    ) -> Vec<Option<NormalizedRect>> {
-        let line_toks: Vec<HashSet<String>> = native_lines
-            .iter()
-            .map(|l| tokenize_normalized(&l.text))
-            .collect();
-        let blk_toks: Vec<HashSet<String>> = texts.iter().map(|t| tokenize_normalized(t)).collect();
-        let (mut cursor, mut results) = (0_usize, Vec::with_capacity(texts.len()));
-
-        for (bi, bt) in blk_toks.iter().enumerate() {
-            if bt.is_empty() || cursor >= native_lines.len() {
-                results.push(None);
+    pub fn align_texts(texts: &[&str], lines: &[NativeLineRect]) -> Vec<Option<NormalizedRect>> {
+        let lt: Vec<_> = lines.iter().map(|l| tokenize_normalized(&l.text)).collect();
+        let bt: Vec<_> = texts.iter().map(|t| tokenize_normalized(t)).collect();
+        let (mut cur, mut out) = (0, Vec::with_capacity(texts.len()));
+        for (bi, toks) in bt.iter().enumerate() {
+            if toks.is_empty() || cur >= lines.len() {
+                out.push(None);
                 continue;
             }
-            let (mut best, mut best_score) = (None, 0.0_f32);
-            for (i, lt) in line_toks.iter().enumerate().skip(cursor) {
-                let s = token_overlap(bt, lt);
-                if s > best_score {
-                    best_score = s;
-                    best = Some(i);
-                    if s >= 0.85 && lt.len() >= 2 && bt.len() >= 2 {
+            let (mut best, mut bs) = (None, 0.0_f32);
+            for (i, l) in lt.iter().enumerate().skip(cur) {
+                let s = token_overlap(toks, l);
+                if s > bs {
+                    (best, bs) = (Some(i), s);
+                    if s >= 0.85 && l.len() >= 2 && toks.len() >= 2 {
                         break;
                     }
                 }
             }
-            let Some(start) = best.filter(|_| best_score >= 0.35) else {
-                results.push(None);
+            let Some(start) = best.filter(|_| bs >= 0.35) else {
+                out.push(None);
                 continue;
             };
-            let mut merged = native_lines[start].bbox;
-            let mut covered: HashSet<String> = line_toks[start].intersection(bt).cloned().collect();
-            let mut end = start;
-            while end + 1 < native_lines.len() && covered.len() < bt.len() {
-                let nl = &line_toks[end + 1];
+            let (mut mg, mut cov, mut end) = (
+                lines[start].bbox,
+                lt[start]
+                    .intersection(toks)
+                    .cloned()
+                    .collect::<HashSet<_>>(),
+                start,
+            );
+            while end + 1 < lines.len() && cov.len() < toks.len() {
+                let nl = &lt[end + 1];
                 if nl.is_empty() {
                     break;
                 }
-                let (mut hits, mut strong) = (0_usize, 0_usize);
-                for t in nl
-                    .iter()
-                    .filter(|t| bt.contains(*t) && !covered.contains(*t))
-                {
+                let (mut hits, mut strong) = (0, 0);
+                for t in nl.iter().filter(|t| toks.contains(*t) && !cov.contains(*t)) {
                     hits += 1;
                     strong += usize::from(t.chars().nth(1).is_some());
                 }
-                let cov = hits as f32 / nl.len() as f32;
-                if hits == 0 || !((strong >= 1 && cov >= 0.30) || (hits >= 2 && cov >= 0.50)) {
+                let cv = hits as f32 / nl.len() as f32;
+                if hits == 0 || !((strong >= 1 && cv >= 0.30) || (hits >= 2 && cv >= 0.50)) {
                     break;
                 }
-                if blk_toks[bi + 1..]
+                if bt[bi + 1..]
                     .iter()
                     .find(|t| !t.is_empty())
                     .is_some_and(|nt| {
                         let ns = token_overlap(nt, nl);
-                        ns >= 0.35 && ns > cov
+                        ns >= 0.35 && ns > cv
                     })
                 {
                     break;
                 }
                 end += 1;
-                let nb = native_lines[end].bbox;
-                merged = NormalizedRect {
-                    x0: merged.x0.min(nb.x0),
-                    y0: merged.y0.min(nb.y0),
-                    x1: merged.x1.max(nb.x1),
-                    y1: merged.y1.max(nb.y1),
+                let nb = lines[end].bbox;
+                mg = NormalizedRect {
+                    x0: mg.x0.min(nb.x0),
+                    y0: mg.y0.min(nb.y0),
+                    x1: mg.x1.max(nb.x1),
+                    y1: mg.y1.max(nb.y1),
                 };
-                covered.extend(nl.intersection(bt).cloned());
+                cov.extend(nl.intersection(toks).cloned());
             }
-            cursor = end + 1;
-            results.push(Some(merged));
+            cur = end + 1;
+            out.push(Some(mg));
         }
-        results
+        out
     }
-
     pub fn align_blocks(blocks: &mut [DocumentBlock], native_lines: &[NativeLineRect]) -> usize {
-        let texts: Vec<&str> = blocks.iter().map(|b| b.text.as_str()).collect();
-        let aligned = Self::align_texts(&texts, native_lines);
+        let aligned = Self::align_texts(
+            &blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(),
+            native_lines,
+        );
         let mut updated = 0;
         let flags: Vec<bool> = blocks
             .iter_mut()
             .zip(aligned)
-            .map(|(blk, rect)| match rect {
-                Some(r) => {
-                    blk.bbox = r;
+            .map(|(b, r)| match r {
+                Some(x) => {
+                    b.bbox = x;
                     updated += 1;
                     true
                 }
-                None => is_fixed_image_block(blk),
+                None => is_fixed_image_block(b),
             })
             .collect();
         if flags.iter().any(|&f| f) && flags.iter().any(|&f| !f) {
@@ -1216,11 +1237,10 @@ impl BboxAligner {
 /// Assign non-overlapping vertical slices between neighboring aligned blocks so unaligned
 /// formulas/tables never stack on an overlapping `[0.05, 0.05, 0.95, 0.95]` rectangle.
 pub fn interpolate_unaligned_bboxes(blocks: &mut [DocumentBlock], aligned: &[bool]) {
-    let n = blocks.len();
+    let (n, mut i) = (blocks.len(), 0);
     if n == 0 || aligned.len() != n {
         return;
     }
-    let mut i = 0;
     while i < n {
         if aligned[i] {
             i += 1;
@@ -1230,20 +1250,19 @@ pub fn interpolate_unaligned_bboxes(blocks: &mut [DocumentBlock], aligned: &[boo
         while i < n && !aligned[i] {
             i += 1;
         }
-        let cnt = (i - s) as f32;
         let y_lo = if s > 0 && aligned[s - 1] {
             blocks[s - 1].bbox.y1.clamp(0.0, 0.995)
         } else {
             0.02
         };
-        let raw_bot = if i < n && aligned[i] {
+        let y_hi = (if i < n && aligned[i] {
             blocks[i].bbox.y0.clamp(0.0, 0.999)
         } else {
             0.98
-        };
-        let y_hi = raw_bot.max(y_lo + 0.002).min(0.999);
-        let span = (y_hi - y_lo).max(0.0001);
-        let step = span / cnt;
+        })
+        .max(y_lo + 0.002)
+        .min(0.999);
+        let step = (y_hi - y_lo).max(1e-4) / (i - s) as f32;
         for (k, blk) in blocks[s..i].iter_mut().enumerate() {
             let y0 = (y_lo + step * k as f32).clamp(y_lo, y_hi - 1e-5);
             let y1 = if k + 1 == i - s {
@@ -1258,7 +1277,7 @@ pub fn interpolate_unaligned_bboxes(blocks: &mut [DocumentBlock], aligned: &[boo
     }
 }
 
-fn is_escaped_dollar(bytes: &[u8], pos: usize) -> bool {
+fn is_esc(bytes: &[u8], pos: usize) -> bool {
     bytes[..pos]
         .iter()
         .rev()
@@ -1267,41 +1286,38 @@ fn is_escaped_dollar(bytes: &[u8], pos: usize) -> bool {
         % 2
         == 1
 }
-
-fn find_single_dollar_close(bytes: &[u8], from: usize) -> Option<usize> {
-    for j in from..bytes.len() {
-        if bytes[j] == b'\n' && bytes.get(j + 1) == Some(&b'\n') {
+fn single_dollar_close(b: &[u8], from: usize) -> Option<usize> {
+    for j in from..b.len() {
+        if b[j] == b'\n' && b.get(j + 1) == Some(&b'\n') {
             return None;
         }
-        if bytes[j] == b'$' && !is_escaped_dollar(bytes, j) {
-            return (bytes.get(j + 1) != Some(&b'$') && j > from).then_some(j);
+        if b[j] == b'$' && !is_esc(b, j) {
+            return (b.get(j + 1) != Some(&b'$') && j > from).then_some(j);
         }
     }
     None
 }
-
-fn find_math_segment_end(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start) != Some(&b'$') || is_escaped_dollar(bytes, start) {
+fn math_seg_end(b: &[u8], s: usize) -> Option<usize> {
+    if b.get(s) != Some(&b'$') || is_esc(b, s) {
         return None;
     }
-    if bytes.get(start + 1) == Some(&b'$') {
-        (start + 2..bytes.len().saturating_sub(1))
-            .find(|&j| bytes[j] == b'$' && bytes[j + 1] == b'$' && !is_escaped_dollar(bytes, j))
-            .filter(|&j| j > start + 2)
+    if b.get(s + 1) == Some(&b'$') {
+        (s + 2..b.len().saturating_sub(1))
+            .find(|&j| b[j] == b'$' && b[j + 1] == b'$' && !is_esc(b, j))
+            .filter(|&j| j > s + 2)
             .map(|j| j + 2)
     } else {
-        find_single_dollar_close(bytes, start + 1).map(|c| c + 1)
+        single_dollar_close(b, s + 1).map(|c| c + 1)
     }
 }
 
 const COMMON_UNITS: &str = " px pt em rem vh vw ch ex ms ns us hz khz mhz ghz kb mb gb tb pb kib mib gib tib kbps mbps gbps dpi ppi fps rpm db kg mg ug cm mm um nm km ml kv mv ma kw mw gw wh kwh mah ";
-
-fn is_common_unit(chars: &[char], idx: usize, len: usize) -> bool {
-    if len == 0 || len > 4 || idx + len > chars.len() {
+fn is_common_unit(cs: &[char], idx: usize, len: usize) -> bool {
+    if len == 0 || len > 4 || idx + len > cs.len() {
         return false;
     }
     let mut pat = [b' '; 6];
-    for (i, ch) in chars[idx..idx + len].iter().enumerate() {
+    for (i, ch) in cs[idx..idx + len].iter().enumerate() {
         if !ch.is_ascii_alphabetic() {
             return false;
         }
@@ -1309,58 +1325,53 @@ fn is_common_unit(chars: &[char], idx: usize, len: usize) -> bool {
     }
     std::str::from_utf8(&pat[..len + 2]).is_ok_and(|p| COMMON_UNITS.contains(p))
 }
-
-fn needs_ocr_space(prev: char, ch: char, chars: &[char], idx: usize) -> bool {
+fn needs_space(prev: char, ch: char, cs: &[char], idx: usize) -> bool {
     if (is_han(prev) && ch.is_ascii_alphanumeric()) || (prev.is_ascii_alphanumeric() && is_han(ch))
     {
         return true;
     }
     if prev.is_ascii_alphabetic() && ch.is_ascii_digit() {
-        let lb = chars[..idx]
+        let lb = cs[..idx]
             .iter()
             .rev()
             .take_while(|c| c.is_ascii_alphabetic())
             .count();
-        let d = chars[idx..]
-            .iter()
-            .take_while(|c| c.is_ascii_digit())
-            .count();
+        let d = cs[idx..].iter().take_while(|c| c.is_ascii_digit()).count();
         return lb >= 2
             && d > 0
-            && chars.get(idx + d) == Some(&'.')
-            && chars.get(idx + d + 1).is_some_and(|c| c.is_ascii_digit());
+            && cs.get(idx + d) == Some(&'.')
+            && cs.get(idx + d + 1).is_some_and(|c| c.is_ascii_digit());
     }
     if prev.is_ascii_digit() && ch.is_ascii_alphabetic() {
-        let run = chars[idx..]
+        let run = cs[idx..]
             .iter()
             .take_while(|c| c.is_ascii_alphabetic())
             .count();
-        if run >= 2 && !is_common_unit(chars, idx, run) {
+        if run >= 2 && !is_common_unit(cs, idx, run) {
             let s = idx
-                - chars[..idx]
+                - cs[..idx]
                     .iter()
                     .rev()
                     .take_while(|c| c.is_ascii_digit() || **c == '.')
                     .count();
-            return s == 0 || chars[s - 1].is_whitespace() || is_han(chars[s - 1]);
+            return s == 0 || cs[s - 1].is_whitespace() || is_han(cs[s - 1]);
         }
     }
     false
 }
-
-fn repair_ocr_prose_into(text: &str, out: &mut String) {
+fn repair_prose_into(text: &str, out: &mut String) {
     if !text.chars().any(is_cjk) {
         out.push_str(text);
         return;
     }
-    let norm = text
+    let cs: Vec<char> = text
         .replace("「;」", "「；」")
         .replace("「:」", "「：」")
-        .replace("「,」", "「，」");
-    let chars: Vec<char> = norm.chars().collect();
-    for (idx, &ch) in chars.iter().enumerate() {
-        let prev = idx.checked_sub(1).map(|i| chars[i]);
-        let next = chars.get(idx + 1).copied();
+        .replace("「,」", "「，」")
+        .chars()
+        .collect();
+    for (idx, &ch) in cs.iter().enumerate() {
+        let (prev, next) = (idx.checked_sub(1).map(|i| cs[i]), cs.get(idx + 1).copied());
         let wide = match ch {
             ',' => Some('，'),
             ';' => Some('；'),
@@ -1369,7 +1380,7 @@ fn repair_ocr_prose_into(text: &str, out: &mut String) {
             ')' => Some('）'),
             _ => None,
         };
-        let closes_wide = || {
+        let closes = || {
             let mut d = 0usize;
             for c in out.chars().rev() {
                 match c {
@@ -1385,20 +1396,19 @@ fn repair_ocr_prose_into(text: &str, out: &mut String) {
             Some(w)
                 if prev.is_some_and(is_cjk)
                     || next.is_some_and(is_cjk)
-                    || (ch == ')' && closes_wide()) =>
+                    || (ch == ')' && closes()) =>
             {
                 w
             }
             _ => ch,
         };
-        if prev.is_some_and(|p| needs_ocr_space(p, emit, &chars, idx)) {
+        if prev.is_some_and(|p| needs_space(p, emit, &cs, idx)) {
             out.push(' ');
         }
         out.push(emit);
     }
 }
-
-fn map_outside_spans(
+fn map_outside(
     s: &str,
     mut find_end: impl FnMut(&[u8], usize) -> Option<usize>,
     mut on_gap: impl FnMut(&str, &mut String),
@@ -1411,11 +1421,10 @@ fn map_outside_spans(
                 on_gap(&s[seg..i], &mut out);
             }
             on_span(&s[i..end], &mut out);
-            i = end;
-            seg = i;
-            continue;
+            (i, seg) = (end, end);
+        } else {
+            i += 1;
         }
-        i += 1;
     }
     if seg < s.len() {
         on_gap(&s[seg..], &mut out);
@@ -1429,26 +1438,21 @@ pub fn repair_ocr_recognition_text(text: &str) -> String {
     }
     if !text.contains('$') {
         let mut out = String::with_capacity(text.len());
-        repair_ocr_prose_into(text, &mut out);
+        repair_prose_into(text, &mut out);
         return out;
     }
-    map_outside_spans(
+    map_outside(
         text,
-        |b, i| {
-            (b[i] == b'$')
-                .then(|| find_math_segment_end(b, i))
-                .flatten()
-        },
-        repair_ocr_prose_into,
+        |b, i| (b[i] == b'$').then(|| math_seg_end(b, i)).flatten(),
+        repair_prose_into,
         |s, out| out.push_str(s),
     )
 }
-
-fn repair_text_preserving_entities(text: &str) -> String {
+fn repair_text_entities(text: &str) -> String {
     if !text.contains('&') {
         return repair_ocr_recognition_text(text);
     }
-    map_outside_spans(
+    map_outside(
         text,
         |b, i| {
             if b[i] != b'&' {
@@ -1460,17 +1464,16 @@ fn repair_text_preserving_entities(text: &str) -> String {
             }
             (j > i + 1 && b.get(j) == Some(&b';')).then_some(j + 1)
         },
-        |gap, out| out.push_str(&repair_ocr_recognition_text(gap)),
+        |g, out| out.push_str(&repair_ocr_recognition_text(g)),
         |s, out| out.push_str(s),
     )
 }
-
-fn repair_ocr_recognition_html(html: &str) -> String {
+fn repair_html(html: &str) -> String {
     if !html.chars().any(is_cjk) {
         return html.into();
     }
-    let code_depth = std::cell::Cell::new(0usize);
-    map_outside_spans(
+    let depth = std::cell::Cell::new(0usize);
+    map_outside(
         html,
         |b, i| {
             if b[i] != b'<' {
@@ -1489,12 +1492,12 @@ fn repair_ocr_recognition_html(html: &str) -> String {
             }
             None
         },
-        |node, out| {
-            if code_depth.get() > 0 {
-                out.push_str(node);
+        |n, out| {
+            out.push_str(&if depth.get() > 0 {
+                n.into()
             } else {
-                out.push_str(&repair_text_preserving_entities(node));
-            }
+                repair_text_entities(n)
+            })
         },
         |tag, out| {
             out.push_str(tag);
@@ -1509,43 +1512,39 @@ fn repair_ocr_recognition_html(html: &str) -> String {
                     .map(|c| c.to_ascii_lowercase())
                     .collect();
                 if matches!(name.as_str(), "code" | "pre") {
-                    let d = code_depth.get();
-                    code_depth.set(if close {
-                        d.saturating_sub(1)
+                    depth.set(if close {
+                        depth.get().saturating_sub(1)
                     } else {
-                        d.saturating_add(1)
+                        depth.get().saturating_add(1)
                     });
                 }
             }
         },
     )
 }
-
 fn is_non_prose(bt: BlockType) -> bool {
     matches!(
         bt,
         BlockType::Code | BlockType::CodeBody | BlockType::AlgorithmBody | BlockType::Equation
     )
 }
-
-fn repair_inline_spans(spans: &mut [InlineSpan]) {
+fn repair_spans(spans: &mut [InlineSpan]) {
     for s in spans {
         match s {
             InlineSpan::Text { content, .. } => *content = repair_ocr_recognition_text(content),
-            InlineSpan::Hyperlink { content, .. } => repair_inline_spans(content),
+            InlineSpan::Hyperlink { content, .. } => repair_spans(content),
             _ => {}
         }
     }
 }
-
 pub fn repair_parsed_document_ocr_text(doc: &mut ParsedDocument) {
     for p in &mut doc.pages {
         for blk in p.blocks.iter_mut().filter(|b| !is_non_prose(b.block_type)) {
             blk.text = repair_ocr_recognition_text(&blk.text);
             if let Some(h) = blk.content_html.as_mut() {
-                *h = repair_ocr_recognition_html(h);
+                *h = repair_html(h);
             }
-            repair_inline_spans(&mut blk.spans);
+            repair_spans(&mut blk.spans);
         }
     }
 }
@@ -1555,14 +1554,13 @@ struct NativePageIndex {
     compact: Vec<char>,
     map: Vec<usize>,
 }
-
 impl NativePageIndex {
     fn build(native: &str) -> Option<Self> {
         if native.chars().filter(|c| c.is_alphanumeric()).count() < 12 {
             return None;
         }
         let chars: Vec<char> = native.chars().collect();
-        let (compact, map): (Vec<char>, Vec<usize>) = chars
+        let (compact, map) = chars
             .iter()
             .enumerate()
             .filter(|(_, c)| !c.is_whitespace())
@@ -1574,10 +1572,11 @@ impl NativePageIndex {
             map,
         })
     }
-
     fn replace_math(&self, before: &str, after: &str, latex: &str) -> Option<String> {
-        let bnw: Vec<char> = before.chars().filter(|c| !c.is_whitespace()).collect();
-        let anw: Vec<char> = after.chars().filter(|c| !c.is_whitespace()).collect();
+        let (bnw, anw): (Vec<char>, Vec<char>) = (
+            before.chars().filter(|c| !c.is_whitespace()).collect(),
+            after.chars().filter(|c| !c.is_whitespace()).collect(),
+        );
         if bnw.is_empty() || anw.is_empty() {
             return None;
         }
@@ -1587,36 +1586,37 @@ impl NativePageIndex {
                 &anw[..anw.len().min(w)],
             );
             let la = self.compact.windows(l.len()).position(|win| win == l)?;
-            let from = la + l.len();
-            let ra = from
+            let ra = la
+                + l.len()
                 + self
                     .compact
-                    .get(from..)?
+                    .get(la + l.len()..)?
                     .windows(r.len())
                     .position(|win| win == r)?;
             Some((l.len(), la, ra))
         })?;
-        let (gs, ge) = (self.map[la + ll - 1] + 1, self.map[ra]);
-        let gap: String = self.chars.get(gs..ge)?.iter().collect();
+        let gap: String = self
+            .chars
+            .get(self.map[la + ll - 1] + 1..self.map[ra])?
+            .iter()
+            .collect();
         let t = gap.trim();
-        let ok = !t.is_empty()
+        (!t.is_empty()
             && t.chars().count() <= 16
             && !t.chars().any(|c| c.is_alphanumeric())
-            && latex.chars().any(|c| c.is_alphanumeric());
-        ok.then(|| t.chars().filter(|c| !c.is_whitespace()).collect())
+            && latex.chars().any(|c| c.is_alphanumeric()))
+        .then(|| t.chars().filter(|c| !c.is_whitespace()).collect())
     }
 }
-
-fn repair_math_with_index(text: &str, index: &NativePageIndex) -> String {
+fn repair_math_with_index(text: &str, idx: &NativePageIndex) -> String {
     if !text.contains('$') {
         return text.into();
     }
     let (b, mut out, mut i) = (text.as_bytes(), String::with_capacity(text.len()), 0);
     while i < b.len() {
-        if b[i] == b'$' && !is_escaped_dollar(b, i) && b.get(i + 1) != Some(&b'$') {
-            if let Some(end) = find_single_dollar_close(b, i + 1) {
-                if let Some(rep) =
-                    index.replace_math(&text[..i], &text[end + 1..], &text[i + 1..end])
+        if b[i] == b'$' && !is_esc(b, i) && b.get(i + 1) != Some(&b'$') {
+            if let Some(end) = single_dollar_close(b, i + 1) {
+                if let Some(rep) = idx.replace_math(&text[..i], &text[end + 1..], &text[i + 1..end])
                 {
                     out.push_str(&rep);
                     i = end + 1;
@@ -1630,12 +1630,9 @@ fn repair_math_with_index(text: &str, index: &NativePageIndex) -> String {
     }
     out
 }
-
 pub fn repair_inline_math_from_native(text: &str, native: &str) -> String {
-    NativePageIndex::build(native)
-        .map_or_else(|| text.into(), |idx| repair_math_with_index(text, &idx))
+    NativePageIndex::build(native).map_or_else(|| text.into(), |i| repair_math_with_index(text, &i))
 }
-
 fn flatten_spans(spans: &[InlineSpan], out: &mut String) {
     for s in spans {
         match s {
@@ -1646,50 +1643,48 @@ fn flatten_spans(spans: &[InlineSpan], out: &mut String) {
         }
     }
 }
-
-fn repair_spans_from_native(
+fn repair_spans_native(
     spans: &mut [InlineSpan],
-    index: &NativePageIndex,
+    idx: &NativePageIndex,
     prefix: &str,
     suffix: &str,
 ) {
-    for idx in 0..spans.len() {
+    for i in 0..spans.len() {
         let (mut before, mut after) = (String::from(prefix), String::new());
-        flatten_spans(&spans[..idx], &mut before);
-        flatten_spans(&spans[idx + 1..], &mut after);
+        flatten_spans(&spans[..i], &mut before);
+        flatten_spans(&spans[i + 1..], &mut after);
         after.push_str(suffix);
-        match &mut spans[idx] {
+        match &mut spans[i] {
             InlineSpan::EquationInline { content } => {
-                if let Some(r) = index.replace_math(&before, &after, content) {
-                    spans[idx] = InlineSpan::Text {
+                if let Some(r) = idx.replace_math(&before, &after, content) {
+                    spans[i] = InlineSpan::Text {
                         content: r,
-                        styles: Vec::new(),
+                        styles: vec![],
                     };
                 }
             }
             InlineSpan::Hyperlink { content, .. } => {
-                repair_spans_from_native(content, index, &before, &after)
+                repair_spans_native(content, idx, &before, &after)
             }
             _ => {}
         }
     }
 }
-
 pub fn repair_parsed_document_from_native(
     doc: &mut ParsedDocument,
     native_by_page: &HashMap<u32, String>,
 ) {
     for p in &mut doc.pages {
-        let Some(index) = native_by_page
+        let Some(idx) = native_by_page
             .get(&p.page_idx)
             .and_then(|s| NativePageIndex::build(s))
         else {
             continue;
         };
         for blk in p.blocks.iter_mut().filter(|b| !is_non_prose(b.block_type)) {
-            blk.text = repair_math_with_index(&blk.text, &index);
+            blk.text = repair_math_with_index(&blk.text, &idx);
             if !blk.spans.is_empty() {
-                repair_spans_from_native(&mut blk.spans, &index, "", "");
+                repair_spans_native(&mut blk.spans, &idx, "", "");
             }
         }
     }

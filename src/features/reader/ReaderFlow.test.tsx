@@ -15,7 +15,7 @@ import {
   resolveFormulaUpgradeTier,
 } from '@/features/reader/ReaderView'
 import { ReflowPane, resolveBlockImageUrl } from '@/features/reader/ReflowPane'
-import { BANNED_COPY_WORDS, EXCLUDED_SCOPE_TERMS } from '@/lib/copy'
+import { BANNED_COPY_WORDS, EXCLUDED_SCOPE_TERMS } from '@/test/copyPolicies'
 import type { BookRecord, ExcerptRecord, ReaderTypography } from '@/lib/ipc'
 import { getOcrEngineDescriptor } from '@/lib/ocrEngines'
 

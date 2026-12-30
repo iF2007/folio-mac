@@ -1,6 +1,7 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::io::Write;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
@@ -10,15 +11,10 @@ use thiserror::Error;
 use crate::core::types::{NormalizedRect, RectError};
 use crate::providers::ocr::NativeLineRect;
 
-/// Hard upper bound for a single rendered tile edge (prevents OOM/DoS).
 pub const MAX_TILE_EDGE_PX: u32 = 2048;
-/// Hard upper bound for a single tile RGBA buffer (16 MiB).
 pub const MAX_TILE_BYTES: usize = 16 * 1024 * 1024;
-/// Default in-memory tile cache byte budget on 16GB M1 Pro (64 MiB).
 pub const DEFAULT_TILE_CACHE_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum allowed tile scale factor.
 pub const MAX_TILE_SCALE: f32 = 4.0;
-/// Minimum allowed tile scale factor.
 pub const MIN_TILE_SCALE: f32 = 0.25;
 
 #[derive(Debug, Error)]
@@ -56,10 +52,7 @@ pub struct PdfTocEntry {
     pub children: Vec<PdfTocEntry>,
 }
 
-/// Normalized tile/region rendering request.
-///
-/// `x`, `y`, `width`, `height` are normalized `[0.0, 1.0]` coordinates with
-/// top-left origin. `scale` is clamped/validated to `[MIN_TILE_SCALE, MAX_TILE_SCALE]`.
+/// Normalized tile rendering request (`[0, 1]` top-left coords, scale in `[MIN, MAX]`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TileRequest {
     pub doc_id: String,
@@ -72,12 +65,16 @@ pub struct TileRequest {
     pub dark_mode_preserve_images: bool,
 }
 
-fn invalid_tile(msg: impl Into<String>) -> PdfNativeError {
-    PdfNativeError::InvalidTileRequest(msg.into())
+macro_rules! chk {
+    ($c:expr => $e:expr) => {
+        if !($c) {
+            return Err($e);
+        }
+    };
 }
 
-fn render_err(msg: &str) -> impl Fn(std::io::Error) -> PdfNativeError + '_ {
-    move |e| PdfNativeError::RenderFailed(format!("{msg}: {e}"))
+fn invalid_tile(msg: impl Into<String>) -> PdfNativeError {
+    PdfNativeError::InvalidTileRequest(msg.into())
 }
 
 impl TileRequest {
@@ -93,66 +90,35 @@ impl TileRequest {
             dark_mode_preserve_images: dark,
         }
     }
-
     pub fn validate(&self) -> Result<(), PdfNativeError> {
         validate_doc_id(&self.doc_id)?;
-        if ![self.x, self.y, self.width, self.height, self.scale]
-            .iter()
-            .all(|v| v.is_finite())
-        {
-            return Err(invalid_tile("瓦片坐标或缩放包含非有限值"));
-        }
-        if self.x < 0.0 || self.y < 0.0 || self.width <= 0.0 || self.height <= 0.0 {
-            return Err(invalid_tile("瓦片坐标必须非负且宽高大于 0"));
-        }
-        if self.x + self.width > 1.0001 || self.y + self.height > 1.0001 {
-            return Err(invalid_tile("瓦片区域超出归一化边界 [0, 1]"));
-        }
-        if !(MIN_TILE_SCALE..=MAX_TILE_SCALE).contains(&self.scale) {
-            return Err(invalid_tile(format!(
-                "缩放倍率超出范围 [{MIN_TILE_SCALE}, {MAX_TILE_SCALE}]: {}",
-                self.scale
-            )));
-        }
+        chk! { [self.x, self.y, self.width, self.height, self.scale].iter().all(|v| v.is_finite()) => invalid_tile("瓦片坐标或缩放包含非有限值") }
+        chk! { self.x >= 0.0 && self.y >= 0.0 && self.width > 0.0 && self.height > 0.0 => invalid_tile("瓦片坐标必须非负且宽高大于 0") }
+        chk! { self.x + self.width <= 1.0001 && self.y + self.height <= 1.0001 => invalid_tile("瓦片区域超出归一化边界 [0, 1]") }
+        chk! { (MIN_TILE_SCALE..=MAX_TILE_SCALE).contains(&self.scale) => invalid_tile(format!("缩放倍率超出范围 [{MIN_TILE_SCALE}, {MAX_TILE_SCALE}]: {}", self.scale)) }
         Ok(())
     }
-
     pub fn compute_pixel_size(
         &self,
-        page_width_pt: f32,
-        page_height_pt: f32,
+        page_w: f32,
+        page_h: f32,
     ) -> Result<(u32, u32), PdfNativeError> {
         self.validate()?;
-        if !page_width_pt.is_finite()
-            || !page_height_pt.is_finite()
-            || page_width_pt <= 0.0
-            || page_height_pt <= 0.0
-        {
-            return Err(invalid_tile("页面尺寸无效"));
-        }
-        let px_w = (page_width_pt * self.width * self.scale).ceil();
-        let px_h = (page_height_pt * self.height * self.scale).ceil();
-        if !px_w.is_finite() || !px_h.is_finite() || px_w < 1.0 || px_h < 1.0 {
-            return Err(invalid_tile("计算像素尺寸无效"));
-        }
-        if px_w > MAX_TILE_EDGE_PX as f32 || px_h > MAX_TILE_EDGE_PX as f32 {
-            return Err(invalid_tile(format!(
-                "瓦片像素尺寸超过上限 ({MAX_TILE_EDGE_PX}px): {px_w}x{px_h}"
-            )));
-        }
+        chk! { page_w.is_finite() && page_h.is_finite() && page_w > 0.0 && page_h > 0.0 => invalid_tile("页面尺寸无效") }
+        let (px_w, px_h) = (
+            (page_w * self.width * self.scale).ceil(),
+            (page_h * self.height * self.scale).ceil(),
+        );
+        chk! { px_w.is_finite() && px_h.is_finite() && px_w >= 1.0 && px_h >= 1.0 => invalid_tile("计算像素尺寸无效") }
+        chk! { px_w <= MAX_TILE_EDGE_PX as f32 && px_h <= MAX_TILE_EDGE_PX as f32 => invalid_tile(format!("瓦片像素尺寸超过上限 ({MAX_TILE_EDGE_PX}px): {px_w}x{px_h}")) }
         let (w, h) = (px_w as u32, px_h as u32);
         let total = (w as usize)
             .checked_mul(h as usize)
-            .and_then(|px| px.checked_mul(4))
+            .and_then(|p| p.checked_mul(4))
             .ok_or_else(|| invalid_tile("瓦片内存大小溢出"))?;
-        if total > MAX_TILE_BYTES {
-            return Err(invalid_tile(format!(
-                "瓦片内存超过上限 ({MAX_TILE_BYTES} 字节)"
-            )));
-        }
+        chk! { total <= MAX_TILE_BYTES => invalid_tile(format!("瓦片内存超过上限 ({MAX_TILE_BYTES} 字节)")) }
         Ok((w, h))
     }
-
     pub fn cache_key(&self) -> TileCacheKey {
         let q = |v: f32, s: f32| (v * s).round() as u32;
         TileCacheKey {
@@ -187,7 +153,7 @@ pub fn parse_tile_query(
 ) -> Result<TileRequest, PdfNativeError> {
     validate_doc_id(doc_id)?;
     let (mut x, mut y, mut width, mut height, mut scale, mut dark) =
-        (0.0_f32, 0.0_f32, 1.0_f32, 1.0_f32, 1.5_f32, false);
+        (0.0, 0.0, 1.0, 1.0, 1.5, false);
     for pair in query
         .into_iter()
         .flat_map(|q| q.split('&'))
@@ -196,20 +162,28 @@ pub fn parse_tile_query(
         let (k, v) = pair
             .split_once('=')
             .ok_or_else(|| invalid_tile(format!("查询参数格式错误: {pair}")))?;
-        match k {
-            "x" => x = parse_finite_f32(k, v)?,
-            "y" => y = parse_finite_f32(k, v)?,
-            "w" => width = parse_finite_f32(k, v)?,
-            "h" => height = parse_finite_f32(k, v)?,
-            "scale" => scale = parse_finite_f32(k, v)?,
+        let slot = match k {
+            "x" => Some(&mut x),
+            "y" => Some(&mut y),
+            "w" => Some(&mut width),
+            "h" => Some(&mut height),
+            "scale" => Some(&mut scale),
             "dark" => {
                 dark = match v {
                     "1" | "true" => true,
                     "0" | "false" => false,
                     _ => return Err(invalid_tile(format!("dark 参数无效: {v}"))),
-                }
+                };
+                None
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(s) = slot {
+            *s = v
+                .parse::<f32>()
+                .ok()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| invalid_tile(format!("{k} 不是有效有限数字: {v}")))?;
         }
     }
     let req = TileRequest {
@@ -226,16 +200,6 @@ pub fn parse_tile_query(
     Ok(req)
 }
 
-fn parse_finite_f32(key: &str, value: &str) -> Result<f32, PdfNativeError> {
-    let parsed = value
-        .parse::<f32>()
-        .map_err(|_| invalid_tile(format!("{key} 不是有效数字: {value}")))?;
-    parsed
-        .is_finite()
-        .then_some(parsed)
-        .ok_or_else(|| invalid_tile(format!("{key} 包含非有限值: {value}")))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TileCacheKey {
     pub doc_id: String,
@@ -248,12 +212,164 @@ pub struct TileCacheKey {
     pub dark: bool,
 }
 
+/// Scale the in-memory tile cache budget to host unified memory.
+pub fn recommended_tile_cache_bytes(total_mem_mb: u64) -> usize {
+    if total_mem_mb >= 24 * 1024 {
+        256 * 1024 * 1024
+    } else if total_mem_mb >= 15 * 1024 {
+        128 * 1024 * 1024
+    } else {
+        64 * 1024 * 1024
+    }
+}
+
+struct LruNode<K, V> {
+    key: K,
+    val: V,
+    bytes: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// O(1) byte- and entry-bounded LRU cache shared by PDF tile cache and MDX record cache.
+pub(crate) struct ByteLruCache<K, V> {
+    max_bytes: usize,
+    max_entries: usize,
+    bytes_used: usize,
+    map: HashMap<K, usize>,
+    nodes: Vec<Option<LruNode<K, V>>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+}
+
+impl<K: Eq + Hash + Clone, V> ByteLruCache<K, V> {
+    pub(crate) fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            max_bytes,
+            max_entries,
+            bytes_used: 0,
+            map: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+        }
+    }
+    fn unlink(&mut self, i: usize) {
+        let (prev, next) = self.nodes[i].as_ref().map(|n| (n.prev, n.next)).unwrap();
+        match prev {
+            Some(p) => self.nodes[p].as_mut().unwrap().next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(nx) => self.nodes[nx].as_mut().unwrap().prev = prev,
+            None => self.tail = prev,
+        }
+        let n = self.nodes[i].as_mut().unwrap();
+        (n.prev, n.next) = (None, None);
+    }
+    fn push_tail(&mut self, i: usize) {
+        let t = self.tail.replace(i);
+        let n = self.nodes[i].as_mut().unwrap();
+        (n.prev, n.next) = (t, None);
+        match t {
+            Some(t) => self.nodes[t].as_mut().unwrap().next = Some(i),
+            None => self.head = Some(i),
+        }
+    }
+    fn remove_at(&mut self, i: usize) -> Option<LruNode<K, V>> {
+        self.unlink(i);
+        let node = self.nodes[i].take()?;
+        self.bytes_used = self.bytes_used.saturating_sub(node.bytes);
+        self.free.push(i);
+        Some(node)
+    }
+    pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
+        let &i = self.map.get(key)?;
+        if self.tail != Some(i) {
+            self.unlink(i);
+            self.push_tail(i);
+        }
+        self.nodes[i].as_ref().map(|n| &n.val)
+    }
+    pub(crate) fn insert(&mut self, key: K, val: V, bytes: usize) {
+        if bytes > self.max_bytes || self.max_entries == 0 {
+            return;
+        }
+        if let Some(old) = self.map.remove(&key) {
+            let _ = self.remove_at(old);
+        }
+        while self.map.len() >= self.max_entries
+            || self.bytes_used.saturating_add(bytes) > self.max_bytes
+        {
+            let Some(h) = self.head else { break };
+            if let Some(ev) = self.remove_at(h) {
+                self.map.remove(&ev.key);
+            }
+        }
+        let node = LruNode {
+            key: key.clone(),
+            val,
+            bytes,
+            prev: None,
+            next: None,
+        };
+        let i = match self.free.pop() {
+            Some(slot) => {
+                self.nodes[slot] = Some(node);
+                slot
+            }
+            None => {
+                self.nodes.push(Some(node));
+                self.nodes.len() - 1
+            }
+        };
+        self.bytes_used += bytes;
+        self.push_tail(i);
+        self.map.insert(key, i);
+    }
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        let drop_keys: Vec<_> = self.map.keys().filter(|k| !keep(k)).cloned().collect();
+        for k in drop_keys {
+            if let Some(i) = self.map.remove(&k) {
+                let _ = self.remove_at(i);
+            }
+        }
+    }
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.nodes.clear();
+        self.free.clear();
+        (self.head, self.tail, self.bytes_used) = (None, None, 0);
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+    pub(crate) fn bytes_used(&self) -> usize {
+        self.bytes_used
+    }
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TileResult {
     pub width: u32,
     pub height: u32,
     pub png_bytes: Vec<u8>,
     pub from_cache: bool,
+}
+
+impl TileResult {
+    pub fn content_type(&self) -> &'static str {
+        if self.png_bytes.starts_with(&[0xFF, 0xD8]) {
+            "image/jpeg"
+        } else {
+            "image/png"
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,23 +390,12 @@ pub struct TileCacheStats {
 }
 
 struct TileCacheInner {
-    max_bytes: usize,
-    bytes_used: usize,
+    lru: ByteLruCache<TileCacheKey, (u32, u32, Arc<[u8]>)>,
     hits: u64,
     misses: u64,
-    order: VecDeque<TileCacheKey>,
-    map: HashMap<TileCacheKey, TileResult>,
 }
 
-impl TileCacheInner {
-    fn remove_key(&mut self, key: &TileCacheKey) {
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
-        }
-    }
-}
-
-/// Bounded byte-budgeted LRU cache for rendered PDF PNG tiles.
+/// Bounded byte-budgeted O(1) LRU cache for rendered PDF tiles (`Arc<[u8]>`).
 pub struct TileCache {
     inner: Mutex<TileCacheInner>,
 }
@@ -305,86 +410,52 @@ impl TileCache {
     pub fn new(max_bytes: usize) -> Self {
         Self {
             inner: Mutex::new(TileCacheInner {
-                max_bytes: max_bytes.max(1024),
-                bytes_used: 0,
+                lru: ByteLruCache::new(max_bytes.max(1024), usize::MAX),
                 hits: 0,
                 misses: 0,
-                order: VecDeque::new(),
-                map: HashMap::new(),
             }),
         }
     }
-
-    fn lock_inner(&self) -> std::sync::MutexGuard<'_, TileCacheInner> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, TileCacheInner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
-
+    pub fn get_shared(&self, key: &TileCacheKey) -> Option<(u32, u32, Arc<[u8]>)> {
+        let mut inner = self.lock();
+        let found = inner.lru.get(key).cloned();
+        if found.is_some() {
+            inner.hits += 1
+        } else {
+            inner.misses += 1
+        }
+        found
+    }
+    pub fn insert_shared(&self, key: TileCacheKey, width: u32, height: u32, bytes: Arc<[u8]>) {
+        let len = bytes.len();
+        self.lock().lru.insert(key, (width, height, bytes), len);
+    }
     pub fn get(&self, key: &TileCacheKey) -> Option<TileResult> {
-        let mut inner = self.lock_inner();
-        let Some(found) = inner.map.get(key).cloned() else {
-            inner.misses += 1;
-            return None;
-        };
-        inner.hits += 1;
-        inner.remove_key(key);
-        inner.order.push_back(key.clone());
-        Some(TileResult {
+        self.get_shared(key).map(|(width, height, b)| TileResult {
+            width,
+            height,
+            png_bytes: b.to_vec(),
             from_cache: true,
-            ..found
         })
     }
-
-    pub fn insert(&self, key: TileCacheKey, mut value: TileResult) {
-        let entry_bytes = value.png_bytes.len();
-        let mut inner = self.lock_inner();
-        if entry_bytes > inner.max_bytes {
-            return;
-        }
-        if let Some(prev) = inner.map.remove(&key) {
-            inner.bytes_used = inner.bytes_used.saturating_sub(prev.png_bytes.len());
-            inner.remove_key(&key);
-        }
-        while inner.bytes_used + entry_bytes > inner.max_bytes {
-            let Some(oldest) = inner.order.pop_front() else {
-                break;
-            };
-            if let Some(removed) = inner.map.remove(&oldest) {
-                inner.bytes_used = inner.bytes_used.saturating_sub(removed.png_bytes.len());
-            }
-        }
-        value.from_cache = false;
-        inner.bytes_used += entry_bytes;
-        inner.order.push_back(key.clone());
-        inner.map.insert(key, value);
+    pub fn insert(&self, key: TileCacheKey, v: TileResult) {
+        self.insert_shared(key, v.width, v.height, Arc::from(v.png_bytes));
     }
-
     pub fn invalidate_doc(&self, doc_id: &str) {
-        let mut inner = self.lock_inner();
-        inner.order.retain(|k| k.doc_id != doc_id);
-        let mut freed = 0_usize;
-        inner.map.retain(|k, v| {
-            let drop = k.doc_id == doc_id;
-            if drop {
-                freed = freed.saturating_add(v.png_bytes.len());
-            }
-            !drop
-        });
-        inner.bytes_used = inner.bytes_used.saturating_sub(freed);
+        self.lock().lru.retain(|k| k.doc_id != doc_id);
     }
-
     pub fn clear(&self) {
-        let mut inner = self.lock_inner();
-        inner.order.clear();
-        inner.map.clear();
-        inner.bytes_used = 0;
+        self.lock().lru.clear();
     }
-
     pub fn stats(&self) -> TileCacheStats {
-        let i = self.lock_inner();
+        let i = self.lock();
         TileCacheStats {
-            entries: i.map.len(),
-            bytes_used: i.bytes_used,
-            max_bytes: i.max_bytes,
+            entries: i.lru.len(),
+            bytes_used: i.lru.bytes_used(),
+            max_bytes: i.lru.max_bytes(),
             hits: i.hits,
             misses: i.misses,
         }
@@ -405,6 +476,9 @@ pub trait NativePdfBackend: Send + Sync {
     fn page_count(&self, doc_id: &str) -> Result<u32, PdfNativeError>;
     fn page_info(&self, doc_id: &str, page_idx: u32) -> Result<PdfPageInfo, PdfNativeError>;
     fn render_tile(&self, req: &TileRequest) -> Result<TileResult, PdfNativeError>;
+    fn render_display_tile(&self, req: &TileRequest) -> Result<TileResult, PdfNativeError> {
+        self.render_tile(req)
+    }
     fn render_page_jpeg(
         &self,
         doc_id: &str,
@@ -413,9 +487,11 @@ pub trait NativePdfBackend: Send + Sync {
         max_edge_px: u32,
     ) -> Result<RenderedImage, PdfNativeError> {
         let info = self.page_info(doc_id, page_idx)?;
-        let base_max = info.width_pt.max(info.height_pt).max(1.0);
         let scale = (dpi.clamp(72, 300) as f32 / 72.0)
-            .min(max_edge_px.clamp(64, MAX_TILE_EDGE_PX) as f32 / base_max)
+            .min(
+                max_edge_px.clamp(64, MAX_TILE_EDGE_PX) as f32
+                    / info.width_pt.max(info.height_pt).max(1.0),
+            )
             .clamp(MIN_TILE_SCALE, MAX_TILE_SCALE);
         let tile = self.render_tile(&TileRequest::full_page(doc_id, page_idx, scale, false))?;
         Ok(RenderedImage {
@@ -433,8 +509,7 @@ pub trait NativePdfBackend: Send + Sync {
     fn extract_toc(&self, doc_id: &str) -> Result<Vec<PdfTocEntry>, PdfNativeError>;
 }
 
-/// Convert a PDF bottom-left-origin rect to normalized top-left-origin [`NormalizedRect`],
-/// compensating for page rotation (`0/90/180/270`).
+/// Convert a PDF bottom-left-origin rect to normalized top-left [`NormalizedRect`].
 pub fn normalize_pdf_rect_to_top_left(
     x: f32,
     y: f32,
@@ -481,7 +556,6 @@ const DARK_LUT: [[u8; 3]; 256] = {
     }
     lut
 };
-
 const WHITE_DARK_STRIP: [u8; 32] = [
     15, 16, 18, 255, 15, 16, 18, 255, 15, 16, 18, 255, 15, 16, 18, 255, 15, 16, 18, 255, 15, 16,
     18, 255, 15, 16, 18, 255, 15, 16, 18, 255,
@@ -504,8 +578,15 @@ struct BlockAcc {
     sq_sum: u32,
 }
 
-/// Luminance- and chroma-aware in-place dark-mode filter (`#0F1012` bg, `#E8E6E0` ink)
-/// leaving colorful/photo/high-variance image blocks untouched.
+#[inline]
+fn rgb_chroma_luma(r: u8, g: u8, b: u8) -> (u8, u32) {
+    (
+        r.max(g).max(b) - r.min(g).min(b),
+        (77 * u32::from(r) + 150 * u32::from(g) + 29 * u32::from(b)) >> 8,
+    )
+}
+
+/// Luminance- and chroma-aware in-place dark-mode filter leaving photo blocks untouched.
 pub fn dark_filter_preserve_images(rgba: &mut [u8], width: usize, height: usize) {
     let Some(expected) = width.checked_mul(height).and_then(|p| p.checked_mul(4)) else {
         return;
@@ -514,57 +595,43 @@ pub fn dark_filter_preserve_images(rgba: &mut [u8], width: usize, height: usize)
         return;
     }
     const BLOCK: usize = 8;
-    const STRIP_BYTES: usize = BLOCK * 4;
+    const STRIP: usize = BLOCK * 4;
     let (row_bytes, bx_n, by_n) = (width * 4, width.div_ceil(BLOCK), height.div_ceil(BLOCK));
-    let mut preserve = vec![0u8; bx_n * by_n];
-    let mut strip_acc = vec![BlockAcc::default(); bx_n];
-
-    // Pass 1: row-stream into L1-resident 8x8 block accumulators.
+    let (mut preserve, mut accs) = (vec![0u8; bx_n * by_n], vec![BlockAcc::default(); bx_n]);
     for (by, band) in rgba[..expected].chunks(row_bytes * BLOCK).enumerate() {
-        strip_acc.fill(BlockAcc::default());
+        accs.fill(BlockAcc::default());
         for row in band.chunks_exact(row_bytes) {
-            for (bx, chunk) in row.chunks(STRIP_BYTES).enumerate() {
-                let acc = &mut strip_acc[bx];
+            for (bx, chunk) in row.chunks(STRIP).enumerate() {
+                let a = &mut accs[bx];
                 if is_all_white_strip(chunk) {
-                    acc.count += 8;
-                    acc.sum += 8 * 255;
-                    acc.sq_sum += 8 * 255 * 255;
+                    (a.count, a.sum, a.sq_sum) = (a.count + 8, a.sum + 2040, a.sq_sum + 520_200);
                     continue;
                 }
-                for &[r, g, b, a] in chunk.as_chunks::<4>().0 {
-                    if a < 16 {
+                for &[r, g, b, al] in chunk.as_chunks::<4>().0 {
+                    if al < 16 {
                         continue;
                     }
-                    let chroma = r.max(g).max(b) - r.min(g).min(b);
-                    let luma = (77 * u32::from(r) + 150 * u32::from(g) + 29 * u32::from(b)) >> 8;
-                    acc.colorful += u16::from(chroma > 24);
-                    acc.midtone += u16::from(luma > 56 && luma < 199);
-                    acc.sum += luma;
-                    acc.sq_sum += luma * luma;
-                    acc.count += 1;
+                    let (chroma, luma) = rgb_chroma_luma(r, g, b);
+                    a.colorful += u16::from(chroma > 24);
+                    a.midtone += u16::from(luma > 56 && luma < 199);
+                    (a.sum, a.sq_sum, a.count) =
+                        (a.sum + luma, a.sq_sum + luma * luma, a.count + 1);
                 }
             }
         }
-        let row_out = &mut preserve[by * bx_n..(by + 1) * bx_n];
-        for (bx, acc) in strip_acc.iter().enumerate() {
-            let cnt = u64::from(acc.count);
+        for (bx, a) in accs.iter().enumerate() {
+            let cnt = u64::from(a.count);
             if cnt == 0 {
                 continue;
             }
-            let colorful = u64::from(acc.colorful) * 25 >= cnt * 2;
-            let midtone = !colorful
-                && u64::from(acc.midtone) * 20 >= cnt * 9
-                && (u64::from(acc.sq_sum) * cnt)
-                    .saturating_sub(u64::from(acc.sum) * u64::from(acc.sum))
-                    * 10
-                    >= 5202 * cnt * cnt;
-            if colorful || midtone {
-                row_out[bx] = 1;
+            let colorful = u64::from(a.colorful) * 25 >= cnt * 2;
+            let var_ok = (u64::from(a.sq_sum) * cnt).saturating_sub(u64::from(a.sum).pow(2)) * 10
+                >= 5202 * cnt * cnt;
+            if colorful || (u64::from(a.midtone) * 20 >= cnt * 9 && var_ok) {
+                preserve[by * bx_n + bx] = 1;
             }
         }
     }
-
-    // Pass 2: dilate preservation mask by 1 block to prevent halo seams around photo edges.
     let mut dilated = preserve.clone();
     for by in 0..by_n {
         for (bx, &flag) in preserve[by * bx_n..(by + 1) * bx_n].iter().enumerate() {
@@ -577,12 +644,10 @@ pub fn dark_filter_preserve_images(rgba: &mut [u8], width: usize, height: usize)
             }
         }
     }
-
-    // Pass 3: remap non-preserved strips in-place via compile-time RGB LUT.
     for (by, band) in rgba[..expected].chunks_mut(row_bytes * BLOCK).enumerate() {
         let mask_row = &dilated[by * bx_n..(by + 1) * bx_n];
         for row in band.chunks_exact_mut(row_bytes) {
-            for (bx, chunk) in row.chunks_mut(STRIP_BYTES).enumerate() {
+            for (bx, chunk) in row.chunks_mut(STRIP).enumerate() {
                 if mask_row[bx] != 0 {
                     continue;
                 }
@@ -591,13 +656,10 @@ pub fn dark_filter_preserve_images(rgba: &mut [u8], width: usize, height: usize)
                     continue;
                 }
                 for px in chunk.as_chunks_mut::<4>().0 {
-                    let [r, g, b, a] = *px;
-                    if a < 16 || r.max(g).max(b) - r.min(g).min(b) > 40 {
-                        continue;
+                    let (chroma, luma) = rgb_chroma_luma(px[0], px[1], px[2]);
+                    if px[3] >= 16 && chroma <= 40 {
+                        px[..3].copy_from_slice(&DARK_LUT[luma as usize]);
                     }
-                    let luma = ((77 * u32::from(r) + 150 * u32::from(g) + 29 * u32::from(b)) >> 8)
-                        as usize;
-                    px[..3].copy_from_slice(&DARK_LUT[luma]);
                 }
             }
         }
@@ -606,77 +668,65 @@ pub fn dark_filter_preserve_images(rgba: &mut [u8], width: usize, height: usize)
 
 /// Encode tightly packed RGBA8 pixels as PNG using streaming row-by-row `flate2`.
 pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, PdfNativeError> {
+    let err = |msg: &str| PdfNativeError::RenderFailed(msg.into());
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|p| p.checked_mul(4))
-        .ok_or_else(|| PdfNativeError::RenderFailed("PNG 尺寸溢出".into()))?;
+        .ok_or_else(|| err("PNG 尺寸溢出"))?;
     if width == 0 || height == 0 || rgba.len() < expected {
-        return Err(PdfNativeError::RenderFailed(
-            "PNG 输入像素缓冲区无效".into(),
-        ));
+        return Err(err("PNG 输入像素缓冲区无效"));
     }
     let mut out = Vec::with_capacity(64 + (expected / 16).min(512 * 1024));
     out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
     let mut ihdr = [0u8; 13];
     ihdr[0..4].copy_from_slice(&width.to_be_bytes());
     ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    ihdr[8] = 8;
-    ihdr[9] = 6;
-    write_png_chunk(&mut out, b"IHDR", &ihdr);
+    (ihdr[8], ihdr[9]) = (8, 6);
+    out.extend_from_slice(&13u32.to_be_bytes());
+    out.extend_from_slice(b"IHDR");
+    out.extend_from_slice(&ihdr);
+    out.extend_from_slice(&crc32fast::hash(&out[12..]).to_be_bytes());
     let idat_len_pos = out.len();
     out.extend_from_slice(b"\0\0\0\0IDAT");
     let idat_start = out.len();
     let mut enc = ZlibEncoder::new(out, Compression::fast());
     for row in rgba[..expected].chunks_exact(width as usize * 4) {
         enc.write_all(&[0])
-            .map_err(render_err("PNG 过滤字节写入失败"))?;
-        enc.write_all(row).map_err(render_err("PNG 压缩失败"))?;
+            .and_then(|()| enc.write_all(row))
+            .map_err(|e| err(&format!("PNG 压缩失败: {e}")))?;
     }
-    let mut out = enc.finish().map_err(render_err("PNG 结束失败"))?;
-    let idat_len = u32::try_from(out.len() - idat_start)
-        .map_err(|_| PdfNativeError::RenderFailed("PNG IDAT 长度溢出".into()))?;
+    let mut out = enc
+        .finish()
+        .map_err(|e| err(&format!("PNG 结束失败: {e}")))?;
+    let idat_len = u32::try_from(out.len() - idat_start).map_err(|_| err("PNG IDAT 长度溢出"))?;
     out[idat_len_pos..idat_len_pos + 4].copy_from_slice(&idat_len.to_be_bytes());
     out.extend_from_slice(&crc32fast::hash(&out[idat_len_pos + 4..]).to_be_bytes());
     out.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]);
     Ok(out)
 }
 
-fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(chunk_type);
-    out.extend_from_slice(data);
-    let mut h = crc32fast::Hasher::new();
-    h.update(chunk_type);
-    h.update(data);
-    out.extend_from_slice(&h.finalize().to_be_bytes());
-}
-
 /// Stub backend used on non-macOS targets.
 #[derive(Debug, Default)]
 pub struct FallbackPdfBackend;
+
+macro_rules! unsupported_fns {
+    ($($name:ident($($arg:ty),*) -> $ret:ty;)*) => {
+        $(fn $name(&self, $(_: $arg),*) -> Result<$ret, PdfNativeError> { Err(PdfNativeError::UnsupportedPlatform) })*
+    };
+}
 
 impl NativePdfBackend for FallbackPdfBackend {
     fn is_available(&self) -> bool {
         false
     }
-    fn open_document(&self, _: &str, _: &std::path::Path) -> Result<u32, PdfNativeError> {
-        Err(PdfNativeError::UnsupportedPlatform)
-    }
     fn close_document(&self, _: &str) {}
-    fn page_count(&self, _: &str) -> Result<u32, PdfNativeError> {
-        Err(PdfNativeError::UnsupportedPlatform)
-    }
-    fn page_info(&self, _: &str, _: u32) -> Result<PdfPageInfo, PdfNativeError> {
-        Err(PdfNativeError::UnsupportedPlatform)
-    }
-    fn render_tile(&self, _: &TileRequest) -> Result<TileResult, PdfNativeError> {
-        Err(PdfNativeError::UnsupportedPlatform)
-    }
-    fn extract_line_rects(&self, _: &str, _: u32) -> Result<Vec<NativeLineRect>, PdfNativeError> {
-        Err(PdfNativeError::UnsupportedPlatform)
-    }
-    fn extract_toc(&self, _: &str) -> Result<Vec<PdfTocEntry>, PdfNativeError> {
-        Err(PdfNativeError::UnsupportedPlatform)
+    unsupported_fns! {
+        open_document(&str, &std::path::Path) -> u32;
+        page_count(&str) -> u32;
+        page_info(&str, u32) -> PdfPageInfo;
+        render_tile(&TileRequest) -> TileResult;
+        extract_line_rects(&str, u32) -> Vec<NativeLineRect>;
+        extract_toc(&str) -> Vec<PdfTocEntry>;
     }
 }
 

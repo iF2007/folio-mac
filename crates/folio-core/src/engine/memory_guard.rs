@@ -14,11 +14,7 @@ pub const DEFAULT_TRANSLATOR_IDLE_UNLOAD_SECS: u64 = 180;
 pub const DEFAULT_EMBEDDING_IDLE_UNLOAD_SECS: u64 = 300;
 pub const LARGE_MODEL_THRESHOLD_MB: u32 = 2_800;
 
-/// Single authoritative formula for Folio's application unified-memory safe ceiling (MB).
-///
-/// - On `<= 16 GB` Macs (`total_mb <= 16_384`), scales proportionally from the 16 GB
-///   golden ceiling (`8,704 MB` / 8.5 GiB) with a `2,048 MB` floor.
-/// - On `> 16 GB` Macs, allocates 60% of total unified memory.
+/// Authoritative formula for Folio's application unified-memory safe ceiling (MB).
 pub fn recommended_app_safe_limit_mb(total_mb: u32) -> u32 {
     if total_mb <= DEFAULT_TOTAL_UNIFIED_MEMORY_MB {
         ((u64::from(total_mb) * u64::from(DEFAULT_APP_SAFE_LIMIT_MB))
@@ -33,33 +29,35 @@ pub fn recommended_app_safe_limit_mb(total_mb: u32) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelRole {
-    /// MinerU / Vision VLM (default idle eviction: 90s).
     Vlm,
-    /// Small MPS/ONNX layout/OCR/MFR/table models.
     SmallOcr,
-    /// Local chat LLM (large >= 2.8 GB triggers mutual exclusion with VLM + translator).
     Chat,
-    /// Local translation model (default idle eviction: 180s).
     Translator,
-    /// Local embedding / reranker model (default idle eviction: 300s).
     Embedding,
-    /// Memory-mapped `.mdx` dictionary (negligible RSS).
     Dictionary,
 }
 
-impl ModelRole {
-    pub fn default_idle_timeout(self, vlm_idle_secs: u64) -> Option<Duration> {
-        role_idle_timeout(self, vlm_idle_secs, DEFAULT_TRANSLATOR_IDLE_UNLOAD_SECS)
+fn heavy_slot(role: ModelRole, mb: u32) -> Option<usize> {
+    match role {
+        ModelRole::Vlm => Some(0),
+        ModelRole::Chat if is_large(mb) => Some(1),
+        ModelRole::Translator if is_large(mb) => Some(2),
+        _ => None,
     }
 }
 
+fn is_heavy_llm(role: ModelRole, mb: u32) -> bool {
+    matches!(role, ModelRole::Chat | ModelRole::Translator) && is_large(mb)
+}
+
 fn role_idle_timeout(role: ModelRole, vlm_secs: u64, trans_secs: u64) -> Option<Duration> {
-    match role {
-        ModelRole::Vlm => Some(Duration::from_secs(vlm_secs)),
-        ModelRole::Translator | ModelRole::Chat => Some(Duration::from_secs(trans_secs)),
-        ModelRole::Embedding => Some(Duration::from_secs(DEFAULT_EMBEDDING_IDLE_UNLOAD_SECS)),
-        ModelRole::SmallOcr | ModelRole::Dictionary => None,
-    }
+    let secs = match role {
+        ModelRole::Vlm => vlm_secs,
+        ModelRole::Translator | ModelRole::Chat => trans_secs,
+        ModelRole::Embedding => DEFAULT_EMBEDDING_IDLE_UNLOAD_SECS,
+        ModelRole::SmallOcr | ModelRole::Dictionary => return None,
+    };
+    Some(Duration::from_secs(secs))
 }
 
 fn evict_action(m: &LoadedModel, reason: String) -> EvictionAction {
@@ -150,7 +148,6 @@ impl VmStatSnapshot {
         u32::try_from(pages.saturating_mul(self.page_size_bytes) / (1024 * 1024))
             .unwrap_or(u32::MAX)
     }
-
     pub fn available_mb(&self) -> u32 {
         self.pages_to_mb(
             self.free_pages
@@ -158,7 +155,6 @@ impl VmStatSnapshot {
                 .saturating_add(self.speculative_pages),
         )
     }
-
     pub fn pressure_used_mb(&self) -> u32 {
         self.pages_to_mb(
             self.active_pages
@@ -171,7 +167,7 @@ impl VmStatSnapshot {
 /// Pure parser for macOS `vm_stat` stdout (testable on Linux and macOS).
 pub fn parse_vm_stat(output: &str) -> Option<VmStatSnapshot> {
     let mut s = VmStatSnapshot {
-        page_size_bytes: 16_384, // Apple Silicon default 16 KiB
+        page_size_bytes: 16_384,
         free_pages: 0,
         active_pages: 0,
         inactive_pages: 0,
@@ -181,25 +177,24 @@ pub fn parse_vm_stat(output: &str) -> Option<VmStatSnapshot> {
     };
     let mut saw = false;
     for line in output.lines().map(str::trim) {
-        if let Some(rest) = line.strip_prefix("Mach Virtual Memory Statistics:") {
-            if let Some(sz) = rest
-                .split_once("page size of ")
-                .and_then(|(_, a)| a.split_whitespace().next())
-                .and_then(|n| n.parse::<u64>().ok())
-                .filter(|&sz| sz > 0)
-            {
-                s.page_size_bytes = sz;
-            }
+        if let Some(sz) = line
+            .strip_prefix("Mach Virtual Memory Statistics:")
+            .and_then(|r| r.split_once("page size of "))
+            .and_then(|(_, a)| a.split_whitespace().next())
+            .and_then(|n| n.parse::<u64>().ok())
+            .filter(|&sz| sz > 0)
+        {
+            s.page_size_bytes = sz;
             continue;
         }
         let Some((key, val)) = line.split_once(':') else {
             continue;
         };
         let cleaned = val.trim().trim_end_matches('.');
-        if cleaned.is_empty() || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(parsed) = cleaned.parse::<u64>() else {
+        let Some(parsed) = (!cleaned.is_empty() && cleaned.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| cleaned.parse::<u64>().ok())
+            .flatten()
+        else {
             continue;
         };
         let slot = match key.trim() {
@@ -276,21 +271,17 @@ impl MemoryGuard {
     pub fn pressure_level(&self) -> MemoryPressureLevel {
         self.pressure
     }
-
     pub fn set_pressure_level(&mut self, level: MemoryPressureLevel) {
         self.pressure = level;
     }
-
     pub fn current_used_mb(&self) -> u32 {
         self.loaded.values().map(|m| m.footprint_mb).sum()
     }
-
     pub fn loaded_models(&self) -> Vec<LoadedModel> {
-        let mut items: Vec<LoadedModel> = self.loaded.values().cloned().collect();
+        let mut items: Vec<_> = self.loaded.values().cloned().collect();
         items.sort_by(|a, b| a.model_id.cmp(&b.model_id));
         items
     }
-
     pub fn mark_used(
         &mut self,
         model_id: impl Into<String>,
@@ -306,21 +297,16 @@ impl MemoryGuard {
             last_used: now,
             pinned: false,
         });
-        entry.role = role;
-        entry.footprint_mb = footprint_mb;
-        entry.last_used = now;
+        (entry.role, entry.footprint_mb, entry.last_used) = (role, footprint_mb, now);
     }
-
     pub fn set_pinned(&mut self, model_id: &str, pinned: bool) {
         if let Some(m) = self.loaded.get_mut(model_id) {
             m.pinned = pinned;
         }
     }
-
     pub fn mark_unloaded(&mut self, model_id: &str) -> Option<LoadedModel> {
         self.loaded.remove(model_id)
     }
-
     fn idle_timeout_for(&self, role: ModelRole) -> Option<Duration> {
         role_idle_timeout(
             role,
@@ -330,7 +316,7 @@ impl MemoryGuard {
     }
 
     pub fn evict_idle(&mut self, now: Instant) -> Vec<EvictionAction> {
-        let mut due: Vec<(String, u64)> = self
+        let mut due: Vec<_> = self
             .loaded
             .values()
             .filter_map(|m| {
@@ -361,7 +347,7 @@ impl MemoryGuard {
             MemoryPressureLevel::Normal => Vec::new(),
             MemoryPressureLevel::Warning => self.evict_idle(now),
             MemoryPressureLevel::Critical => {
-                let mut cands: Vec<LoadedModel> = self
+                let mut cands: Vec<_> = self
                     .loaded
                     .values()
                     .filter(|m| !m.pinned && m.role != ModelRole::Dictionary)
@@ -383,8 +369,8 @@ impl MemoryGuard {
         }
     }
 
-    /// Compute an activation plan before loading a model, enforcing <=16GB mutual exclusion
-    /// (never simultaneously keep MinerU VLM + large chat + large translator) and `app_safe_limit_mb`.
+    /// Compute an activation plan enforcing <=16GB mutual exclusion (Rule A), idle eviction (Rule B),
+    /// and LRU eviction (Rule C) to respect `app_safe_limit_mb`.
     pub fn plan_activation(
         &self,
         model_id: &str,
@@ -402,7 +388,6 @@ impl MemoryGuard {
             .values()
             .filter(|m| m.model_id != model_id && !m.pinned && m.role != ModelRole::Dictionary)
             .collect();
-
         let mut push_evict = |proj: &mut u32, m: &LoadedModel, reason: String| -> bool {
             if !evicted.insert(m.model_id.clone()) {
                 return false;
@@ -411,29 +396,21 @@ impl MemoryGuard {
             evictions.push(evict_action(m, reason));
             true
         };
-
         if self.total_unified_memory_mb <= DEFAULT_TOTAL_UNIFIED_MEMORY_MB {
-            let has_role = |r: ModelRole, large_only: bool| {
-                (role == r && (!large_only || is_large(required_mb)))
-                    || self
-                        .loaded
-                        .values()
-                        .any(|m| m.role == r && (!large_only || is_large(m.footprint_mb)))
-            };
-            let mut active = [
-                has_role(ModelRole::Vlm, false),
-                has_role(ModelRole::Chat, true),
-                has_role(ModelRole::Translator, true),
-            ];
-            let is_heavy_llm = |r: ModelRole, mb: u32| {
-                matches!(r, ModelRole::Chat | ModelRole::Translator) && is_large(mb)
-            };
-            let cnt = |a: [bool; 3]| a[0] as u8 + a[1] as u8 + a[2] as u8;
-            let trigger = cnt(active) >= 3
+            let mut active = [false; 3];
+            for (r, mb) in std::iter::once((role, required_mb))
+                .chain(self.loaded.values().map(|m| (m.role, m.footprint_mb)))
+            {
+                if let Some(i) = heavy_slot(r, mb) {
+                    active[i] = true;
+                }
+            }
+            let cnt = |a: [bool; 3]| a.into_iter().filter(|&b| b).count();
+            if cnt(active) >= 3
                 || (active[0] && is_heavy_llm(role, required_mb))
-                || (role == ModelRole::Vlm && (active[1] || active[2]));
-            if trigger {
-                let mut conflicts: Vec<&LoadedModel> = cands
+                || (role == ModelRole::Vlm && (active[1] || active[2]))
+            {
+                let mut conflicts: Vec<_> = cands
                     .iter()
                     .copied()
                     .filter(|m| {
@@ -450,13 +427,7 @@ impl MemoryGuard {
                         c,
                         "16 GB 互斥策略：避免同时常驻 VLM、大聊天与大翻译模型。".into(),
                     ) {
-                        let idx = match c.role {
-                            ModelRole::Vlm => Some(0),
-                            ModelRole::Chat => Some(1),
-                            ModelRole::Translator => Some(2),
-                            _ => None,
-                        };
-                        if let Some(i) = idx {
+                        if let Some(i) = heavy_slot(c.role, c.footprint_mb) {
                             active[i] = false;
                         }
                     }
@@ -466,48 +437,37 @@ impl MemoryGuard {
                 }
             }
         }
-
-        // Rule B: evict already-idle models if still over safe ceiling.
-        if projected > self.app_safe_limit_mb {
-            cands.sort_by_key(|m| m.last_used);
-            for &c in &cands {
-                if let Some(lim) = self.idle_timeout_for(c.role) {
-                    if now.saturating_duration_since(c.last_used) >= lim {
-                        push_evict(
-                            &mut projected,
-                            c,
-                            format!("空闲超过 {} 秒，先卸载以腾出预算。", lim.as_secs()),
-                        );
-                        if projected <= self.app_safe_limit_mb {
-                            break;
-                        }
-                    }
-                }
+        // Rule B (already-idle) then Rule C (LRU, largest tiebreak) while over safe limit.
+        cands.sort_by(|a, b| {
+            a.last_used
+                .cmp(&b.last_used)
+                .then_with(|| b.footprint_mb.cmp(&a.footprint_mb))
+        });
+        for idle_only in [true, false] {
+            if projected <= self.app_safe_limit_mb {
+                break;
             }
-        }
-
-        // Rule C: evict LRU unpinned models if still over ceiling.
-        if projected > self.app_safe_limit_mb {
-            cands.sort_by(|a, b| {
-                a.last_used
-                    .cmp(&b.last_used)
-                    .then_with(|| b.footprint_mb.cmp(&a.footprint_mb))
-            });
             for &c in &cands {
-                push_evict(
-                    &mut projected,
-                    c,
+                let reason = if idle_only {
+                    let Some(lim) = self
+                        .idle_timeout_for(c.role)
+                        .filter(|&l| now.saturating_duration_since(c.last_used) >= l)
+                    else {
+                        continue;
+                    };
+                    format!("空闲超过 {} 秒，先卸载以腾出预算。", lim.as_secs())
+                } else {
                     format!(
                         "预计占用超过应用安全线 {:.1} GB，建议按 LRU 卸载。",
                         gb(self.app_safe_limit_mb)
-                    ),
-                );
+                    )
+                };
+                push_evict(&mut projected, c, reason);
                 if projected <= self.app_safe_limit_mb {
                     break;
                 }
             }
         }
-
         let allowed_immediately = evictions.is_empty() && projected <= self.app_safe_limit_mb;
         let warning = if projected > self.app_safe_limit_mb {
             Some(format!(
@@ -523,7 +483,6 @@ impl MemoryGuard {
         } else {
             None
         };
-
         ActivationPlan {
             model_id: model_id.to_string(),
             required_mb,
@@ -536,22 +495,22 @@ impl MemoryGuard {
         }
     }
 
-    /// Calculate a dynamic unified memory budget report from `ServiceHubConfig` routes
-    /// and the authoritative `ProviderProfile` catalog.
+    /// Calculate a dynamic unified memory budget report from `ServiceHubConfig` routes.
     pub fn calculate_budget_report(
         &self,
         config: &ServiceHubConfig,
         providers: &[ProviderProfile],
     ) -> MemoryBudgetReport {
-        let pmap: HashMap<&str, &ProviderProfile> =
-            providers.iter().map(|p| (p.id.as_str(), p)).collect();
+        let pmap: HashMap<_, _> = providers.iter().map(|p| (p.id.as_str(), p)).collect();
         let chat_local = config
             .routes
             .iter()
-            .find(|r| r.capability == CapabilityId::Chat)
-            .filter(|c| c.enabled && c.target == RouteTargetKind::Local)
+            .find(|r| {
+                r.capability == CapabilityId::Chat
+                    && r.enabled
+                    && r.target == RouteTargetKind::Local
+            })
             .and_then(|c| c.provider_id.as_deref());
-
         let mut distinct: HashMap<String, (u32, HashSet<CapabilityId>)> = HashMap::new();
         for route in config.routes.iter().filter(|r| r.enabled) {
             let pid = match route.target {
@@ -570,11 +529,9 @@ impl MemoryGuard {
                     .insert(route.capability);
             }
         }
-
-        let mut active_local_providers: Vec<String> = distinct.keys().cloned().collect();
+        let mut active_local_providers: Vec<_> = distinct.keys().cloned().collect();
         active_local_providers.sort();
         let naive_sum_mb: u32 = distinct.values().map(|(mb, _)| *mb).sum();
-
         let (mut heavy_ocr, mut heavy_llm, mut shared_mb) = (Vec::new(), Vec::new(), 0_u32);
         for (pid, (mb, caps)) in &distinct {
             if caps.contains(&CapabilityId::Ocr) && is_large(*mb) {
@@ -590,7 +547,6 @@ impl MemoryGuard {
         }
         heavy_ocr.sort();
         heavy_llm.sort();
-
         let max_of = |ids: &[String]| {
             ids.iter()
                 .filter_map(|id| distinct.get(id).map(|(mb, _)| *mb))
@@ -598,19 +554,17 @@ impl MemoryGuard {
                 .unwrap_or(0)
         };
         let mut mutual_exclusion_groups = Vec::new();
-        let small_host = self.total_unified_memory_mb <= DEFAULT_TOTAL_UNIFIED_MEMORY_MB;
-        let peak_active_mb = if small_host && !heavy_ocr.is_empty() && !heavy_llm.is_empty() {
+        let peak_active_mb = if self.total_unified_memory_mb <= DEFAULT_TOTAL_UNIFIED_MEMORY_MB
+            && !heavy_ocr.is_empty()
+            && !heavy_llm.is_empty()
+        {
             let mut g = heavy_ocr.clone();
             g.extend(heavy_llm.clone());
             mutual_exclusion_groups.push(g);
             shared_mb.saturating_add(max_of(&heavy_ocr).max(max_of(&heavy_llm)))
-        } else if small_host && heavy_llm.len() >= 2 {
-            mutual_exclusion_groups.push(heavy_llm.clone());
-            shared_mb.saturating_add(max_of(&heavy_llm))
         } else {
             naive_sum_mb
         };
-
         let (peak_gb, tot_gb, lim_gb) = (
             gb(peak_active_mb),
             gb(self.total_unified_memory_mb),
@@ -619,14 +573,10 @@ impl MemoryGuard {
         let summary = if active_local_providers.is_empty() {
             format!("零本地大模型常驻，预计占用 {peak_gb:.2} / {tot_gb:.1} GB。")
         } else if !mutual_exclusion_groups.is_empty() {
-            format!(
-                "全部常驻 {:.2} GB；互斥调度后峰值 {peak_gb:.2} / {tot_gb:.1} GB（应用安全线 {lim_gb:.1} GB）。",
-                gb(naive_sum_mb)
-            )
+            format!("全部常驻 {:.2} GB；互斥调度后峰值 {peak_gb:.2} / {tot_gb:.1} GB（应用安全线 {lim_gb:.1} GB）。", gb(naive_sum_mb))
         } else {
             format!("预计占用 {peak_gb:.2} / {tot_gb:.1} GB（应用安全线 {lim_gb:.1} GB）。")
         };
-
         MemoryBudgetReport {
             device_profile: self.device_profile.clone(),
             total_unified_memory_mb: self.total_unified_memory_mb,
@@ -648,20 +598,18 @@ impl MemoryGuard {
 /// Read live macOS `vm_stat` output. Returns `None` on failure.
 #[cfg(target_os = "macos")]
 pub fn read_macos_vm_stat() -> Option<VmStatSnapshot> {
-    let output = std::process::Command::new("vm_stat").output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    parse_vm_stat(&text)
+    let out = std::process::Command::new("vm_stat").output().ok()?;
+    out.status
+        .success()
+        .then(|| parse_vm_stat(&String::from_utf8_lossy(&out.stdout)))?
 }
 
 /// Poll live system memory pressure level on macOS.
 #[cfg(target_os = "macos")]
 pub fn sample_system_pressure(total_mb: u32) -> MemoryPressureLevel {
-    read_macos_vm_stat()
-        .map(|s| classify_pressure(&s, total_mb))
-        .unwrap_or(MemoryPressureLevel::Normal)
+    read_macos_vm_stat().map_or(MemoryPressureLevel::Normal, |s| {
+        classify_pressure(&s, total_mb)
+    })
 }
 
 #[cfg(not(target_os = "macos"))]

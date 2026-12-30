@@ -1,30 +1,36 @@
-//! MinerU 4.5.6 local/cloud driver, hardened ZIP extraction, and zero-buffering
-//! `sonic-rs` `docvortex.middle 2.0 / 2.1` parser.
+//! MinerU 4.5.6 local/cloud driver, hardened ZIP extraction, and `docvortex.middle 2.0 / 2.1` parser.
 
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
-use std::path::Component;
+use std::path::{Component, Path};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use reqwest::Method;
-use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use zip::ZipArchive;
 
 use crate::core::http::{HttpClient, HttpRequest};
 use crate::core::types::{
-    BlockType, DocumentBlock, InlineSpan, NormalizedRect, ParseMode, ParseTier, ParsedDocument,
-    ParsedPage,
+    BlockType, InlineSpan, NormalizedRect, ParseMode, ParseTier, ParsedDocument, ParsedPage,
 };
 use crate::providers::ocr::{
-    parse_block_type, poll_until_ready, same_origin, send_and_read_ok_until, send_json_until,
-    strip_html_tags, DocumentParser, OcrError, OcrRequest, PollOutcome, MAX_HTTP_JSON_BYTES,
-    MAX_HTTP_ZIP_BYTES, MAX_ZIP_ENTRIES, MAX_ZIP_ENTRY_BYTES, MAX_ZIP_TOTAL_BYTES,
+    make_block, parse_block_type, poll_until_ready, same_origin, send_and_read_ok_until,
+    send_json_until, strip_html_tags, DocumentParser, OcrError, OcrRequest, PollOutcome,
+    MAX_HTTP_JSON_BYTES, MAX_HTTP_ZIP_BYTES, MAX_ZIP_ENTRIES, MAX_ZIP_ENTRY_BYTES,
+    MAX_ZIP_TOTAL_BYTES,
 };
 
 const MINERU_CANCEL_TIMEOUT: Duration = Duration::from_secs(4);
+const BODY_KINDS: [&str; 5] = [
+    "table_body",
+    "image_body",
+    "chart_body",
+    "code_body",
+    "algorithm_body",
+];
 
 #[derive(Debug, Clone)]
 pub struct ExtractedMinerUZip {
@@ -33,442 +39,166 @@ pub struct ExtractedMinerUZip {
     pub images: HashMap<String, Vec<u8>>,
 }
 
-pub fn validate_mineru_filename(file_name: &str) -> Result<(), OcrError> {
-    if file_name.is_empty() || matches!(file_name, "." | "..") {
-        return Err(OcrError::InvalidInput(format!("非法文件名: {file_name:?}")));
-    }
-    if file_name.chars().count() > 1024 {
-        return Err(OcrError::InvalidInput(format!(
-            "文件名长度超过 1024 字符上限: {}",
-            file_name.chars().count()
-        )));
-    }
-    if file_name
-        .chars()
-        .any(|c| matches!(c, '/' | '\\' | ':') || c.is_control())
-    {
-        return Err(OcrError::InvalidInput(format!(
-            "文件名不得包含路径分隔符或控制字符: {file_name:?}"
-        )));
+pub fn validate_mineru_filename(f: &str) -> Result<(), OcrError> {
+    let bad = f.is_empty()
+        || matches!(f, "." | "..")
+        || f.chars().count() > 1024
+        || f.chars()
+            .any(|c| matches!(c, '/' | '\\' | ':') || c.is_control());
+    if bad {
+        return Err(OcrError::InvalidInput(format!("非法文件名: {f:?}")));
     }
     Ok(())
 }
 
 pub fn extract_mineru_zip(zip_bytes: &[u8]) -> Result<ExtractedMinerUZip, OcrError> {
-    let mut archive =
-        ZipArchive::new(Cursor::new(zip_bytes)).map_err(|e| OcrError::Zip(e.to_string()))?;
-    if archive.len() > MAX_ZIP_ENTRIES {
-        return Err(OcrError::Zip(format!(
-            "ZIP 条目数量超过上限 ({MAX_ZIP_ENTRIES})"
-        )));
+    let ze = |e: zip::result::ZipError| OcrError::Zip(e.to_string());
+    let mut ar = ZipArchive::new(Cursor::new(zip_bytes)).map_err(ze)?;
+    if ar.len() > MAX_ZIP_ENTRIES {
+        return Err(OcrError::Zip(format!("ZIP 条目超上限 ({MAX_ZIP_ENTRIES})")));
     }
-    let (mut middle_json, mut markdown, mut images, mut total) =
-        (None, None, HashMap::new(), 0_u64);
-    for i in 0..archive.len() {
-        let entry = archive
-            .by_index(i)
-            .map_err(|e| OcrError::Zip(e.to_string()))?;
-        let name = entry
-            .name()
-            .map_err(|e| OcrError::Zip(e.to_string()))?
-            .into_owned();
-        let bad_path = name.is_empty()
-            || name.starts_with('/')
-            || name.contains('\\')
-            || name.contains('\0')
-            || std::path::Path::new(&name)
+    let (mut middle, mut markdown, mut images, mut total) = (None, None, HashMap::new(), 0_u64);
+    for i in 0..ar.len() {
+        let entry = ar.by_index(i).map_err(ze)?;
+        let n = entry.name().map_err(ze)?.into_owned();
+        if n.is_empty()
+            || n.starts_with('/')
+            || n.contains(['\\', '\0'])
+            || Path::new(&n)
                 .components()
-                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir));
-        if bad_path {
-            return Err(OcrError::Zip(format!("检测到非法 ZIP 路径: {name}")));
-        }
-        if entry.is_symlink()
-            || entry
-                .unix_mode()
-                .is_some_and(|m| (m & 0o170000) == 0o120000)
+                .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
         {
-            return Err(OcrError::Zip(format!("检测到非法 ZIP 符号链接: {name}")));
+            return Err(OcrError::Zip(format!("非法 ZIP 路径: {n}")));
+        }
+        if entry.is_symlink() || entry.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
+            return Err(OcrError::Zip(format!("非法 ZIP 符号链接: {n}")));
         }
         if entry.is_dir() {
             continue;
         }
         if entry.size() > MAX_ZIP_ENTRY_BYTES {
-            return Err(OcrError::Zip(format!(
-                "ZIP 单文件超过上限 ({MAX_ZIP_ENTRY_BYTES} 字节): {name}"
-            )));
+            return Err(OcrError::Zip(format!("ZIP 单文件超上限: {n}")));
         }
-        let mut buf = Vec::new();
+        let mut buf = vec![];
         entry
             .take(MAX_ZIP_ENTRY_BYTES + 1)
             .read_to_end(&mut buf)
             .map_err(|e| OcrError::Zip(e.to_string()))?;
-        if (buf.len() as u64) > MAX_ZIP_ENTRY_BYTES {
-            return Err(OcrError::Zip(format!(
-                "ZIP 解压字节超过上限 ({MAX_ZIP_ENTRY_BYTES} 字节): {name}"
-            )));
+        if buf.len() as u64 > MAX_ZIP_ENTRY_BYTES {
+            return Err(OcrError::Zip(format!("ZIP 解压字节超上限: {n}")));
         }
         total = total.saturating_add(buf.len() as u64);
         if total > MAX_ZIP_TOTAL_BYTES {
             return Err(OcrError::Zip(format!(
-                "ZIP 总解压字节超过上限 ({MAX_ZIP_TOTAL_BYTES} 字节)"
+                "ZIP 总字节超上限 ({MAX_ZIP_TOTAL_BYTES})"
             )));
         }
-        let norm = name.strip_prefix("./").unwrap_or(&name);
-        if norm == "middle_json.json" {
-            if middle_json.is_some() {
-                return Err(OcrError::Zip(
-                    "ZIP 中包含重复的根目录 middle_json.json".into(),
-                ));
+        match n.strip_prefix("./").unwrap_or(&n) {
+            "middle_json.json" if middle.is_some() => {
+                return Err(OcrError::Zip("重复根目录 middle_json.json".into()))
             }
-            middle_json = Some(buf);
-        } else if norm == "markdown.md" {
-            markdown = Some(String::from_utf8_lossy(&buf).into_owned());
-        } else if norm.starts_with("images/") {
-            images.insert(norm.into(), buf);
+            "middle_json.json" => middle = Some(buf),
+            "markdown.md" => markdown = Some(String::from_utf8_lossy(&buf).into_owned()),
+            k if k.starts_with("images/") => {
+                images.insert(k.into(), buf);
+            }
+            _ => {}
         }
     }
     Ok(ExtractedMinerUZip {
-        middle_json: middle_json
-            .ok_or_else(|| OcrError::Zip("ZIP 中缺少 middle_json.json".into()))?,
+        middle_json: middle.ok_or_else(|| OcrError::Zip("ZIP 缺少 middle_json.json".into()))?,
         markdown,
         images,
     })
 }
 
-// Zero-buffering SIMD `sonic-rs` visitors preserving exact speed and OcrError::Bbox contracts.
-macro_rules! ignore_scalars {
-    ($ret:expr) => {
-        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-            Ok($ret)
-        }
-        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-            Ok($ret)
-        }
-        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-            Ok($ret)
-        }
-        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-            Ok($ret)
-        }
-        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok($ret)
-        }
-        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok($ret)
-        }
-    };
+fn arr(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
 }
-
-struct NumCell(Option<f64>);
-impl<'de> Deserialize<'de> for NumCell {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = NumCell;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("number")
-            }
-            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                Ok(NumCell(Some(v)))
-            }
-            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(NumCell(Some(v as f64)))
-            }
-            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(NumCell(Some(v as f64)))
-            }
-            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(NumCell(None))
-            }
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(NumCell(None))
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(NumCell(None))
-            }
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(NumCell(None))
-            }
+fn push_sep(dst: &mut String, s: &str) {
+    if !s.is_empty() {
+        if !dst.is_empty() && !dst.ends_with('\n') {
+            dst.push('\n');
         }
-        d.deserialize_any(V)
+        dst.push_str(s);
     }
 }
-
-#[derive(Debug)]
-enum RawBbox {
-    Valid([f64; 4]),
-    BadLen(usize),
-    Invalid,
-}
-
-impl<'de> Deserialize<'de> for RawBbox {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = RawBbox;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("bbox")
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let (mut vals, mut n, mut bad) = ([0.0_f64; 4], 0usize, false);
-                while let Some(NumCell(opt)) = seq.next_element::<NumCell>()? {
-                    match opt {
-                        Some(f) if n < 4 => vals[n] = f,
-                        Some(_) => {}
-                        None => bad = true,
-                    }
-                    n += 1;
-                }
-                Ok(if n != 4 {
-                    RawBbox::BadLen(n)
-                } else if bad {
-                    RawBbox::Invalid
-                } else {
-                    RawBbox::Valid(vals)
-                })
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(RawBbox::Invalid)
-            }
-        }
-        d.deserialize_any(V)
+fn bbox_to_rect(v: &Value) -> Result<NormalizedRect, OcrError> {
+    let seq = v
+        .as_array()
+        .ok_or_else(|| OcrError::Bbox("bbox 坐标非数字".into()))?;
+    if seq.len() != 4 {
+        return Err(OcrError::Bbox(format!("bbox 长度异常: {}", seq.len())));
     }
-}
-
-impl RawBbox {
-    fn to_rect(&self) -> Result<NormalizedRect, OcrError> {
-        match *self {
-            RawBbox::Valid([x0, y0, x1, y1]) => {
-                NormalizedRect::clamped(x0 as f32, y0 as f32, x1 as f32, y1 as f32)
-                    .map_err(|e| OcrError::Bbox(e.to_string()))
-            }
-            RawBbox::BadLen(n) => Err(OcrError::Bbox(format!("bbox 长度异常: {n}"))),
-            RawBbox::Invalid => Err(OcrError::Bbox("bbox 坐标非数字".into())),
-        }
+    let mut a = [0.0_f32; 4];
+    for (slot, x) in a.iter_mut().zip(seq) {
+        *slot = x
+            .as_f64()
+            .ok_or_else(|| OcrError::Bbox("bbox 坐标非数字".into()))? as f32;
     }
+    NormalizedRect::clamped(a[0], a[1], a[2], a[3]).map_err(|e| OcrError::Bbox(e.to_string()))
 }
-
-fn null_default<'de, D: serde::Deserializer<'de>, T: Default + Deserialize<'de>>(
-    d: D,
-) -> Result<T, D::Error> {
-    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
-}
-
-enum RawContent {
-    Text(String),
-    Array(Vec<RawContentItem>),
-    Other,
-}
-
-impl<'de> Deserialize<'de> for RawContent {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = RawContent;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("content")
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(RawContent::Text(v.into()))
-            }
-            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-                Ok(RawContent::Text(v))
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-                while let Some(it) = seq.next_element::<RawContentItem>()? {
-                    items.push(it);
-                }
-                Ok(RawContent::Array(items))
-            }
-            ignore_scalars!(RawContent::Other);
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                while map
-                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-                    .is_some()
-                {}
-                Ok(RawContent::Other)
-            }
-        }
-        d.deserialize_any(V)
-    }
-}
-
-#[derive(Deserialize)]
-struct RawContentItem {
-    #[serde(rename = "type", default)]
-    kind: Option<String>,
-    #[serde(default)]
-    content: Option<RawContent>,
-    #[serde(default, deserialize_with = "null_default")]
-    styles: Vec<String>,
-    #[serde(default)]
-    url: Option<String>,
-    #[serde(default)]
-    image_path: Option<String>,
-    #[serde(default)]
-    bbox: Option<RawBbox>,
-}
-
-#[derive(Deserialize)]
-struct RawMiddleDoc {
-    #[serde(default)]
-    schema: Option<String>,
-    #[serde(default)]
-    schema_version: Option<String>,
-    #[serde(default)]
-    extensions: Option<RawMiddleExtensions>,
-    #[serde(default)]
-    pages: Option<Vec<RawMiddlePage>>,
-}
-
-#[derive(Deserialize)]
-struct RawMiddleExtensions {
-    #[serde(default)]
-    mineru: Option<RawMinerUExt>,
-    #[serde(default)]
-    docvortex_layout: Option<RawLayoutExt>,
-    #[serde(default)]
-    mineru_source_transforms: Option<HashMap<String, Value>>,
-}
-
-#[derive(Deserialize)]
-struct RawMinerUExt {
-    #[serde(default)]
-    effort: Option<String>,
-    #[serde(default)]
-    tier: Option<String>,
-    #[serde(default)]
-    parse_mode: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct RawLayoutExt {
-    #[serde(default, deserialize_with = "null_default")]
-    pages: Vec<RawLayoutPage>,
-}
-
-#[derive(Deserialize)]
-struct RawLayoutPage {
-    #[serde(default, deserialize_with = "null_default")]
-    page_idx: u32,
-    #[serde(default)]
-    width_pt: Option<f64>,
-    #[serde(default)]
-    height_pt: Option<f64>,
-    #[serde(default)]
-    image_rotations: Option<HashMap<String, Value>>,
-}
-
-#[derive(Deserialize)]
-struct RawMiddlePage {
-    #[serde(default, deserialize_with = "null_default")]
-    page_idx: u32,
-    #[serde(default, deserialize_with = "null_default")]
-    blocks: Vec<RawMiddleBlock>,
-}
-
-#[derive(Deserialize)]
-struct RawMiddleBlock {
-    #[serde(rename = "type", default)]
-    kind: Option<String>,
-    #[serde(default)]
-    index: Option<u64>,
-    #[serde(default)]
-    bbox: Option<RawBbox>,
-    #[serde(default)]
-    level: Option<u64>,
-    #[serde(default)]
-    image_path: Option<String>,
-    #[serde(default)]
-    content: Option<RawContent>,
-}
-
-fn push_sep(dst: &mut String, piece: &str) {
-    if piece.is_empty() {
-        return;
-    }
-    if !dst.is_empty() && !dst.ends_with('\n') {
-        dst.push('\n');
-    }
-    dst.push_str(piece);
-}
-
-fn parse_raw_content(content: RawContent) -> (Vec<InlineSpan>, String) {
-    match content {
-        RawContent::Text(s) => (
+fn parse_content(v: &Value) -> (Vec<InlineSpan>, String) {
+    match v {
+        Value::String(s) => (
             vec![InlineSpan::Text {
                 content: s.clone(),
-                styles: Vec::new(),
+                styles: vec![],
             }],
-            s,
+            s.clone(),
         ),
-        RawContent::Array(arr) => parse_raw_spans(arr),
-        RawContent::Other => (Vec::new(), String::new()),
+        Value::Array(a) => parse_spans(a),
+        _ => (vec![], String::new()),
     }
 }
-
-fn parse_raw_spans(arr: Vec<RawContentItem>) -> (Vec<InlineSpan>, String) {
-    let (mut spans, mut text) = (Vec::with_capacity(arr.len()), String::new());
-    for it in arr {
-        match it.kind.as_deref().unwrap_or("text") {
-            "text" => match it.content {
-                Some(RawContent::Text(c)) => {
-                    text.push_str(&c);
+fn parse_spans(items: &[Value]) -> (Vec<InlineSpan>, String) {
+    let (mut spans, mut text) = (Vec::with_capacity(items.len()), String::new());
+    for it in items {
+        let cv = &it["content"];
+        match it["type"].as_str().unwrap_or("text") {
+            "text" => match cv {
+                Value::String(c) => {
+                    let styles = arr(&it["styles"])
+                        .iter()
+                        .filter_map(|s| s.as_str().map(str::to_string))
+                        .collect();
+                    text.push_str(c);
                     spans.push(InlineSpan::Text {
-                        content: c,
-                        styles: it.styles,
+                        content: c.clone(),
+                        styles,
                     });
                 }
-                Some(nested) => {
-                    let (cs, ct) = parse_raw_content(nested);
+                Value::Array(_) => {
+                    let (cs, ct) = parse_content(cv);
                     push_sep(&mut text, &ct);
                     spans.extend(cs);
                 }
-                None => {}
+                _ => {}
             },
             "equation_inline" => {
-                let c = match it.content {
-                    Some(RawContent::Text(s)) => s,
-                    _ => String::new(),
-                };
-                text.push('$');
-                text.push_str(&c);
-                text.push('$');
+                let c = cv.as_str().unwrap_or("").to_string();
+                text.extend(["$", c.as_str(), "$"]);
                 spans.push(InlineSpan::EquationInline { content: c });
             }
             "code_inline" => {
-                let c = match it.content {
-                    Some(RawContent::Text(s)) => s,
-                    _ => String::new(),
-                };
+                let c = cv.as_str().unwrap_or("").to_string();
                 text.push_str(&c);
                 spans.push(InlineSpan::CodeInline { content: c });
             }
             "hyperlink" => {
-                let (children, ct) = it.content.map(parse_raw_content).unwrap_or_default();
+                let (content, ct) = parse_content(cv);
                 text.push_str(&ct);
                 spans.push(InlineSpan::Hyperlink {
-                    url: it.url.unwrap_or_default(),
-                    content: children,
+                    url: it["url"].as_str().unwrap_or("").into(),
+                    content,
                 });
             }
-            _ => {
-                if let Some(nested) = it.content {
-                    let (cs, ct) = parse_raw_content(nested);
-                    push_sep(&mut text, &ct);
-                    spans.extend(cs);
-                }
+            _ if !cv.is_null() => {
+                let (cs, ct) = parse_content(cv);
+                push_sep(&mut text, &ct);
+                spans.extend(cs);
             }
+            _ => {}
         }
     }
     (spans, text)
@@ -490,10 +220,7 @@ pub fn apply_source_transform_bbox(
             if !u.is_finite() || !v.is_finite() {
                 return None;
             }
-            l = l.min(u);
-            t = t.min(v);
-            r = r.max(u);
-            bt = bt.max(v);
+            (l, t, r, bt) = (l.min(u), t.min(v), r.max(u), bt.max(v));
         }
     }
     let (l, t, r, bt) = (
@@ -506,191 +233,162 @@ pub fn apply_source_transform_bbox(
         .then(|| NormalizedRect::clamped(l as f32, t as f32, r as f32, bt as f32).ok())
         .flatten()
 }
+fn parse_mat3(val: &Value) -> Option<[[f64; 3]; 3]> {
+    let (rows, mut m) = (val.as_array().filter(|r| r.len() == 3)?, [[0.0; 3]; 3]);
+    for (r, rv) in rows.iter().enumerate() {
+        let cs = rv.as_array().filter(|c| c.len() == 3)?;
+        for (c, v) in cs.iter().enumerate() {
+            m[r][c] = v.as_f64().filter(|x| x.is_finite())?;
+        }
+    }
+    Some(m)
+}
 
 pub fn parse_docvortex_middle_json(
     doc_id: &str,
     engine_id: &str,
     bytes: &[u8],
 ) -> Result<ParsedDocument, OcrError> {
-    let root: RawMiddleDoc =
-        sonic_rs::from_slice(bytes).map_err(|e| OcrError::Json(e.to_string()))?;
-    let schema = root.schema.as_deref().unwrap_or("docvortex.middle");
-    let ver = root.schema_version.as_deref().unwrap_or("2.0");
-    let is_v21 = ver == "2.1";
-
+    let root: Value = serde_json::from_slice(bytes).map_err(|e| OcrError::Json(e.to_string()))?;
+    let (schema, ver) = (
+        root["schema"].as_str().unwrap_or("docvortex.middle"),
+        root["schema_version"].as_str().unwrap_or("2.0"),
+    );
+    let (is_v21, ext, mext) = (
+        ver == "2.1",
+        &root["extensions"],
+        &root["extensions"]["mineru"],
+    );
+    let tier = mext["effort"]
+        .as_str()
+        .or_else(|| mext["tier"].as_str())
+        .and_then(ParseTier::from_mineru_wire)
+        .unwrap_or(ParseTier::Standard);
+    let mode = match mext["parse_mode"].as_str() {
+        Some("txt") => ParseMode::Txt,
+        Some("ocr") => ParseMode::Ocr,
+        _ => ParseMode::Auto,
+    };
     type PageMeta = (Option<f32>, Option<f32>, HashMap<u32, f32>);
-    let mut tier = ParseTier::Standard;
-    let mut mode = ParseMode::Auto;
-    let mut layout_map: HashMap<u32, PageMeta> = HashMap::new();
-    let mut transforms: HashMap<u32, [[f64; 3]; 3]> = HashMap::new();
-    if let Some(ext) = root.extensions {
-        if let Some(m) = ext.mineru {
-            tier = m
-                .effort
-                .as_deref()
-                .or(m.tier.as_deref())
-                .and_then(ParseTier::from_mineru_wire)
-                .unwrap_or(ParseTier::Standard);
-            mode = match m.parse_mode.as_deref() {
-                Some("txt") => ParseMode::Txt,
-                Some("ocr") => ParseMode::Ocr,
-                _ => ParseMode::Auto,
-            };
-        }
-        for lp in ext.docvortex_layout.into_iter().flat_map(|l| l.pages) {
-            let rots = lp
-                .image_rotations
+    let layout: HashMap<u32, PageMeta> = arr(&ext["docvortex_layout"]["pages"])
+        .iter()
+        .map(|lp| {
+            let rots = lp["image_rotations"]
+                .as_object()
                 .into_iter()
                 .flatten()
-                .filter_map(|(k, v)| Some((k.parse::<u32>().ok()?, v.as_f64()? as f32)))
+                .filter_map(|(k, v)| Some((k.parse().ok()?, v.as_f64()? as f32)))
                 .collect();
-            layout_map.insert(
-                lp.page_idx,
+            (
+                lp["page_idx"].as_u64().unwrap_or(0) as u32,
                 (
-                    lp.width_pt.map(|x| x as f32),
-                    lp.height_pt.map(|x| x as f32),
+                    lp["width_pt"].as_f64().map(|x| x as f32),
+                    lp["height_pt"].as_f64().map(|x| x as f32),
                     rots,
                 ),
-            );
-        }
-        for (k, val) in ext.mineru_source_transforms.into_iter().flatten() {
-            let (Ok(pidx), Some(rows)) = (k.parse::<u32>(), val.as_array()) else {
-                continue;
-            };
-            let mut mat = [[0.0_f64; 3]; 3];
-            let ok = rows.len() == 3
-                && rows.iter().enumerate().all(|(r, rv)| {
-                    rv.as_array().is_some_and(|cs| {
-                        cs.len() == 3
-                            && cs.iter().enumerate().all(|(c, v)| {
-                                v.as_f64().filter(|x| x.is_finite()).is_some_and(|x| {
-                                    mat[r][c] = x;
-                                    true
-                                })
-                            })
-                    })
-                });
-            if ok {
-                transforms.insert(pidx, mat);
-            }
-        }
-    }
-
-    let raw_pages = root
-        .pages
+            )
+        })
+        .collect();
+    let xforms: HashMap<u32, [[f64; 3]; 3]> = ext["mineru_source_transforms"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k.parse().ok()?, parse_mat3(v)?)))
+        .collect();
+    let raw_pages = root["pages"]
+        .as_array()
         .ok_or_else(|| OcrError::Json("middle_json 缺少 pages 数组".into()))?;
     let mut pages = Vec::with_capacity(raw_pages.len());
     for rp in raw_pages {
-        let pidx = rp.page_idx;
-        let meta = layout_map.get(&pidx);
-        let xf = transforms.get(&pidx);
-        let mut blocks = Vec::with_capacity(rp.blocks.len());
-        for (pos, rb) in rp.blocks.into_iter().enumerate() {
-            let bt = parse_block_type(rb.kind.as_deref().unwrap_or("text"));
-            let idx = rb.index.unwrap_or(pos as u64) as u32;
+        let pidx = rp["page_idx"].as_u64().unwrap_or(0) as u32;
+        let (meta, xf, mut blocks) = (layout.get(&pidx), xforms.get(&pidx), vec![]);
+        for (pos, rb) in arr(&rp["blocks"]).iter().enumerate() {
+            let (bt, idx, cv) = (
+                parse_block_type(rb["type"].as_str().unwrap_or("text")),
+                rb["index"].as_u64().unwrap_or(pos as u64) as u32,
+                &rb["content"],
+            );
             let body_bb = is_v21
-                .then(|| match &rb.content {
-                    Some(RawContent::Array(items)) => items.iter().find_map(|s| {
-                        matches!(
-                            s.kind.as_deref().unwrap_or(""),
-                            "table_body"
-                                | "image_body"
-                                | "chart_body"
-                                | "code_body"
-                                | "algorithm_body"
-                        )
-                        .then_some(s.bbox.as_ref())
-                        .flatten()
-                    }),
-                    _ => None,
+                .then(|| {
+                    arr(cv).iter().find_map(|s| {
+                        BODY_KINDS
+                            .contains(&s["type"].as_str().unwrap_or(""))
+                            .then(|| s.get("bbox"))
+                            .flatten()
+                    })
                 })
                 .flatten();
-            let raw_bb = body_bb
-                .or(rb.bbox.as_ref())
-                .ok_or_else(|| OcrError::Bbox("block 缺少 bbox 字段".into()))?
-                .to_rect()?;
+            let raw_bb = bbox_to_rect(
+                body_bb
+                    .or_else(|| rb.get("bbox"))
+                    .ok_or_else(|| OcrError::Bbox("block 缺少 bbox 字段".into()))?,
+            )?;
             let bbox = xf
                 .and_then(|m| apply_source_transform_bbox(raw_bb, m))
                 .unwrap_or(raw_bb);
-            let (mut image_path, mut html, mut latex, mut text, mut spans) =
-                (rb.image_path, None, None, String::new(), Vec::new());
-
-            if let Some(content) = rb.content {
-                match bt {
-                    BlockType::Equation => {
-                        if let RawContent::Text(s) = content {
-                            if !s.is_empty() {
-                                latex = Some(s.clone());
-                                text = s;
-                            }
-                        }
+            let (mut img, mut html, mut latex, mut text, mut spans) = (
+                rb["image_path"].as_str().map(str::to_string),
+                None,
+                None,
+                String::new(),
+                vec![],
+            );
+            match bt {
+                BlockType::Equation => {
+                    if let Some(s) = cv.as_str().filter(|s| !s.is_empty()) {
+                        (latex, text) = (Some(s.into()), s.into());
                     }
-                    BlockType::Table | BlockType::Image | BlockType::Chart | BlockType::Code => {
-                        match content {
-                            RawContent::Array(subs) => {
-                                for sub in subs {
-                                    if matches!(
-                                        sub.kind.as_deref().unwrap_or(""),
-                                        "table_body"
-                                            | "image_body"
-                                            | "chart_body"
-                                            | "code_body"
-                                            | "algorithm_body"
-                                    ) {
-                                        if image_path.is_none() {
-                                            image_path = sub.image_path;
-                                        }
-                                        if let Some(RawContent::Text(h)) = sub.content {
-                                            if text.is_empty() {
-                                                text = strip_html_tags(&h);
-                                            }
-                                            html = Some(h);
-                                        }
-                                    } else if let Some(sc) = sub.content {
-                                        match sc {
-                                            RawContent::Text(s) => push_sep(&mut text, &s),
-                                            RawContent::Array(sp) => {
-                                                let (ss, st) = parse_raw_spans(sp);
-                                                spans.extend(ss);
-                                                push_sep(&mut text, &st);
-                                            }
-                                            RawContent::Other => {}
-                                        }
+                }
+                BlockType::Table | BlockType::Image | BlockType::Chart | BlockType::Code => {
+                    match cv {
+                        Value::Array(subs) => {
+                            for sub in subs {
+                                if BODY_KINDS.contains(&sub["type"].as_str().unwrap_or("")) {
+                                    if img.is_none() {
+                                        img = sub["image_path"].as_str().map(str::to_string);
                                     }
+                                    if let Some(h) = sub["content"].as_str() {
+                                        if text.is_empty() {
+                                            text = strip_html_tags(h);
+                                        }
+                                        html = Some(h.into());
+                                    }
+                                } else if let Some(s) = sub["content"].as_str() {
+                                    push_sep(&mut text, s);
+                                } else if let Some(sp) = sub["content"].as_array() {
+                                    let (ss, st) = parse_spans(sp);
+                                    spans.extend(ss);
+                                    push_sep(&mut text, &st);
                                 }
                             }
-                            RawContent::Text(s) => {
-                                text = strip_html_tags(&s);
-                                html = Some(s);
-                            }
-                            RawContent::Other => {}
                         }
+                        Value::String(s) => (text, html) = (strip_html_tags(s), Some(s.clone())),
+                        _ => {}
                     }
-                    _ => match content {
-                        RawContent::Array(arr) => {
-                            let (ps, joined) = parse_raw_spans(arr);
-                            spans = ps;
-                            text = joined;
-                        }
-                        RawContent::Text(s) => text = s,
-                        RawContent::Other => {}
-                    },
                 }
+                _ => match cv {
+                    Value::Array(a) => (spans, text) = parse_spans(a),
+                    Value::String(s) => text = s.clone(),
+                    _ => {}
+                },
             }
-            blocks.push(DocumentBlock {
-                id: format!("{doc_id}-p{pidx}-b{idx}"),
-                page_idx: pidx,
-                index: idx,
-                block_type: bt,
-                bbox,
-                content_html: html,
-                text,
+            let mut blk = make_block(doc_id, pidx, idx, bt, bbox, text, false);
+            (
+                blk.content_html,
+                blk.latex,
+                blk.image_path,
+                blk.level,
+                blk.rotation_deg,
+                blk.spans,
+            ) = (
+                html,
                 latex,
-                image_path,
-                level: rb.level.map(|l| l as u8),
-                rotation_deg: meta.and_then(|e| e.2.get(&idx).copied()).unwrap_or(0.0),
+                img,
+                rb["level"].as_u64().map(|l| l as u8),
+                meta.and_then(|e| e.2.get(&idx).copied()).unwrap_or(0.0),
                 spans,
-            });
+            );
+            blocks.push(blk);
         }
         pages.push(ParsedPage {
             page_idx: pidx,
@@ -718,129 +416,140 @@ pub struct MinerUV1Driver {
     pub poll_interval: Duration,
     pub timeout: Duration,
 }
-
 impl MinerUV1Driver {
-    pub fn local(base_url: impl Into<String>, api_key: Option<String>) -> Self {
+    pub fn local(u: impl Into<String>, key: Option<String>) -> Self {
         Self {
             driver_id: "mineru_local".into(),
-            base_url: base_url.into().trim_end_matches('/').into(),
-            api_key,
+            base_url: u.into().trim_end_matches('/').into(),
+            api_key: key,
             cloud_mode: false,
             poll_interval: Duration::from_millis(15),
             timeout: Duration::from_secs(300),
         }
     }
-
-    pub fn cloud(api_key: impl Into<String>) -> Self {
+    pub fn cloud(key: impl Into<String>) -> Self {
         Self {
             driver_id: "mineru_cloud".into(),
             base_url: "https://mineru.net/api/v4".into(),
-            api_key: Some(api_key.into()),
+            api_key: Some(key.into()),
             cloud_mode: true,
             poll_interval: Duration::from_millis(500),
             timeout: Duration::from_secs(600),
         }
     }
-
-    fn auth(&self, req: HttpRequest) -> HttpRequest {
+    fn auth(&self, r: HttpRequest) -> HttpRequest {
         match self
             .api_key
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(k) => req.bearer_auth(k),
-            None => req,
+            Some(k) => r.bearer_auth(k),
+            None => r,
         }
     }
-
-    fn auth_same_origin(&self, url: &str, req: HttpRequest) -> HttpRequest {
+    fn auth_same(&self, url: &str, r: HttpRequest) -> HttpRequest {
         if same_origin(&self.base_url, url) {
-            self.auth(req)
+            self.auth(r)
         } else {
-            req
+            r
         }
     }
-
-    pub fn format_contiguous_page_range(page_indices: &[u32]) -> Option<String> {
-        if page_indices.is_empty() {
-            return None;
-        }
-        let mut sorted: Vec<u32> = page_indices.to_vec();
-        sorted.sort_unstable();
-        sorted.dedup();
-        let mut ranges = Vec::new();
-        let mut start = sorted[0];
-        let mut prev = sorted[0];
-        for &p in &sorted[1..] {
-            if p == prev + 1 {
-                prev = p;
+    pub fn format_contiguous_page_range(pages: &[u32]) -> Option<String> {
+        let mut s = pages.to_vec();
+        s.sort_unstable();
+        s.dedup();
+        let (&first, rest) = s.split_first()?;
+        let (mut ranges, mut lo, mut hi) = (vec![], first, first);
+        let fmt = |a: u32, b: u32| {
+            if a == b {
+                format!("{}", a + 1)
             } else {
-                if start == prev {
-                    ranges.push(format!("{}", start + 1));
-                } else {
-                    ranges.push(format!("{}-{}", start + 1, prev + 1));
-                }
-                start = p;
-                prev = p;
+                format!("{}-{}", a + 1, b + 1)
+            }
+        };
+        for &p in rest {
+            if p == hi + 1 {
+                hi = p;
+            } else {
+                ranges.push(fmt(lo, hi));
+                (lo, hi) = (p, p);
             }
         }
-        if start == prev {
-            ranges.push(format!("{}", start + 1));
-        } else {
-            ranges.push(format!("{}-{}", start + 1, prev + 1));
-        }
+        ranges.push(fmt(lo, hi));
         Some(ranges.join(","))
     }
-
-    pub async fn cancel_task(&self, task_id: &str, http: &HttpClient) -> Result<(), OcrError> {
-        let dl = tokio::time::Instant::now() + MINERU_CANCEL_TIMEOUT;
+    pub async fn cancel_task(&self, tid: &str, http: &HttpClient) -> Result<(), OcrError> {
+        let req = self.auth(http.request(
+            Method::POST,
+            &format!("{}/tasks/{tid}/cancel", self.base_url),
+        )?);
         send_and_read_ok_until(
-            self.auth(http.request(
-                Method::POST,
-                &format!("{}/tasks/{task_id}/cancel", self.base_url),
-            )?),
+            req,
             MAX_HTTP_JSON_BYTES,
             &CancellationToken::new(),
-            dl,
-            &format!("cancel {task_id}"),
+            Instant::now() + MINERU_CANCEL_TIMEOUT,
+            tid,
         )
-        .await?;
-        Ok(())
+        .await
+        .map(|_| ())
     }
-
     pub async fn parse_with_assets(
         &self,
         req: OcrRequest,
         http: &HttpClient,
         cancel: CancellationToken,
     ) -> Result<(ParsedDocument, ExtractedMinerUZip), OcrError> {
-        let dl = tokio::time::Instant::now() + self.timeout;
-        let (zip_url, label, same_orig_auth) = if self.cloud_mode {
-            self.submit_and_poll_cloud(&req, http, &cancel, dl).await?
+        let dl = Instant::now() + self.timeout;
+        let (zurl, lbl, auth_z) = if self.cloud_mode {
+            self.submit_cloud(&req, http, &cancel, dl).await?
         } else {
-            self.submit_and_poll_local(&req, http, &cancel, dl).await?
+            self.submit_local(&req, http, &cancel, dl).await?
         };
-        let get = http.request(Method::GET, &zip_url)?;
-        let zip_req = if same_orig_auth {
-            self.auth_same_origin(&zip_url, get)
-        } else {
-            get
-        };
-        let zip_bytes =
-            send_and_read_ok_until(zip_req, MAX_HTTP_ZIP_BYTES, &cancel, dl, &label).await?;
-        let extracted = extract_mineru_zip(&zip_bytes)?;
-        let doc =
-            parse_docvortex_middle_json(&req.doc_id, &self.driver_id, &extracted.middle_json)?;
-        Ok((doc, extracted))
+        let g = http.request(Method::GET, &zurl)?;
+        let ex = extract_mineru_zip(
+            &send_and_read_ok_until(
+                if auth_z { self.auth_same(&zurl, g) } else { g },
+                MAX_HTTP_ZIP_BYTES,
+                &cancel,
+                dl,
+                &lbl,
+            )
+            .await?,
+        )?;
+        Ok((
+            parse_docvortex_middle_json(&req.doc_id, &self.driver_id, &ex.middle_json)?,
+            ex,
+        ))
     }
-
-    async fn submit_and_poll_local(
+    async fn json(
+        &self,
+        http: &HttpClient,
+        url: &str,
+        body: Option<&Value>,
+        c: &CancellationToken,
+        dl: Instant,
+        lbl: &str,
+    ) -> Result<Value, OcrError> {
+        let mut r = http.request(
+            if body.is_some() {
+                Method::POST
+            } else {
+                Method::GET
+            },
+            url,
+        )?;
+        if let Some(b) = body {
+            r = r.json(b);
+        }
+        send_json_until(self.auth(r), c, dl, lbl).await
+    }
+    async fn submit_local(
         &self,
         req: &OcrRequest,
         http: &HttpClient,
-        cancel: &CancellationToken,
-        dl: tokio::time::Instant,
+        c: &CancellationToken,
+        dl: Instant,
     ) -> Result<(String, String, bool), OcrError> {
         validate_mineru_filename(&req.file_name)?;
         if req.file_bytes.is_empty() {
@@ -854,71 +563,58 @@ impl MinerUV1Driver {
             ""
         };
         let mut fe = json!({ "file_name": req.file_name, "bytes": req.file_bytes.len() });
-        let mut body = json!({
-            "tier": req.tier.mineru_tier(),
-            "ocr_mode": match req.parse_mode { ParseMode::Auto => "auto", ParseMode::Txt => "txt", ParseMode::Ocr => "ocr" },
-            "output_formats": ["default"], "files": []
-        });
+        let mut body = json!({ "tier": req.tier.mineru_tier(), "ocr_mode": match req.parse_mode { ParseMode::Auto => "auto", ParseMode::Txt => "txt", ParseMode::Ocr => "ocr" }, "output_formats": ["default"] });
         if !pr.is_empty() {
             body["page_range"] = json!(pr);
             fe["page_range"] = json!(pr);
         }
         body["files"] = json!([fe]);
-
-        let created = send_json_until(
-            self.auth(
-                http.request(Method::POST, &format!("{}/tasks", self.base_url))?
-                    .json(&body),
-            ),
-            cancel,
-            dl,
-            &req.doc_id,
-        )
-        .await?;
-        let task_id = created["task_id"]
+        let cr = self
+            .json(
+                http,
+                &format!("{}/tasks", self.base_url),
+                Some(&body),
+                c,
+                dl,
+                &req.doc_id,
+            )
+            .await?;
+        let tid = cr["task_id"]
             .as_str()
             .ok_or_else(|| OcrError::Json("POST /v1/tasks 缺少 task_id".into()))?
             .to_string();
-        let f0 = created["files"]
-            .as_array()
-            .and_then(|a| a.first())
+        let f0 = arr(&cr["files"])
+            .first()
             .ok_or_else(|| OcrError::Json("POST /v1/tasks 缺少 files[0]".into()))?;
-        let file_id = f0["file_id"]
+        let fid = f0["file_id"]
             .as_str()
             .ok_or_else(|| OcrError::Json("files[0] 缺少 file_id".into()))?
             .to_string();
-        let up_url = f0["upload"]["url"]
-            .as_str()
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{}/tasks/{task_id}/uploads/{file_id}", self.base_url));
-        let put = self.auth_same_origin(
-            &up_url,
-            http.request(Method::PUT, &up_url)?
+        let up = f0["upload"]["url"].as_str().map_or_else(
+            || format!("{}/tasks/{tid}/uploads/{fid}", self.base_url),
+            str::to_string,
+        );
+        let put = self.auth_same(
+            &up,
+            http.request(Method::PUT, &up)?
                 .try_header("Content-Type", "application/octet-stream")?
                 .body(req.file_bytes.as_ref().clone()),
         );
-        send_and_read_ok_until(put, MAX_HTTP_JSON_BYTES, cancel, dl, &task_id).await?;
-
-        let poll_url = format!("{}/tasks/{task_id}", self.base_url);
-        let result_url = poll_until_ready(
+        send_and_read_ok_until(put, MAX_HTTP_JSON_BYTES, c, dl, &tid).await?;
+        let purl = format!("{}/tasks/{tid}", self.base_url);
+        let url = poll_until_ready(
             self.poll_interval,
             Duration::from_millis(100),
             dl,
-            &task_id,
-            cancel,
+            &tid,
+            c,
             || async {
-                let d = send_json_until(
-                    self.auth(http.request(Method::GET, &poll_url)?),
-                    cancel,
-                    dl,
-                    &task_id,
-                )
-                .await?;
+                let d = self.json(http, &purl, None, c, dl, &tid).await?;
                 match d["status"].as_str().unwrap_or("") {
                     "completed" | "partial" => Ok(PollOutcome::Ready(
-                        d["files"][0]["result_url"]
-                            .as_str()
-                            .map(|s| {
+                        d["files"][0]["result_url"].as_str().map_or_else(
+                            || format!("{}/files/{fid}/content", self.base_url),
+                            |s| {
                                 if s.starts_with("http://") || s.starts_with("https://") {
                                     s.into()
                                 } else {
@@ -927,10 +623,8 @@ impl MinerUV1Driver {
                                         self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url)
                                     )
                                 }
-                            })
-                            .unwrap_or_else(|| {
-                                format!("{}/files/{file_id}/content", self.base_url)
-                            }),
+                            },
+                        ),
                     )),
                     "failed" => Err(OcrError::RemoteApi {
                         code: "failed".into(),
@@ -944,44 +638,36 @@ impl MinerUV1Driver {
                 }
             },
             || async {
-                let _ = self.cancel_task(&task_id, http).await;
+                let _ = self.cancel_task(&tid, http).await;
             },
         )
         .await?;
-        Ok((result_url, task_id, true))
+        Ok((url, tid, true))
     }
-
-    async fn submit_and_poll_cloud(
+    async fn submit_cloud(
         &self,
         req: &OcrRequest,
         http: &HttpClient,
-        cancel: &CancellationToken,
-        dl: tokio::time::Instant,
+        c: &CancellationToken,
+        dl: Instant,
     ) -> Result<(String, String, bool), OcrError> {
-        let body = json!({
-            "model_version": req.model_override.as_deref().unwrap_or("vlm"), "enable_formula": true, "enable_table": true,
-            "files": [{ "name": req.file_name, "is_ocr": req.parse_mode == ParseMode::Ocr, "page_ranges": req.page_range }]
-        });
-        let val = send_json_until(
-            self.auth(
-                http.request(Method::POST, &format!("{}/file-urls/batch", self.base_url))?
-                    .json(&body),
-            ),
-            cancel,
-            dl,
-            &req.doc_id,
-        )
-        .await?;
+        let body = json!({ "model_version": req.model_override.as_deref().unwrap_or("vlm"), "enable_formula": true, "enable_table": true, "files": [{ "name": req.file_name, "is_ocr": req.parse_mode == ParseMode::Ocr, "page_ranges": req.page_range }] });
+        let val = self
+            .json(
+                http,
+                &format!("{}/file-urls/batch", self.base_url),
+                Some(&body),
+                c,
+                dl,
+                &req.doc_id,
+            )
+            .await?;
         let code = val
             .get("code")
-            .map(|c| {
-                c.as_str()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| c.to_string())
-            })
+            .map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_string))
             .unwrap_or_default();
         if code != "0" {
-            let detail = match code.as_str() {
+            let msg = match code.as_str() {
                 "A0211" => "JWT 令牌无效或已过期",
                 "-60002" => "不支持的文件格式",
                 "-60005" => "文件大小超过 200 MB 上限",
@@ -990,45 +676,37 @@ impl MinerUV1Driver {
             };
             return Err(OcrError::RemoteApi {
                 code,
-                message: detail.into(),
+                message: msg.into(),
             });
         }
-        let batch_id = val["data"]["batch_id"]
+        let bid = val["data"]["batch_id"]
             .as_str()
             .ok_or_else(|| OcrError::Json("缺少 data.batch_id".into()))?
             .to_string();
-        let presigned = val["data"]["file_urls"][0]
+        let pre = val["data"]["file_urls"][0]
             .as_str()
             .ok_or_else(|| OcrError::Json("缺少 data.file_urls[0]".into()))?
             .to_string();
         send_and_read_ok_until(
-            http.request(Method::PUT, &presigned)?
+            http.request(Method::PUT, &pre)?
                 .body(req.file_bytes.as_ref().clone()),
             MAX_HTTP_JSON_BYTES,
-            cancel,
+            c,
             dl,
-            &batch_id,
+            &bid,
         )
         .await?;
-
-        let poll_url = format!("{}/extract-results/batch/{batch_id}", self.base_url);
-        let zip_url = poll_until_ready(
+        let purl = format!("{}/extract-results/batch/{bid}", self.base_url);
+        let zurl = poll_until_ready(
             self.poll_interval,
             self.poll_interval,
             dl,
-            &batch_id,
-            cancel,
+            &bid,
+            c,
             || async {
-                let pv = send_json_until(
-                    self.auth(http.request(Method::GET, &poll_url)?),
-                    cancel,
-                    dl,
-                    &batch_id,
-                )
-                .await?;
-                let e = pv["data"]["extract_result"]
-                    .as_array()
-                    .and_then(|a| a.first())
+                let pv = self.json(http, &purl, None, c, dl, &bid).await?;
+                let e = arr(&pv["data"]["extract_result"])
+                    .first()
                     .ok_or_else(|| OcrError::Json("缺少 extract_result[0]".into()))?;
                 match e["state"].as_str().unwrap_or("") {
                     "done" => Ok(PollOutcome::Ready(
@@ -1050,10 +728,9 @@ impl MinerUV1Driver {
             || async {},
         )
         .await?;
-        Ok((zip_url, batch_id, false))
+        Ok((zurl, bid, false))
     }
 }
-
 #[async_trait]
 impl DocumentParser for MinerUV1Driver {
     fn id(&self) -> &str {

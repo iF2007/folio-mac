@@ -2,7 +2,6 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-use jieba_rs::Jieba;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -11,35 +10,172 @@ use crate::core::db::{
     query_fts_conn, DbError, DbHandle, EmbeddingRecord, SearchHit,
 };
 
-/// Lazy-initialized `jieba-rs` tokenizer so app cold start pays zero dictionary load cost.
-static JIEBA: OnceLock<Jieba> = OnceLock::new();
 /// Lazy-initialized 256 KiB IEEE 754 `f16 -> f32` lookup table (L2-cache resident).
 static F16_LUT: OnceLock<Box<[f32; 65_536]>> = OnceLock::new();
 
 #[inline]
 fn f16_lut() -> &'static [f32; 65_536] {
     F16_LUT.get_or_init(|| {
-        let mut table = Box::new([0.0_f32; 65_536]);
-        for (bits, slot) in table.iter_mut().enumerate() {
+        let mut t = Box::new([0.0_f32; 65_536]);
+        for (bits, slot) in t.iter_mut().enumerate() {
             *slot = f16_bits_to_f32(bits as u16);
         }
-        table
+        t
     })
 }
 
-pub fn tokenize_for_fts(text: &str) -> String {
-    let jieba = JIEBA.get_or_init(Jieba::new);
-    let mut out = String::with_capacity(text.len() + text.len() / 2);
-    for tok in jieba.cut_for_search(text, true) {
-        let w = tok.word.trim();
-        if !w.is_empty() {
-            if !out.is_empty() {
-                out.push(' ');
+#[inline]
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2EBEF)
+}
+
+fn push_tok(out: &mut String, tok: &str) {
+    if !tok.is_empty() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+}
+
+fn push_word_with_subgrams(out: &mut String, word: &str) {
+    let w = word.trim();
+    if w.is_empty() {
+        return;
+    }
+    if w.chars().all(is_cjk) {
+        let chars: Vec<_> = w.char_indices().collect();
+        if chars.len() >= 3 {
+            for win in chars.windows(2) {
+                push_tok(out, &w[win[0].0..win[1].0 + win[1].1.len_utf8()]);
             }
-            out.push_str(w);
         }
     }
+    push_tok(out, w);
+}
+
+#[cfg(target_os = "macos")]
+fn tokenize_native_macos(text: &str) -> Option<String> {
+    type Ptr = *const std::ffi::c_void;
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CfRange {
+        location: isize,
+        length: isize,
+    }
+    struct CfGuard(Ptr);
+    impl Drop for CfGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithBytes(a: Ptr, b: *const u8, n: isize, enc: u32, ext: u8) -> Ptr;
+        fn CFStringGetLength(s: Ptr) -> isize;
+        fn CFStringTokenizerCreate(a: Ptr, s: Ptr, r: CfRange, o: usize, l: Ptr) -> Ptr;
+        fn CFStringTokenizerAdvanceToNextToken(t: Ptr) -> usize;
+        fn CFStringTokenizerGetCurrentTokenRange(t: Ptr) -> CfRange;
+        fn CFRelease(cf: Ptr);
+    }
+    let cf_str = CfGuard(unsafe {
+        CFStringCreateWithBytes(
+            std::ptr::null(),
+            text.as_ptr(),
+            text.len() as isize,
+            0x0800_0100,
+            0,
+        )
+    });
+    if cf_str.0.is_null() {
+        return None;
+    }
+    let range = CfRange {
+        location: 0,
+        length: unsafe { CFStringGetLength(cf_str.0) },
+    };
+    let tok = CfGuard(unsafe {
+        CFStringTokenizerCreate(std::ptr::null(), cf_str.0, range, 0, std::ptr::null())
+    });
+    if tok.0.is_null() {
+        return None;
+    }
+    let (mut out, mut chars, mut cur_u16) = (
+        String::with_capacity(text.len() * 3 / 2),
+        text.char_indices().peekable(),
+        0usize,
+    );
+    let advance = |target: usize,
+                   it: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+                   pos: &mut usize| {
+        while *pos < target {
+            match it.next() {
+                Some((_, ch)) => *pos += ch.len_utf16(),
+                None => return text.len(),
+            }
+        }
+        it.peek().map_or(text.len(), |&(b, _)| b)
+    };
+    while unsafe { CFStringTokenizerAdvanceToNextToken(tok.0) } != 0 {
+        let r = unsafe { CFStringTokenizerGetCurrentTokenRange(tok.0) };
+        if r.location >= 0 && r.length > 0 {
+            let (s, e) = (
+                advance(r.location as usize, &mut chars, &mut cur_u16),
+                advance((r.location + r.length) as usize, &mut chars, &mut cur_u16),
+            );
+            if let Some(word) = text.get(s..e) {
+                push_word_with_subgrams(&mut out, word);
+            }
+        }
+    }
+    Some(out)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn tokenize_fallback(text: &str) -> String {
+    let (mut out, mut ascii_start, mut prev_cjk) =
+        (String::with_capacity(text.len() * 3 / 2), None, None);
+    for (i, ch) in text.char_indices() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            ascii_start.get_or_insert(i);
+            prev_cjk = None;
+            continue;
+        }
+        if let Some(s) = ascii_start.take() {
+            push_tok(&mut out, &text[s..i]);
+        }
+        if is_cjk(ch) {
+            let end = i + ch.len_utf8();
+            if let Some(ps) = prev_cjk {
+                push_tok(&mut out, &text[ps..end]);
+            }
+            push_tok(&mut out, &text[i..end]);
+            prev_cjk = Some(i);
+        } else {
+            prev_cjk = None;
+        }
+    }
+    if let Some(s) = ascii_start {
+        push_tok(&mut out, &text[s..]);
+    }
     out
+}
+
+pub fn tokenize_for_fts(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        tokenize_native_macos(text)
+            .unwrap_or_else(|| text.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tokenize_fallback(text)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -84,27 +220,18 @@ pub struct CitationValidationResult {
     pub invalid_refs: Vec<u32>,
 }
 
-/// Hard-validate `[n]` citation markers so no hallucinated or out-of-range citation
-/// links ever reach the reader UI, while preserving code spans, math spans, and
-/// variable indexing brackets (`arr[0]`, `dp[1]`).
+/// Hard-validate `[n]` citations while preserving code, math, and index brackets (`arr[0]`).
 pub fn validate_citations(text: &str, allowed_ids: &HashSet<u32>) -> CitationValidationResult {
-    let mut sanitized = String::with_capacity(text.len());
-    let mut valid_refs = Vec::new();
-    let mut invalid_refs = Vec::new();
-    let mut seen_valid = HashSet::new();
-    let mut seen_invalid = HashSet::new();
-
+    let (mut sanitized, mut valid_refs, mut invalid_refs) =
+        (String::with_capacity(text.len()), Vec::new(), Vec::new());
+    let (mut seen_valid, mut seen_invalid) = (HashSet::new(), HashSet::new());
     let protected = compute_protected_ranges(text);
-    let mut prot_idx = 0usize;
-
-    let bytes = text.as_bytes();
-    let mut i = 0;
+    let (bytes, mut prot_idx, mut i) = (text.as_bytes(), 0usize, 0usize);
     while i < bytes.len() {
-        while prot_idx < protected.len() && protected[prot_idx].1 <= i {
+        while protected.get(prot_idx).is_some_and(|p| p.1 <= i) {
             prot_idx += 1;
         }
-        if prot_idx < protected.len() && i >= protected[prot_idx].0 && i < protected[prot_idx].1 {
-            let end = protected[prot_idx].1;
+        if let Some(&(_, end)) = protected.get(prot_idx).filter(|p| i >= p.0) {
             sanitized.push_str(&text[i..end]);
             i = end;
             continue;
@@ -114,13 +241,12 @@ pub fn validate_citations(text: &str, allowed_ids: &HashSet<u32>) -> CitationVal
             while j < bytes.len() && bytes[j].is_ascii_digit() {
                 j += 1;
             }
-            if j > i + 1 && j < bytes.len() && bytes[j] == b']' {
-                let num_str = &text[i + 1..j];
-                if let Ok(id) = num_str.parse::<u32>() {
+            if j > i + 1 && bytes.get(j) == Some(&b']') {
+                if let Ok(id) = text[i + 1..j].parse::<u32>() {
                     if allowed_ids.contains(&id) {
                         sanitized.push_str(&text[i..=j]);
                         if seen_valid.insert(id) {
-                            valid_refs.push(id);
+                            valid_refs.push(id)
                         }
                     } else if seen_invalid.insert(id) {
                         invalid_refs.push(id);
@@ -134,7 +260,6 @@ pub fn validate_citations(text: &str, allowed_ids: &HashSet<u32>) -> CitationVal
         sanitized.push(ch);
         i += ch.len_utf8();
     }
-
     CitationValidationResult {
         sanitized_text: sanitized,
         valid_refs,
@@ -152,7 +277,6 @@ fn is_code_index_prefix(bytes: &[u8], pos: usize) -> bool {
         start -= 1;
     }
     let ident = &bytes[start..pos];
-    // Keep lowercase/underscore/mixed/numeric identifiers (`arr[0]`, `myArr[1]`, `v2[0]`).
     ident[0].is_ascii_lowercase()
         || ident[0] == b'_'
         || ident.iter().any(|&b| b == b'_' || b.is_ascii_digit())
@@ -165,10 +289,9 @@ fn find_delim_end(text: &str, i: usize, open_len: usize, close: &str) -> Option<
 }
 
 fn compute_protected_ranges(text: &str) -> Vec<(usize, usize)> {
-    let bytes = text.as_bytes();
-    let (mut ranges, mut i) = (Vec::new(), 0);
+    let (bytes, mut ranges, mut i) = (text.as_bytes(), Vec::new(), 0);
     while i < bytes.len() {
-        if bytes[i] == b'`' && text[i..].starts_with("```") {
+        if text[i..].starts_with("```") {
             let end = find_delim_end(text, i, 3, "```").unwrap_or(bytes.len());
             ranges.push((i, end));
             i = end;
@@ -188,11 +311,12 @@ fn compute_protected_ranges(text: &str) -> Vec<(usize, usize)> {
                 }
                 search = pos + 1;
             };
-            if let Some(end) = matched {
-                ranges.push((i, end));
-                i = end;
-            } else {
-                i += ticks;
+            match matched {
+                Some(end) => {
+                    ranges.push((i, end));
+                    i = end;
+                }
+                None => i += ticks,
             }
             continue;
         }
@@ -205,17 +329,14 @@ fn compute_protected_ranges(text: &str) -> Vec<(usize, usize)> {
             (b'\\', Some(b'(')) => find_delim_end(text, i, 2, "\\)"),
             (b'$', Some(b'$')) => find_delim_end(text, i, 2, "$$"),
             (b'$', Some(n)) if !n.is_ascii_whitespace() => {
-                let mut j = i + 1;
-                let mut end = None;
+                let (mut j, mut end) = (i + 1, None);
                 while j < bytes.len() && bytes[j] != b'\n' {
                     if bytes[j] == b'\\' {
                         j += 2;
                         continue;
                     }
                     if bytes[j] == b'$' {
-                        if j > i + 1 && !bytes[j - 1].is_ascii_whitespace() {
-                            end = Some(j + 1);
-                        }
+                        end = (j > i + 1 && !bytes[j - 1].is_ascii_whitespace()).then_some(j + 1);
                         break;
                     }
                     j += 1;
@@ -236,75 +357,58 @@ fn compute_protected_ranges(text: &str) -> Vec<(usize, usize)> {
 
 /// Encode an `f32` vector into little-endian IEEE 754 `f16` bytes + sign-bit binary blob.
 pub fn encode_vector_f16_and_binary(vec: &[f32]) -> (Vec<u8>, Vec<u8>) {
-    let mut f16_blob = Vec::with_capacity(vec.len() * 2);
-    let mut bin_blob = vec![0u8; vec.len().div_ceil(8)];
-    for (i, &v) in vec.iter().enumerate() {
-        f16_blob.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
-        if v >= 0.0 {
-            bin_blob[i / 8] |= 1 << (i % 8);
-        }
-    }
-    (f16_blob, bin_blob)
+    let f16_blob: Vec<u8> = vec
+        .iter()
+        .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
+        .collect();
+    (f16_blob, encode_binary_sign_bits(vec))
 }
 
 #[inline]
 fn encode_binary_sign_bits(vec: &[f32]) -> Vec<u8> {
-    let mut out = vec![0u8; vec.len().div_ceil(8)];
-    for (byte, chunk) in out.iter_mut().zip(vec.chunks(8)) {
-        *byte = chunk
-            .iter()
-            .enumerate()
-            .fold(0u8, |acc, (b, &v)| acc | (u8::from(v >= 0.0) << b));
-    }
-    out
+    vec.chunks(8)
+        .map(|chunk| {
+            chunk
+                .iter()
+                .enumerate()
+                .fold(0u8, |acc, (b, &v)| acc | (u8::from(v >= 0.0) << b))
+        })
+        .collect()
 }
 
 /// Compute Hamming distance between two sign-bit vectors via 64-bit XOR + POPCNT.
 #[inline]
 pub fn binary_hamming_distance(a: &[u8], b: &[u8]) -> u32 {
     let n = a.len().min(b.len());
-    let (ac, ar) = a[..n].as_chunks::<8>();
-    let (bc, br) = b[..n].as_chunks::<8>();
+    let ((ac, ar), (bc, br)) = (a[..n].as_chunks::<8>(), b[..n].as_chunks::<8>());
     ac.iter()
-        .zip(bc.iter())
-        .map(|(xa, xb)| (u64::from_ne_bytes(*xa) ^ u64::from_ne_bytes(*xb)).count_ones())
+        .zip(bc)
+        .map(|(x, y)| (u64::from_ne_bytes(*x) ^ u64::from_ne_bytes(*y)).count_ones())
         .sum::<u32>()
         + ar.iter()
-            .zip(br.iter())
-            .map(|(xa, xb)| (xa ^ xb).count_ones())
+            .zip(br)
+            .map(|(x, y)| (x ^ y).count_ones())
             .sum::<u32>()
 }
 
 #[inline]
 fn prepare_query_for_cosine(query: &[f32]) -> Option<(Cow<'_, [f32]>, f64)> {
-    if query.is_empty() {
+    if query.is_empty() || query.iter().any(|q| !q.is_finite()) {
         return None;
     }
-    let (mut max_abs, mut norm_q) = (0.0_f32, 0.0_f64);
-    for &q in query {
-        if !q.is_finite() {
-            return None;
-        }
-        max_abs = max_abs.max(q.abs());
-        norm_q += f64::from(q) * f64::from(q);
-    }
-    if max_abs == 0.0 || !norm_q.is_finite() || norm_q <= 0.0 {
+    let max_abs = query.iter().fold(0.0_f32, |m, &q| m.max(q.abs()));
+    if max_abs == 0.0 {
         return None;
     }
+    let norm = |s: &[f32]| s.iter().map(|&q| f64::from(q) * f64::from(q)).sum::<f64>();
     if (1e-15_f32..=1e15_f32).contains(&max_abs) {
-        return (norm_q > 1e-16).then_some((Cow::Borrowed(query), norm_q));
+        let n = norm(query);
+        return (n.is_finite() && n > 1e-16).then_some((Cow::Borrowed(query), n));
     }
     let inv = 1.0_f64 / f64::from(max_abs);
-    let mut scaled_norm = 0.0_f64;
-    let scaled: Vec<f32> = query
-        .iter()
-        .map(|&q| {
-            let s = (f64::from(q) * inv) as f32;
-            scaled_norm += f64::from(s) * f64::from(s);
-            s
-        })
-        .collect();
-    (scaled_norm.is_finite() && scaled_norm > 1e-16).then_some((Cow::Owned(scaled), scaled_norm))
+    let scaled: Vec<f32> = query.iter().map(|&q| (f64::from(q) * inv) as f32).collect();
+    let n = norm(&scaled);
+    (n.is_finite() && n > 1e-16).then_some((Cow::Owned(scaled), n))
 }
 
 #[inline]
@@ -320,35 +424,31 @@ fn cosine_f32_f16_with_norm_q(
     {
         return 0.0;
     }
-    let (mut dot0, mut dot1, mut dot2, mut dot3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
-    let (mut nd0, mut nd1, mut nd2, mut nd3) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
-    let (q_chunks, q_rem) = query.as_chunks::<4>();
-    let (b_chunks, b_rem) = f16_blob.as_chunks::<8>();
-    for (qc, bc) in q_chunks.iter().zip(b_chunks.iter()) {
-        let d0 = lut[u16::from_le_bytes([bc[0], bc[1]]) as usize];
-        let d1 = lut[u16::from_le_bytes([bc[2], bc[3]]) as usize];
-        let d2 = lut[u16::from_le_bytes([bc[4], bc[5]]) as usize];
-        let d3 = lut[u16::from_le_bytes([bc[6], bc[7]]) as usize];
-        dot0 += qc[0] * d0;
-        dot1 += qc[1] * d1;
-        dot2 += qc[2] * d2;
-        dot3 += qc[3] * d3;
-        nd0 += d0 * d0;
-        nd1 += d1 * d1;
-        nd2 += d2 * d2;
-        nd3 += d3 * d3;
+    let (mut dot, mut nd) = ([0.0_f32; 4], [0.0_f32; 4]);
+    let ((q_chunks, q_rem), (b_chunks, b_rem)) =
+        (query.as_chunks::<4>(), f16_blob.as_chunks::<8>());
+    for (qc, bc) in q_chunks.iter().zip(b_chunks) {
+        for k in 0..4 {
+            let d = lut[u16::from_le_bytes([bc[k * 2], bc[k * 2 + 1]]) as usize];
+            dot[k] += qc[k] * d;
+            nd[k] += d * d;
+        }
     }
-    let (mut dot, mut norm_d) = ((dot0 + dot1) + (dot2 + dot3), (nd0 + nd1) + (nd2 + nd3));
+    let (mut dot_s, mut nd_s) = (
+        (dot[0] + dot[1]) + (dot[2] + dot[3]),
+        (nd[0] + nd[1]) + (nd[2] + nd[3]),
+    );
     for (&q, pair) in q_rem.iter().zip(b_rem.as_chunks::<2>().0) {
         let d = lut[u16::from_le_bytes(*pair) as usize];
-        dot += q * d;
-        norm_d += d * d;
+        dot_s += q * d;
+        nd_s += d * d;
     }
-    let denom = (norm_q * f64::from(norm_d)).sqrt();
-    if !(denom.is_finite() && denom > 1e-8) {
-        return 0.0;
-    }
-    let score = f64::from(dot) / denom;
+    let denom = (norm_q * f64::from(nd_s)).sqrt();
+    let score = if denom.is_finite() && denom > 1e-8 {
+        f64::from(dot_s) / denom
+    } else {
+        0.0
+    };
     if score.is_finite() {
         score as f32
     } else {
@@ -381,6 +481,30 @@ fn sort_truncate_hits(hits: &mut Vec<SearchHit>, top_k: usize) {
     hits.truncate(top_k);
 }
 
+fn score_coarse_exact<'a>(
+    q_vec: &[f32],
+    norm_q: f64,
+    coarse: Vec<(u32, u32)>,
+    top_k: usize,
+    mut fetch: impl FnMut(u32) -> Option<(String, String, u32, &'a [u8])>,
+) -> Vec<SearchHit> {
+    let lut = f16_lut();
+    let mut hits: Vec<_> = coarse
+        .into_iter()
+        .filter_map(|(_, i)| {
+            let (block_id, book_id, page_idx, f16) = fetch(i)?;
+            Some(SearchHit {
+                block_id,
+                book_id,
+                page_idx,
+                score: cosine_f32_f16_with_norm_q(q_vec, norm_q, f16, lut) as f64,
+            })
+        })
+        .collect();
+    sort_truncate_hits(&mut hits, top_k);
+    hits
+}
+
 /// Two-stage exact vector search: binary XOR+POPCNT coarse filter, then exact `f16` cosine.
 pub fn search_vectors_two_stage(
     query: &[f32],
@@ -394,7 +518,7 @@ pub fn search_vectors_two_stage(
         return Ok(Vec::new());
     }
     let q_bin = encode_binary_sign_bits(query);
-    let mut coarse: Vec<(u32, u32)> = Vec::with_capacity(entries.len());
+    let mut coarse = Vec::with_capacity(entries.len());
     for (i, (rec, _, _)) in entries.iter().enumerate() {
         if rec.dim != expected_space.dim
             || rec.space_version != expected_space.space_version
@@ -415,21 +539,15 @@ pub fn search_vectors_two_stage(
     let Some((prepared, norm_q)) = prepare_query_for_cosine(query) else {
         return Ok(Vec::new());
     };
-    let lut = f16_lut();
-    let mut exact: Vec<SearchHit> = coarse
-        .into_iter()
-        .map(|(_, i)| {
-            let (rec, book_id, page_idx) = &entries[i as usize];
-            SearchHit {
-                block_id: rec.block_id.clone(),
-                book_id: book_id.clone(),
-                page_idx: *page_idx,
-                score: cosine_f32_f16_with_norm_q(&prepared, norm_q, &rec.f16_blob, lut) as f64,
-            }
-        })
-        .collect();
-    sort_truncate_hits(&mut exact, top_k);
-    Ok(exact)
+    Ok(score_coarse_exact(&prepared, norm_q, coarse, top_k, |i| {
+        let (rec, book_id, page_idx) = &entries[i as usize];
+        Some((
+            rec.block_id.clone(),
+            book_id.clone(),
+            *page_idx,
+            &rec.f16_blob,
+        ))
+    }))
 }
 
 /// Reciprocal Rank Fusion (`k = 60.0`) merging BM25, trigram, and optional vector hits.
@@ -437,14 +555,14 @@ pub fn reciprocal_rank_fusion(lists: &[Vec<SearchHit>], top_k: usize) -> Vec<Sea
     let mut scores: HashMap<String, (SearchHit, f64)> = HashMap::new();
     for list in lists {
         for (rank, hit) in list.iter().enumerate() {
-            let contrib = 1.0 / (60.0 + rank as f64 + 1.0);
+            let c = 1.0 / (61.0 + rank as f64);
             scores
                 .entry(hit.block_id.clone())
-                .and_modify(|(_, s)| *s += contrib)
-                .or_insert_with(|| (hit.clone(), contrib));
+                .and_modify(|(_, s)| *s += c)
+                .or_insert_with(|| (hit.clone(), c));
         }
     }
-    let mut merged: Vec<SearchHit> = scores
+    let mut merged: Vec<_> = scores
         .into_values()
         .map(|(mut h, s)| {
             h.score = s;
@@ -455,8 +573,7 @@ pub fn reciprocal_rank_fusion(lists: &[Vec<SearchHit>], top_k: usize) -> Vec<Sea
     merged
 }
 
-/// Tri-signal hybrid retrieval (FTS5 jieba + trigram + optional two-stage vector scan)
-/// inside a single DB actor round-trip with binary-first vector loading.
+/// Tri-signal hybrid retrieval inside a single DB read round-trip (binary-first vector scan).
 pub async fn hybrid_retrieve(
     db: &DbHandle,
     book_id: Option<String>,
@@ -472,16 +589,19 @@ pub async fn hybrid_retrieve(
     let tri_query =
         (trimmed.chars().count() >= 3).then(|| format!("\"{}\"", trimmed.replace('"', "")));
     let emb_plan = query_embedding.and_then(|(q_vec, space)| {
-        let (prepared, norm_q) = prepare_query_for_cosine(q_vec)?;
-        let q_bin = encode_binary_sign_bits(&prepared);
-        Some((prepared.into_owned(), q_bin, norm_q, space.clone()))
+        let (p, n) = prepare_query_for_cosine(q_vec)?;
+        Some((
+            p.clone().into_owned(),
+            encode_binary_sign_bits(&p),
+            n,
+            space.clone(),
+        ))
     });
-
     Ok(db
-        .call(move |conn| {
+        .call_read(move |conn| {
             let mut lists = Vec::with_capacity(3);
             for (is_fts, q) in [
-                (true, Some(fts_query).filter(|s| !s.is_empty())),
+                (true, (!fts_query.is_empty()).then_some(fts_query)),
                 (false, tri_query),
             ] {
                 if let Some(q) = q {
@@ -503,14 +623,13 @@ pub async fn hybrid_retrieve(
                     space.space_version,
                 )?;
                 if !bins.is_empty() {
-                    let vec_top_k = top_k * 3;
-                    let mut coarse: Vec<(u32, u32)> = bins
+                    let mut coarse: Vec<_> = bins
                         .iter()
                         .enumerate()
                         .map(|(i, (_, b, _, _))| (binary_hamming_distance(&q_bin, b), i as u32))
                         .collect();
-                    select_coarse_indices(&mut coarse, (top_k * 8).max(vec_top_k));
-                    let ids: Vec<&str> = coarse
+                    select_coarse_indices(&mut coarse, (top_k * 8).max(top_k * 3));
+                    let ids: Vec<_> = coarse
                         .iter()
                         .map(|&(_, i)| bins[i as usize].0.as_str())
                         .collect();
@@ -521,27 +640,20 @@ pub async fn hybrid_retrieve(
                         space.dim,
                         space.space_version,
                     )?;
-                    let lut = f16_lut();
-                    let mut vec_hits: Vec<SearchHit> = coarse
-                        .into_iter()
-                        .filter_map(|(_, i)| {
-                            let (ref blk, _, ref bid, page_idx) = bins[i as usize];
-                            let blob = f16_map.get(blk)?;
-                            Some(SearchHit {
-                                block_id: blk.clone(),
-                                book_id: bid.clone(),
-                                page_idx,
-                                score: cosine_f32_f16_with_norm_q(&q_vec, norm_q, blob, lut) as f64,
-                            })
-                        })
-                        .collect();
-                    sort_truncate_hits(&mut vec_hits, vec_top_k);
-                    lists.push(vec_hits);
+                    lists.push(score_coarse_exact(&q_vec, norm_q, coarse, top_k * 3, |i| {
+                        let (ref blk, _, ref bid, page_idx) = bins[i as usize];
+                        Some((
+                            blk.clone(),
+                            bid.clone(),
+                            page_idx,
+                            f16_map.get(blk)?.as_slice(),
+                        ))
+                    }));
                 }
             }
             let fused = reciprocal_rank_fusion(&lists, top_k);
-            let ids: Vec<String> = fused.iter().map(|h| h.block_id.clone()).collect();
-            let mut by_id: HashMap<String, _> = get_blocks_by_ids_conn(conn, &ids)?
+            let ids: Vec<_> = fused.iter().map(|h| h.block_id.clone()).collect();
+            let mut by_id: HashMap<_, _> = get_blocks_by_ids_conn(conn, &ids)?
                 .into_iter()
                 .map(|r| (r.id.clone(), r))
                 .collect();
@@ -585,9 +697,10 @@ pub fn f32_to_f16_bits(val: f32) -> u16 {
     );
     if exp <= 0 {
         if exp < -10 {
-            return sign;
+            sign
+        } else {
+            sign | ((((mant | 0x0080_0000) >> (1 - exp)) + 0x1000) >> 13) as u16
         }
-        sign | ((((mant | 0x0080_0000) >> (1 - exp)) + 0x1000) >> 13) as u16
     } else if exp >= 31 {
         sign | if exp == 143 && mant != 0 {
             0x7e00
@@ -595,8 +708,7 @@ pub fn f32_to_f16_bits(val: f32) -> u16 {
             0x7c00
         }
     } else {
-        let combined = ((exp as u16) << 10) + ((mant + 0x1000) >> 13) as u16;
-        sign | combined.min(0x7c00)
+        sign | (((exp as u16) << 10) + ((mant + 0x1000) >> 13) as u16).min(0x7c00)
     }
 }
 
@@ -617,11 +729,11 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
             mant <<= 1;
             e -= 1;
         }
-        f32::from_bits(sign | (((127 - 15 + 1 + e) as u32) << 23) | ((mant & 0x03ff) << 13))
+        f32::from_bits(sign | (((113 + e) as u32) << 23) | ((mant & 0x03ff) << 13))
     } else if exp == 31 {
         f32::from_bits(sign | 0x7f80_0000 | (mant << 13))
     } else {
-        f32::from_bits(sign | (((exp - 15 + 127) as u32) << 23) | (mant << 13))
+        f32::from_bits(sign | (((exp + 112) as u32) << 23) | (mant << 13))
     }
 }
 
