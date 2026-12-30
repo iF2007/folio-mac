@@ -303,6 +303,7 @@ export const zhCN = {
     createAndConfigureKey: '创建并配置密钥',
     filterProvidersPlaceholder: '筛选引擎、供应商或模型',
     filterProvidersAria: '筛选供应商',
+    resizeProvidersSidebarAria: '调整引擎与供应商列表宽度',
     noMatchingProviders: '无匹配供应商',
     sidebarGroups: {
       local_ocr: '本地 · 文档解析 OCR',

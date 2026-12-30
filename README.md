@@ -2,9 +2,9 @@
 
 # Folio
 
-**Offline and online OCR, plus offline and online LLMs, in one Apple Silicon macOS app.**
+**PDF, image, and EPUB reader for Apple Silicon Macs with offline and online document OCR, plus offline and online LLM Q&A on your highlights.**
 
-Parse PDFs, EPUBs, and scans locally with OvisOCR 3.0, MinerU 4.5.6, and Apple Vision, or connect cloud OCR APIs. Ask questions and translate with local LLMs (oMLX, llama.cpp, mlx-lm, Ollama) or cloud APIs (GPT, Claude, Gemini, DeepSeek, and custom gateways).
+Extract text, tables, and formulas from documents offline with OvisOCR 3.0, MinerU 4.5.6, and Apple Vision, or connect cloud OCR APIs. Highlight any passage or crop a PDF region to ask questions with local LLMs (oMLX, llama.cpp, mlx-lm, Ollama) or cloud LLMs (GPT, Claude, Gemini, DeepSeek, and custom gateways).
 
 **[English](README.md) | [简体中文](README.zh-CN.md)**
 
@@ -48,25 +48,25 @@ Screenshots show the English UI running Folio v0.2.0.
 
 Choose one of four presets (**Local Offline**, **Local First**, **Cloud First**, **Custom**), inspect live native memory usage against the **Safe ceiling**, adjust refresh controls (`1s` to `30s`, pause or play, manual refresh), and configure download mirrors and proxy mode.
 
-![Services & Models Overview](docs/screenshots/overview-en.png)
+![Services & Models Overview](docs/screenshots/overview-en.jpg)
 
 ### Services & Models: Engines & Providers
 
-Track 28 built-in providers and custom cloud gateways with six ordered status dots (**Running**, **Enabled**, **Ready (idle)**, **Incomplete**, **Not downloaded**, **Inactive**). Entries inside each group sort by descending activity, unsupported local weights absent from disk stay hidden, and supported local models show concise purpose notes.
+Track 28 built-in providers and custom cloud gateways with six ordered status dots (**Running**, **Enabled**, **Ready (idle)**, **Incomplete**, **Not downloaded**, **Inactive**). Entries inside each group sort by descending activity, the provider sidebar defaults to `316px` and is drag-resizable (`240px` to `480px`), unsupported local weights absent from disk stay hidden, and supported local models show concise purpose notes.
 
-![Services & Models Engines & Providers](docs/screenshots/providers-en.png)
+![Services & Models Engines & Providers](docs/screenshots/providers-en.jpg)
 
 ### Services & Models: Model Routing
 
 Assign a local or cloud engine to each of the 7 implemented tasks (**OCR / Parsing**, **Companion Q&A**, **Visual Region Q&A**, **Bilingual Translation**, **Embeddings**, **Reranker**, **Quick Dictionary**). **Follow Companion Q&A** reuses the provider and model picked for **Companion Q&A**, and hovering any dropdown or option reveals the full text after `100 ms`.
 
-![Services & Models Model Routing](docs/screenshots/routing-en.png)
+![Services & Models Model Routing](docs/screenshots/routing-en.jpg)
 
 ### Quick routing popover
 
 Click **Models** in the top header bar from any screen to switch routes without leaving your current view. When you are inside **Reader**, rerun buttons appear beside active rows so you can re-parse, retranslate, or re-run Q&A immediately.
 
-![Quick Model Routing Popover](docs/screenshots/quick-routing-en.png)
+![Quick Model Routing Popover](docs/screenshots/quick-routing-en.jpg)
 
 ## Supported engines and providers
 
@@ -108,7 +108,7 @@ In **Engines & Providers**, each entry uses a status dot and matching pill badge
 
 ## Controls and shortcuts
 
-The left sidebar (**Library**, **Reader**, **Excerpts**, **Settings**) defaults to expanded (`132px`) and collapses to icons (`48px`) with state saved across restarts. The language menu (globe icon with flags and native names `简体中文` / `English`) and the theme menu share one dropdown style in the top-right header bar.
+The left sidebar (**Library**, **Reader**, **Excerpts**, **Settings**) defaults to expanded (`108px`) and collapses to icons (`48px`) with state saved across restarts. The language menu (globe icon with flags and native names `简体中文` / `English`) and the theme menu share one dropdown style in the top-right header bar.
 
 | Shortcut | Action |
 | :--- | :--- |

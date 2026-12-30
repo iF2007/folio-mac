@@ -292,6 +292,7 @@ export const en: Messages = {
     createAndConfigureKey: 'Create & Configure Key',
     filterProvidersPlaceholder: 'Filter engine, provider, or model',
     filterProvidersAria: 'Filter providers',
+    resizeProvidersSidebarAria: 'Resize engines and providers sidebar',
     noMatchingProviders: 'No matching providers',
     sidebarGroups: {
       local_ocr: 'Local · OCR Engines',

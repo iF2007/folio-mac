@@ -2367,4 +2367,27 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     )
     expect(screen.getAllByTestId('model-variant-hint-OvisOCR3-GGUF').length).toBeGreaterThanOrEqual(1)
   })
+
+  it('defaults Engines & Providers sidebar to 316px and supports keyboard resize with persistence and double-click reset', () => {
+    window.localStorage.removeItem('folio-provider-sidebar-width')
+    const { unmount } = render(<Harness />)
+    fireEvent.click(screen.getByTestId('settings-tab-providers'))
+    const handle = screen.getByTestId('provider-sidebar-resize-handle')
+    expect(handle).toHaveAttribute('aria-valuenow', '316')
+
+    fireEvent.keyDown(handle, { key: 'ArrowRight' })
+    expect(handle).toHaveAttribute('aria-valuenow', '332')
+    expect(window.localStorage.getItem('folio-provider-sidebar-width')).toBe('332')
+
+    unmount()
+    render(<Harness />)
+    fireEvent.click(screen.getByTestId('settings-tab-providers'))
+    const remounted = screen.getByTestId('provider-sidebar-resize-handle')
+    expect(remounted).toHaveAttribute('aria-valuenow', '332')
+
+    fireEvent.doubleClick(remounted)
+    expect(remounted).toHaveAttribute('aria-valuenow', '316')
+    expect(window.localStorage.getItem('folio-provider-sidebar-width')).toBe('316')
+    window.localStorage.removeItem('folio-provider-sidebar-width')
+  })
 })

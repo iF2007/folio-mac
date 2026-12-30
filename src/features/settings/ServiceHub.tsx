@@ -119,6 +119,19 @@ const loadMemoryPollInterval = (): MemoryRefreshIntervalMs => {
   } catch { /* ignore */ }
   return DEFAULT_MEMORY_POLL_INTERVAL_MS
 }
+const PROVIDER_SIDEBAR_WIDTH_KEY = 'folio-provider-sidebar-width'
+const DEFAULT_PROVIDER_SIDEBAR_WIDTH = 316
+const MIN_PROVIDER_SIDEBAR_WIDTH = 240
+const MAX_PROVIDER_SIDEBAR_WIDTH = 480
+const clampProviderSidebarWidth = (w: number): number =>
+  Math.min(MAX_PROVIDER_SIDEBAR_WIDTH, Math.max(MIN_PROVIDER_SIDEBAR_WIDTH, Math.round(w)))
+const loadProviderSidebarWidth = (): number => {
+  try {
+    const parsed = Number.parseInt(window.localStorage.getItem(PROVIDER_SIDEBAR_WIDTH_KEY) ?? '', 10)
+    if (Number.isFinite(parsed)) return clampProviderSidebarWidth(parsed)
+  } catch { /* ignore */ }
+  return DEFAULT_PROVIDER_SIDEBAR_WIDTH
+}
 
 function BudgetNumberField({ spec, label, value, draft, onDraftChange, onCommit }: {
   spec: BudgetFieldSpec; label: string; value: number; draft?: string
@@ -255,6 +268,11 @@ export function ServiceHub({
   const [selectedProviderId, setSelectedProviderId] = useState(initialProviderId)
   const [purposeFilter, setPurposeFilter] = useState<PurposeFilter>('all')
   const [providerQuery, setProviderQuery] = useState('')
+  const [providerSidebarWidth, setProviderSidebarWidth] = useState<number>(loadProviderSidebarWidth)
+  const [resizingProviderSidebar, setResizingProviderSidebar] = useState(false)
+  const providerSidebarWidthRef = useRef(providerSidebarWidth)
+  providerSidebarWidthRef.current = providerSidebarWidth
+  const providerDragCleanupRef = useRef<(() => void) | null>(null)
   const [addingCloudGateway, setAddingCloudGateway] = useState(false)
   const [newGw, setNewGw] = useState(DEFAULT_NEW_GW)
   const [newGwError, setNewGwError] = useState<string | null>(null)
@@ -267,8 +285,42 @@ export function ServiceHub({
   const saveBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => () => {
     if (saveBadgeTimerRef.current) clearTimeout(saveBadgeTimerRef.current)
+    providerDragCleanupRef.current?.()
     mineruOperation.current = { pending: false }
   }, [])
+
+  const applyProviderSidebarWidth = (next: number) => {
+    const clamped = clampProviderSidebarWidth(next)
+    setProviderSidebarWidth(clamped)
+    try { window.localStorage.setItem(PROVIDER_SIDEBAR_WIDTH_KEY, String(clamped)) } catch { /* ignore */ }
+  }
+  const handleProviderResizeStart = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    providerDragCleanupRef.current?.()
+    const startX = e.clientX
+    const startWidth = providerSidebarWidthRef.current
+    setResizingProviderSidebar(true)
+    const onMove = (ev: PointerEvent) => {
+      applyProviderSidebarWidth(startWidth + (ev.clientX - startX))
+    }
+    const cleanup = () => {
+      setResizingProviderSidebar(false)
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', cleanup)
+      window.removeEventListener('pointercancel', cleanup)
+      providerDragCleanupRef.current = null
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', cleanup)
+    window.addEventListener('pointercancel', cleanup)
+    providerDragCleanupRef.current = cleanup
+  }
+  const handleProviderResizeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'ArrowLeft') { e.preventDefault(); applyProviderSidebarWidth(providerSidebarWidthRef.current - 16) }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); applyProviderSidebarWidth(providerSidebarWidthRef.current + 16) }
+    else if (e.key === 'Home') { e.preventDefault(); applyProviderSidebarWidth(MIN_PROVIDER_SIDEBAR_WIDTH) }
+    else if (e.key === 'End') { e.preventDefault(); applyProviderSidebarWidth(MAX_PROVIDER_SIDEBAR_WIDTH) }
+  }
 
   const flashSavedBadge = () => {
     setSaveBadge('saved')
@@ -1032,8 +1084,14 @@ export function ServiceHub({
             </form>
           )}
 
-          <div className="grid min-h-0 flex-1 gap-3.5 md:grid-cols-[240px_minmax(0,1fr)] lg:grid-cols-[264px_minmax(0,1fr)]">
-            <aside className="flex min-h-0 flex-col gap-2 rounded-lg border border-hairline bg-surface p-2.5">
+          <div
+            className="flex min-h-0 flex-1 flex-col gap-3 md:flex-row md:gap-0"
+            style={{ '--provider-sidebar-w': `${providerSidebarWidth}px` } as React.CSSProperties}
+          >
+            <aside
+              data-testid="provider-sidebar"
+              className="flex min-h-0 w-full shrink-0 flex-col gap-2 rounded-lg border border-hairline bg-surface p-2.5 md:w-[var(--provider-sidebar-w)]"
+            >
               <div className="relative shrink-0">
                 <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" aria-hidden="true" />
                 <Input type="search" value={providerQuery} onChange={(e) => setProviderQuery(e.target.value)} placeholder={sh.filterProvidersPlaceholder} aria-label={sh.filterProvidersAria} className="bg-canvas pl-8 pr-2" />
@@ -1078,7 +1136,30 @@ export function ServiceHub({
               </div>
             </aside>
 
-            {selectedProvider && <div role="tabpanel" id={`provider-panel-${selectedProvider.id}`} aria-labelledby={`provider-name-${selectedProvider.id}`} tabIndex={0} className="folio-scroll min-h-0 min-w-0 overflow-y-auto pr-0.5">
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label={sh.resizeProvidersSidebarAria}
+              aria-valuemin={MIN_PROVIDER_SIDEBAR_WIDTH}
+              aria-valuemax={MAX_PROVIDER_SIDEBAR_WIDTH}
+              aria-valuenow={providerSidebarWidth}
+              tabIndex={0}
+              data-testid="provider-sidebar-resize-handle"
+              onPointerDown={handleProviderResizeStart}
+              onKeyDown={handleProviderResizeKeyDown}
+              onDoubleClick={() => applyProviderSidebarWidth(DEFAULT_PROVIDER_SIDEBAR_WIDTH)}
+              className="group/resize hidden w-3 shrink-0 cursor-col-resize select-none items-center justify-center focus-visible:outline-none md:flex"
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'h-10 w-0.5 rounded-full transition-colors group-focus-visible/resize:bg-accent-blue',
+                  resizingProviderSidebar ? 'bg-accent-blue' : 'bg-hairline group-hover/resize:bg-accent-blue/70',
+                )}
+              />
+            </div>
+
+            {selectedProvider && <div role="tabpanel" id={`provider-panel-${selectedProvider.id}`} aria-labelledby={`provider-name-${selectedProvider.id}`} tabIndex={0} className="folio-scroll min-h-0 min-w-0 flex-1 overflow-y-auto pr-0.5">
               <ProviderEditor
                 key={selectedProvider.id} provider={selectedProvider} override={config.provider_overrides?.[selectedProvider.id]}
                 customCloudGateway={selectedCustomGateway} keyConfigured={keyStatusMap[selectedProvider.secret_key_id ?? selectedProvider.id]}
