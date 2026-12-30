@@ -8,7 +8,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Select } from '@/components/ui/select'
 import { Tooltip } from '@/components/ui/tooltip'
 import { filterModelsForCapability } from '@/features/settings/defaults'
-import { compareProviderNames, type CapabilityRoute, type CitationCandidate, type CompanionReply, type ConversationRecord, type ProviderProfile } from '@/lib/ipc'
+import { compareProviderNames, type CapabilityRoute, type CitationCandidate, type ConversationRecord, type ProviderProfile } from '@/lib/ipc'
 import type { CompanionStreamStore } from './streamStore'
 
 export { createCompanionStreamStore, type CompanionStreamSnapshot, type CompanionStreamStore } from './streamStore'
@@ -54,14 +54,14 @@ interface CompanionPanelProps {
   onClose?: () => void
 }
 
-export type CompanionSubmitResult = CompanionReply
+const EMPTY_CITATIONS: CitationCandidate[] = []
 
-function ReasoningBlock({ reasoning }: { reasoning?: string | null }) {
+function ReasoningBlock({ reasoning, streaming }: { reasoning?: string | null; streaming?: boolean }) {
   if (!reasoning) return null
   return (
     <details className="mb-2 rounded border border-hairline/70 bg-canvas/50 px-2 py-1 text-[11px] text-ink-muted">
       <summary className="cursor-pointer select-none">查看思考过程</summary>
-      <div className="mt-1"><MarkdownContent content={reasoning} /></div>
+      <div className="mt-1"><MarkdownContent content={reasoning} streaming={streaming} /></div>
     </details>
   )
 }
@@ -81,10 +81,10 @@ function StreamingAssistantBody({
   const reasoning = active ? snap.reasoning || msg.reasoning_content : msg.reasoning_content
   return (
     <>
-      <ReasoningBlock reasoning={reasoning} />
+      <ReasoningBlock reasoning={reasoning} streaming />
       <div className="text-xs">
         {content ? (
-          <MarkdownContent content={content} citations={msg.citations ?? []} onJumpToCitation={onJumpToCitation} />
+          <MarkdownContent content={content} citations={msg.citations ?? EMPTY_CITATIONS} onJumpToCitation={onJumpToCitation} streaming />
         ) : <span className="text-ink-muted">正在生成…</span>}
         <span className="ml-0.5 inline-block h-3 w-1.5 animate-pulse bg-accent-blue align-middle" aria-hidden="true" />
       </div>
@@ -114,7 +114,7 @@ const MessageBubble = memo(function MessageBubble({
             <ReasoningBlock reasoning={msg.reasoning_content} />
             <div className="text-xs">
               {msg.content ? (
-                <MarkdownContent content={msg.content} citations={msg.citations ?? []} onJumpToCitation={onJumpToCitation} />
+                <MarkdownContent content={msg.content} citations={msg.citations ?? EMPTY_CITATIONS} onJumpToCitation={onJumpToCitation} />
               ) : msg.streaming ? <span className="text-ink-muted">正在生成…</span> : null}
               {msg.streaming && <span className="ml-0.5 inline-block h-3 w-1.5 animate-pulse bg-accent-blue align-middle" aria-hidden="true" />}
             </div>

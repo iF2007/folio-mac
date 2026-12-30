@@ -9,7 +9,7 @@ Local-first desktop reader for Apple Silicon macOS (`aarch64-apple-darwin`, macO
 
 ## Core capabilities
 
-- **8 routed capabilities** in **设置 -> 服务与模型** and top-bar **能力路由**: `Ocr`, `Chat`, `VisionQa`, `Translation`, `Embedding`, `Reranker`, `Dictionary`, `Postprocess`.
+- **8 capability settings** in **设置 -> 服务与模型** and top-bar **能力路由** cover `Ocr`, `Chat`, `VisionQa`, `Translation`, `Embedding`, `Reranker`, `Dictionary`, and `Postprocess`.
 - **28 built-in providers** plus custom gateways: 9 local, 6 CN LLM, 6 US LLM, 1 keyless Google Translate, 6 dedicated cloud OCR, and user-defined `custom_cloud_*` gateways (`ChatCompletions` and `Responses`, `GET /models`, `custom_headers`, `extra_body`).
 - **4 scene presets**: `local_offline`, `hybrid_fast`, `cloud_lite`, `custom`.
 - **Network and strict offline lock**: Global proxy (`direct`, `system`, `custom` HTTP or SOCKS5; loopback bypass). Offline lock blocks non-loopback requests on send and redirect hops, runs `llama-server` on `127.0.0.1`, and pins `mineru-api` to `MINERU_MODEL_SOURCE=local` and `HF_HUB_OFFLINE=1`.
@@ -18,13 +18,13 @@ Local-first desktop reader for Apple Silicon macOS (`aarch64-apple-darwin`, macO
 | Capability | Local runtime | Default |
 | :--- | :--- | :--- |
 | OCR and layout | **OvisOCR 3.0** (`OvisOCR3-GGUF`, Metal `llama-server`, `1,260 MB`), **Apple Vision ANE**, **MinerU 4.5.6** (ONNX CPU, optional) | `OvisOCR 3.0（本地 Metal）` (`Q4_K_M`, `standard`), optional switch to MinerU 4.5.6 |
-| Chat | oMLX, llama.cpp, mlx-lm, Ollama, custom local gateway | Unset until a local runtime or API key is configured |
+| Chat | oMLX, llama.cpp, mlx-lm, Ollama, custom local gateway | Local by default. Select a cloud route to use a cloud provider |
 | Region vision Q&A | oMLX, llama.cpp, mlx-vlm, Ollama, custom local gateway | Follows chat |
 | Translation | Hy-MT3 1.8B or local chat model | Follows chat, or keyless `google_translate` with LaTeX protection |
-| Embeddings | EmbeddingGemma 2, Qwen3-Embedding-0.6B | On demand, FTS5 fallback |
+| Embeddings | EmbeddingGemma 2, Qwen3-Embedding-0.6B | Can query existing vectors. The desktop app indexes new documents for FTS5 and trigram search |
 | Reranker | Qwen3-Reranker-0.6B | Off, RRF fusion (`18 -> 6` when enabled) |
 | Dictionary | Read-only `.mdx` | Local `.mdx` only |
-| Postprocess | Reuses chat model | Off |
+| Postprocess | Route configuration only | Off |
 
 ## Architecture and 4-layer OCR pipeline
 
@@ -74,38 +74,28 @@ flowchart LR
 | M5 | 153 GB/s | 16 to 32 GB | Reference benchmark host (`8,704 MB` safe ceiling on 16 GB) |
 | M1 / M4 / M5 Max | 400 to 614 GB/s | 32 to 128 GB | Fast Metal decode; 64 GB+ supports multiple resident models and `advanced` scans |
 
-### Measured engine performance (Apple M5 16 GB, macOS 27.3.1)
+### Measured engine performance
 
-Measured on the 10-case / 12-page `CC0-1.0` suite (`v0.1.1-alpha.5` release binary; full data in [`docs/OCR_BENCHMARK.md`](docs/OCR_BENCHMARK.md)):
-
-| Model & Tier / State | Compute Engine | Measured Latency | Throughput | Relative Speed vs VLM Seq | Quality & Notes |
-| :--- | :--- | :--- | :--- | :---: | :--- |
-| Native PDFKit + Vector-Grid (`flash` / Layer 1A+) | CPU (macOS PDFKit + CGPDFScanner) | `1.3 to 34.8 ms/p` (`04`: `4.0 ms` / 3p) | `1,724+ p/m` | **`80x to 2,140x`** | Born-digital prose + deterministic HTML tables (`TableF1 1.000`) |
-| **Apple Vision ANE** (`RecognizeDocumentsRequest`, warm) | **ANE** (Layer 2 zero-copy) | `82 to 263 ms/p` (scanned w/ table `351 to 582 ms`) | **`~249 to 413 p/m`** | **`10.6x to 34x`** | `MeanSim 0.995+`, extracts `doc.tables` (`6x4` in `140 to 217 ms`) |
-| **OvisOCR 3.0 `Q4_K_M`** (`standard`, 6-slot batch) | **Metal GPU** (`llama-server`, `q8_0` KV) | `984 ms/p` (`11.81 s` / 12p, cold `480 ms`) | `61.0 p/m` | `2.84x` (vs own seq) | `MeanSim 0.9951`, `TableF1 1.000`, `EqSim 0.972`, `1,203 MB` RSS |
-| **OvisOCR 3.0 `Q4_K_M`** (`standard`, sequential) | **Metal GPU** (`llama-server`) | `2,795 ms/p` warm (`36.44 s` / 12p) | `21.5 p/m` | `1.00x` (ref) | `MeanSim 0.9951`, `EqSim 0.972`; baseline ref for single-stream VLM |
-| **OvisOCR 3.0 BF16** (150 DPI, historical ref) | **MLX** (`mlx-vlm` GPU) | `10,421 ms/p` warm (`143.0 s` / 12p) | `5.0 p/m` | `0.27x` (`3.73x` slower) | `2,771 MB` peak MLX RAM; replaced by `Q4_K_M` Metal |
-| **OvisOCR 3.0 4-bit** (150 DPI, historical ref) | **MLX** (`mlx-vlm` GPU) | `5,825 ms/p` warm (`77.5 s` / 12p) | `9.3 p/m` | `0.48x` (`2.08x` slower) | `1,859 MB` MLX RAM; omitted to avoid ~400 MB Python wheels |
-| **MinerU 4.5.6** `basic_auto` / `basic_ocr` | **CPU** (`onnxruntime`, ORT CoreML off) | `1,073 / 1,622 ms/p` warm | `55.9 / 37.0 p/m` | `2.6x / 1.7x` | `1,937 / 2,159 MB` RSS; ORT CoreML slows `PP-OCRv6` `2 to 3.5x` |
-| **MinerU 4.5.6** `standard` (1.2B Q8_0, simple) | **Metal GPU** (`mineru-llama-cpp`) | `3,826 ms/p` warm (`28.68 s` cold) | `15.7 p/m` | `0.73x` (`1.37x` slower) | `1,914 MB` RSS; simple single-page `05`/`08` only on 16 GB |
-| **4-Layer `Auto` Combined (`alpha.5` default)** | **CPU + ANE + Metal** | **`419.4 ms/p`** (`5.03 s` / 12p) | **`143.0 p/m`** | **`6.66x`** | `MeanSim 0.9968`, `KeyTerms 70/70`, `TableF1 1.000`, `EqSim 0.972` |
-| **4-Layer Strict `Ocr` (`alpha.5`)** | **ANE + Metal** | **`1,016.8 ms/p`** (`12.20 s` / 12p) | **`59.0 p/m`** | **`2.75x`** | `MeanSim 0.9933`, `KeyTerms 70/70`, `TableF1 1.000`, `EqSim 0.972` |
-
-- **Known limits**: Release builds are ad-hoc signed (`--pagesize=4096`) and un-notarized. M6 Pro/Max/Ultra are unannounced and omitted. Benchmarks reflect a fanless 16 GB M5; per-chip `advanced` timings are unpublished.
+The [OCR benchmark](docs/OCR_BENCHMARK.md) records the `v0.1.1-alpha.5` manual reflow measurements on a 16 GB Apple M5, along with separately timed engine runs and their quality scores. The suite covers 10 synthetic cases and 12 pages.
 
 ## Quick start and macOS install
 
-1. Download `Folio_<tag>_aarch64.dmg` (or `.app.tar.gz`) and `SHA256SUMS.txt` from GitHub Releases.
-2. Verify checksums, move `Folio.app` into `/Applications`, and clear Gatekeeper quarantine (details in [`docs/RELEASE.md`](docs/RELEASE.md)):
+1. Download `Folio_<tag>_aarch64.dmg` or `Folio_<tag>_aarch64.app.tar.gz` and `SHA256SUMS.txt` from GitHub Releases. In the download folder, set `asset` to the exact filename you downloaded and verify its checksum.
 
-```bash
-shasum -a 256 -c SHA256SUMS.txt
-xattr -dr com.apple.quarantine /Applications/Folio.app
-# If macOS still reports damaged or unidentified developer:
-xattr -cr /Applications/Folio.app
-```
+   ```bash
+   asset='Folio_<tag>_aarch64.dmg'
+   awk -v asset="$asset" '$2 == asset' SHA256SUMS.txt | shasum -a 256 -c
+   ```
 
-3. On first launch, Folio probes host Python (3.11 to 3.14), `mineru-api` (`>= 4.5.0`), `llama-server`, and `~/Library/Application Support/com.folio-mac.app/models`. If local OCR is ready, **资源库** opens directly; otherwise **准备本地解析** guides setup.
+2. After the checksum reports OK, move `Folio.app` into `/Applications` and clear Gatekeeper quarantine. See the [release runbook](docs/RELEASE.md) for signing details.
+
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/Folio.app
+   # If Gatekeeper still blocks the app:
+   xattr -cr /Applications/Folio.app
+   ```
+
+3. With the default OvisOCR route, Folio opens **资源库**. Its OCR status prompt links to setup when local weights or `llama-server` are missing. If you select MinerU and it needs setup, **准备本地解析** guides you through the Python environment and model pack.
 
 ## Daily usage and shortcuts
 
@@ -126,7 +116,7 @@ xattr -cr /Applications/Folio.app
 
 ## Local and cloud model setup
 
-- **Read-only model store**: `~/Library/Application Support/com.folio-mac.app/models` (never accesses `~/.cache/huggingface/hub`; exposes pack cards and **在访达中查看**).
+- Folio manages **model packs** under `~/Library/Application Support/com.folio-mac.app/models`. Use the model settings to download, remove, or find a pack in Finder (**在访达中查看**).
 - **Catalog (`10` entries, `5` downloadable in-app)**:
   - `4` `ManagedLocal` packs: `OvisOCR3-GGUF` (`702.5 MiB` `Q4_K_M` + `mmproj-bf16`, optional `Q8_0`), `MinerU-4.5_models_onnx` (`433 MB`), `MinerU-4.5_models_torch` (`412 MB`), `MinerU2.5-Pro-2605-1.2B-GGUF` (`1.24 GB`).
   - `1` `ExternalRuntime` pack: `tencent/Hy-MT3-1.8B-GGUF` (`1.91 GB`, downloaded in-app for external `llama-server`).
@@ -141,15 +131,16 @@ xattr -cr /Applications/Folio.app
 
 ## Build from source
 
-Prerequisites: Apple Silicon macOS 14.0+, Xcode Command Line Tools, Rust 1.94+ (`aarch64-apple-darwin`), Node.js 22.
+Build on Apple Silicon macOS 14.0+ with Xcode Command Line Tools, Rust 1.94+ (`aarch64-apple-darwin`), and Node.js 22.22.2 or later in the 22.x series.
 
 ```bash
 npm ci
 ./scripts/verify_local_mac.sh
+# Or run the checks and bundle the app.
 ./scripts/verify_local_mac.sh --build-app
 ```
 
-CI and Release workflows run on `macos-15`.
+CI and Release use Xcode 26.3 on `macos-15` to compile structured Vision OCR with the macOS 26 SDK. On macOS 14 or 15 the app uses the legacy Vision OCR API.
 
 ## Documentation
 

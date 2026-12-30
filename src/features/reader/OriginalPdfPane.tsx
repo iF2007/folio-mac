@@ -18,24 +18,26 @@ function clientToNormalized(el: HTMLElement | null, clientX: number, clientY: nu
 
 interface OriginalPdfPaneProps {
   bookId: string; pageIdx: number; totalPages?: number; scale: number; darkInvert: boolean
-  nativePdfAvailable: boolean; fileUrl: string | null; blocks: ParsedBlockRow[]; activeBlockId: string | null
+  nativePdfAvailable: boolean; blocks: ParsedBlockRow[]; activeBlockId: string | null
   regionSelectMode?: boolean; onExitRegionSelect?: () => void
   onSelectBlock: (block: ParsedBlockRow) => void
-  onRegionSelect?: (rect: NormalizedRect, pageIdx: number, cropBase64?: string) => void
+  onRegionSelect?: (rect: NormalizedRect, pageIdx: number, crop?: PdfCrop) => void
 }
 
-async function fetchNativeCropBase64(bookId: string, pageIdx: number, rect: NormalizedRect): Promise<string | undefined> {
+export interface PdfCrop { base64: string; mediaType: string }
+
+async function fetchNativeCrop(bookId: string, pageIdx: number, rect: NormalizedRect): Promise<PdfCrop | undefined> {
   try {
     const w = Math.max(0.01, rect.x1 - rect.x0), h = Math.max(0.01, rect.y1 - rect.y0)
     const resp = await fetch(`folio://tile/${encodeURIComponent(bookId)}/${pageIdx}?x=${rect.x0.toFixed(4)}&y=${rect.y0.toFixed(4)}&w=${w.toFixed(4)}&h=${h.toFixed(4)}&scale=2`)
     if (!resp.ok) return undefined
     const blob = await resp.blob()
-    return await new Promise<string | undefined>((resolve) => {
+    return await new Promise<PdfCrop | undefined>((resolve) => {
       const reader = new FileReader()
       reader.onloadend = () => {
         if (typeof reader.result !== 'string') return resolve(undefined)
         const commaIdx = reader.result.indexOf(',')
-        resolve(commaIdx >= 0 ? reader.result.slice(commaIdx + 1) : undefined)
+        resolve(commaIdx >= 0 && blob.type ? { base64: reader.result.slice(commaIdx + 1), mediaType: blob.type } : undefined)
       }
       reader.onerror = () => resolve(undefined)
       reader.readAsDataURL(blob)
@@ -73,6 +75,7 @@ export function OriginalPdfPane({
     tileRetriesRef.current = 0
     setTileNonce(0)
     setTileError(null)
+    setDragStart(null); setDragRect(null)
   }, [bookId, pageIdx, scale, darkInvert])
 
   // Debounced prefetch of adjacent PDF tiles so page flips hit WebView cache immediately.
@@ -122,9 +125,9 @@ export function OriginalPdfPane({
       const finalRect = dragRectRef.current
       setDragStart(null); setDragRect(null)
       if (!finalRect || finalRect.x1 - finalRect.x0 <= 0.02 || finalRect.y1 - finalRect.y0 <= 0.02 || !onRegionSelect) return
-      if (nativePdfAvailable) {
-        void fetchNativeCropBase64(bookId, pageIdx, finalRect).then((crop) => { onRegionSelect(finalRect, pageIdx, crop); onExitRegionSelect?.() })
-      } else { onRegionSelect(finalRect, pageIdx, undefined); onExitRegionSelect?.() }
+      onExitRegionSelect?.()
+      if (nativePdfAvailable) void fetchNativeCrop(bookId, pageIdx, finalRect).then((crop) => onRegionSelect(finalRect, pageIdx, crop))
+      else onRegionSelect(finalRect, pageIdx)
     }
     window.addEventListener('mousemove', onMove)
     window.addEventListener('mouseup', onUp)

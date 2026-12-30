@@ -251,7 +251,7 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
           {
             id: 'm1',
             role: 'assistant',
-            content: '核心公式 $E = mc^2$ 见[1]，忽略伪编号[9]。\n\n| 指标 | 值 |\n| --- | --- |\n| BLEU | 28.4 |',
+            content: '核心公式 $E = mc^2$ 见[1]，忽略伪编号[9]。见[手册][manual]。\n\n| 指标 | 值 |\n| --- | --- |\n| BLEU | 28.4 |\n\n[manual]: https://example.com/manual',
             citations: [cite],
             invalid_refs: [9],
           },
@@ -268,6 +268,7 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     expect(screen.getByText('Attention Is All You Need')).toBeInTheDocument()
     expect(container.querySelector('.katex')).not.toBeNull()
     expect(screen.getByText('BLEU')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: '手册' })).toHaveAttribute('href', 'https://example.com/manual')
     expect(screen.queryByTestId('citation-chip-9')).not.toBeInTheDocument()
     fireEvent.click(screen.getByTestId('citation-chip-1'))
     expect(onJump).toHaveBeenCalledWith(cite)
@@ -468,7 +469,6 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
         scale={1.4}
         darkInvert={false}
         nativePdfAvailable
-        fileUrl="folio://localhost/bk_1/source.pdf"
         blocks={[block]}
         activeBlockId="b_native_0"
         onSelectBlock={onSelect}

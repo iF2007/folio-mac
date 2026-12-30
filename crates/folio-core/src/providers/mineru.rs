@@ -525,6 +525,14 @@ impl MinerUManager {
         if self.is_running() {
             return Ok(());
         }
+        std::net::TcpListener::bind((self.config.host.as_str(), self.config.port))
+            .map(drop)
+            .map_err(|e| {
+                MinerUError::Spawn(format!(
+                    "无法使用端口 {}（可能已被占用）: {e}",
+                    self.config.port
+                ))
+            })?;
         if should_reresolve_mineru_binary(&self.config.binary_path) {
             self.config.binary_path = resolve_upgraded_binary_in(
                 &self.config.binary_path,
@@ -539,7 +547,7 @@ impl MinerUManager {
             &build_mineru_env(&self.config),
             &self.config.proxy_env,
             self.config.offline_lock,
-            Some((self.config.port, "mineru-api")),
+            None,
         )?;
         Ok(())
     }
@@ -562,9 +570,7 @@ impl MinerUManager {
     }
 
     pub async fn stop(&mut self) {
-        self.server
-            .stop(Some((self.config.port, "mineru-api".into())))
-            .await;
+        self.server.stop(None).await;
     }
 }
 
@@ -604,8 +610,27 @@ pub fn prepare_mineru_runtime(cfg: &MinerULaunchConfig) -> Result<(), MinerUErro
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::providers::local_server::process_command_line;
     use std::time::Instant;
+
+    #[tokio::test]
+    async fn mineru_manager_leaves_occupied_port_to_its_owner() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let root = std::env::temp_dir().join(format!("folio-mineru-port-{}", uuid::Uuid::new_v4()));
+        let mut cfg = MinerULaunchConfig::default_m1_pro_16gb(root.join("mineru"), String::new());
+        cfg.model_dir = root.join("models");
+        cfg.port = addr.port();
+        cfg.binary_path = root.join("must-not-start");
+        let mut mgr = MinerUManager::new(cfg);
+        assert!(
+            matches!(mgr.start(), Err(MinerUError::Spawn(message)) if message.contains(&addr.port().to_string()))
+        );
+        assert!(!root.exists());
+        mgr.stop().await;
+        tokio::net::TcpStream::connect(addr).await.unwrap();
+    }
 
     #[test]
     fn mineru_api_args_use_mineru_api_contract_and_env_matches_m1_pro_16gb() {
@@ -693,23 +718,22 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut cfg = MinerULaunchConfig::default_m1_pro_16gb(PathBuf::from("/tmp"), String::new());
+        let mut cfg = MinerULaunchConfig::default_m1_pro_16gb(root.clone(), String::new());
         cfg.binary_path = script;
+        cfg.port = 0;
         let mut mgr = MinerUManager::new(cfg);
         mgr.start().unwrap();
-        let mut captured = false;
-        for _ in 0..20 {
-            if mgr
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !mgr
                 .last_stderr_tail()
                 .iter()
                 .any(|l| l.contains("missing model weights"))
             {
-                captured = true;
-                break;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(captured);
+        })
+        .await
+        .expect("MinerU stderr reader did not capture the crash");
         mgr.stop().await;
         let _ = std::fs::remove_dir_all(&root);
     }

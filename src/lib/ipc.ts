@@ -20,6 +20,7 @@ export type CustomGatewayProtocol = 'chat_completions' | 'responses'
 export type ProviderProtocol = 'mineru_local_v1' | 'local_vlm_ocr' | 'openai_compat' | 'anthropic_messages' | 'ollama' | 'local_mdx' | 'mineru_cloud_v4' | 'structured_ocr_api' | 'google_translate_free' | (string & {})
 
 export const PROXY_PASSWORD_SECRET_ID = 'proxy_password'
+export const TEXTIN_APP_ID_SECRET_ID = 'textin_app_id'
 export interface ProxyConfig { mode: ProxyMode; protocol: CustomProxyProtocol; host: string; port: number; username?: string | null }
 
 export type ParseTier = 'flash' | 'basic' | 'standard' | 'advanced'
@@ -138,6 +139,7 @@ export interface UpdateCheckResult {
 export type UpdateProgressStage = 'downloading' | 'verifying' | 'extracting' | 'installing' | 'restarting' | 'completed' | 'failed'
 export interface UpdateProgressEvent { stage: UpdateProgressStage; downloaded_bytes: number; total_bytes?: number | null; message?: string | null }
 export interface AppSettings { theme: ThemeMode; locale: string; typography: ReaderTypography; service_hub: ServiceHubConfig; setup?: SetupPreferences; proxy?: ProxyConfig; updates?: UpdatePreferences }
+export type SaveSettings = (update: (current: AppSettings) => AppSettings, write?: (next: AppSettings) => Promise<AppSettings>) => Promise<AppSettings>
 export interface SetupDownloadItem { model_id: string; filename: string; size_bytes?: number | null; installed: boolean }
 
 export interface LocalRuntimeStatus {
@@ -186,7 +188,7 @@ export interface MinerUHealthStatus { reachable: boolean; status: string; versio
 export type MineruInstallStage = 'creating_venv' | 'installing_packages' | 'verifying' | 'done' | 'canceled' | 'failed'
 export interface MineruInstallProgressEvent { stage: MineruInstallStage; message: string; line?: string | null }
 export interface ModelDownloadProgressEvent { model_id: string; filename: string; downloaded_bytes: number; total_bytes?: number | null }
-export interface CompanionStreamEvent { conversation_id: string; kind: 'delta' | 'reasoning_delta' | 'done' | 'error'; text?: string | null; finish_reason?: string | null }
+export interface CompanionStreamEvent { conversation_id: string; request_id?: string | null; kind: 'delta' | 'reasoning_delta' | 'done' | 'error'; text?: string | null; finish_reason?: string | null }
 export interface ParseJobUpdatedEvent { book_id: string; page_idx?: number | null; status: string; error?: string | null }
 export interface NormalizedRect { x0: number; y0: number; x1: number; y1: number }
 export interface BookRecord { id: string; title: string; authors_json: string; file_path: string; file_sha256: string; file_format: string; page_count: number; last_page_idx: number; parse_tier: string; parse_mode: string; engine_id?: string | null; added_at: number; updated_at: number }
@@ -196,7 +198,7 @@ export interface PdfTocEntry { title: string; page_idx?: number | null; level: n
 export interface EpubChapterPayload { index: number; title: string; html: string; text: string; page_count: number }
 export interface CitationCandidate { ref_id: number; block_id: string; book_id: string; page_idx: number; snippet: string; bbox_json: string; score: number }
 export interface CompanionReply { conversation_id: string; message_id: string; content: string; reasoning_content?: string | null; citations: CitationCandidate[]; valid_refs: number[]; invalid_refs: number[]; model: string }
-export interface AskCompanionArgs { book_id?: string | null; conversation_id?: string | null; question: string; selected_text?: string | null; image_base64?: string | null; image_media_type?: string | null; provider_id?: string | null; model_id?: string | null; thinking_mode?: 'default' | 'enabled' | 'disabled' }
+export interface AskCompanionArgs { book_id?: string | null; conversation_id?: string | null; request_id?: string; question: string; selected_text?: string | null; image_base64?: string | null; image_media_type?: string | null; provider_id?: string | null; model_id?: string | null; thinking_mode?: 'default' | 'enabled' | 'disabled' }
 export interface ConversationRecord { id: string; book_id?: string | null; title: string; provider_id?: string | null; model_id?: string | null; created_at: number; updated_at: number }
 export interface MessageRecord { id: string; conversation_id: string; role: string; content: string; selected_text?: string | null; reasoning_content?: string | null; citations_json: string; created_at: number }
 export interface TranslateBlockInput { block_id: string; page_idx: number; text: string }
@@ -303,8 +305,9 @@ export const ipc = {
   listMessages: (conversationId: string) => invokeTauri<MessageRecord[]>('list_messages', { conversationId }),
   deleteConversation: (conversationId: string) => invokeTauri<boolean>('delete_conversation', { conversationId }),
   askCompanion: (args: AskCompanionArgs) => invokeTauri<CompanionReply>('ask_companion', { args }),
-  translateBlocks: (bookId: string | null, blocks: TranslateBlockInput[], sourceLang: string, targetLang: string, glossaryHash?: string | null) =>
-    invokeTauri<TranslateBlockResult[]>('translate_blocks', { bookId, blocks, sourceLang, targetLang, glossaryHash: glossaryHash ?? null }),
+  translateBlocks: (bookId: string | null, blocks: TranslateBlockInput[], sourceLang: string, targetLang: string, glossaryHash?: string | null, force?: boolean) =>
+    force ? invokeTauri<TranslateBlockResult[]>('translate_blocks', { bookId, blocks, sourceLang, targetLang, glossaryHash: glossaryHash ?? null, force })
+      : invokeTauri<TranslateBlockResult[]>('translate_blocks', { bookId, blocks, sourceLang, targetLang, glossaryHash: glossaryHash ?? null }),
   listExcerpts: (bookId?: string | null) => invokeTauri<ExcerptRecord[]>('list_excerpts', { bookId: bookId ?? null }),
   saveExcerpt: (excerpt: ExcerptRecord) => invokeTauri<ExcerptRecord>('save_excerpt', { excerpt }),
   deleteExcerpt: (excerptId: string) => invokeTauri<boolean>('delete_excerpt', { excerptId }),

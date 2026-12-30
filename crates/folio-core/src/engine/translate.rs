@@ -8,7 +8,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::core::db::{unix_now_ms, DbError, DbHandle, TranslationCacheRecord};
-use crate::core::http::{HttpClient, HttpError};
+use crate::core::http::{redact_reqwest_error, HttpClient, HttpError};
 use crate::providers::llm::{ChatMessage, ChatRequest, ChatRole, LlmError, LlmGateway};
 
 pub const GOOGLE_TRANSLATE_FREE_BASE_URL: &str =
@@ -358,17 +358,18 @@ pub fn translation_cache_key(
     target_lang: &str,
     glossary_hash: &str,
 ) -> String {
-    let mut h = Sha256::new();
-    for (i, part) in [
+    hash_translation_parts(&[
         source_text,
         model_id,
         source_lang,
         target_lang,
         glossary_hash,
-    ]
-    .iter()
-    .enumerate()
-    {
+    ])
+}
+
+fn hash_translation_parts(parts: &[&str]) -> String {
+    let mut h = Sha256::new();
+    for (i, part) in parts.iter().enumerate() {
         if i > 0 {
             h.update(b"\0");
         }
@@ -530,10 +531,12 @@ async fn call_google_free_chunk(
         .timeout(Duration::from_secs(20));
     let resp = tokio::select! { _ = cancel.cancelled() => return Err(TranslateError::Canceled), res = req.send() => res? };
     let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| TranslateError::GoogleFree(format!("读取 Google 翻译响应失败: {e}")))?;
+    let body = resp.text().await.map_err(|e| {
+        TranslateError::GoogleFree(format!(
+            "读取 Google 翻译响应失败: {}",
+            redact_reqwest_error(e)
+        ))
+    })?;
     if status.as_u16() == 429 {
         return Err(TranslateError::GoogleFree(
             "Google 翻译请求过于频繁（HTTP 429），请稍后重试或切换代理节点。".into(),
@@ -557,6 +560,15 @@ fn same_lang_family(detected: &str, target: &str) -> bool {
     d == t || (!dr.is_empty() && dr == t.split(['-', '_']).next().unwrap_or(""))
 }
 
+fn google_free_base_url(base_url: &str) -> &str {
+    let base = base_url.trim();
+    if base.is_empty() {
+        GOOGLE_TRANSLATE_FREE_BASE_URL
+    } else {
+        base
+    }
+}
+
 pub async fn translate_via_google_free(
     http: &HttpClient,
     base_url: &str,
@@ -565,11 +577,7 @@ pub async fn translate_via_google_free(
     requested_target: &str,
     cancel: CancellationToken,
 ) -> Result<GoogleFreeTranslation, TranslateError> {
-    let base = if base_url.trim().is_empty() {
-        GOOGLE_TRANSLATE_FREE_BASE_URL
-    } else {
-        base_url.trim()
-    };
+    let base = google_free_base_url(base_url);
     let sl = if is_auto(source_lang) {
         "auto"
     } else {
@@ -612,20 +620,13 @@ pub async fn translate_via_google_free(
     })
 }
 
-enum BlockBackend<'a> {
+pub enum TranslationBackend<'a> {
     GoogleFree {
-        http: &'a HttpClient,
         base_url: &'a str,
-        norm_source: &'a str,
-        norm_target: &'a str,
     },
     Llm {
         gateway: &'a dyn LlmGateway,
-        http: &'a HttpClient,
         model_id: &'a str,
-        source_lang: &'a str,
-        target_lang: &'a str,
-        src_is_auto: bool,
     },
 }
 
@@ -648,15 +649,53 @@ fn block_res(
     }
 }
 
-async fn translate_blocks_cached_with(
+/// Translate blocks and cache successful results. A forced refresh skips cache reads.
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_blocks_cached_with(
     db: &DbHandle,
-    backend: BlockBackend<'_>,
+    backend: TranslationBackend<'_>,
+    http: &HttpClient,
     book_id: Option<&str>,
+    source_lang: &str,
+    target_lang: &str,
     glossary_hash: &str,
     latex_shield: bool,
     blocks: Vec<TranslateBlockInput>,
     cancel: CancellationToken,
+    force: bool,
 ) -> Result<Vec<TranslateBlockResult>, TranslateError> {
+    let (model_id, provider_id, endpoint) = match &backend {
+        TranslationBackend::GoogleFree { base_url } => (
+            GOOGLE_TRANSLATE_FREE_MODEL_ID,
+            "google_translate",
+            Url::parse(google_free_base_url(base_url)).ok(),
+        ),
+        TranslationBackend::Llm { gateway, model_id } => (
+            *model_id,
+            gateway.provider_id(),
+            gateway.completion_endpoint(),
+        ),
+    };
+    let endpoint = endpoint.as_ref().map_or("", Url::as_str);
+    let shield_mode = if latex_shield { "latex" } else { "plain" };
+    let is_g = matches!(backend, TranslationBackend::GoogleFree { .. });
+    let src_is_auto = is_auto(source_lang);
+    let source_lang = if is_g {
+        if src_is_auto {
+            "auto"
+        } else {
+            source_lang.trim()
+        }
+    } else {
+        source_lang
+    };
+    let norm_target = is_g.then(|| {
+        if is_auto(target_lang) {
+            "auto".into()
+        } else {
+            normalize_explicit_target_lang(target_lang)
+        }
+    });
     let mut results = Vec::with_capacity(blocks.len());
     for blk in blocks {
         if cancel.is_cancelled() {
@@ -667,36 +706,32 @@ async fn translate_blocks_cached_with(
             results.push(block_res(blk, String::new(), true, false, None, None));
             continue;
         }
-        let (is_g, model_id, k_src, k_tl, llm_det) = match &backend {
-            BlockBackend::GoogleFree {
-                norm_source,
-                norm_target,
-                ..
-            } => (
-                true,
-                GOOGLE_TRANSLATE_FREE_MODEL_ID,
-                *norm_source,
-                (*norm_target).to_string(),
-                None,
-            ),
-            BlockBackend::Llm {
-                model_id,
-                source_lang,
-                target_lang,
-                src_is_auto,
-                ..
-            } => {
-                let det = src_is_auto.then(|| detect_language_hint(trimmed).to_string());
-                let tl = resolve_target_lang(trimmed, det.as_deref(), target_lang);
-                (false, *model_id, *source_lang, tl, det)
-            }
+        let (k_tl, llm_det) = if let Some(target) = &norm_target {
+            (target.clone(), None)
+        } else {
+            let det = src_is_auto.then(|| detect_language_hint(trimmed).to_string());
+            (
+                resolve_target_lang(trimmed, det.as_deref(), target_lang),
+                det,
+            )
         };
-        let cache_key = translation_cache_key(trimmed, model_id, k_src, &k_tl, glossary_hash);
-        if let Some(hit) = db
-            .get_translation(cache_key.clone())
-            .await?
-            .filter(|h| !h.shield_fallback)
-        {
+        let cache_key = hash_translation_parts(&[
+            "translation-v2",
+            provider_id,
+            endpoint,
+            model_id,
+            shield_mode,
+            trimmed,
+            source_lang,
+            &k_tl,
+            glossary_hash,
+        ]);
+        let hit = if force {
+            None
+        } else {
+            db.get_translation(cache_key.clone()).await?
+        };
+        if let Some(hit) = hit.filter(|h| !h.shield_fallback) {
             let (det, res_tl) = if is_g {
                 (
                     (!hit.source_lang.is_empty() && hit.source_lang != "auto")
@@ -724,25 +759,20 @@ async fn translate_blocks_cached_with(
             shield_latex(trimmed)
         };
         let (raw, store_src, det_out, res_tl) = match &backend {
-            BlockBackend::GoogleFree {
-                http,
-                base_url,
-                norm_source,
-                norm_target,
-            } => {
+            TranslationBackend::GoogleFree { base_url } => {
                 let tr = translate_via_google_free(
                     http,
                     base_url,
                     &payload,
-                    norm_source,
-                    norm_target,
+                    source_lang,
+                    &k_tl,
                     cancel.clone(),
                 )
                 .await?;
                 let src = tr
                     .detected_source_lang
                     .clone()
-                    .unwrap_or_else(|| (*norm_source).into());
+                    .unwrap_or_else(|| source_lang.into());
                 (
                     tr.translated_text,
                     src,
@@ -750,15 +780,8 @@ async fn translate_blocks_cached_with(
                     tr.resolved_target_lang,
                 )
             }
-            BlockBackend::Llm {
-                gateway,
-                http,
-                model_id,
-                source_lang,
-                src_is_auto,
-                ..
-            } => {
-                let prompt = if *src_is_auto {
+            TranslationBackend::Llm { gateway, .. } => {
+                let prompt = if src_is_auto {
                     format!("自动识别以下学术段落的原始语言并翻译为 {k_tl}。保留所有 ⟪M0⟫、⟪M1⟫ 等占位符原样不改，仅输出译文：\n\n{payload}")
                 } else {
                     format!("将以下学术段落从 {source_lang} 翻译为 {k_tl}。保留所有 ⟪M0⟫、⟪M1⟫ 等占位符原样不改，仅输出译文：\n\n{payload}")
@@ -766,14 +789,14 @@ async fn translate_blocks_cached_with(
                 let resp = gateway
                     .complete(
                         ChatRequest::simple(
-                            *model_id,
+                            model_id,
                             vec![ChatMessage::text(ChatRole::User, prompt)],
                         ),
                         http,
                         cancel.clone(),
                     )
                     .await?;
-                (resp.content, (*source_lang).into(), llm_det, k_tl)
+                (resp.content, source_lang.into(), llm_det, k_tl)
             }
         };
         let (final_text, fb) = if !latex_shield {
@@ -821,29 +844,18 @@ pub async fn translate_blocks_google_free_cached(
     blocks: Vec<TranslateBlockInput>,
     cancel: CancellationToken,
 ) -> Result<Vec<TranslateBlockResult>, TranslateError> {
-    let norm_source = if is_auto(source_lang) {
-        "auto"
-    } else {
-        source_lang.trim()
-    };
-    let norm_target = if is_auto(target_lang) {
-        "auto".into()
-    } else {
-        normalize_explicit_target_lang(target_lang)
-    };
     translate_blocks_cached_with(
         db,
-        BlockBackend::GoogleFree {
-            http,
-            base_url,
-            norm_source,
-            norm_target: &norm_target,
-        },
+        TranslationBackend::GoogleFree { base_url },
+        http,
         book_id,
+        source_lang,
+        target_lang,
         glossary_hash,
         latex_shield,
         blocks,
         cancel,
+        false,
     )
     .await
 }
@@ -864,19 +876,16 @@ pub async fn translate_blocks_cached(
 ) -> Result<Vec<TranslateBlockResult>, TranslateError> {
     translate_blocks_cached_with(
         db,
-        BlockBackend::Llm {
-            gateway,
-            http,
-            model_id,
-            source_lang,
-            target_lang,
-            src_is_auto: is_auto(source_lang),
-        },
+        TranslationBackend::Llm { gateway, model_id },
+        http,
         book_id,
+        source_lang,
+        target_lang,
         glossary_hash,
         latex_shield,
         blocks,
         cancel,
+        false,
     )
     .await
 }
@@ -1188,34 +1197,42 @@ mod tests {
         let gw = GoodGateway {
             calls: AtomicUsize::new(0),
         };
-        let res = translate_blocks_cached(
-            &db,
-            &gw,
-            &http,
-            None,
-            "mock-model",
-            "en",
-            "zh",
-            "",
-            true,
-            vec![TranslateBlockInput {
-                block_id: "b_legacy".into(),
-                page_idx: 0,
-                text: src.into(),
-            }],
-            CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        let run = || {
+            translate_blocks_cached(
+                &db,
+                &gw,
+                &http,
+                None,
+                "mock-model",
+                "en",
+                "zh",
+                "",
+                true,
+                vec![TranslateBlockInput {
+                    block_id: "b_legacy".into(),
+                    page_idx: 0,
+                    text: src.into(),
+                }],
+                CancellationToken::new(),
+            )
+        };
+        let res = run().await.unwrap();
 
         assert_eq!(gw.calls.load(Ordering::SeqCst), 1);
         assert!(!res[0].from_cache);
         assert!(!res[0].shield_fallback);
         assert_eq!(res[0].translated_text, "修复后的译文 $x+y=z$");
 
-        // Poisoned row is now healed in DB with `shield_fallback == false`.
-        let cached = db.get_translation(key).await.unwrap().unwrap();
-        assert!(!cached.shield_fallback);
-        assert_eq!(cached.translated_text, "修复后的译文 $x+y=z$");
+        let cached = run().await.unwrap();
+        assert!(cached[0].from_cache);
+        assert_eq!(cached[0].translated_text, "修复后的译文 $x+y=z$");
+        assert_eq!(gw.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            db.get_translation(key)
+                .await
+                .unwrap()
+                .unwrap()
+                .shield_fallback
+        );
     }
 }

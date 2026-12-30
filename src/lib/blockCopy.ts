@@ -360,6 +360,11 @@ export function getBlockCopyOptions(
   return options
 }
 
+export function getBlockTranslation(block: ParsedBlockRow, translations: Readonly<Record<string, TranslateBlockResult | undefined>>) {
+  const translation = translations[block.id]
+  return translation?.source_text === block.text ? translation : undefined
+}
+
 /** Format all blocks on a page in plain, Markdown, bilingual, or LaTeX-only form. */
 export function formatPageBlocks(
   blocks: ReadonlyArray<ParsedBlockRow>,
@@ -373,13 +378,8 @@ export function formatPageBlocks(
       if (latex) parts.push(latex)
       continue
     }
-    if (format === 'bilingual') {
-      const tr = translations[block.id]
-      const text = formatBlockCopy(block, tr?.translated_text?.trim() ? 'bilingual' : 'plain', tr)
-      if (text) parts.push(text)
-      continue
-    }
-    const text = formatBlockCopy(block, format, translations[block.id])
+    const tr = getBlockTranslation(block, translations)
+    const text = formatBlockCopy(block, format === 'bilingual' && !tr?.translated_text?.trim() ? 'plain' : format, tr)
     if (text) parts.push(text)
   }
   return parts.join('\n\n')

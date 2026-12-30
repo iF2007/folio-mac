@@ -14,7 +14,7 @@ import {
   bindTauriEvent, ipc, ipcErrorMessage, listenMineruInstallProgress, listenModelDownloadProgress,
   normalizeParseTier, restartMineruIfRunning, withSyncedParseTier,
   type AppSettings, type MinerUPackChoice, type ModelSource, type ParseTier,
-  type PypiMirror, type SetupDownloadItem, type SetupStatus,
+  type PypiMirror, type SaveSettings, type SetupDownloadItem, type SetupStatus,
 } from '@/lib/ipc'
 
 const MIN_COMPATIBLE_MINERU: readonly [number, number, number] = [4, 5, 0]
@@ -34,7 +34,8 @@ export const compareSemver = (a: readonly [number, number, number], b: readonly 
 
 interface SetupDialogProps {
   open: boolean; status: SetupStatus; settings: AppSettings; offlineLock: boolean
-  onOpenChange: (open: boolean) => void; onStatusChange: (status: SetupStatus) => void; onSettingsChange: (settings: AppSettings) => void
+  onOpenChange: (open: boolean) => void; onStatusChange: (status: SetupStatus) => void
+  onSettingsChange?: (settings: AppSettings) => void; onSaveSettings?: SaveSettings
 }
 interface DownloadProgressState { doneFiles: number; totalFiles: number; downloadedBytes: number; totalBytes: number }
 
@@ -56,7 +57,7 @@ const StepSection = ({ title, className = 'mt-2.5 space-y-1.5', children }: { ti
   </section>
 )
 
-export function SetupDialog({ open, status, settings, offlineLock, onOpenChange, onStatusChange, onSettingsChange }: SetupDialogProps) {
+export function SetupDialog({ open, status, settings, offlineLock, onOpenChange, onStatusChange, onSettingsChange, onSaveSettings }: SetupDialogProps) {
   const [packChoice, setPackChoice] = useState<MinerUPackChoice>(settings.setup?.pack_choice === 'small_only' ? 'small_only' : 'recommended')
   const [busy, setBusy] = useState(false)
   const [installing, setInstalling] = useState(false)
@@ -124,9 +125,11 @@ export function SetupDialog({ open, status, settings, offlineLock, onOpenChange,
   const installDisabledReason = offlineLock ? SETUP_COPY.installOffline : !status.runtime.python_ok ? SETUP_COPY.installBlockedPython : null
   const downloadDisabledReason = offlineLock ? SETUP_COPY.offline : !status.runtime.mineru_api_found ? SETUP_COPY.downloadBlocked : !mineruVersionOk ? SETUP_COPY.downloadBlockedVersion : null
 
-  const persist = async (next: AppSettings) => { const saved = await ipc.saveSettings(next); onSettingsChange(saved); return saved }
-  const persistSetupTier = (base: AppSettings, tier: ParseTier, completed: boolean) =>
-    persist({ ...base, service_hub: withSyncedParseTier(base.service_hub, tier), setup: buildLocalSetupPrefs(packChoice, completed) })
+  const persist: SaveSettings = onSaveSettings ?? (async (update, write = ipc.saveSettings) => {
+    const saved = await write(update(settings)); onSettingsChange?.(saved); return saved
+  })
+  const persistSetupTier = (tier: ParseTier, completed: boolean) =>
+    persist((current) => ({ ...current, service_hub: withSyncedParseTier(current.service_hub, tier), setup: buildLocalSetupPrefs(packChoice, completed) }))
   const refresh = async (targetPack: MinerUPackChoice = packChoice) => { const next = await ipc.getSetupStatus(targetPack); onStatusChange(next); return next }
 
   async function runBusy(fallback: string, task: () => Promise<void>) {
@@ -142,9 +145,9 @@ export function SetupDialog({ open, status, settings, offlineLock, onOpenChange,
     try { await refresh(next) } catch { /* Preview mode keeps the last checklist. */ }
   }
   const handleSourceChange = (model_source: ModelSource) =>
-    runBusy('保存下载源失败。', async () => { await persist({ ...settings, service_hub: { ...settings.service_hub, model_source } }) })
+    runBusy('保存下载源失败。', async () => { await persist((current) => ({ ...current, service_hub: { ...current.service_hub, model_source } })) })
   const handlePypiMirrorChange = (mirror: PypiMirror) =>
-    runBusy('保存 PyPI 镜像源失败。', async () => { onSettingsChange({ ...settings, service_hub: await ipc.setPypiMirror(mirror) }); await refresh() })
+    runBusy('保存 PyPI 镜像源失败。', async () => { await persist((current) => current, async (current) => ({ ...current, service_hub: await ipc.setPypiMirror(mirror) })); await refresh() })
   const handleRecheck = () => runBusy('重新检查失败。', async () => { await refresh() })
 
   async function handleInstallMineru() {
@@ -180,7 +183,7 @@ export function SetupDialog({ open, status, settings, offlineLock, onOpenChange,
       await runBusy('下载或启动失败。', async () => {
         const currentTier = normalizeParseTier(settings.service_hub.default_parse_tier)
         const initialTier = packChoice === 'small_only' ? 'basic' : currentTier
-        let latest = await persistSetupTier(settings, initialTier, false)
+        await persistSetupTier(initialTier, false)
         const files = (await refresh()).runtime.downloads.filter((item) => !item.installed && item.filename)
         const expectedTotalBytes = files.reduce((sum, item) => sum + (item.size_bytes ?? 0), 0)
         for (const item of files) fileProgressRef.current.set(`${item.model_id}::${item.filename}`, { downloaded: 0, total: item.size_bytes ?? 0 })
@@ -204,10 +207,10 @@ export function SetupDialog({ open, status, settings, offlineLock, onOpenChange,
         const after = await refresh()
         if (after.runtime.runtime_ready) {
           const finalTier = resolveSetupParseTier(currentTier, packChoice)
-          if (finalTier !== initialTier) latest = await persist({ ...latest, service_hub: withSyncedParseTier(latest.service_hub, finalTier) })
+          if (finalTier !== initialTier) await persist((current) => ({ ...current, service_hub: withSyncedParseTier(current.service_hub, finalTier) }))
           if (!(await restartMineruIfRunning())?.reachable) await ipc.startMineru()
           await refresh()
-          await persistSetupTier(latest, finalTier, true)
+          await persistSetupTier(finalTier, true)
           onOpenChange(false)
         } else {
           if (files.length > 0) await restartMineruIfRunning()
@@ -221,14 +224,14 @@ export function SetupDialog({ open, status, settings, offlineLock, onOpenChange,
   }
 
   const handleLater = () => runBusy('保存设置失败。', async () => {
-    await persist({ ...settings, setup: { completed: true, deferred: true, auto_start_mineru: false, mineru_choice: 'later', pack_choice: packChoice } })
+    await persist((current) => ({ ...current, setup: { completed: true, deferred: true, auto_start_mineru: false, mineru_choice: 'later', pack_choice: packChoice } }))
     onOpenChange(false)
   })
   const handleStart = () => runBusy('启动 MinerU 失败。', async () => {
     const currentTier = normalizeParseTier(settings.service_hub.default_parse_tier)
     const nextTier = resolveSetupParseTier(currentTier, packChoice)
-    const latest = nextTier !== currentTier || settings.setup?.pack_choice !== packChoice ? await persistSetupTier(settings, nextTier, false) : settings
-    await ipc.startMineru(); await refresh(); await persistSetupTier(latest, nextTier, true); onOpenChange(false)
+    if (nextTier !== currentTier || settings.setup?.pack_choice !== packChoice) await persistSetupTier(nextTier, false)
+    await ipc.startMineru(); await refresh(); await persistSetupTier(nextTier, true); onOpenChange(false)
   })
 
   const downloadPct = downloadProgress ? computeProgressPct(downloadProgress.downloadedBytes, downloadProgress.totalBytes) : null

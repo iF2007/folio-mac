@@ -7,10 +7,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use folio_core::{
-    ensure_local_vlm_ready, expand_user_path, has_uncovered_ink_region, has_visual_table_grid,
-    AppSettings, BlockType, BookRecord, DocumentBlock, LocalVlmRuntimeManager, NativeLineRect,
-    NormalizedRect, ParseMode, ParseTier, ParsedDocument, ParsedPage, ProviderProtocol,
-    TileRequest, VlmOcrDriver, VlmOcrProfile,
+    ensure_local_vlm_ready, expand_user_path, AppSettings, BlockType, BookRecord, DocumentBlock,
+    LocalVlmRuntimeManager, NativeLineRect, NormalizedRect, ParseMode, ParseTier, ParsedDocument,
+    ParsedPage, ProviderProtocol, TileRequest, VlmOcrDriver, VlmOcrProfile,
 };
 use tokio::task::{spawn_blocking, JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -29,7 +28,7 @@ fn rect_arr(b: NormalizedRect) -> Rect {
     [b.x0, b.y0, b.x1, b.y1]
 }
 
-fn map_crop_bbox(b: NormalizedRect, c: Rect) -> NormalizedRect {
+pub(crate) fn map_crop_bbox(b: NormalizedRect, c: Rect) -> NormalizedRect {
     let (cw, ch) = ((c[2] - c[0]).max(1e-4), (c[3] - c[1]).max(1e-4));
     let (x0, y0) = (c[0] + b.x0 * cw, c[1] + b.y0 * ch);
     NormalizedRect::clamped(x0, y0, c[0] + b.x1 * cw, c[1] + b.y1 * ch).unwrap_or(b)
@@ -55,13 +54,14 @@ pub(crate) async fn inspect_pdf_page_once(
     book_id: &str,
     page_idx: u32,
     is_pdf: bool,
+    needs_structure: bool,
 ) -> PageInspectionBundle {
     #[cfg(target_os = "macos")]
     let mut inspected = None;
     let mut native_lines = Vec::new();
     if is_pdf && state.pdf_backend.is_available() && ensure_pdf_open(state, book_id).await.is_ok() {
         #[cfg(target_os = "macos")]
-        if let Some(ref bridge) = state.macos_pdf {
+        if let Some(bridge) = state.macos_pdf.as_ref().filter(|_| needs_structure) {
             let (b, id) = (Arc::clone(bridge), book_id.to_string());
             if let Ok(Ok(ins)) = spawn_blocking(move || b.inspect_page(&id, page_idx)).await {
                 native_lines = ins
@@ -75,7 +75,10 @@ pub(crate) async fn inspect_pdf_page_once(
         #[cfg(target_os = "macos")]
         let fallback = inspected.is_none();
         #[cfg(not(target_os = "macos"))]
-        let fallback = true;
+        let fallback = {
+            let _ = needs_structure;
+            true
+        };
         if fallback {
             let (pdf, id) = (Arc::clone(&state.pdf_backend), book_id.to_string());
             native_lines =
@@ -218,7 +221,7 @@ fn finish_doc(
     engine: &str,
     page_idx: u32,
     blocks: Vec<DocumentBlock>,
-) -> Option<(ParsedDocument, Vec<u8>)> {
+) -> Option<ParsedDocument> {
     if blocks.is_empty() {
         return None;
     }
@@ -228,16 +231,14 @@ fn finish_doc(
         height_pt: None,
         blocks,
     };
-    let doc = ParsedDocument {
+    Some(ParsedDocument {
         schema_version: schema.into(),
         doc_id: id.into(),
         tier,
         parse_mode: mode,
         engine_id: engine.into(),
         pages: vec![page],
-    };
-    let raw = serde_json::to_vec(&doc).ok()?;
-    Some((doc, raw))
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -648,7 +649,7 @@ pub(crate) async fn try_hybrid_born_digital_parse(
     api_key: Option<String>,
     bundle: &PageInspectionBundle,
     cancel: CancellationToken,
-) -> Option<(ParsedDocument, Vec<u8>)> {
+) -> Option<ParsedDocument> {
     if book.file_format != "pdf"
         || mode == ParseMode::Ocr
         || matches!(tier, ParseTier::Advanced)
@@ -678,8 +679,7 @@ pub(crate) async fn try_hybrid_born_digital_parse(
         let mut doc = build_promoted(&bundle.native_lines)?;
         doc.schema_version = "folio-native-digital-1.0".into();
         (doc.tier, doc.parse_mode) = (tier, mode);
-        let raw = serde_json::to_vec(&doc).ok()?;
-        return Some((doc, raw));
+        return Some(doc);
     }
 
     let (non_img, img_regions): (Vec<_>, Vec<_>) = complex
@@ -966,16 +966,19 @@ pub(crate) async fn try_vision_ane_fast_path(
     chosen_provider: &str,
     img_bytes: Arc<Vec<u8>>,
     pre_cropped: Option<Rect>,
-) -> Option<(ParsedDocument, Vec<u8>)> {
+    precomputed_vision: Option<Option<VisionOcrPage>>,
+) -> Option<ParsedDocument> {
     if matches!(tier, ParseTier::Advanced) {
         return None;
     }
-    let (b, id, bytes_c) = (
-        Arc::clone(state.macos_pdf.as_ref()?),
-        book_id.to_string(),
-        Arc::clone(&img_bytes),
-    );
-    let (vision, zero_copy) =
+    let (vision, zero_copy) = if let Some(result) = precomputed_vision {
+        (result?, true)
+    } else {
+        let (b, id, bytes_c) = (
+            Arc::clone(state.macos_pdf.as_ref()?),
+            book_id.to_string(),
+            Arc::clone(&img_bytes),
+        );
         spawn_blocking(
             move || match b.vision_ocr_pdf_page(&id, page_idx, 120, 1536) {
                 Ok(v) => Some((v, true)),
@@ -989,16 +992,9 @@ pub(crate) async fn try_vision_ane_fast_path(
             },
         )
         .await
-        .ok()??;
-    let has_grid = if !vision.used_documents_api || vision.tables.is_empty() {
-        let cb = Arc::clone(&img_bytes);
-        spawn_blocking(move || has_visual_table_grid(&cb))
-            .await
-            .unwrap_or(true)
-    } else {
-        false
+        .ok()??
     };
-    if !vision_page_is_zero_loss_safe(&vision, has_grid) {
+    if !vision_page_is_zero_loss_safe(&vision, false) {
         return None;
     }
     let to_img_rect = |r: Rect| -> Rect {
@@ -1026,10 +1022,14 @@ pub(crate) async fn try_vision_ane_fast_path(
                 .map(|b| to_img_rect([b.x0, b.y0, b.x1, b.y1])),
         )
         .collect();
-    let cb = Arc::clone(&img_bytes);
-    if spawn_blocking(move || has_uncovered_ink_region(&cb, &covered))
-        .await
-        .unwrap_or(false)
+    let check_grid = !vision.used_documents_api || vision.tables.is_empty();
+    if spawn_blocking(move || {
+        folio_core::providers::ocr::postprocess::has_vision_ink_conflict(
+            &img_bytes, check_grid, &covered,
+        )
+    })
+    .await
+    .unwrap_or(true)
     {
         return None;
     }
@@ -1180,8 +1180,8 @@ mod tests {
         // Visual-grid cross-check: boxed math escalates while structured 6x4 table passes Vision Documents API.
         let math_bytes = std::fs::read(cases.join("06_img_math_block.png")).unwrap();
         let tbl_bytes = std::fs::read(cases.join("07_img_table_grid.png")).unwrap();
-        assert!(has_visual_table_grid(&math_bytes));
-        assert!(has_visual_table_grid(&tbl_bytes));
+        assert!(folio_core::has_visual_table_grid(&math_bytes));
+        assert!(folio_core::has_visual_table_grid(&tbl_bytes));
         let v_math = crate::pdf_bridge::vision_ocr_image_bytes(&math_bytes).unwrap();
         assert!(!vision_page_is_zero_loss_safe(&v_math, true));
         let v_tbl = crate::pdf_bridge::vision_ocr_image_bytes(&tbl_bytes).unwrap();

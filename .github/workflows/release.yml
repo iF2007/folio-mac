@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v0.1.1-alpha.5). Leave empty to build artifacts only.'
+        description: 'Release tag name (e.g. v0.1.1-alpha.6). Leave empty to build artifacts only.'
         required: false
         type: string
       create_release:
@@ -17,21 +17,32 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: true
+  group: release-${{ inputs.tag || github.ref_name }}
 
 jobs:
   build-macos-arm64:
     name: Build macOS Apple Silicon (arm64)
     runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      sha: ${{ steps.ver.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Verify macOS 26 SDK
+        run: |
+          xcrun --sdk macosx swiftc --version
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "macOS SDK $sdk"
+          test "${sdk%%.*}" -ge 26
 
       - name: Setup Node 22
         uses: actions/setup-node@v4
@@ -45,32 +56,66 @@ jobs:
           toolchain: '1.100.0'
           targets: aarch64-apple-darwin
 
+      - name: Validate release tag, versions, and build commit
+        id: ver
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          CREATE_RELEASE: ${{ inputs.create_release }}
+        run: |
+          python3 -B - <<'PY'
+          import json, os, subprocess, tomllib
+          from pathlib import Path
+
+          def read_json(name):
+              return json.loads(Path(name).read_text())
+
+          version = read_json("package.json")["version"]
+          pushed = os.environ["GITHUB_EVENT_NAME"] == "push"
+          requested = os.environ["GITHUB_REF_NAME"] if pushed else os.environ["INPUT_TAG"]
+          if not requested and os.environ["CREATE_RELEASE"] == "true":
+              raise SystemExit("Publishing requires a tag input.")
+          tag = requested or f"v{version}"
+          if tag != f"v{version}":
+              raise SystemExit(f"Tag {tag!r} must match package.json version v{version}.")
+
+          npm_lock = read_json("package-lock.json")
+          versions = {
+              "src-tauri/tauri.conf.json": read_json("src-tauri/tauri.conf.json")["version"],
+              "package-lock.json": npm_lock["version"],
+              'package-lock.json packages[""]': npm_lock["packages"][""]["version"],
+          }
+          cargo = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]))
+          lock = tomllib.loads(Path("Cargo.lock").read_text())
+          locked_versions = {p["name"]: p["version"] for p in lock["package"] if "source" not in p}
+          for package in cargo["packages"]:
+              name = package["name"]
+              versions[f"Cargo manifest ({name})"] = package["version"]
+              versions[f"Cargo.lock ({name})"] = locked_versions.get(name)
+          for source, actual in versions.items():
+              if actual != version:
+                  raise SystemExit(f"{source} version {actual!r} must match {version}.")
+
+          sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          if requested:
+              ref = f"refs/tags/{tag}"
+              peeled = f"{ref}^{{}}"
+              listing = subprocess.check_output(["git", "ls-remote", "--tags", "origin", ref, peeled], text=True)
+              refs = {name: commit for commit, name in (line.split() for line in listing.splitlines())}
+              target = refs.get(peeled, refs.get(ref))
+              if target != sha and (target is not None or pushed):
+                  raise SystemExit(f"Tag {tag} points to {target or 'no commit'}, expected {sha}.")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"tag={tag}\nsha={sha}", file=output)
+          PY
+
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Frontend typecheck & build
-        run: |
-          npm run typecheck
-          npm run build
-
-      - name: Resolve artifact version tag
-        id: ver
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          if [ "$EVENT_NAME" = "push" ]; then
-            TAG="$REF_NAME"
-          elif [ -n "$INPUT_TAG" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="v$(node -p "require('./package.json').version")"
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - name: Frontend typecheck
+        run: npm run typecheck
 
       - name: Build unsigned macOS arm64 .app bundle
         run: npx tauri build --target aarch64-apple-darwin --bundles app
@@ -94,7 +139,9 @@ jobs:
           codesign --verify --deep --strict "$APP_PATH"
           codesign -dv --verbose=2 "$APP_PATH"
 
-          EXEC_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Contents/Info.plist")"
+          PLIST="$APP_PATH/Contents/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")" = "${TAG#v}"
+          EXEC_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")"
           EXEC_PATH="$APP_PATH/Contents/MacOS/$EXEC_NAME"
           file "$EXEC_PATH"
           otool -hv "$EXEC_PATH"
@@ -124,33 +171,25 @@ jobs:
     name: Publish GitHub Release
     runs-on: macos-15
     needs: [build-macos-arm64]
-    if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.create_release == true && inputs.tag != '') }}
+    if: ${{ github.event_name == 'push' || inputs.create_release }}
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build-macos-arm64.outputs.sha }}
 
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
+          name: folio-macos-arm64
           path: release-assets
-          merge-multiple: true
 
       - name: Generate SHA256SUMS.txt & release metadata
         id: meta
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_NAME: ${{ github.ref_name }}
-          INPUT_TAG: ${{ inputs.tag }}
+          TAG: ${{ needs.build-macos-arm64.outputs.tag }}
         run: |
-          if [ "$EVENT_NAME" = "push" ]; then
-            TAG="$REF_NAME"
-          else
-            TAG="$INPUT_TAG"
-          fi
-          if [ -z "$TAG" ]; then
-            echo "Error: empty release tag." >&2
-            exit 1
-          fi
-
           case "$TAG" in
             *-alpha*|*-beta*|*-rc*|*-ALPHA*|*-BETA*|*-RC*)
               PRERELEASE="true"
@@ -160,28 +199,31 @@ jobs:
               ;;
           esac
 
-          (cd release-assets && shasum -a 256 -- * | sort -k2 > ../SHA256SUMS.txt && mv ../SHA256SUMS.txt ./SHA256SUMS.txt)
+          (cd release-assets && shasum -a 256 -- "Folio_${TAG}_aarch64.dmg" "Folio_${TAG}_aarch64.app.tar.gz" > SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
 
           cat <<EOF > RELEASE_NOTES.md
           ## Folio ${TAG}
 
-          > **Target platform:** **macOS Apple Silicon (\`arm64\`, macOS 14.0+)** with native CoreGraphics/PDFKit rendering and local **OvisOCR 3.0 (Metal)** + **MinerU 4.5.6** OCR reflow (16 GB M1 Pro baseline).
+          Folio runs on Apple Silicon Macs with macOS 14 or later. On macOS 26 or later, Apple Vision can extract structured tables from scans.
 
-          ### Install on macOS Apple Silicon (un-notarized build)
+          ### Verify your download
 
-          Release bundles are ad-hoc signed with \`--pagesize=4096\` (mitigating \`tauri#15801\` AMFI kills on macOS 26.5+) and are not notarized yet. After dragging \`Folio.app\` into \`/Applications\`, remove the Gatekeeper quarantine attribute before launching:
+          Download the DMG or the app archive and \`SHA256SUMS.txt\` into the same folder. Set \`asset\` to the filename you downloaded.
+
+          \`\`\`bash
+          asset="Folio_${TAG}_aarch64.dmg"
+          awk -v asset="\$asset" '\$2 == asset' SHA256SUMS.txt | shasum -a 256 -c
+          \`\`\`
+
+          ### Install on macOS Apple Silicon
+
+          After the checksum reports OK, open the DMG or extract the archive and drag \`Folio.app\` into \`/Applications\`. Clear the Gatekeeper quarantine on the un-notarized app before opening it.
 
           \`\`\`bash
           xattr -dr com.apple.quarantine /Applications/Folio.app
-          # If macOS still reports damaged or unidentified developer:
+          # If Gatekeeper still blocks the app:
           xattr -cr /Applications/Folio.app
-          \`\`\`
-
-          ### Checksum verification
-
-          \`\`\`bash
-          shasum -a 256 -c SHA256SUMS.txt
           \`\`\`
 
           ### Documentation
@@ -191,16 +233,28 @@ jobs:
           - [Project Architecture & Runtime Contracts](https://github.com/${{ github.repository }}/blob/${TAG}/PROJECT.md)
           EOF
 
-          {
-            echo "tag=$TAG"
-            echo "prerelease=$PRERELEASE"
-          } >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+      - name: Verify or create the release tag
+        env:
+          TAG: ${{ needs.build-macos-arm64.outputs.tag }}
+          BUILD_SHA: ${{ needs.build-macos-arm64.outputs.sha }}
+        run: |
+          tag_sha() {
+            git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}" |
+              awk -v ref="refs/tags/$TAG^{}" '$2 == ref { peeled=$1; next } { direct=$1 } END { print (peeled ? peeled : direct) }'
+          }
+          if [ -z "$(tag_sha)" ]; then
+            git push origin "$BUILD_SHA:refs/tags/$TAG" || :
+          fi
+          test "$(tag_sha)" = "$BUILD_SHA"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: Folio ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.build-macos-arm64.outputs.tag }}
+          target_commitish: ${{ needs.build-macos-arm64.outputs.sha }}
+          name: Folio ${{ needs.build-macos-arm64.outputs.tag }}
           prerelease: ${{ steps.meta.outputs.prerelease }}
           generate_release_notes: true
           body_path: RELEASE_NOTES.md

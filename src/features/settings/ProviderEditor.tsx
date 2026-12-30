@@ -14,7 +14,7 @@ import { CAPABILITY_SHORT_LABELS, LOCAL_MODEL_PREP_HINTS, MODEL_VARIANT_HINTS, R
 import { mapPool, SETUP_DOWNLOAD_CONCURRENCY } from '@/lib/downloadPool'
 import { formatModelBytes } from '@/lib/format'
 import {
-  isCustomCloudGatewayId, isMineruModelId, OVIS_OCR3_MODEL_HUB_ID, REASONING_LEVELS, restartMineruIfRunning,
+  isCustomCloudGatewayId, isMineruModelId, OVIS_OCR3_MODEL_HUB_ID, REASONING_LEVELS, TEXTIN_APP_ID_SECRET_ID, restartMineruIfRunning,
   type CapabilityId, type CustomCloudGateway, type CustomGatewayProtocol, type MinerUHealthStatus,
   type ModelCatalogStatus, type ModelSource, type ProviderOverride, type ProviderProfile,
   type ProviderProtocol, type ReasoningLevel,
@@ -35,6 +35,7 @@ export interface TestConnectionDraftOptions { apiProtocol?: CustomGatewayProtoco
 export interface ProviderEditorProps {
   provider: ProviderProfile; override?: ProviderOverride; customCloudGateway?: CustomCloudGateway
   keyConfigured: boolean; modelDir: string; modelSource: ModelSource; models: ModelCatalogStatus[]; offlineLock: boolean
+  textInAppIdConfigured?: boolean
   activeDownloads?: Record<string, boolean>; downloadProgress?: Record<string, FileDownloadProgress>
   downloadingAllModels?: Record<string, boolean>; batchDownloadProgress?: Record<string, ModelBatchProgress>
   connectionTestResult?: ConnectionTestResult | null; testingConnection?: boolean
@@ -160,8 +161,33 @@ const MaybeTooltip = ({ content, children }: { content?: string | null; children
 const BadgeWithHint = ({ tone, label, hint, ariaLabel, testId }: { tone: 'neutral' | 'amber' | 'ok'; label: string; hint: string; ariaLabel: string; testId: string }) =>
   <ActionWithHint hint={hint} hintAriaLabel={ariaLabel} hintTestId={testId}><Badge tone={tone}>{label}</Badge></ActionWithHint>
 
+function ProviderSecretField({ id, keyId, label, configured, onSaveKey, onDeleteKey }: {
+  id: string; keyId: string; label: string; configured: boolean
+} & Pick<ProviderEditorProps, 'onSaveKey' | 'onDeleteKey'>) {
+  const [draft, setDraft] = useState('')
+  const [saving, setSaving] = useState(false)
+  const submit = async () => {
+    const value = draft.trim()
+    if (!value || saving) return
+    setSaving(true)
+    try { if ((await onSaveKey(keyId, value)) !== false) setDraft('') } finally { setSaving(false) }
+  }
+  return (
+    <div className="space-y-1.5 text-xs">
+      <label htmlFor={id} className="flex h-5 items-center gap-1.5 text-ink-secondary">{label}</label>
+      <div className="flex items-center gap-2">
+        <input id={id} type="password" value={draft} onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void submit() } }}
+          placeholder={SERVICE_HUB_COPY.apiKeyPlaceholder} className={INPUT_CLASS + ' min-w-0 flex-1 font-mono'} />
+        <Button size="md" variant="default" disabled={!draft.trim() || saving} onClick={() => void submit()}><Check className="h-3.5 w-3.5" aria-hidden="true" /><span>{label === 'API Key' ? SERVICE_HUB_COPY.saveKey : '保存 ' + label}</span></Button>
+        {configured && <Button size="md" variant="ghost" onClick={() => void onDeleteKey(keyId)}><Trash2 className="h-3.5 w-3.5" aria-hidden="true" /><span>{label === 'API Key' ? SERVICE_HUB_COPY.deleteKey : '删除 ' + label}</span></Button>}
+      </div>
+    </div>
+  )
+}
+
 export function ProviderEditor({
-  provider, override, customCloudGateway, keyConfigured, modelDir, modelSource, models, offlineLock,
+  provider, override, customCloudGateway, keyConfigured, textInAppIdConfigured = false, modelDir, modelSource, models, offlineLock,
   activeDownloads = {}, downloadProgress = {}, downloadingAllModels, batchDownloadProgress,
   connectionTestResult, testingConnection = false, mineruHealth = null, mineruBusy = false,
   onMineruAction, onDeleteCustomCloudGateway, onOpenModelDir, onRevealModelInFinder, onModelSourceChange,
@@ -174,8 +200,6 @@ export function ProviderEditor({
   const initialSig = useMemo(() => draftSig(initialDraft, validateCustomHeaderRows(initialDraft.headerRows).headers, parseExtraBodyText(initialDraft.extraBodyText), isCustomGateway, isCustomLocal, isCustomCloud), [initialDraft, isCustomGateway, isCustomLocal, isCustomCloud])
 
   const [draft, setDraft] = useState<ProviderDraft>(initialDraft)
-  const [apiKeyDraft, setApiKeyDraft] = useState('')
-  const [savingApiKey, setSavingApiKey] = useState(false)
   const [pendingDeleteGateway, setPendingDeleteGateway] = useState(false)
   const [pendingDeleteModel, setPendingDeleteModel] = useState<ModelCatalogStatus | null>(null)
   const [standaloneBatch, setStandaloneBatch] = useState<Record<string, ModelBatchProgress>>({})
@@ -194,7 +218,8 @@ export function ProviderEditor({
   const isLocal = provider.kind === 'local', isLocalVlmOcr = provider.protocol === 'local_vlm_ocr', isGoogleTranslate = provider.protocol === 'google_translate_free'
   const showModelStorage = isLocal && !isCustomLocal && provider.id !== 'mdx_local' && provider.id !== 'ollama'
   const showApiKey = (provider.requires_api_key || Boolean(provider.secret_key_id)) && provider.protocol !== 'local_mdx' && !isLocalVlmOcr && !isGoogleTranslate
-  const keyId = provider.secret_key_id ?? provider.id
+  const isTextIn = provider.id === 'textin'
+  const credentialsReady = keyConfigured && (!isTextIn || textInAppIdConfigured)
   const localMappingRows = LOCAL_CAP_MAP[provider.id] ?? null
   const prepHint = LOCAL_MODEL_PREP_HINTS[provider.id]
 
@@ -209,13 +234,6 @@ export function ProviderEditor({
   const hasErrors = Boolean(customGatewayError)
   const fetchedModels = connectionTestResult?.models ?? []
   const isDirty = useMemo(() => draftSig(draft, headerValidation.headers, extraBodyValidation, isCustomGateway, isCustomLocal, isCustomCloud) !== initialSig, [draft, headerValidation.headers, extraBodyValidation, isCustomGateway, isCustomLocal, isCustomCloud, initialSig])
-
-  async function submitApiKey() {
-    const val = apiKeyDraft.trim()
-    if (!val || savingApiKey) return
-    setSavingApiKey(true)
-    try { if ((await onSaveKey(keyId, val)) !== false) setApiKeyDraft('') } finally { setSavingApiKey(false) }
-  }
 
   const testOptions = (): TestConnectionDraftOptions | undefined => isCustomGateway
     ? { apiProtocol: draft.apiProtocol, customHeaders: headerValidation.error ? null : headerValidation.headers, extraBody: extraBodyValidation.error ? null : extraBodyValidation.value }
@@ -315,7 +333,7 @@ export function ProviderEditor({
             <p className="text-xs text-ink-secondary">{provider.notes}</p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
-            {showApiKey && <Badge tone={keyConfigured ? 'ok' : 'neutral'}><KeyRound className="h-3 w-3" aria-hidden="true" /><span>{keyConfigured ? SERVICE_HUB_COPY.keyConfigured : SERVICE_HUB_COPY.keyMissing}</span></Badge>}
+            {showApiKey && <Badge tone={credentialsReady ? 'ok' : 'neutral'}><KeyRound className="h-3 w-3" aria-hidden="true" /><span>{credentialsReady ? SERVICE_HUB_COPY.keyConfigured : SERVICE_HUB_COPY.keyMissing}</span></Badge>}
             {isCustomCloud && onDeleteCustomCloudGateway && (
               <Button type="button" size="sm" variant="ghost" data-testid="delete-custom-cloud-gateway-btn" onClick={() => setPendingDeleteGateway(true)} className="text-danger hover:text-danger">
                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /><span>{SERVICE_HUB_COPY.deleteCustomCloudGateway}</span>
@@ -389,20 +407,10 @@ export function ProviderEditor({
           </div>
           <div className="grid items-start gap-3 xl:grid-cols-2">
             <LabeledInput id={`base-url-${provider.id}`} label={SERVICE_HUB_COPY.baseUrlLabel} value={draft.baseUrl} onChange={(v) => patchDraft('baseUrl', v)} />
-            {showApiKey && (
-              <div className="space-y-1.5 text-xs">
-                <label htmlFor={`api-key-${provider.id}`} className="flex h-5 items-center gap-1.5 text-ink-secondary">API Key</label>
-                <div className="flex items-center gap-2">
-                  <input
-                    id={`api-key-${provider.id}`} type="password" value={apiKeyDraft} onChange={(e) => setApiKeyDraft(e.target.value)}
-                    onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void submitApiKey() } }}
-                    placeholder={SERVICE_HUB_COPY.apiKeyPlaceholder} className={`${INPUT_CLASS} min-w-0 flex-1 font-mono`}
-                  />
-                  <Button size="md" variant="default" disabled={!apiKeyDraft.trim() || savingApiKey} onClick={() => void submitApiKey()}><Check className="h-3.5 w-3.5" aria-hidden="true" /><span>{SERVICE_HUB_COPY.saveKey}</span></Button>
-                  {keyConfigured && <Button size="md" variant="ghost" onClick={() => void onDeleteKey(keyId)}><Trash2 className="h-3.5 w-3.5" aria-hidden="true" /><span>{SERVICE_HUB_COPY.deleteKey}</span></Button>}
-                </div>
-              </div>
-            )}
+            {isTextIn && <ProviderSecretField id="textin-app-id" keyId={TEXTIN_APP_ID_SECRET_ID} label="App ID"
+              configured={textInAppIdConfigured} onSaveKey={onSaveKey} onDeleteKey={onDeleteKey} />}
+            {showApiKey && <ProviderSecretField id={'api-key-' + provider.id} keyId={provider.secret_key_id ?? provider.id}
+              label={isTextIn ? 'Secret Code' : 'API Key'} configured={keyConfigured} onSaveKey={onSaveKey} onDeleteKey={onDeleteKey} />}
           </div>
 
           {isCustomGateway && (

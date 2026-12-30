@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Tooltip } from '@/components/ui/tooltip'
 import { parseBboxOrDefault } from '@/lib/bbox'
-import { formatBlockCopy, getBlockCopyOptions, getPrimaryBlockCopyOption, type BlockCopyFormat } from '@/lib/blockCopy'
+import { formatBlockCopy, getBlockCopyOptions, getBlockTranslation, getPrimaryBlockCopyOption, type BlockCopyFormat } from '@/lib/blockCopy'
 import { writeClipboardText } from '@/lib/format'
 import type { ParsedBlockRow, TranslateBlockResult } from '@/lib/ipc'
 import { estimateBlockHeightPx, renderLatexCached, sanitizeHtml, tokenizeInlineMath } from '@/lib/markdown'
@@ -190,9 +190,9 @@ export function ReflowPane({
   onTextSelection, onRequestTranslateVisible,
 }: ReflowPaneProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
-  const requestedTranslateRef = useRef<Set<string>>(new Set())
+  const requestedTranslateRef = useRef(new Map<string, string>())
 
-  useEffect(() => { requestedTranslateRef.current.clear() }, [bookId, translationTargetLang, translationRouteKey])
+  useEffect(() => { requestedTranslateRef.current = new Map() }, [bookId, translationTargetLang, translationRouteKey])
 
   const baseHeights = useMemo(() => blocks.map((b) => estimateBlockHeightPx(parseBboxOrDefault(b.bbox_json), b.block_type)), [blocks])
   const blockIndexById = useMemo(() => new Map(blocks.map((b, i) => [b.id, i])), [blocks])
@@ -200,7 +200,7 @@ export function ReflowPane({
     (idx: number) => {
       const b = blocks[idx]
       const base = baseHeights[idx] ?? 72
-      return b && bilingualEnabled && translations[b.id] ? Math.round(base * 1.75) : base
+      return b && bilingualEnabled && getBlockTranslation(b, translations) ? Math.round(base * 1.75) : base
     },
     [blocks, baseHeights, bilingualEnabled, translations],
   )
@@ -214,16 +214,13 @@ export function ReflowPane({
     if (!onRequestTranslateVisible || !visibleRangeKey) return
     const timer = setTimeout(() => {
       const visible = visibleRangeKey.split(',').map((s) => blocks[Number.parseInt(s, 10)])
-        .filter((b): b is ParsedBlockRow => Boolean(b) && !translations[b.id] && !requestedTranslateRef.current.has(b.id) && b.text.trim().length > 0)
+        .filter((b): b is ParsedBlockRow => Boolean(b) && !getBlockTranslation(b, translations) && requestedTranslateRef.current.get(b.id) !== b.text && b.text.trim().length > 0)
         .slice(0, 6)
       if (!visible.length) return
-      for (const b of visible) requestedTranslateRef.current.add(b.id)
-      const pending = onRequestTranslateVisible(visible)
-      if (pending && typeof (pending as Promise<unknown>).then === 'function') {
-        void (pending as Promise<boolean | void>)
-          .then((ok) => { if (ok === false) for (const b of visible) requestedTranslateRef.current.delete(b.id) })
-          .catch(() => { for (const b of visible) requestedTranslateRef.current.delete(b.id) })
-      }
+      const requested = requestedTranslateRef.current
+      for (const b of visible) requested.set(b.id, b.text)
+      const retry = () => { for (const b of visible) if (requested.get(b.id) === b.text) requested.delete(b.id) }
+      void Promise.resolve(onRequestTranslateVisible(visible)).then((ok) => { if (ok === false) retry() }, retry)
     }, 120)
     return () => clearTimeout(timer)
   }, [bilingualEnabled, blocks, onRequestTranslateVisible, translations, visibleRangeKey, translationTargetLang, translationRouteKey])
@@ -252,7 +249,8 @@ export function ReflowPane({
           const block = blocks[vRow.index]
           if (!block) return null
           const isActive = block.id === activeBlockId
-          const tr = bilingualEnabled ? translations[block.id] : undefined
+          const translation = getBlockTranslation(block, translations)
+          const tr = bilingualEnabled ? translation : undefined
           return (
             <div key={block.id} data-index={vRow.index} ref={virtualizer.measureElement} style={{ position: 'absolute', top: 0, left: 0, width: '100%', transform: `translateY(${vRow.start}px)` }} className="pb-3">
               <article
@@ -282,7 +280,7 @@ export function ReflowPane({
                 }}
                 className={cn('group/block relative rounded-md border px-3 py-2 transition-colors cursor-pointer', isActive ? 'folio-active-pulse border-amber-highlight/70 bg-amber-soft' : 'border-transparent hover:border-hairline hover:bg-surface/60')}
               >
-                <BlockCopyToolbar block={block} bilingualEnabled={bilingualEnabled} translation={translations[block.id]} isActive={isActive} />
+                <BlockCopyToolbar block={block} bilingualEnabled={bilingualEnabled} translation={translation} isActive={isActive} />
                 {block.block_type === 'doc_title' ? (
                   <h1 className="text-[1.45em] font-semibold tracking-tight text-ink"><RichText text={block.text} /></h1>
                 ) : block.block_type === 'paragraph_title' ? (

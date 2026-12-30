@@ -4,7 +4,7 @@ Maintainer guide for building, signing, notarizing, and publishing `folio-mac` o
 
 ## Release rules
 
-1. **Alpha pre-releases**: Tag releases as `v0.1.X-alpha.N` (current target: `v0.1.1-alpha.5`) and mark them as GitHub Pre-releases.
+1. Use tags like `v0.1.1-alpha.6` and mark alpha builds as GitHub pre-releases.
 2. **Repository visibility**: Keep `iF2007/folio-mac` private (`isPrivate: true`) unless the owner explicitly approves going public.
 3. **Quarantine commands**: Every un-notarized release body must include both `xattr -dr com.apple.quarantine /Applications/Folio.app` and `xattr -cr /Applications/Folio.app`.
 4. **Platform scope**: Build, verify, and ship Apple Silicon macOS (`arm64`) assets only. Both `build-macos-arm64` and `publish-release` run exclusively on `macos-15`.
@@ -13,17 +13,24 @@ Maintainer guide for building, signing, notarizing, and publishing `folio-mac` o
 
 | Target | Required tools |
 | :--- | :--- |
-| macOS `arm64` build | macOS 14.0+, Xcode Command Line Tools (`xcode-select --install`), Rust 1.94+ (`aarch64-apple-darwin`), Node.js 22 + npm |
+| macOS `arm64` build | macOS 14.0+, Xcode Command Line Tools (`xcode-select --install`), Rust 1.94+ (`aarch64-apple-darwin`), Node.js 22.22.2 or later in the 22.x series |
+| GitHub Actions build | `macos-15` arm64, Xcode 26.3 with macOS 26.2 SDK, Rust 1.100.0 for `aarch64-apple-darwin`, and Node.js 22.x (at least 22.22.2). CI also installs `rustfmt` and `clippy`. Release version validation uses Python 3.11+ for `tomllib` |
 | macOS notarization | Apple Developer ID Application certificate and `xcrun notarytool` keychain profile |
 
 ## End-user launch (un-notarized builds)
 
-Verify the digest before installing, then strip the Gatekeeper quarantine attribute after copying `Folio.app` into `/Applications`:
+Download one release asset and `SHA256SUMS.txt` into the same folder. Set `asset` to the exact filename you downloaded and verify its checksum.
 
 ```bash
-shasum -a 256 -c SHA256SUMS.txt
+asset='Folio_<tag>_aarch64.dmg'
+awk -v asset="$asset" '$2 == asset' SHA256SUMS.txt | shasum -a 256 -c
+```
+
+After the checksum reports OK, copy `Folio.app` into `/Applications` and clear Gatekeeper quarantine.
+
+```bash
 xattr -dr com.apple.quarantine /Applications/Folio.app
-# If macOS still reports damaged or unidentified developer:
+# If Gatekeeper still blocks the app:
 xattr -cr /Applications/Folio.app
 ```
 
@@ -31,7 +38,6 @@ xattr -cr /Applications/Folio.app
 
 ```bash
 npm ci
-npm run build
 npx tauri build --bundles app --target aarch64-apple-darwin
 # Or run checks, build, ad-hoc signing, and codesign verification in one command:
 ./scripts/verify_local_mac.sh --build-app
@@ -87,34 +93,62 @@ spctl --assess --type open --context context:primary-signature --verbose "$DMG_P
 | Repeated upgrade prompts | Sign consistently with the same Developer ID Application certificate |
 | Debug builds | Use the `0600` file-backed DEK store in `~/Library/Application Support/com.folio-mac.app/` |
 
-## Version alignment checklist (`0.1.1-alpha.5`)
+## Version alignment checklist (`0.1.1-alpha.6`)
 
 Synchronize the version string (without leading `v`) before tagging:
 
 | File | Field / reference |
 | :--- | :--- |
 | `Cargo.toml` / `crates/folio-core/Cargo.toml` / `src-tauri/Cargo.toml` | `[workspace.package].version` and `version.workspace = true` |
-| `Cargo.lock` | Regenerate via `cargo check --workspace` |
+| `Cargo.lock` | Local `folio-core` and `folio-mac` package version entries |
 | `src-tauri/tauri.conf.json` / `package.json` / `package-lock.json` | `"version"` (and `packages[""].version`) |
 | `PROJECT.md` / `docs/RELEASE.md` / `.github/workflows/release.yml` | Version string and `workflow_dispatch` `tag` example |
-| `src/App.test.tsx` / `src/challenger.regressions.test.tsx` | Mocked app version string |
 
 ## Automated release workflow (`.github/workflows/release.yml`)
 
 | Trigger | Behavior |
 | :--- | :--- |
 | Push tag `v*` | Runs `build-macos-arm64` + `publish-release` on `macos-15`, signs with `--pagesize=4096`, builds `ULMO` `.dmg` and `.app.tar.gz`, generates `SHA256SUMS.txt`, and publishes GitHub Release (`prerelease: true` for `-alpha`/`-beta`/`-rc`) |
-| `workflow_dispatch` (default) | Dry-run: builds and uploads workflow artifacts without publishing |
-| `workflow_dispatch` (`create_release=true`, `tag=v0.1.1-alpha.5`) | Builds and publishes the tagged GitHub Release |
+| `workflow_dispatch` (default) | Builds and uploads workflow artifacts for the selected ref |
+| `workflow_dispatch` (`create_release=true`, `tag=v0.1.1-alpha.6`) | Builds the selected ref and publishes the tag. An existing tag must point to the build commit. A new tag is created from that commit |
 
-Expected assets (3 files): `Folio_<tag>_aarch64.dmg` (`ULMO` LZMA), `Folio_<tag>_aarch64.app.tar.gz`, and `SHA256SUMS.txt`. Keep `SHA256SUMS.txt` filenames exact — the in-app GitHub updater requires it along with matching `CFBundleIdentifier` and `codesign --verify --deep --strict`.
+The build job verifies the version in the Cargo, npm, and Tauri manifests and locks before packaging. The publish job uses the build's tag and commit SHA. CI and Release select Xcode 26.3 on `macos-15` for its macOS 26 SDK and retain macOS 14 as the deployment target.
+
+The release includes `Folio_<tag>_aarch64.dmg` (`ULMO` LZMA), `Folio_<tag>_aarch64.app.tar.gz`, and `SHA256SUMS.txt`. The in-app updater verifies the archive digest, the bundle identifier and version, and the code signature.
+
+Users upgrading from `v0.1.1-alpha.5` on the private repository should install the new release from the signed-in GitHub release page once. The upgraded app can fetch private assets when its process receives a token with read access to the repository.
+
+## Manual alpha release when the hosted build cannot start
+
+Use this path after GitHub reports a runner allocation failure and the hosted publish job has ended without creating the release.
+
+1. Use a clean checkout of the reviewed commit merged into `main`. Check the version alignment above, record `BUILD_SHA="$(git rev-parse HEAD)"`, and set `TAG` to `v` plus the manifest version. Use the CI toolchain where available. Select a macOS 26 SDK or later and record any local Xcode, Rust, or Node versions that differ from CI. Run `npm ci` and `CI=true ./scripts/verify_local_mac.sh --build-app` to check, build, and sign the app.
+2. Set `APP_PATH` as above and run the packaging block from `PLIST=...` through `hdiutil verify` in one subshell. This checks the bundle version and architecture and packages both assets from the signed app. [Release workflow](../.github/workflows/release.yml)
+3. The maintainer creates the remote tag from `BUILD_SHA` if it is absent. Prepare `RELEASE_NOTES.md` with the end-user checksum and quarantine instructions above. Run the following in the same shell to verify the remote tag and publish the three assets as a pre-release.
+
+```bash
+(
+  set -euo pipefail
+  test "$(git rev-parse HEAD)" = "$BUILD_SHA"
+  git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}" |
+    awk -v sha="$BUILD_SHA" '/\^\{\}$/ { peeled=$1; next } { direct=$1 } END { exit ((peeled ? peeled : direct) != sha) }'
+  (
+    cd release-assets
+    shasum -a 256 -- "Folio_${TAG}_aarch64.dmg" "Folio_${TAG}_aarch64.app.tar.gz" > SHA256SUMS.txt
+    shasum -a 256 -c SHA256SUMS.txt
+  )
+  gh release create "$TAG" --repo iF2007/folio-mac --verify-tag --prerelease --title "Folio $TAG" --notes-file RELEASE_NOTES.md \
+    "release-assets/Folio_${TAG}_aarch64.dmg" "release-assets/Folio_${TAG}_aarch64.app.tar.gz" release-assets/SHA256SUMS.txt
+)
+```
 
 ## Pre-release gate checklist
 
 - [ ] Clean working tree (`git status -s` empty; no `.part`, `__pycache__`, or stray logs).
-- [ ] All version manifests match `0.1.1-alpha.5`.
-- [ ] `.github/workflows/ci.yml` is green on `main` (`macos-15`).
-- [ ] Tag pushed (`git tag v0.1.1-alpha.5 && git push origin v0.1.1-alpha.5`) and `release.yml` completed green.
+- [ ] All version manifests match `0.1.1-alpha.6`.
+- [ ] CI passed for the merge commit, or the manual path above passed the equivalent checks on that commit after a hosted runner allocation failure.
+- [ ] The remote tag points to the build commit. Release completed through the GitHub workflow or the manual path above.
+- [ ] The packaged app uses structured Vision OCR for the scanned table fixture on macOS 26 or later. Launch and check legacy Vision OCR on macOS 14 or 15.
 - [ ] Release shows **Pre-release**, all 3 assets, and `xattr` commands.
 - [ ] `gh repo view iF2007/folio-mac --json isPrivate` confirms `isPrivate: true`.
 

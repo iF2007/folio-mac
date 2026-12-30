@@ -39,7 +39,7 @@ impl MarginCropTransform {
         NormalizedRect::clamped(x0, y0, x1, y1).unwrap_or(r)
     }
     pub fn map_blocks_to_full_page(&self, blocks: &mut [DocumentBlock]) {
-        for blk in blocks {
+        for blk in blocks.iter_mut().filter(|b| !is_placeholder_rect(b.bbox)) {
             blk.bbox = self.map_rect_to_full_page(blk.bbox);
         }
     }
@@ -534,14 +534,17 @@ pub fn auto_crop_image_margins(
 /// Fast table-grid detector (`h_rules >= 3 || (h_rules >= 2 && v_rules >= 3)`).
 #[allow(dead_code)]
 pub fn has_visual_table_grid(bytes: &[u8]) -> bool {
-    let Some(g) = decode_image_grayscale(bytes) else {
-        return false;
-    };
+    decode_image_grayscale(bytes)
+        .as_ref()
+        .is_some_and(visual_table_grid)
+}
+
+fn visual_table_grid(g: &GrayImage) -> bool {
     let (w, h) = (g.width as usize, g.height as usize);
     if w < 32 || h < 32 || g.pixels.len() < w * h {
         return false;
     }
-    let (mask, _) = build_foreground_mask(&g);
+    let (mask, _) = build_foreground_mask(g);
     let count = |len: usize, max_t: usize, is_r: &mut dyn FnMut(usize) -> bool| {
         let (mut n, mut i) = (0, 0);
         while i < len {
@@ -590,9 +593,17 @@ pub fn has_visual_table_grid(bytes: &[u8]) -> bool {
 /// Detects whether significant text-like ink regions (e.g., display equations silently omitted by
 /// Apple Vision) lie interior to the document's text span outside all `covered` boxes.
 pub fn has_uncovered_ink_region(bytes: &[u8], covered: &[[f32; 4]]) -> bool {
-    let Some(gray) = decode_image_grayscale(bytes) else {
-        return false;
-    };
+    has_vision_ink_conflict(bytes, false, covered)
+}
+
+/// Reuse one decode when checking for grids or text missed by Apple Vision.
+pub fn has_vision_ink_conflict(bytes: &[u8], check_grid: bool, covered: &[[f32; 4]]) -> bool {
+    decode_image_grayscale(bytes).is_some_and(|gray| {
+        (check_grid && visual_table_grid(&gray)) || uncovered_ink_region(&gray, covered)
+    })
+}
+
+fn uncovered_ink_region(gray: &GrayImage, covered: &[[f32; 4]]) -> bool {
     let (w, h) = (gray.width as usize, gray.height as usize);
     if w < 64 || h < 64 || gray.pixels.len() < w * h || covered.is_empty() {
         return false;
@@ -606,7 +617,7 @@ pub fn has_uncovered_ink_region(bytes: &[u8], covered: &[[f32; 4]]) -> bool {
     }
     const GW: usize = 32;
     const GH: usize = 96;
-    let ((mask, _), pad_x, pad_y) = (build_foreground_mask(&gray), 0.010_f32, 0.005_f32);
+    let ((mask, _), pad_x, pad_y) = (build_foreground_mask(gray), 0.010_f32, 0.005_f32);
     let (mut grid, mut row_hits, mut cov) = ([0u32; GW * GH], [0u32; GW * GH], [false; GW * GH]);
     for gy in 0..GH {
         let (cy0, cy1) = (gy as f32 / GH as f32, (gy + 1) as f32 / GH as f32);
@@ -2040,6 +2051,25 @@ mod tests {
         let inner = tf.map_rect_to_full_page(NormalizedRect::new(0.1, 0.2, 0.9, 0.8).unwrap());
         assert!(inner.x0 > mapped.x0 && inner.x1 < mapped.x1);
         assert!(inner.y0 > mapped.y0 && inner.y1 < mapped.y1);
+
+        let placeholder = NormalizedRect::new(0.05, 0.05, 0.95, 0.95).unwrap();
+        let exact = NormalizedRect::new(0.1, 0.2, 0.9, 0.8).unwrap();
+        let block = |index, bounds| {
+            crate::providers::ocr::make_block(
+                "fixture",
+                0,
+                index,
+                BlockType::Image,
+                bounds,
+                String::new(),
+                false,
+            )
+        };
+        let mut blocks = [block(0, placeholder), block(1, exact)];
+        tf.map_blocks_to_full_page(&mut blocks);
+        assert_eq!(blocks[0].bbox, placeholder);
+        assert!((blocks[1].bbox.x0 - 0.268).abs() < 1e-4);
+        assert!((blocks[1].bbox.y0 - 0.256).abs() < 1e-4);
     }
 
     #[test]
@@ -2158,6 +2188,8 @@ mod tests {
             let is_tbl = has_visual_table_grid(&bytes);
             if name == "07_img_table_grid.png" {
                 assert!(is_tbl, "expected table grid detection on {name}");
+                assert!(has_vision_ink_conflict(&bytes, true, &[]));
+                assert!(!has_vision_ink_conflict(&bytes, false, &[]));
             } else if name != "06_img_math_block.png" {
                 // 06_img_math_block.png intentionally draws 4 full-width bordered equation boxes (8 horizontal rules).
                 assert!(!is_tbl, "unexpected table grid false positive on {name}");

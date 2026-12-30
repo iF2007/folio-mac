@@ -181,7 +181,8 @@ private func extractLines(_ page: PDFPage, box: CGRect, rotation: Int) -> [(text
 }
 private func encodeJpegRegion(
     _ handle: RawPtr, _ pageIdx: Int32, nx: Float, ny: Float, nw: Float, nh: Float, dpi: Float, maxEdgePx: Int32,
-    quality: Float, autoCrop: Bool, _ outW: I32Ptr, _ outH: I32Ptr, _ cx0: F32Ptr, _ cy0: F32Ptr, _ cx1: F32Ptr, _ cy1: F32Ptr, _ outLen: I32Ptr
+    quality: Float, autoCrop: Bool, _ outW: I32Ptr, _ outH: I32Ptr, _ cx0: F32Ptr, _ cy0: F32Ptr, _ cx1: F32Ptr, _ cy1: F32Ptr, _ outLen: I32Ptr,
+    _ vision: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>? = nil, _ visionLen: I32Ptr = nil
 ) -> UnsafeMutablePointer<UInt8>? {
     withPdfPage(handle, pageIdx) { page in
         guard quality.isFinite, let r = renderPdfRegionToImage(page, nx: nx, ny: ny, nw: nw, nh: nh, dpi: dpi, maxEdgePx: maxEdgePx) else { return nil }
@@ -193,7 +194,9 @@ private func encodeJpegRegion(
         }
         guard let data = encodeJpeg(image, quality: quality), let ptr = allocCopy(data, outLen: outLen) else { return nil }
         outW?.pointee = Int32(finalW); outH?.pointee = Int32(finalH)
-        cx0?.pointee = cropRect.0; cy0?.pointee = cropRect.1; cx1?.pointee = cropRect.2; cy1?.pointee = cropRect.3; return ptr
+        cx0?.pointee = cropRect.0; cy0?.pointee = cropRect.1; cx1?.pointee = cropRect.2; cy1?.pointee = cropRect.3
+        if let vision { vision.pointee = runVisionOcr(.cgImage(r.image)).flatMap { encodeJsonCopy($0, outLen: visionLen) } }
+        return ptr
     }
 }
 
@@ -208,6 +211,19 @@ public func folio_pdf_open(_ pathUtf8: UnsafePointer<CChar>?) -> RawPtr {
 public func folio_pdf_close(_ handle: RawPtr) { autoreleasepool { if let handle { Unmanaged<FolioPdfDoc>.fromOpaque(handle).release() } } }
 @_cdecl("folio_pdf_page_count")
 public func folio_pdf_page_count(_ handle: RawPtr) -> Int32 { withPdfDoc(handle) { Int32($0.pageCount) } ?? -1 }
+@_cdecl("folio_pdf_copy_pages")
+public func folio_pdf_copy_pages(_ handle: RawPtr, _ first: Int32, _ count: Int32, _ outLen: I32Ptr) -> UnsafeMutablePointer<UInt8>? {
+    withPdfDoc(handle) { source in
+        let start = Int(first), end = Int(first) + Int(count)
+        guard start >= 0, count > 0, end <= source.pageCount else { return nil }
+        let subset = PDFDocument()
+        for index in start..<end {
+            guard let page = source.page(at: index)?.copy() as? PDFPage else { return nil }
+            subset.insert(page, at: index - start)
+        }
+        return subset.dataRepresentation().flatMap { allocCopy($0, outLen: outLen) }
+    }
+}
 @_cdecl("folio_pdf_page_info")
 public func folio_pdf_page_info(_ h: RawPtr, _ p: Int32, _ ow: F32Ptr, _ oh: F32Ptr, _ rot: I32Ptr) -> Int32 {
     withPdfPage(h, p) { page in
@@ -234,8 +250,8 @@ public func folio_pdf_render_tile_jpeg(_ h: RawPtr, _ p: Int32, _ nx: Float, _ n
     }
 }
 @_cdecl("folio_pdf_render_page_cropped_jpeg")
-public func folio_pdf_render_page_cropped_jpeg(_ h: RawPtr, _ p: Int32, _ dpi: Float, _ maxEdgePx: Int32, _ quality: Float, _ autoCrop: Int32, _ ow: I32Ptr, _ oh: I32Ptr, _ cx0: F32Ptr, _ cy0: F32Ptr, _ cx1: F32Ptr, _ cy1: F32Ptr, _ ol: I32Ptr) -> UnsafeMutablePointer<UInt8>? {
-    encodeJpegRegion(h, p, nx: 0, ny: 0, nw: 1, nh: 1, dpi: dpi, maxEdgePx: maxEdgePx, quality: quality, autoCrop: autoCrop != 0, ow, oh, cx0, cy0, cx1, cy1, ol)
+public func folio_pdf_render_page_cropped_jpeg(_ h: RawPtr, _ p: Int32, _ dpi: Float, _ maxEdgePx: Int32, _ quality: Float, _ autoCrop: Int32, _ ow: I32Ptr, _ oh: I32Ptr, _ cx0: F32Ptr, _ cy0: F32Ptr, _ cx1: F32Ptr, _ cy1: F32Ptr, _ ol: I32Ptr, _ vision: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?, _ visionLen: I32Ptr) -> UnsafeMutablePointer<UInt8>? {
+    encodeJpegRegion(h, p, nx: 0, ny: 0, nw: 1, nh: 1, dpi: dpi, maxEdgePx: maxEdgePx, quality: quality, autoCrop: autoCrop != 0, ow, oh, cx0, cy0, cx1, cy1, ol, vision, visionLen)
 }
 @_cdecl("folio_pdf_render_region_jpeg")
 public func folio_pdf_render_region_jpeg(_ h: RawPtr, _ p: Int32, _ nx: Float, _ ny: Float, _ nw: Float, _ nh: Float, _ dpi: Float, _ maxEdgePx: Int32, _ quality: Float, _ ow: I32Ptr, _ oh: I32Ptr, _ ol: I32Ptr) -> UnsafeMutablePointer<UInt8>? {

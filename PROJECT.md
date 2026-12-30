@@ -1,6 +1,6 @@
 # folio-mac project notes
 
-Target: Apple Silicon macOS (`aarch64-apple-darwin`, macOS 14.0+, 16 GB M1 Pro baseline; macOS 26+ enables Vision `RecognizeDocumentsRequest` on ANE). Default UI language is Simplified Chinese. Workspace version: `0.1.1-alpha.5` (`v0.1.1-alpha.5`).
+The workspace version is `0.1.1-alpha.6`. Folio targets Apple Silicon macOS (`aarch64-apple-darwin`, macOS 14.0+) with 16 GB unified memory recommended. The default UI language is Simplified Chinese.
 
 ## Workspace layout
 
@@ -31,7 +31,7 @@ Target: Apple Silicon macOS (`aarch64-apple-darwin`, macOS 14.0+, 16 GB M1 Pro b
 
 ## Build profile, pins, and defaults
 
-- **Build**: Version `0.1.1-alpha.5`, `rust-version = "1.94"`, CI `1.100.0` (`aarch64-apple-darwin`, `macos-15`). `[profile.release]`: `opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "unwind"`.
+- **Build** uses `rust-version = "1.94"` and Rust `1.100.0` in CI (`aarch64-apple-darwin`, `macos-15`). CI and Release select Xcode 26.3 for the macOS 26 SDK while targeting macOS 14. `[profile.release]` uses `opt-level = "z"`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`, and `panic = "unwind"`.
 - **Deps**: `tauri 2.13.1`, `reqwest 0.13.5` (`rustls`, `http2`, `system-proxy`, `socks`, `json`, `stream`, `gzip`; zero `charset`/`zstd`), `rusqlite 0.44.0` (system SQLite on macOS), `zip 9.10.1`, `react 19.3.1`, `vite 8.4.6`, `katex 0.16.47`; zero `jieba-rs`, `serde_yaml`, or `sonic-rs`.
 - **Defaults**: Model dir `~/Library/Application Support/com.folio-mac.app/models` (hardlinks from legacy `Folio/models`); `model_source = huggingface`; `pypi_mirror = aliyun`; `proxy.mode = system`; engine config [`config/folio.yaml`](config/folio.yaml).
 
@@ -39,10 +39,10 @@ Target: Apple Silicon macOS (`aarch64-apple-darwin`, macOS 14.0+, 16 GB M1 Pro b
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy -p folio-core -p folio-mac --all-targets -- -D warnings
-cargo test -p folio-core
-cargo test -p folio-mac --lib
 npm run typecheck
 npm run test
 npm run build
+cargo clippy -p folio-core -p folio-mac --all-targets -- -D warnings
+cargo test -p folio-core
+cargo test -p folio-mac --lib
 ```
