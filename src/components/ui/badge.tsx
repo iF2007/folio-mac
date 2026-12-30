@@ -77,6 +77,7 @@ export type ProviderDotState =
   | 'enabled'
   | 'ready'
   | 'partial'
+  | 'missing'
   | 'inactive'
 
 const DOT_CLASSES: Record<ProviderDotState, string> = {
@@ -88,7 +89,8 @@ const DOT_CLASSES: Record<ProviderDotState, string> = {
   enabled: 'bg-accent-blue',
   ready: 'bg-status-ready',
   partial: 'bg-amber-highlight/80',
-  inactive: 'border border-ink-muted/65 bg-transparent',
+  missing: 'border border-dashed border-ink-muted/75 bg-transparent',
+  inactive: 'border border-ink-muted/55 bg-transparent',
 }
 
 export function StatusDot({

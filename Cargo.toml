@@ -9,9 +9,10 @@ license = "MIT"
 rust-version = "1.94"
 
 [profile.release]
-opt-level = "z"
-lto = "fat"
-codegen-units = 1
+# Prioritize runtime speed first, then compile speed and bundle size.
+opt-level = 3
+lto = "thin"
+codegen-units = 16
 strip = "symbols"
 # Keep unwind enabled: DbHandle::call relies on std::panic::catch_unwind for actor isolation.
 panic = "unwind"

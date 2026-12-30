@@ -239,7 +239,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(screen.getByLabelText('OCR / 文档解析运行位置')).toHaveTextContent('云端')
   })
 
-  it('renders all 8 capability routing rows with editable model inputs', () => {
+  it('renders the 7 implemented routing rows (excluding config-only postprocess) with editable model inputs', () => {
     render(<Harness />)
     fireEvent.click(screen.getByTestId('settings-tab-routing'))
     for (const cap of [
@@ -250,10 +250,10 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       'embedding',
       'reranker',
       'dictionary',
-      'postprocess',
     ]) {
       expect(screen.getByTestId(`route-row-${cap}`), `missing row ${cap}`).toBeInTheDocument()
     }
+    expect(screen.queryByTestId('route-row-postprocess')).not.toBeInTheDocument()
     expect(screen.getByLabelText('OCR / 文档解析模型')).toBeInTheDocument()
   })
 

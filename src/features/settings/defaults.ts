@@ -220,6 +220,7 @@ export function resolveProviderDotState(status: ProviderStatus): ProviderDotStat
   const prep = status.preparation?.state
   if (prep === 'available' || prep === 'configured') return 'ready'
   if (prep === 'partial') return 'partial'
+  if (prep === 'missing') return 'missing'
   return 'inactive'
 }
 

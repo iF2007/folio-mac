@@ -43,7 +43,7 @@ export function QuickRoutingPopover({
     { id: 'ocr', label: t.purposeGroups.ocr.shortLabel, capabilities: ['ocr'] },
     { id: 'llm', label: t.purposeGroups.llm.shortLabel, capabilities: ['chat', 'vision_qa', 'translation'] },
     { id: 'semantic', label: t.purposeGroups.semantic.shortLabel, capabilities: ['embedding', 'reranker'] },
-    { id: 'dict_post', label: qr.dictAndPost, capabilities: ['dictionary', 'postprocess'] },
+    { id: 'dictionary', label: t.purposeGroups.dictionary.shortLabel, capabilities: ['dictionary'] },
   ]
   const rerunLabels: Partial<Record<CapabilityId, string>> = {
     ocr: qr.rerunOcr, translation: qr.rerunTranslation, dictionary: qr.rerunDictionary,
@@ -51,6 +51,10 @@ export function QuickRoutingPopover({
   const [openedRoutes, setOpenedRoutes] = useState<ReadonlyMap<CapabilityId, CapabilityRoute> | null>(null)
   const open = openedRoutes !== null
   const routesByCap = useMemo(() => new Map(config.routes.map((r) => [r.capability, r])), [config.routes])
+  const anyCanRerun = Boolean(onRerunCapability) && popoverGroups.some((g) => g.capabilities.some((cap) => {
+    const r = routesByCap.get(cap)
+    return Boolean(r?.enabled && r.target !== 'disabled' && canRerunCapability?.(cap))
+  }))
 
   function handleOpenChange(next: boolean) {
     setOpenedRoutes(next ? routesByCap : null)
@@ -77,7 +81,7 @@ export function QuickRoutingPopover({
         } />
       </Tooltip>
 
-      <PopoverContent align="end" sideOffset={8} data-testid="quick-routing-popover" className="w-[580px] max-w-[94vw] space-y-2.5 p-3">
+      <PopoverContent align="end" sideOffset={8} data-testid="quick-routing-popover" className={cn('max-w-[95vw] space-y-2.5 p-3', anyCanRerun ? 'w-[700px]' : 'w-[640px]')}>
         <div className="flex items-center justify-between gap-2 border-b border-hairline pb-2">
           <span className="inline-flex items-center gap-2 text-[10px]">
             <StatusBadge state="local" /><StatusBadge state="cloud" />
@@ -114,13 +118,17 @@ export function QuickRoutingPopover({
                     <div key={cap} data-testid={`quick-route-row-${cap}`} data-route-kind={currentTarget} data-effective-kind={effectiveKind}
                       className={cn('rounded-md border border-l-2 border-hairline/75 bg-surface px-2.5 py-1.5 transition-colors', routeStripe(currentTarget))}
                     >
-                      <div className="grid grid-cols-[minmax(124px,1.05fr)_112px_minmax(168px,1.35fr)_auto] items-center gap-2">
+                      <div className={cn('grid items-center gap-2', anyCanRerun ? 'grid-cols-[minmax(136px,0.9fr)_132px_minmax(228px,1.5fr)_auto]' : 'grid-cols-[minmax(144px,0.95fr)_134px_minmax(248px,1.6fr)]')}>
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
                             <RouteTargetBadge target={currentTarget} iconOnly />
                             <span className="truncate text-[11px] font-medium text-ink">{meta.label}</span>
                           </div>
-                          {route.model_id && showProviderSelect && <div className="truncate pl-3 font-mono text-[10px] text-ink-muted" title={route.model_id}>{route.model_id}</div>}
+                          {route.model_id && showProviderSelect && (
+                            <Tooltip content={route.model_id} side="top" trigger={
+                              <div className="truncate pl-3 font-mono text-[10px] text-ink-muted">{route.model_id}</div>
+                            } />
+                          )}
                         </div>
                         <div className="flex items-center gap-1">
                           <RouteTargetSelect ariaLabel={qr.targetAria(meta.label)} testId={`quick-route-target-${cap}`} size="sm" disabled={saving} value={currentTarget}
@@ -136,16 +144,18 @@ export function QuickRoutingPopover({
                             onValueChange={(pid) => emitPatch(cap, buildRouteProviderPatch(providers, cap, pid, config))}
                           />
                         ) : currentTarget === 'follow_chat' ? (
-                          <span><RouteTargetBadge target={chatKind ?? 'disabled'} label={chatKind ? undefined : qr.chatNotEnabled} /></span>
+                          <span className="min-w-0"><RouteTargetBadge target={chatKind ?? 'disabled'} label={chatKind ? t.serviceHub.followChat : qr.chatNotEnabled} /></span>
                         ) : null}
-                        <div className="col-start-4 flex min-w-[76px] items-center justify-end">
-                          {canRerun && (
-                            <Button type="button" size="sm" variant={isSwitched ? 'default' : 'secondary'} disabled={saving || isRerunning} data-testid={`quick-route-rerun-${cap}`} onClick={() => void onRerunCapability?.(cap, route)} className="h-6 gap-1 px-2 text-[10px]">
-                              {isRerunning ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /> : <RefreshCw className="h-3 w-3" aria-hidden="true" />}
-                              <span>{rerunLabels[cap] ?? qr.rerunDefault}</span>
-                            </Button>
-                          )}
-                        </div>
+                        {anyCanRerun && (
+                          <div className="flex items-center justify-end">
+                            {canRerun && (
+                              <Button type="button" size="sm" variant={isSwitched ? 'default' : 'secondary'} disabled={saving || isRerunning} data-testid={`quick-route-rerun-${cap}`} onClick={() => void onRerunCapability?.(cap, route)} className="h-6 gap-1 px-2 text-[10px]">
+                                {isRerunning ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /> : <RefreshCw className="h-3 w-3" aria-hidden="true" />}
+                                <span>{rerunLabels[cap] ?? qr.rerunDefault}</span>
+                              </Button>
+                            )}
+                          </div>
+                        )}
                       </div>
                       {showOcrHint && (
                         <p data-testid="quick-route-ocr-hint" className="mt-1 pl-3 text-[10px] text-amber-text">{qr.ocrHint}</p>

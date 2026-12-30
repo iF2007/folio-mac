@@ -126,6 +126,10 @@ describe('Provider status dots & unified badge tones', () => {
     })).toBe('partial')
     expect(resolveProviderDotState({
       ...base,
+      preparation: { state: 'missing', label: '未下载' },
+    })).toBe('missing')
+    expect(resolveProviderDotState({
+      ...base,
       preparation: { state: 'unconfigured', label: '未配置' },
       runtime: { state: 'stopped', label: '已停止' },
     })).toBe('inactive')
@@ -157,8 +161,10 @@ describe('Provider status dots & unified badge tones', () => {
       </TooltipProvider>,
     )
     const legend = screen.getByTestId('provider-status-legend')
-    expect(legend.querySelectorAll('[data-status-dot]')).toHaveLength(5)
+    expect(legend.querySelectorAll('[data-status-dot]')).toHaveLength(6)
+    expect(legend).toHaveTextContent('已就绪未启用')
     expect(legend).toHaveTextContent('有缺项')
+    expect(legend).toHaveTextContent('未下载')
     const ovisDot = screen.getByTestId('provider-tab-ovis_ocr3').querySelector('[data-status-dot]')
     // In preview mode catalog files are unchecked (`unknown`), so routed OvisOCR shows `enabled` rather than a false warning.
     expect(ovisDot).toHaveAttribute('data-status-dot', 'enabled')

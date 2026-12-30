@@ -550,11 +550,12 @@ describe('Quiet Atelier Shell', () => {
       // On Library view (outside Settings), local OCR requires setup initially
       expect(await screen.findByRole('button', { name: '配置 MinerU' })).toBeInTheDocument()
 
-      // Open Quick Routing Popover from global header
+      // Open Quick Routing Popover from global header (no rerun column outside Reader -> w-[640px])
       fireEvent.click(screen.getByTestId('quick-routing-trigger'))
-      expect(await screen.findByTestId('quick-routing-popover')).toBeInTheDocument()
+      const quickPopover = await screen.findByTestId('quick-routing-popover')
+      expect(quickPopover.className).toContain('w-[640px]')
 
-      // All 8 capability rows are rendered
+      // All 7 implemented capability rows are rendered; config-only postprocess is hidden
       for (const cap of [
         'ocr',
         'chat',
@@ -563,10 +564,10 @@ describe('Quiet Atelier Shell', () => {
         'embedding',
         'reranker',
         'dictionary',
-        'postprocess',
       ]) {
         expect(screen.getByTestId(`quick-route-row-${cap}`)).toBeInTheDocument()
       }
+      expect(screen.queryByTestId('quick-route-row-postprocess')).not.toBeInTheDocument()
 
       // Switching OCR to cloud persists the custom preset and clears the local setup action.
       await selectOption('quick-route-target-ocr', '云端')
@@ -1740,7 +1741,7 @@ describe('Quiet Atelier Shell', () => {
     }
   })
 
-  it('QuickRoutingPopover uses 580px width, purpose-first groups, distinct Local vs Cloud tokens, and A→Z provider sorting', async () => {
+  it('QuickRoutingPopover uses 700px width when rerun actions exist, purpose-first groups, distinct Local vs Cloud tokens, and A→Z provider sorting', async () => {
     const { QuickRoutingPopover } = await import('@/components/QuickRoutingPopover')
     const config = structuredClone(FALLBACK_PRESETS.hybrid_fast)
     config.routes = config.routes.filter((r) => r.capability !== 'dictionary').map((r) =>
@@ -1763,14 +1764,15 @@ describe('Quiet Atelier Shell', () => {
 
     fireEvent.click(screen.getByTestId('quick-routing-trigger'))
     const popover = await screen.findByTestId('quick-routing-popover')
-    expect(popover.className).toContain('w-[580px]')
-    expect(popover.className).toContain('max-w-[94vw]')
+    expect(popover.className).toContain('w-[700px]')
+    expect(popover.className).toContain('max-w-[95vw]')
 
-    // Purpose-first grouping sections rendered in order
+    // Purpose-first grouping sections rendered in order (excluding config-only postprocess)
     expect(screen.getByTestId('quick-route-group-ocr')).toBeInTheDocument()
     expect(screen.getByTestId('quick-route-group-llm')).toBeInTheDocument()
     expect(screen.getByTestId('quick-route-group-semantic')).toBeInTheDocument()
-    expect(screen.getByTestId('quick-route-group-dict_post')).toBeInTheDocument()
+    expect(screen.getByTestId('quick-route-group-dictionary')).toBeInTheDocument()
+    expect(screen.queryByTestId('quick-route-row-postprocess')).not.toBeInTheDocument()
     expect(popover).not.toHaveTextContent(/8 (已启用|项能力)/)
     expect(screen.getByTestId('quick-route-row-dictionary')).toHaveAttribute('data-route-kind', 'disabled')
     expect(screen.queryByTestId('quick-route-rerun-dictionary')).not.toBeInTheDocument()
