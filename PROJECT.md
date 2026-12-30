@@ -35,6 +35,15 @@ The workspace version is `0.1.1-alpha.6`. Folio targets Apple Silicon macOS (`aa
 - **Deps**: `tauri 2.13.1`, `reqwest 0.13.5` (`rustls`, `http2`, `system-proxy`, `socks`, `json`, `stream`, `gzip`; zero `charset`/`zstd`), `rusqlite 0.44.0` (system SQLite on macOS), `zip 9.10.1`, `react 19.3.1`, `vite 8.4.6`, `katex 0.16.47`; zero `jieba-rs`, `serde_yaml`, or `sonic-rs`.
 - **Defaults**: Model dir `~/Library/Application Support/com.folio-mac.app/models` (hardlinks from legacy `Folio/models`); `model_source = huggingface`; `pypi_mirror = aliyun`; `proxy.mode = system`; engine config [`config/folio.yaml`](config/folio.yaml).
 
+## Local OCR profiles
+
+| Profile | MinerU 4.5.6 | OvisOCR 3.0 |
+| :--- | :--- | :--- |
+| Preview | Extracts text and basic layout. Background pre-indexing uses PDFKit for eligible digital PDFs. | Background pre-indexing uses PDFKit for eligible digital PDFs. |
+| Basic | ONNX models extract text, layout, tables, and formulas. | Markdown output aligned to PDF text lines or image layout. |
+| Standard | ONNX models with an optional 1.2B vision model for complex formulas and figures. | Uses the native, Vision, and Metal paths described above when eligible. |
+| Advanced | Full-page parsing with the 1.2B vision model. | Structured JSON with normalized coordinates, LaTeX formulas, and HTML tables. |
+
 ## Checks
 
 ```bash
