@@ -118,6 +118,10 @@ The release includes `Folio_<tag>_aarch64.dmg` (`ULMO` LZMA), `Folio_<tag>_aarch
 
 Users upgrading from `v0.1.1-alpha.5` on the private repository should install the new release from the signed-in GitHub release page once. The upgraded app can fetch private assets when its process receives a token with read access to the repository.
 
+### Refresh an existing prerelease
+
+Save the current tag target and all three release assets before replacing them. For a documentation-only follow-up after building the app, verify the tag commit differs only in documentation and record both commits in the release notes. After updating the tag and assets, download them again and verify the checksums. Users on the same version can replace `Folio.app` manually with the refreshed package.
+
 ## Manual alpha release when the hosted build cannot start
 
 Use this path after GitHub reports a runner allocation failure and the hosted publish job has ended without creating the release.
