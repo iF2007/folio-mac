@@ -3,6 +3,30 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const RUNTIME_PROBE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+type RuntimeProbeCacheKey = (
+    PathBuf,
+    &'static str,
+    &'static str,
+    &'static str,
+    MinerUPackChoice,
+    PypiMirror,
+    bool,
+);
+static RUNTIME_PROBE_CACHE: OnceLock<
+    Mutex<Option<(RuntimeProbeCacheKey, Instant, LocalRuntimeStatus)>>,
+> = OnceLock::new();
+
+/// Clear the cached local runtime probe result so the next inspection re-runs subprocess checks.
+pub fn invalidate_runtime_probe_cache() {
+    if let Some(cell) = RUNTIME_PROBE_CACHE.get() {
+        *cell.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
 
 use serde::{Deserialize, Serialize};
 
@@ -162,6 +186,41 @@ pub fn inspect_local_runtime_with_sync(
 }
 
 pub fn inspect_local_runtime_for_mirror(
+    model_dir: &Path,
+    engine: &FolioEngineConfig,
+    default_tier: ParseTier,
+    pack_choice: MinerUPackChoice,
+    pypi_mirror: PypiMirror,
+    sync_packs: bool,
+) -> LocalRuntimeStatus {
+    let key: RuntimeProbeCacheKey = (
+        model_dir.to_path_buf(),
+        engine.mineru.small_backend.as_mineru_value(),
+        engine.mineru.vlm_engine.as_mineru_value(),
+        default_tier.as_str(),
+        pack_choice,
+        pypi_mirror,
+        sync_packs,
+    );
+    let cell = RUNTIME_PROBE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((k, at, cached)) = cell.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if *k == key && at.elapsed() < RUNTIME_PROBE_CACHE_TTL {
+            return cached.clone();
+        }
+    }
+    let status = inspect_local_runtime_uncached(
+        model_dir,
+        engine,
+        default_tier,
+        pack_choice,
+        pypi_mirror,
+        sync_packs,
+    );
+    *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, Instant::now(), status.clone()));
+    status
+}
+
+fn inspect_local_runtime_uncached(
     model_dir: &Path,
     engine: &FolioEngineConfig,
     default_tier: ParseTier,

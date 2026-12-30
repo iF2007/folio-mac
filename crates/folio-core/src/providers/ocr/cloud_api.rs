@@ -9,16 +9,15 @@ use base64::Engine;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::core::http::HttpClient;
-use crate::core::types::{
-    BlockType, DocumentBlock, NormalizedRect, ParseMode, ParseTier, ParsedDocument, ParsedPage,
-};
+use crate::core::http::{HttpClient, HttpRequest};
+use crate::core::types::*;
 use crate::providers::ocr::{
-    make_block, parse_block_type, poll_until_ready, read_bounded_body, same_origin,
-    send_and_read_ok_until, send_cancellable_until, send_json_until, DocumentParser, OcrError,
-    OcrRequest, PollOutcome, MAX_HTTP_JSON_BYTES,
+    ensure_ok_or_err, make_block, parse_block_type, poll_until_ready, same_origin,
+    send_and_read_ok_until, send_cancellable_until, DocumentParser, OcrError, OcrRequest,
+    PollOutcome, MAX_HTTP_JSON_BYTES,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +31,24 @@ pub enum StructuredOcrKind {
     AzureDocIntelV4,
 }
 
+impl StructuredOcrKind {
+    const fn meta(self) -> (&'static str, &'static str, ParseMode) {
+        use StructuredOcrKind::*;
+        match self {
+            PaddleOcrVl => ("paddleocr_vl", "paddleocr_vl 1.8", ParseMode::Ocr),
+            TextInXParse => ("textin", "textin_xparse v1", ParseMode::Auto),
+            LlamaParseV2 => ("llamaparse", "llamaparse v2", ParseMode::Auto),
+            MistralOcr41 => ("mistral", "mistral-ocr-4-1", ParseMode::Ocr),
+            Reducto => ("reducto", "reducto parse", ParseMode::Auto),
+            AzureDocIntelV4 => (
+                "azure_doc_intel",
+                "azure_doc_intel 2024-11-30",
+                ParseMode::Ocr,
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StructuredDocApiDriver {
     pub driver_id: String,
@@ -42,577 +59,504 @@ pub struct StructuredDocApiDriver {
     pub poll_interval: Duration,
     pub timeout: Duration,
 }
-
 impl StructuredDocApiDriver {
     pub fn new(
-        kind: StructuredOcrKind,
-        base_url: impl Into<String>,
-        api_key: Option<String>,
-        app_id: Option<String>,
+        k: StructuredOcrKind,
+        u: impl Into<String>,
+        key: Option<String>,
+        app: Option<String>,
     ) -> Self {
-        let driver_id = match kind {
-            StructuredOcrKind::PaddleOcrVl => "paddleocr_vl",
-            StructuredOcrKind::TextInXParse => "textin",
-            StructuredOcrKind::LlamaParseV2 => "llamaparse",
-            StructuredOcrKind::MistralOcr41 => "mistral",
-            StructuredOcrKind::Reducto => "reducto",
-            StructuredOcrKind::AzureDocIntelV4 => "azure_doc_intel",
-        }
-        .into();
         Self {
-            driver_id,
-            kind,
-            base_url: base_url.into().trim_end_matches('/').into(),
-            api_key,
-            app_id,
+            driver_id: k.meta().0.into(),
+            kind: k,
+            base_url: u.into().trim_end_matches('/').into(),
+            api_key: key,
+            app_id: app,
             poll_interval: Duration::from_millis(400),
             timeout: Duration::from_secs(300),
         }
     }
 }
 
-pub fn validate_textin_dpi(dpi: u32) -> Result<u32, OcrError> {
-    matches!(dpi, 72 | 144 | 216).then_some(dpi).ok_or_else(|| {
-        OcrError::InvalidInput(format!("TextIn DPI 仅支持 72 / 144 / 216，收到 {dpi}"))
-    })
+fn bad(m: impl Into<String>) -> OcrError {
+    OcrError::InvalidInput(m.into())
+}
+fn je(m: &str) -> OcrError {
+    OcrError::Json(m.into())
+}
+fn re(c: &str, m: &str) -> OcrError {
+    OcrError::RemoteApi {
+        code: c.into(),
+        message: m.into(),
+    }
+}
+fn jv(b: &[u8]) -> Result<Value, OcrError> {
+    serde_json::from_slice(b).map_err(|e| je(&e.to_string()))
+}
+fn fv(v: &Value, k: &str, d: f64) -> f64 {
+    v[k].as_f64().unwrap_or(d)
+}
+fn uv(v: &Value, k: &str, d: u64) -> u64 {
+    v[k].as_u64().unwrap_or(d)
+}
+fn sv<'a>(v: &'a Value, k: &str, d: &'a str) -> &'a str {
+    v[k].as_str().unwrap_or(d)
+}
+fn arr(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+fn pts(v: &Value) -> Vec<f64> {
+    arr(v).iter().filter_map(Value::as_f64).collect()
+}
+fn rc(a: [f64; 4]) -> Result<NormalizedRect, OcrError> {
+    NormalizedRect::clamped(a[0] as f32, a[1] as f32, a[2] as f32, a[3] as f32)
+        .map_err(|e| OcrError::Bbox(e.to_string()))
 }
 
-pub fn validate_llamaparse_tier_version(
-    tier: Option<&str>,
-    version: Option<&str>,
-) -> Result<(), OcrError> {
-    if tier.is_some_and(|t| !t.trim().is_empty()) && !version.is_some_and(|v| !v.trim().is_empty())
-    {
-        return Err(OcrError::InvalidInput(
-            "LlamaParse v2 指定 tier 时必须同时提供 version".into(),
-        ));
+fn aabb(p: &[f64], w: f64, h: f64) -> Result<NormalizedRect, OcrError> {
+    if p.len() < 4 || !p.len().is_multiple_of(2) || w <= 0.0 || h <= 0.0 {
+        return Err(OcrError::Bbox("无效多边形或页面尺寸".into()));
+    }
+    let (x0, y0, x1, y1) = p.as_chunks::<2>().0.iter().fold(
+        (
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ),
+        |a, q| (a.0.min(q[0]), a.1.min(q[1]), a.2.max(q[0]), a.3.max(q[1])),
+    );
+    rc([x0 / w, y0 / h, x1 / w, y1 / h])
+}
+pub fn validate_textin_dpi(d: u32) -> Result<u32, OcrError> {
+    matches!(d, 72 | 144 | 216)
+        .then_some(d)
+        .ok_or_else(|| bad(format!("TextIn DPI 仅支持 72 / 144 / 216，收到 {d}")))
+}
+pub fn validate_llamaparse_tier_version(t: Option<&str>, v: Option<&str>) -> Result<(), OcrError> {
+    let ok = |x: Option<&str>| x.is_some_and(|s| !s.trim().is_empty());
+    if ok(t) && !ok(v) {
+        return Err(bad("LlamaParse v2 指定 tier 时必须同时提供 version"));
     }
     Ok(())
 }
-
-pub fn validate_mistral_ocr_model(model: &str) -> Result<String, OcrError> {
-    let t = model.trim();
+pub fn validate_mistral_ocr_model(m: &str) -> Result<String, OcrError> {
+    let t = m.trim();
     if t.is_empty() {
-        return Err(OcrError::InvalidInput(
-            "Mistral OCR 模型名称不能为空".into(),
-        ));
+        return Err(bad("Mistral OCR 模型名称不能为空"));
     }
     if t.eq_ignore_ascii_case("mistral-ocr-4") {
-        return Err(OcrError::InvalidInput(
-            "美国区不支持 mistral-ocr-4 别名，请使用 mistral-ocr-4-1 或 mistral-ocr-latest".into(),
+        return Err(bad(
+            "美国区不支持 mistral-ocr-4 别名，请使用 mistral-ocr-4-1 或 mistral-ocr-latest",
         ));
     }
     Ok(t.into())
 }
-
-fn aabb_from_flat_points(pts: &[f64], w: f64, h: f64) -> Result<NormalizedRect, OcrError> {
-    if pts.len() < 4 || !pts.len().is_multiple_of(2) || w <= 0.0 || h <= 0.0 {
-        return Err(OcrError::Bbox("无效多边形或页面尺寸".into()));
-    }
-    let (mut x0, mut y0, mut x1, mut y1) = (
-        f64::INFINITY,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NEG_INFINITY,
-    );
-    for p in pts.as_chunks::<2>().0 {
-        x0 = x0.min(p[0]);
-        x1 = x1.max(p[0]);
-        y0 = y0.min(p[1]);
-        y1 = y1.max(p[1]);
-    }
-    NormalizedRect::clamped(
-        (x0 / w) as f32,
-        (y0 / h) as f32,
-        (x1 / w) as f32,
-        (y1 / h) as f32,
-    )
-    .map_err(|e| OcrError::Bbox(e.to_string()))
-}
-
 pub fn normalize_llamaparse_bbox(
     x: f64,
     y: f64,
     w: f64,
     h: f64,
-    r_deg: f64,
+    r: f64,
     pw: f64,
     ph: f64,
 ) -> Result<NormalizedRect, OcrError> {
     if pw <= 0.0 || ph <= 0.0 {
         return Err(OcrError::Bbox("LlamaParse 页面尺寸无效".into()));
     }
-    let ((cx, cy), (sr, cr)) = ((x + w * 0.5, y + h * 0.5), r_deg.to_radians().sin_cos());
-    let mut flat = [0.0_f64; 8];
+    let ((cx, cy), (sr, cr), mut f) = (
+        (x + w * 0.5, y + h * 0.5),
+        r.to_radians().sin_cos(),
+        [0.0; 8],
+    );
     for (i, (px, py)) in [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
         .into_iter()
         .enumerate()
     {
-        let (dx, dy) = (px - cx, py - cy);
-        flat[i * 2] = cx + dx * cr - dy * sr;
-        flat[i * 2 + 1] = cy + dx * sr + dy * cr;
+        (f[i * 2], f[i * 2 + 1]) = (
+            cx + (px - cx) * cr - (py - cy) * sr,
+            cy + (px - cx) * sr + (py - cy) * cr,
+        );
     }
-    aabb_from_flat_points(&flat, pw, ph)
+    aabb(&f, pw, ph)
 }
 
-fn parse_json(bytes: &[u8]) -> Result<Value, OcrError> {
-    serde_json::from_slice(bytes).map_err(|e| OcrError::Json(e.to_string()))
+type Groups = BTreeMap<u32, Vec<DocumentBlock>>;
+type Dims = HashMap<u32, (f64, f64)>;
+fn dims_of(v: &Value, k: &str) -> Dims {
+    arr(v)
+        .iter()
+        .map(|p| {
+            (
+                uv(p, k, 1) as u32,
+                (fv(p, "width", 1.0), fv(p, "height", 1.0)),
+            )
+        })
+        .collect()
 }
-
-fn flat_f64s(val: Option<&Value>) -> Vec<f64> {
-    val.and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_f64).collect())
-        .unwrap_or_default()
+fn push_b<'a>(
+    g: &'a mut Groups,
+    id: &str,
+    pi: u32,
+    s: (BlockType, NormalizedRect, &str, bool),
+) -> &'a mut DocumentBlock {
+    let l = g.entry(pi).or_default();
+    let i = l.len() as u32;
+    l.push(make_block(id, pi, i, s.0, s.1, s.2.into(), s.3));
+    l.last_mut().unwrap()
 }
-
-fn group_pages(
-    grouped: BTreeMap<u32, Vec<DocumentBlock>>,
-    dims: &HashMap<u32, (f64, f64)>,
-    one_based: bool,
-) -> Vec<ParsedPage> {
-    grouped
+fn finish(k: StructuredOcrKind, id: &str, g: Groups, d: &Dims, one: bool) -> ParsedDocument {
+    let (eng, ver, mode) = k.meta();
+    let pages = g
         .into_iter()
-        .map(|(page_idx, blocks)| {
-            let (width_pt, height_pt) = dims
-                .get(&(page_idx + u32::from(one_based)))
+        .map(|(pi, blocks)| {
+            let (width_pt, height_pt) = d
+                .get(&(pi + u32::from(one)))
                 .map_or((None, None), |&(w, h)| (Some(w as f32), Some(h as f32)));
             ParsedPage {
-                page_idx,
+                page_idx: pi,
                 width_pt,
                 height_pt,
                 blocks,
             }
         })
-        .collect()
-}
-
-fn doc(
-    schema: &str,
-    doc_id: &str,
-    mode: ParseMode,
-    engine: &str,
-    pages: Vec<ParsedPage>,
-) -> ParsedDocument {
+        .collect();
     ParsedDocument {
-        schema_version: schema.into(),
-        doc_id: doc_id.into(),
+        schema_version: ver.into(),
+        doc_id: id.into(),
         tier: ParseTier::Standard,
         parse_mode: mode,
-        engine_id: engine.into(),
+        engine_id: eng.into(),
         pages,
     }
 }
 
-pub fn normalize_paddleocr_vl(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocument, OcrError> {
-    let root = parse_json(json_bytes)?;
-    let results = root["result"]["layoutParsingResults"]
-        .as_array()
-        .ok_or_else(|| OcrError::Json("PaddleOCR-VL 缺少 result.layoutParsingResults".into()))?;
-    let mut pages = Vec::with_capacity(results.len());
-    for (idx, item) in results.iter().enumerate() {
-        let pr = item
-            .get("prunedResult")
-            .ok_or_else(|| OcrError::Json("缺少 prunedResult".into()))?;
-        let (w, h) = (
-            pr["width"].as_f64().unwrap_or(1.0),
-            pr["height"].as_f64().unwrap_or(1.0),
-        );
-        let mut blocks = Vec::new();
-        for (bi, b) in pr["parsing_res_list"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
-            let bbox = aabb_from_flat_points(&flat_f64s(b.get("block_bbox")), w, h)?;
-            blocks.push(make_block(
-                doc_id,
-                idx as u32,
-                bi as u32,
-                parse_block_type(b["block_label"].as_str().unwrap_or("text")),
-                bbox,
-                b["block_content"].as_str().unwrap_or("").into(),
-                true,
-            ));
-        }
-        pages.push(ParsedPage {
-            page_idx: idx as u32,
-            width_pt: Some(w as f32),
-            height_pt: Some(h as f32),
-            blocks,
-        });
-    }
-    Ok(doc(
-        "paddleocr_vl 1.8",
-        doc_id,
-        ParseMode::Ocr,
-        "paddleocr_vl",
-        pages,
-    ))
-}
+macro_rules! pub_norm { ($($f:ident => $k:ident),* $(,)?) => { $(pub fn $f(id: &str, bytes: &[u8]) -> Result<ParsedDocument, OcrError> { norm(StructuredOcrKind::$k, id, bytes) })* }; }
+pub_norm!(normalize_paddleocr_vl => PaddleOcrVl, normalize_textin_xparse => TextInXParse, normalize_llamaparse_v2 => LlamaParseV2, normalize_mistral_ocr_4_1 => MistralOcr41, normalize_reducto_parse => Reducto, normalize_azure_v4 => AzureDocIntelV4);
 
-pub fn normalize_textin_xparse(
-    doc_id: &str,
-    json_bytes: &[u8],
-) -> Result<ParsedDocument, OcrError> {
-    let root = parse_json(json_bytes)?;
-    let res = root
-        .get("result")
-        .ok_or_else(|| OcrError::Json("TextIn 缺少 result".into()))?;
-    let dims: HashMap<u32, (f64, f64)> = res["pages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|p| {
-            (
-                p["page_id"].as_u64().unwrap_or(1) as u32,
-                (
-                    p["width"].as_f64().unwrap_or(1.0),
-                    p["height"].as_f64().unwrap_or(1.0),
-                ),
-            )
-        })
-        .collect();
-    let mut grouped: BTreeMap<u32, Vec<DocumentBlock>> = BTreeMap::new();
-    for (idx, d) in res["detail"].as_array().into_iter().flatten().enumerate() {
-        let pid = d["page_id"].as_u64().unwrap_or(1) as u32;
-        let page_idx = pid.saturating_sub(1);
-        let raw_pos = d.get("position").or_else(|| d.get("coordinates"));
-        let pos = flat_f64s(raw_pos);
-        let is_norm = raw_pos
-            .and_then(Value::as_array)
-            .is_some_and(|a| a.iter().any(Value::is_f64))
-            && !pos.is_empty()
-            && pos
+fn norm(kind: StructuredOcrKind, id: &str, bytes: &[u8]) -> Result<ParsedDocument, OcrError> {
+    use StructuredOcrKind::*;
+    let r = jv(bytes)?;
+    let (mut g, mut d, mut one) = (Groups::new(), Dims::new(), false);
+    match kind {
+        PaddleOcrVl => {
+            for (pi, it) in r["result"]["layoutParsingResults"]
+                .as_array()
+                .ok_or_else(|| je("PaddleOCR-VL 缺少 result.layoutParsingResults"))?
                 .iter()
-                .all(|&v| v.is_finite() && (-0.5..=1.5).contains(&v));
-        let (w, h) = if is_norm {
-            (1.0, 1.0)
-        } else {
-            dims.get(&pid).copied().unwrap_or((1.0, 1.0))
-        };
-        let outline = d["outline_level"].as_i64().unwrap_or(-1);
-        let bt = match outline {
-            1 => BlockType::DocTitle,
-            n if n > 1 => BlockType::ParagraphTitle,
-            _ => BlockType::Text,
-        };
-        let bi = d["paragraph_id"].as_u64().unwrap_or(idx as u64) as u32;
-        let mut blk = make_block(
-            doc_id,
-            page_idx,
-            bi,
-            bt,
-            aabb_from_flat_points(&pos, w, h)?,
-            d["text"].as_str().unwrap_or("").into(),
-            false,
-        );
-        blk.level = (outline > 0).then_some(outline as u8);
-        grouped.entry(page_idx).or_default().push(blk);
-    }
-    Ok(doc(
-        "textin_xparse v1",
-        doc_id,
-        ParseMode::Auto,
-        "textin",
-        group_pages(grouped, &dims, true),
-    ))
-}
-
-pub fn normalize_llamaparse_v2(
-    doc_id: &str,
-    json_bytes: &[u8],
-) -> Result<ParsedDocument, OcrError> {
-    let root = parse_json(json_bytes)?;
-    if let Some(s @ ("FAILED" | "ERROR" | "CANCELLED")) = root["job"]["status"].as_str() {
-        return Err(OcrError::RemoteApi {
-            code: s.into(),
-            message: "LlamaParse v2 任务失败".into(),
-        });
-    }
-    let raw_pages = root["items"]["pages"]
-        .as_array()
-        .ok_or_else(|| OcrError::Json("LlamaParse v2 缺少 items.pages".into()))?;
-    let mut pages = Vec::with_capacity(raw_pages.len());
-    for (pi, p) in raw_pages.iter().enumerate() {
-        let page_idx = p["page_number"]
-            .as_u64()
-            .map_or(pi as u32, |n| n.saturating_sub(1) as u32);
-        let (pw, ph) = (
-            p["page_width"].as_f64().unwrap_or(612.0),
-            p["page_height"].as_f64().unwrap_or(792.0),
-        );
-        let mut blocks = Vec::new();
-        for (bi, it) in p["items"].as_array().into_iter().flatten().enumerate() {
-            let b = it
-                .get("bBox")
-                .ok_or_else(|| OcrError::Bbox("LlamaParse item 缺少 bBox".into()))?;
-            let r = b["r"].as_f64().unwrap_or(0.0);
-            let bbox = normalize_llamaparse_bbox(
-                b["x"].as_f64().unwrap_or(0.0),
-                b["y"].as_f64().unwrap_or(0.0),
-                b["w"].as_f64().unwrap_or(0.0),
-                b["h"].as_f64().unwrap_or(0.0),
-                r,
-                pw,
-                ph,
-            )?;
-            let txt = it
-                .get("value")
-                .or_else(|| it.get("md"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let mut blk = make_block(
-                doc_id,
-                page_idx,
-                bi as u32,
-                parse_block_type(it["type"].as_str().unwrap_or("text")),
-                bbox,
-                txt.into(),
-                false,
-            );
-            blk.level = it["lvl"].as_u64().map(|l| l as u8);
-            blk.rotation_deg = r as f32;
-            blocks.push(blk);
+                .enumerate()
+            {
+                let pr = it
+                    .get("prunedResult")
+                    .ok_or_else(|| je("缺少 prunedResult"))?;
+                let (w, h) = (fv(pr, "width", 1.0), fv(pr, "height", 1.0));
+                g.entry(pi as u32).or_default();
+                d.insert(pi as u32, (w, h));
+                for b in arr(&pr["parsing_res_list"]) {
+                    push_b(
+                        &mut g,
+                        id,
+                        pi as u32,
+                        (
+                            parse_block_type(sv(b, "block_label", "text")),
+                            aabb(&pts(&b["block_bbox"]), w, h)?,
+                            sv(b, "block_content", ""),
+                            true,
+                        ),
+                    );
+                }
+            }
         }
-        pages.push(ParsedPage {
-            page_idx,
-            width_pt: Some(pw as f32),
-            height_pt: Some(ph as f32),
-            blocks,
-        });
-    }
-    Ok(doc(
-        "llamaparse v2",
-        doc_id,
-        ParseMode::Auto,
-        "llamaparse",
-        pages,
-    ))
-}
-
-pub fn normalize_mistral_ocr_4_1(
-    doc_id: &str,
-    json_bytes: &[u8],
-) -> Result<ParsedDocument, OcrError> {
-    let root = parse_json(json_bytes)?;
-    let raw_pages = root["pages"]
-        .as_array()
-        .ok_or_else(|| OcrError::Json("Mistral OCR 缺少 pages".into()))?;
-    let mut pages = Vec::with_capacity(raw_pages.len());
-    for (pi, p) in raw_pages.iter().enumerate() {
-        let page_idx = p["index"].as_u64().unwrap_or(pi as u64) as u32;
-        let (w, h) = (
-            p["dimensions"]["width"].as_f64().unwrap_or(1.0),
-            p["dimensions"]["height"].as_f64().unwrap_or(1.0),
-        );
-        let mut blocks = Vec::new();
-        for (bi, b) in p["blocks"].as_array().into_iter().flatten().enumerate() {
-            let bbox = NormalizedRect::clamped(
-                (b["top_left_x"].as_f64().unwrap_or(0.0) / w) as f32,
-                (b["top_left_y"].as_f64().unwrap_or(0.0) / h) as f32,
-                (b["bottom_right_x"].as_f64().unwrap_or(0.0) / w) as f32,
-                (b["bottom_right_y"].as_f64().unwrap_or(0.0) / h) as f32,
-            )
-            .map_err(|e| OcrError::Bbox(e.to_string()))?;
-            blocks.push(make_block(
-                doc_id,
-                page_idx,
-                bi as u32,
-                parse_block_type(b["type"].as_str().unwrap_or("text")),
-                bbox,
-                b["content"].as_str().unwrap_or("").into(),
-                true,
-            ));
+        MistralOcr41 => {
+            for (pi, p) in r["pages"]
+                .as_array()
+                .ok_or_else(|| je("Mistral OCR 缺少 pages"))?
+                .iter()
+                .enumerate()
+            {
+                let (idx, w, h) = (
+                    uv(p, "index", pi as u64) as u32,
+                    fv(&p["dimensions"], "width", 1.0),
+                    fv(&p["dimensions"], "height", 1.0),
+                );
+                g.entry(idx).or_default();
+                d.insert(idx, (w, h));
+                for b in arr(&p["blocks"]) {
+                    let [x0, y0, x1, y1] = [
+                        "top_left_x",
+                        "top_left_y",
+                        "bottom_right_x",
+                        "bottom_right_y",
+                    ]
+                    .map(|k| fv(b, k, 0.0));
+                    push_b(
+                        &mut g,
+                        id,
+                        idx,
+                        (
+                            parse_block_type(sv(b, "type", "text")),
+                            rc([x0 / w, y0 / h, x1 / w, y1 / h])?,
+                            sv(b, "content", ""),
+                            true,
+                        ),
+                    );
+                }
+            }
         }
-        pages.push(ParsedPage {
-            page_idx,
-            width_pt: Some(w as f32),
-            height_pt: Some(h as f32),
-            blocks,
-        });
-    }
-    Ok(doc(
-        "mistral-ocr-4-1",
-        doc_id,
-        ParseMode::Ocr,
-        "mistral",
-        pages,
-    ))
-}
-
-pub fn normalize_reducto_parse(
-    doc_id: &str,
-    json_bytes: &[u8],
-) -> Result<ParsedDocument, OcrError> {
-    let root = parse_json(json_bytes)?;
-    let chunks = root
-        .get("result")
-        .and_then(|r| r.get("chunks"))
-        .or_else(|| root.get("chunks"))
-        .and_then(Value::as_array)
-        .ok_or_else(|| OcrError::Json("Reducto 响应缺少 chunks".into()))?;
-    let mut grouped: BTreeMap<u32, Vec<DocumentBlock>> = BTreeMap::new();
-    for b in chunks
-        .iter()
-        .flat_map(|c| c["blocks"].as_array().into_iter().flatten())
-    {
-        let bb = b
-            .get("bbox")
-            .ok_or_else(|| OcrError::Bbox("Reducto block 缺少 bbox".into()))?;
-        let (l, t, w, h) = (
-            bb["left"].as_f64().unwrap_or(0.0),
-            bb["top"].as_f64().unwrap_or(0.0),
-            bb["width"].as_f64().unwrap_or(0.0),
-            bb["height"].as_f64().unwrap_or(0.0),
-        );
-        let page_idx = (bb["page"].as_u64().unwrap_or(1) as u32).saturating_sub(1);
-        let bbox = NormalizedRect::clamped(l as f32, t as f32, (l + w) as f32, (t + h) as f32)
-            .map_err(|e| OcrError::Bbox(e.to_string()))?;
-        let list = grouped.entry(page_idx).or_default();
-        let bi = list.len() as u32;
-        list.push(make_block(
-            doc_id,
-            page_idx,
-            bi,
-            parse_block_type(b["type"].as_str().unwrap_or("Text")),
-            bbox,
-            b["content"].as_str().unwrap_or("").into(),
-            true,
-        ));
-    }
-    Ok(doc(
-        "reducto parse",
-        doc_id,
-        ParseMode::Auto,
-        "reducto",
-        group_pages(grouped, &HashMap::new(), false),
-    ))
-}
-
-pub fn normalize_azure_v4(doc_id: &str, json_bytes: &[u8]) -> Result<ParsedDocument, OcrError> {
-    let root = parse_json(json_bytes)?;
-    let ar = root
-        .get("analyzeResult")
-        .ok_or_else(|| OcrError::Json("Azure v4 缺少 analyzeResult".into()))?;
-    let dims: HashMap<u32, (f64, f64)> = ar["pages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|p| {
-            (
-                p["pageNumber"].as_u64().unwrap_or(1) as u32,
-                (
-                    p["width"].as_f64().unwrap_or(1.0),
-                    p["height"].as_f64().unwrap_or(1.0),
-                ),
-            )
-        })
-        .collect();
-    let mut tbl_spans: Vec<(u64, u64)> = Vec::new();
-    let mut grouped: BTreeMap<u32, Vec<DocumentBlock>> = BTreeMap::new();
-
-    for tbl in ar["tables"].as_array().into_iter().flatten() {
-        let Some(br) = tbl["boundingRegions"].as_array().and_then(|a| a.first()) else {
-            continue;
-        };
-        let pnum = br["pageNumber"].as_u64().unwrap_or(1) as u32;
-        let (w, h) = dims.get(&pnum).copied().unwrap_or((1.0, 1.0));
-        let bbox = aabb_from_flat_points(&flat_f64s(br.get("polygon")), w, h)?;
-        let cells: String = tbl["cells"]
-            .as_array()
-            .map(|cs| {
-                cs.iter()
-                    .filter_map(|c| c["content"].as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
-            .unwrap_or_default();
-        let page_idx = pnum.saturating_sub(1);
-        let list = grouped.entry(page_idx).or_default();
-        let bi = list.len() as u32;
-        list.push(make_block(
-            doc_id,
-            page_idx,
-            bi,
-            BlockType::Table,
-            bbox,
-            cells,
-            false,
-        ));
-        for s in tbl["spans"].as_array().into_iter().flatten() {
-            let (off, len) = (
-                s["offset"].as_u64().unwrap_or(0),
-                s["length"].as_u64().unwrap_or(0),
-            );
-            if let Some(end) = (len > 0).then(|| off.checked_add(len)).flatten() {
-                tbl_spans.push((off, end));
+        LlamaParseV2 => {
+            if let Some(s @ ("FAILED" | "ERROR" | "CANCELLED")) = r["job"]["status"].as_str() {
+                return Err(re(s, "LlamaParse v2 任务失败"));
+            }
+            for (pi, p) in r["items"]["pages"]
+                .as_array()
+                .ok_or_else(|| je("LlamaParse v2 缺少 items.pages"))?
+                .iter()
+                .enumerate()
+            {
+                let (idx, pw, ph) = (
+                    p["page_number"]
+                        .as_u64()
+                        .map_or(pi as u32, |n| n.saturating_sub(1) as u32),
+                    fv(p, "page_width", 612.0),
+                    fv(p, "page_height", 792.0),
+                );
+                g.entry(idx).or_default();
+                d.insert(idx, (pw, ph));
+                for it in arr(&p["items"]) {
+                    let bb = it
+                        .get("bBox")
+                        .ok_or_else(|| OcrError::Bbox("LlamaParse item 缺少 bBox".into()))?;
+                    let [x, y, bw, bh, deg] = ["x", "y", "w", "h", "r"].map(|k| fv(bb, k, 0.0));
+                    let txt = it
+                        .get("value")
+                        .or_else(|| it.get("md"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let b = push_b(
+                        &mut g,
+                        id,
+                        idx,
+                        (
+                            parse_block_type(sv(it, "type", "text")),
+                            normalize_llamaparse_bbox(x, y, bw, bh, deg, pw, ph)?,
+                            txt,
+                            false,
+                        ),
+                    );
+                    (b.level, b.rotation_deg) = (it["lvl"].as_u64().map(|l| l as u8), deg as f32);
+                }
+            }
+        }
+        TextInXParse => {
+            let res = r.get("result").ok_or_else(|| je("TextIn 缺少 result"))?;
+            (d, one) = (dims_of(&res["pages"], "page_id"), true);
+            for (i, it) in arr(&res["detail"]).iter().enumerate() {
+                let pid = uv(it, "page_id", 1) as u32;
+                let rp = it
+                    .get("position")
+                    .or_else(|| it.get("coordinates"))
+                    .unwrap_or(&Value::Null);
+                let p = pts(rp);
+                let is_norm = arr(rp).iter().any(Value::is_f64)
+                    && !p.is_empty()
+                    && p.iter()
+                        .all(|&v| v.is_finite() && (-0.5..=1.5).contains(&v));
+                let (w, h) = if is_norm {
+                    (1.0, 1.0)
+                } else {
+                    d.get(&pid).copied().unwrap_or((1.0, 1.0))
+                };
+                let ol = it["outline_level"].as_i64().unwrap_or(-1);
+                let bt = match ol {
+                    1 => BlockType::DocTitle,
+                    n if n > 1 => BlockType::ParagraphTitle,
+                    _ => BlockType::Text,
+                };
+                let bi = uv(it, "paragraph_id", i as u64) as u32;
+                let b = push_b(
+                    &mut g,
+                    id,
+                    pid.saturating_sub(1),
+                    (bt, aabb(&p, w, h)?, sv(it, "text", ""), false),
+                );
+                (b.index, b.id, b.level) = (
+                    bi,
+                    format!("{id}-p{}-b{bi}", b.page_idx),
+                    (ol > 0).then_some(ol as u8),
+                );
+            }
+        }
+        Reducto => {
+            for b in r
+                .get("result")
+                .and_then(|x| x.get("chunks"))
+                .or_else(|| r.get("chunks"))
+                .and_then(Value::as_array)
+                .ok_or_else(|| je("Reducto 响应缺少 chunks"))?
+                .iter()
+                .flat_map(|c| arr(&c["blocks"]))
+            {
+                let bb = b
+                    .get("bbox")
+                    .ok_or_else(|| OcrError::Bbox("Reducto block 缺少 bbox".into()))?;
+                let [l, t, bw, bh] = ["left", "top", "width", "height"].map(|k| fv(bb, k, 0.0));
+                push_b(
+                    &mut g,
+                    id,
+                    (uv(bb, "page", 1) as u32).saturating_sub(1),
+                    (
+                        parse_block_type(sv(b, "type", "Text")),
+                        rc([l, t, l + bw, t + bh])?,
+                        sv(b, "content", ""),
+                        true,
+                    ),
+                );
+            }
+        }
+        AzureDocIntelV4 => {
+            let ar = r
+                .get("analyzeResult")
+                .ok_or_else(|| je("Azure v4 缺少 analyzeResult"))?;
+            (d, one) = (dims_of(&ar["pages"], "pageNumber"), true);
+            let mut spans = Vec::<(u64, u64)>::new();
+            let mut put = |it: &Value, bt, txt: &str, strict| -> Result<(), OcrError> {
+                let Some(br) = arr(&it["boundingRegions"]).first() else {
+                    return Ok(());
+                };
+                let pn = uv(br, "pageNumber", 1) as u32;
+                let (w, h) = d.get(&pn).copied().unwrap_or((1.0, 1.0));
+                match aabb(&pts(&br["polygon"]), w, h) {
+                    Ok(bb) => {
+                        push_b(&mut g, id, pn.saturating_sub(1), (bt, bb, txt, false));
+                        Ok(())
+                    }
+                    Err(e) if strict => Err(e),
+                    Err(_) => Ok(()),
+                }
+            };
+            for tbl in arr(&ar["tables"]) {
+                if arr(&tbl["boundingRegions"]).is_empty() {
+                    continue;
+                }
+                put(
+                    tbl,
+                    BlockType::Table,
+                    &arr(&tbl["cells"])
+                        .iter()
+                        .filter_map(|c| c["content"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    true,
+                )?;
+                spans.extend(arr(&tbl["spans"]).iter().filter_map(|s| {
+                    let (o, l) = (uv(s, "offset", 0), uv(s, "length", 0));
+                    (l > 0).then(|| o.checked_add(l).map(|e| (o, e))).flatten()
+                }));
+            }
+            for p in arr(&ar["paragraphs"]) {
+                let dup = arr(&p["spans"]).iter().any(|s| {
+                    s["offset"].as_u64().is_some_and(|o| {
+                        let l = uv(s, "length", 0);
+                        spans.iter().any(|&(st, en)| {
+                            if l == 0 {
+                                o >= st && o < en
+                            } else {
+                                o < en && st < o.saturating_add(l)
+                            }
+                        })
+                    })
+                });
+                if !dup {
+                    put(
+                        p,
+                        parse_block_type(sv(p, "role", "text")),
+                        sv(p, "content", ""),
+                        false,
+                    )?;
+                }
+            }
+            for (pi, blks) in &mut g {
+                blks.sort_by(|a, b| {
+                    a.bbox
+                        .y0
+                        .total_cmp(&b.bbox.y0)
+                        .then_with(|| a.bbox.x0.total_cmp(&b.bbox.x0))
+                });
+                for (i, b) in blks.iter_mut().enumerate() {
+                    (b.index, b.id) = (i as u32, format!("{id}-p{pi}-b{i}"));
+                }
             }
         }
     }
+    Ok(finish(kind, id, g, &d, one))
+}
 
-    for para in ar["paragraphs"].as_array().into_iter().flatten() {
-        let dup = para["spans"].as_array().is_some_and(|spans| {
-            spans.iter().any(|s| {
-                let Some(off) = s["offset"].as_u64() else {
-                    return false;
-                };
-                let len = s["length"].as_u64().unwrap_or(0);
-                let end = off.saturating_add(len);
-                tbl_spans.iter().any(|&(st, en)| {
-                    if len == 0 {
-                        off >= st && off < en
-                    } else {
-                        off < en && st < end
-                    }
+struct Cx<'a> {
+    http: &'a HttpClient,
+    base: &'a str,
+    key: Option<&'a str>,
+    dl: Instant,
+    id: &'a str,
+    c: &'a CancellationToken,
+}
+impl<'a> Cx<'a> {
+    fn key(&self, l: &str) -> Result<&'a str, OcrError> {
+        self.key.ok_or_else(|| bad(format!("缺少 {l} API Key")))
+    }
+    fn post(&self, p: &str) -> Result<HttpRequest, OcrError> {
+        Ok(self
+            .http
+            .request(Method::POST, &format!("{}{p}", self.base))?)
+    }
+    async fn ok(&self, b: HttpRequest) -> Result<Vec<u8>, OcrError> {
+        send_and_read_ok_until(b, MAX_HTTP_JSON_BYTES, self.c, self.dl, self.id).await
+    }
+    async fn post_auth(&self, p: &str, lbl: &str, body: Value) -> Result<Vec<u8>, OcrError> {
+        let b = self.post(p)?.bearer_auth(self.key(lbl)?).json(&body);
+        self.ok(b).await
+    }
+    fn orig(&self, u: &str, m: &str) -> Result<(), OcrError> {
+        if same_origin(self.base, u) {
+            Ok(())
+        } else {
+            Err(re("origin_mismatch", m))
+        }
+    }
+    async fn poll(
+        &self,
+        url: &str,
+        auth: (&str, &str),
+        iv: Duration,
+        lbl: &str,
+        f: impl Fn(&Value) -> Result<bool, OcrError>,
+    ) -> Result<Vec<u8>, OcrError> {
+        poll_until_ready(
+            iv,
+            iv,
+            self.dl,
+            lbl,
+            self.c,
+            || async {
+                let b = send_and_read_ok_until(
+                    self.http
+                        .request(Method::GET, url)?
+                        .try_header(auth.0, auth.1)?,
+                    MAX_HTTP_JSON_BYTES,
+                    self.c,
+                    self.dl,
+                    lbl,
+                )
+                .await?;
+                Ok(if f(&jv(&b)?)? {
+                    PollOutcome::Ready(b)
+                } else {
+                    PollOutcome::Pending
                 })
-            })
-        });
-        if dup {
-            continue;
-        }
-        let Some(br) = para["boundingRegions"].as_array().and_then(|a| a.first()) else {
-            continue;
-        };
-        let pnum = br["pageNumber"].as_u64().unwrap_or(1) as u32;
-        let (w, h) = dims.get(&pnum).copied().unwrap_or((1.0, 1.0));
-        let Ok(bbox) = aabb_from_flat_points(&flat_f64s(br.get("polygon")), w, h) else {
-            continue;
-        };
-        let page_idx = pnum.saturating_sub(1);
-        let list = grouped.entry(page_idx).or_default();
-        let bi = list.len() as u32;
-        list.push(make_block(
-            doc_id,
-            page_idx,
-            bi,
-            parse_block_type(para["role"].as_str().unwrap_or("text")),
-            bbox,
-            para["content"].as_str().unwrap_or("").into(),
-            false,
-        ));
+            },
+            || async {},
+        )
+        .await
     }
-
-    let mut pages = group_pages(grouped, &dims, true);
-    for p in &mut pages {
-        p.blocks.sort_by(|a, b| {
-            a.bbox
-                .y0
-                .total_cmp(&b.bbox.y0)
-                .then_with(|| a.bbox.x0.total_cmp(&b.bbox.x0))
-        });
-        for (idx, blk) in p.blocks.iter_mut().enumerate() {
-            blk.index = idx as u32;
-            blk.id = format!("{doc_id}-p{}-b{idx}", p.page_idx);
-        }
-    }
-    Ok(doc(
-        "azure_doc_intel 2024-11-30",
-        doc_id,
-        ParseMode::Ocr,
-        "azure_doc_intel",
-        pages,
-    ))
 }
 
 #[async_trait]
@@ -620,215 +564,141 @@ impl DocumentParser for StructuredDocApiDriver {
     fn id(&self) -> &str {
         &self.driver_id
     }
-
     async fn parse(
         &self,
         req: OcrRequest,
         http: &HttpClient,
         cancel: CancellationToken,
     ) -> Result<ParsedDocument, OcrError> {
-        let dl = tokio::time::Instant::now() + self.timeout;
-        let id = &req.doc_id;
-        let key = |lbl| {
-            self.api_key
-                .as_deref()
-                .ok_or_else(|| OcrError::InvalidInput(format!("缺少 {lbl} API Key")))
+        use StructuredOcrKind::*;
+        let cx = Cx {
+            http,
+            base: &self.base_url,
+            key: self.api_key.as_deref(),
+            dl: Instant::now() + self.timeout,
+            id: &req.doc_id,
+            c: &cancel,
         };
         let b64 = || base64::engine::general_purpose::STANDARD.encode(req.file_bytes.as_slice());
-        let ok = |b| send_and_read_ok_until(b, MAX_HTTP_JSON_BYTES, &cancel, dl, id);
-
-        match self.kind {
-            StructuredOcrKind::PaddleOcrVl => {
-                let mut b = http.request(Method::POST, &format!("{}/layout-parsing", self.base_url))?.json(&json!({
-                    "file": b64(), "fileType": i32::from(!req.mime_type.contains("pdf")),
-                    "visualize": false, "restructurePages": true, "mergeTables": true, "relevelTitles": true
-                }));
-                if let Some(k) = &self.api_key {
+        let data_url = || format!("data:{};base64,{}", req.mime_type, b64());
+        let bytes = match self.kind {
+            PaddleOcrVl => {
+                let mut b = cx.post("/layout-parsing")?.json(&json!({ "file": b64(), "fileType": i32::from(!req.mime_type.contains("pdf")), "visualize": false, "restructurePages": true, "mergeTables": true, "relevelTitles": true }));
+                if let Some(k) = cx.key {
                     b = b.bearer_auth(k);
                 }
-                normalize_paddleocr_vl(id, &ok(b).await?)
+                cx.ok(b).await?
             }
-            StructuredOcrKind::TextInXParse => {
-                let dpi = validate_textin_dpi(req.dpi.unwrap_or(144))?;
-                let mode = match req.parse_mode {
-                    ParseMode::Auto => "auto",
-                    ParseMode::Txt => "parse",
-                    ParseMode::Ocr => "scan",
-                };
-                let url = format!(
-                    "{}?parse_mode={mode}&markdown_details=1&page_details=1&dpi={dpi}",
-                    self.base_url
+            TextInXParse => {
+                let (dpi, mode) = (
+                    validate_textin_dpi(req.dpi.unwrap_or(144))?,
+                    match req.parse_mode {
+                        ParseMode::Auto => "auto",
+                        ParseMode::Txt => "parse",
+                        ParseMode::Ocr => "scan",
+                    },
                 );
-                let mut b = http
-                    .request(Method::POST, &url)?
+                let mut b = cx
+                    .post(&format!(
+                        "?parse_mode={mode}&markdown_details=1&page_details=1&dpi={dpi}"
+                    ))?
                     .try_header("Content-Type", "application/octet-stream")?
                     .body(req.file_bytes.as_ref().clone());
-                if let Some(a) = &self.app_id {
-                    b = b.try_header("x-ti-app-id", a)?;
+                for (h, v) in [
+                    ("x-ti-app-id", &self.app_id),
+                    ("x-ti-secret-code", &self.api_key),
+                ] {
+                    if let Some(s) = v {
+                        b = b.try_header(h, s)?;
+                    }
                 }
-                if let Some(s) = &self.api_key {
-                    b = b.try_header("x-ti-secret-code", s)?;
-                }
-                normalize_textin_xparse(id, &ok(b).await?)
+                cx.ok(b).await?
             }
-            StructuredOcrKind::LlamaParseV2 => {
+            MistralOcr41 => {
+                let m = validate_mistral_ocr_model(
+                    req.model_override.as_deref().unwrap_or("mistral-ocr-4-1"),
+                )?;
+                let body = json!({ "model": m, "document": { "type": "document_url", "document_url": data_url() }, "include_blocks": true, "include_image_base64": false, "table_format": "html" });
+                cx.post_auth("/ocr", "Mistral", body).await?
+            }
+            Reducto => {
+                let body = json!({ "input": data_url(), "settings": { "model": req.model_override.as_deref().unwrap_or("r-1") }, "formatting": { "table_output_format": "html" } });
+                let out = cx.post_auth("/parse", "Reducto", body).await?;
+                let v = jv(&out)?;
+                if v["result"]["type"].as_str() == Some("url") {
+                    let u = v["result"]["url"]
+                        .as_str()
+                        .ok_or_else(|| je("result.type=url 但缺少 result.url"))?;
+                    cx.orig(u, "Reducto result.url 与配置端点不同源，已阻止请求。")?;
+                    cx.ok(http.request(Method::GET, u)?).await?
+                } else {
+                    out
+                }
+            }
+            LlamaParseV2 => {
                 let (tier, ver) = (
                     req.model_override.as_deref().or(Some("agentic")),
                     req.version_override.as_deref().or(Some("latest")),
                 );
                 validate_llamaparse_tier_version(tier, ver)?;
-                let api_key = key("LlamaParse")?;
-                let created = send_json_until(
-                    http.request(Method::POST, &format!("{}/api/v2/parse", self.base_url))?.bearer_auth(api_key)
-                        .json(&json!({ "file_content_b64": b64(), "file_name": req.file_name, "tier": tier, "version": ver })),
-                    &cancel, dl, id,
-                ).await?;
-                let job_id = created
+                let auth = format!("Bearer {}", cx.key("LlamaParse")?);
+                let body = json!({ "file_content_b64": b64(), "file_name": req.file_name, "tier": tier, "version": ver });
+                let cr = jv(&cx.post_auth("/api/v2/parse", "LlamaParse", body).await?)?;
+                let jid = cr
                     .get("id")
-                    .or_else(|| created.get("job_id"))
+                    .or_else(|| cr.get("job_id"))
                     .and_then(Value::as_str)
-                    .ok_or_else(|| OcrError::Json("LlamaParse 缺少 job id".into()))?
-                    .to_string();
-                let poll_url = format!(
-                    "{}/api/v2/parse/{job_id}?expand=markdown,items,images_content_metadata",
+                    .ok_or_else(|| je("LlamaParse 缺少 job id"))?;
+                let u = format!(
+                    "{}/api/v2/parse/{jid}?expand=markdown,items,images_content_metadata",
                     self.base_url
                 );
-                let bytes = poll_until_ready(
+                cx.poll(
+                    &u,
+                    ("Authorization", &auth),
                     self.poll_interval,
-                    self.poll_interval,
-                    dl,
-                    &job_id,
-                    &cancel,
-                    || async {
-                        let bytes = send_and_read_ok_until(
-                            http.request(Method::GET, &poll_url)?.bearer_auth(api_key),
-                            MAX_HTTP_JSON_BYTES,
-                            &cancel,
-                            dl,
-                            &job_id,
-                        )
-                        .await?;
-                        match parse_json(&bytes)?["job"]["status"].as_str().unwrap_or("") {
-                            "COMPLETED" | "PARTIAL_SUCCESS" => Ok(PollOutcome::Ready(bytes)),
-                            s @ ("FAILED" | "ERROR" | "CANCELLED") => Err(OcrError::RemoteApi {
-                                code: s.into(),
-                                message: "LlamaParse v2 解析失败".into(),
-                            }),
-                            _ => Ok(PollOutcome::Pending),
+                    jid,
+                    |v| match sv(&v["job"], "status", "") {
+                        "COMPLETED" | "PARTIAL_SUCCESS" => Ok(true),
+                        s @ ("FAILED" | "ERROR" | "CANCELLED") => {
+                            Err(re(s, "LlamaParse v2 解析失败"))
                         }
+                        _ => Ok(false),
                     },
-                    || async {},
                 )
-                .await?;
-                normalize_llamaparse_v2(id, &bytes)
+                .await?
             }
-            StructuredOcrKind::MistralOcr41 => {
-                let model = validate_mistral_ocr_model(
-                    req.model_override.as_deref().unwrap_or("mistral-ocr-4-1"),
-                )?;
-                let b = http.request(Method::POST, &format!("{}/ocr", self.base_url))?.bearer_auth(key("Mistral")?).json(&json!({
-                    "model": model,
-                    "document": { "type": "document_url", "document_url": format!("data:{};base64,{}", req.mime_type, b64()) },
-                    "include_blocks": true, "include_image_base64": false, "table_format": "html"
-                }));
-                normalize_mistral_ocr_4_1(id, &ok(b).await?)
-            }
-            StructuredOcrKind::Reducto => {
-                let b = http
-                    .request(Method::POST, &format!("{}/parse", self.base_url))?
-                    .bearer_auth(key("Reducto")?)
-                    .json(&json!({
-                        "input": format!("data:{};base64,{}", req.mime_type, b64()),
-                        "settings": { "model": req.model_override.as_deref().unwrap_or("r-1") },
-                        "formatting": { "table_output_format": "html" }
-                    }));
-                let bytes = ok(b).await?;
-                let val = parse_json(&bytes)?;
-                if val["result"]["type"].as_str() == Some("url") {
-                    let url = val["result"]["url"].as_str().ok_or_else(|| {
-                        OcrError::Json("result.type=url 但缺少 result.url".into())
-                    })?;
-                    return normalize_reducto_parse(
-                        id,
-                        &ok(http.request(Method::GET, url)?).await?,
-                    );
-                }
-                normalize_reducto_parse(id, &bytes)
-            }
-            StructuredOcrKind::AzureDocIntelV4 => {
-                let api_key = key("Azure")?;
-                let url = format!("{}/documentintelligence/documentModels/prebuilt-layout:analyze?api-version=2024-11-30", self.base_url);
-                let resp = send_cancellable_until(
-                    http.request(Method::POST, &url)?
-                        .try_header("Ocp-Apim-Subscription-Key", api_key)?
-                        .json(&json!({ "base64Source": b64() })),
-                    &cancel,
-                    dl,
-                    id,
-                )
-                .await?;
-                if !resp.status().is_success() {
-                    let status = resp.status().as_u16();
-                    let body =
-                        tokio::time::timeout_at(dl, read_bounded_body(resp, 64 * 1024, &cancel))
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                            .unwrap_or_default();
-                    return Err(OcrError::HttpStatus {
-                        status,
-                        body: String::from_utf8_lossy(&body).into_owned(),
-                    });
-                }
-                let op_loc = resp
+            AzureDocIntelV4 => {
+                let k = cx.key("Azure")?;
+                let resp = ensure_ok_or_err(send_cancellable_until(cx.post("/documentintelligence/documentModels/prebuilt-layout:analyze?api-version=2024-11-30")?.try_header("Ocp-Apim-Subscription-Key", k)?.json(&json!({ "base64Source": b64() })), &cancel, cx.dl, cx.id).await?, &cancel, cx.dl).await?;
+                let op = resp
                     .headers()
                     .get("operation-location")
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_string)
-                    .ok_or_else(|| OcrError::Json("Azure 缺少 Operation-Location 响应头".into()))?;
-                if !same_origin(&self.base_url, &op_loc) {
-                    return Err(OcrError::RemoteApi {
-                        code: "origin_mismatch".into(),
-                        message: "Azure Operation-Location 与配置端点不同源，已阻止转发订阅密钥。"
-                            .into(),
-                    });
-                }
-                let az_interval = self.poll_interval.max(Duration::from_secs(1));
-                let bytes = poll_until_ready(
-                    az_interval,
-                    az_interval,
-                    dl,
-                    &op_loc,
-                    &cancel,
-                    || async {
-                        let bytes = send_and_read_ok_until(
-                            http.request(Method::GET, &op_loc)?
-                                .try_header("Ocp-Apim-Subscription-Key", api_key)?,
-                            MAX_HTTP_JSON_BYTES,
-                            &cancel,
-                            dl,
-                            &op_loc,
-                        )
-                        .await?;
-                        let val = parse_json(&bytes)?;
-                        match val["status"].as_str().unwrap_or("") {
-                            "succeeded" => Ok(PollOutcome::Ready(bytes)),
-                            "failed" => Err(OcrError::RemoteApi {
-                                code: "failed".into(),
-                                message: val["error"]["message"]
-                                    .as_str()
-                                    .unwrap_or("Azure 文档分析失败")
-                                    .into(),
-                            }),
-                            _ => Ok(PollOutcome::Pending),
-                        }
+                    .ok_or_else(|| je("Azure 缺少 Operation-Location 响应头"))?;
+                cx.orig(
+                    &op,
+                    "Azure Operation-Location 与配置端点不同源，已阻止转发订阅密钥。",
+                )?;
+                cx.poll(
+                    &op,
+                    ("Ocp-Apim-Subscription-Key", k),
+                    self.poll_interval.max(Duration::from_secs(1)),
+                    &op,
+                    |v| match sv(v, "status", "") {
+                        "succeeded" => Ok(true),
+                        "failed" => Err(re(
+                            "failed",
+                            sv(&v["error"], "message", "Azure 文档分析失败"),
+                        )),
+                        _ => Ok(false),
                     },
-                    || async {},
                 )
-                .await?;
-                normalize_azure_v4(id, &bytes)
+                .await?
             }
-        }
+        };
+        norm(self.kind, cx.id, &bytes)
     }
 }
 
@@ -1084,6 +954,25 @@ mod tests {
             matches!(az2.parse(OcrRequest::pdf("d", "a.pdf", b"%PDF".to_vec()), &http, CancellationToken::new()).await, Err(OcrError::RemoteApi { ref code, .. }) if code == "origin_mismatch")
         );
 
+        let lred = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ared = lred.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = lred.accept().await.unwrap();
+            let _ = s.read(&mut [0u8; 4096]).await;
+            let body = r#"{"result":{"type":"url","url":"https://evil.example.com/reducto.json"}}"#;
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = s.write_all(resp.as_bytes()).await;
+        });
+        let red = StructuredDocApiDriver::new(
+            StructuredOcrKind::Reducto,
+            format!("http://{ared}"),
+            Some("secret".into()),
+            None,
+        );
+        assert!(
+            matches!(red.parse(OcrRequest::pdf("d", "a.pdf", b"%PDF".to_vec()), &http, CancellationToken::new()).await, Err(OcrError::RemoteApi { ref code, .. }) if code == "origin_mismatch")
+        );
+
         let paddle = StructuredDocApiDriver::new(
             StructuredOcrKind::PaddleOcrVl,
             format!("http://{a2}"),
@@ -1103,7 +992,6 @@ mod tests {
             Err(OcrError::Canceled)
         ));
 
-        // Restored regression: MinerU Cloud non-JSON 502 HTML reports OcrError::HttpStatus { status: 502 }.
         let l502 = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let a502 = l502.local_addr().unwrap();
         tokio::spawn(async move {

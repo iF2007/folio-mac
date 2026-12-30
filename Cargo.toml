@@ -3,14 +3,14 @@ members = ["crates/folio-core", "src-tauri"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.1-alpha.4"
+version = "0.1.1-alpha.5"
 edition = "2021"
 license = "MIT"
 rust-version = "1.94"
 
 [profile.release]
-opt-level = 3
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
 # Keep unwind enabled: DbHandle::call relies on std::panic::catch_unwind for actor isolation.

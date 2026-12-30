@@ -10,17 +10,10 @@ use crate::core::db::{replace_book_blocks_tx, unix_now_ms, DbError, DbHandle, Pa
 use crate::core::types::{ParseTier, ParsedDocument};
 use crate::engine::rag::tokenize_for_fts;
 
-/// Default concurrency cap matching `MINERU_MAX_CONCURRENT_WINDOWS = 1` on 16GB M1 Pro.
 pub const DEFAULT_MAX_CONCURRENT_JOBS: usize = 1;
-
-/// Maximum number of non-in-flight finished jobs retained in memory for UI history.
 const MAX_FINISHED_JOBS: usize = 256;
-
-/// Sentinel `page_idx` used when persisting a single document-level `middle_json`
-/// snapshot for a multi-page document (avoids O(N^2) duplication per page).
 pub const DOC_SNAPSHOT_PAGE_IDX: u32 = u32::MAX;
 
-/// Priority tiers from most urgent (`P0Interactive`) to background (`P3BackgroundIndex`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobPriority {
@@ -85,8 +78,6 @@ pub struct JobHandle {
     pub cancel_token: CancellationToken,
 }
 
-/// RAII lease holding a scheduler concurrency slot until the worker truly finishes
-/// winding down (even after `cancel()` or `cancel_book()` fires).
 pub struct JobLease {
     scheduler: PriorityScheduler,
     pub snapshot: JobSnapshot,
@@ -99,12 +90,10 @@ impl JobLease {
         self.released = true;
         self.scheduler.mark_completed(&self.snapshot.id)
     }
-
     pub fn mark_failed(mut self, error: impl Into<String>) -> bool {
         self.released = true;
         self.scheduler.mark_failed(&self.snapshot.id, error)
     }
-
     pub fn release(mut self) -> bool {
         self.released = true;
         self.scheduler.release_slot(&self.snapshot.id)
@@ -131,24 +120,18 @@ struct SchedulerInner {
     preload_radius: u32,
     active_book_id: Option<String>,
     visible_pages: HashSet<u32>,
-    /// Jobs currently holding a worker concurrency slot.
-    /// Entries stay here after `cancel()` / `cancel_book()` until the winding-down
-    /// worker releases its slot via `mark_completed`, `mark_failed`, `release_slot`,
-    /// or dropping its `JobLease`.
     in_flight: HashSet<String>,
-    /// FIFO completion order of terminal non-in-flight job IDs for O(1) bounded pruning.
     finished_order: VecDeque<String>,
     jobs: HashMap<String, JobEntry>,
 }
 
 impl SchedulerInner {
-    fn is_terminal(status: JobStatus) -> bool {
+    fn is_terminal(s: JobStatus) -> bool {
         matches!(
-            status,
+            s,
             JobStatus::Completed | JobStatus::Failed | JobStatus::Canceled
         )
     }
-
     fn record_finished(&mut self, job_id: String) {
         self.finished_order.push_back(job_id);
         while self.finished_order.len() > MAX_FINISHED_JOBS {
@@ -165,10 +148,14 @@ impl SchedulerInner {
             }
         }
     }
+    fn claim_entry(&mut self, id: &str, now: i64) -> Option<(JobSnapshot, CancellationToken)> {
+        self.in_flight.insert(id.to_string());
+        let e = self.jobs.get_mut(id)?;
+        (e.snapshot.status, e.snapshot.updated_at_ms) = (JobStatus::Running, now);
+        Some((e.snapshot.clone(), e.cancel_token.clone()))
+    }
 }
 
-/// Single viewport-preempting job scheduler enforcing bounded concurrency
-/// (`MAX_CONCURRENT_WINDOWS = 1` default on 16GB M1 Pro).
 #[derive(Clone)]
 pub struct PriorityScheduler {
     inner: Arc<Mutex<SchedulerInner>>,
@@ -197,36 +184,26 @@ impl PriorityScheduler {
             notify: Arc::new(Notify::new()),
         }
     }
-
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, SchedulerInner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
-
     pub fn max_concurrent(&self) -> usize {
         self.lock_inner().max_concurrent
     }
-
     pub fn set_max_concurrent(&self, limit: usize) {
         self.lock_inner().max_concurrent = limit.max(1);
         self.notify.notify_waiters();
     }
-
     pub fn set_preload_radius(&self, radius: u32) {
         self.lock_inner().preload_radius = radius;
     }
-
-    /// Number of active worker concurrency slots (including canceled jobs still winding down).
     pub fn running_count(&self) -> usize {
         self.lock_inner().in_flight.len()
     }
 
-    /// Enqueue a job, deduplicating any queued non-canceled job with the same
-    /// `(book_id, page_idx, tier, engine_id)` (and matching `kind` for book-wide jobs)
-    /// and upgrading its priority if `spec.priority` is higher.
     pub fn submit(&self, spec: JobSpec) -> JobHandle {
-        let mut inner = self.lock_inner();
-        let now = unix_now_ms();
-        if let Some(existing) = inner.jobs.values_mut().find(|e| {
+        let (mut inner, now) = (self.lock_inner(), unix_now_ms());
+        if let Some(ex) = inner.jobs.values_mut().find(|e| {
             e.snapshot.status == JobStatus::Queued
                 && !e.cancel_token.is_cancelled()
                 && e.snapshot.book_id == spec.book_id
@@ -235,143 +212,98 @@ impl PriorityScheduler {
                 && e.snapshot.engine_id == spec.engine_id
                 && (spec.page_idx.is_some() || e.snapshot.kind == spec.kind)
         }) {
-            let upgraded = spec.priority < existing.snapshot.priority;
+            let upgraded = spec.priority < ex.snapshot.priority;
             if upgraded {
-                existing.snapshot.priority = spec.priority;
-                existing.snapshot.updated_at_ms = now;
+                ex.snapshot.priority = spec.priority;
+                ex.snapshot.updated_at_ms = now;
             }
-            let handle = JobHandle {
-                id: existing.snapshot.id.clone(),
-                cancel_token: existing.cancel_token.clone(),
+            let h = JobHandle {
+                id: ex.snapshot.id.clone(),
+                cancel_token: ex.cancel_token.clone(),
             };
             drop(inner);
             if upgraded {
                 self.notify.notify_waiters();
             }
-            return handle;
+            return h;
         }
         let seq = inner.next_seq;
         inner.next_seq += 1;
-        let id = format!("job-{seq}");
-        let cancel_token = CancellationToken::new();
-
-        let entry = JobEntry {
-            snapshot: JobSnapshot {
-                id: id.clone(),
-                book_id: spec.book_id,
-                page_idx: spec.page_idx,
-                priority: spec.priority,
-                kind: spec.kind,
-                tier: spec.tier,
-                engine_id: spec.engine_id,
-                label: spec.label,
-                status: JobStatus::Queued,
-                error: None,
-                created_at_ms: now,
-                updated_at_ms: now,
-                seq,
+        let (id, cancel_token) = (format!("job-{seq}"), CancellationToken::new());
+        inner.jobs.insert(
+            id.clone(),
+            JobEntry {
+                snapshot: JobSnapshot {
+                    id: id.clone(),
+                    book_id: spec.book_id,
+                    page_idx: spec.page_idx,
+                    priority: spec.priority,
+                    kind: spec.kind,
+                    tier: spec.tier,
+                    engine_id: spec.engine_id,
+                    label: spec.label,
+                    status: JobStatus::Queued,
+                    error: None,
+                    created_at_ms: now,
+                    updated_at_ms: now,
+                    seq,
+                },
+                cancel_token: cancel_token.clone(),
             },
-            cancel_token: cancel_token.clone(),
-        };
-        inner.jobs.insert(id.clone(), entry);
+        );
         drop(inner);
         self.notify.notify_one();
         JobHandle { id, cancel_token }
     }
 
-    /// Dynamically reprioritize queued jobs based on the currently visible pages.
-    ///
-    /// - Visible pages on `book_id` are promoted to `P1VisiblePage`.
-    /// - Pages within `±preload_radius` (default 2) are placed in `P2AdjacentPreload`.
-    /// - Off-screen `P1`/`P2` queued jobs are demoted to `P3BackgroundIndex`.
-    /// - `P0Interactive` jobs are never demoted.
     pub fn update_viewport(&self, book_id: &str, visible_pages: &[u32]) {
-        let mut inner = self.lock_inner();
-        inner.active_book_id = Some(book_id.to_string());
+        let (mut inner, now) = (self.lock_inner(), unix_now_ms());
+        inner.active_book_id = Some(book_id.into());
         inner.visible_pages = visible_pages.iter().copied().collect();
-        let now = unix_now_ms();
         let SchedulerInner {
             jobs,
-            visible_pages: vis_set,
+            visible_pages: vis,
             preload_radius,
             ..
         } = &mut *inner;
         let radius = *preload_radius;
-
-        for entry in jobs.values_mut() {
-            if entry.snapshot.status != JobStatus::Queued {
+        for e in jobs.values_mut() {
+            if e.snapshot.status != JobStatus::Queued
+                || e.snapshot.priority == JobPriority::P0Interactive
+            {
                 continue;
             }
-            if entry.snapshot.priority == JobPriority::P0Interactive {
-                continue;
-            }
-            let Some(page) = entry.snapshot.page_idx else {
+            let Some(page) = e.snapshot.page_idx else {
                 continue;
             };
-            if entry.snapshot.book_id != book_id {
-                if entry.snapshot.priority < JobPriority::P3BackgroundIndex {
-                    entry.snapshot.priority = JobPriority::P3BackgroundIndex;
-                    entry.snapshot.updated_at_ms = now;
-                }
-                continue;
-            }
-
-            let is_visible = vis_set.contains(&page);
-            let is_adjacent = !is_visible && vis_set.iter().any(|&vp| vp.abs_diff(page) <= radius);
-
-            let new_prio = if is_visible {
-                JobPriority::P1VisiblePage
-            } else if is_adjacent {
-                JobPriority::P2AdjacentPreload
+            let next = if e.snapshot.book_id != book_id {
+                e.snapshot.priority.max(JobPriority::P3BackgroundIndex)
             } else {
-                JobPriority::P3BackgroundIndex
+                page_priority(page, vis, false, radius)
             };
-
-            if entry.snapshot.priority != new_prio {
-                entry.snapshot.priority = new_prio;
-                entry.snapshot.updated_at_ms = now;
+            if e.snapshot.priority != next {
+                e.snapshot.priority = next;
+                e.snapshot.updated_at_ms = now;
             }
         }
         drop(inner);
         self.notify.notify_waiters();
     }
 
-    /// Pop the highest-priority queued job if under `max_concurrent`.
-    ///
-    /// Tie-breaking: lower `JobPriority` first, then `FlashPreIndex` before refine
-    /// jobs on the same priority, then FIFO (`seq`).
     pub fn try_claim_next(&self) -> Option<(JobSnapshot, CancellationToken)> {
         let mut inner = self.lock_inner();
         if inner.in_flight.len() >= inner.max_concurrent {
             return None;
         }
-
         let best_id = inner
             .jobs
             .values()
             .filter(|e| e.snapshot.status == JobStatus::Queued && !e.cancel_token.is_cancelled())
-            .min_by_key(|e| {
-                let kind_rank = match e.snapshot.kind {
-                    JobKind::FlashPreIndex => 0_u8,
-                    JobKind::StandardRefine => 1,
-                    JobKind::AdvancedRefine => 2,
-                    JobKind::Translation => 3,
-                    JobKind::Embedding => 4,
-                    JobKind::Custom => 5,
-                };
-                (e.snapshot.priority, kind_rank, e.snapshot.seq)
-            })
+            .min_by_key(|e| (e.snapshot.priority, e.snapshot.kind as u8, e.snapshot.seq))
             .map(|e| e.snapshot.id.clone())?;
-
-        inner.in_flight.insert(best_id.clone());
-        let entry = inner.jobs.get_mut(&best_id)?;
-        entry.snapshot.status = JobStatus::Running;
-        entry.snapshot.updated_at_ms = unix_now_ms();
-        Some((entry.snapshot.clone(), entry.cancel_token.clone()))
+        inner.claim_entry(&best_id, unix_now_ms())
     }
 
-    /// Claim the highest-priority job wrapped in an RAII [`JobLease`] that guarantees
-    /// slot release even if the worker panics or returns early after cancellation.
     pub fn try_claim_next_leased(&self) -> Option<JobLease> {
         let (snapshot, cancel_token) = self.try_claim_next()?;
         Some(JobLease {
@@ -382,10 +314,6 @@ impl PriorityScheduler {
         })
     }
 
-    /// Atomically claim up to `max_pages` strictly contiguous queued pages starting at
-    /// `start_page` for the same `(book_id, engine_id, tier)` so `mineru_local` can fold
-    /// them into a single window task while holding the active worker slot.
-    #[allow(dead_code)]
     pub fn claim_contiguous_pending_pages(
         &self,
         book_id: &str,
@@ -414,9 +342,7 @@ impl PriorityScheduler {
             })
             .collect();
         cands.sort_unstable();
-        let now = unix_now_ms();
-        let mut expected = start_page;
-        let mut leases = Vec::new();
+        let (now, mut expected, mut leases) = (unix_now_ms(), start_page, Vec::new());
         for (page, _, _, id) in cands {
             if leases.len() >= max_pages || page > expected {
                 break;
@@ -424,14 +350,11 @@ impl PriorityScheduler {
             if page < expected {
                 continue;
             }
-            inner.in_flight.insert(id.clone());
-            if let Some(entry) = inner.jobs.get_mut(&id) {
-                entry.snapshot.status = JobStatus::Running;
-                entry.snapshot.updated_at_ms = now;
+            if let Some((snapshot, cancel_token)) = inner.claim_entry(&id, now) {
                 leases.push(JobLease {
                     scheduler: self.clone(),
-                    snapshot: entry.snapshot.clone(),
-                    cancel_token: entry.cancel_token.clone(),
+                    snapshot,
+                    cancel_token,
                     released: false,
                 });
             }
@@ -440,10 +363,6 @@ impl PriorityScheduler {
         leases
     }
 
-    /// Wait until a job becomes claimable and return it wrapped in a [`JobLease`].
-    ///
-    /// Pins and enables `notify.notified()` before calling `try_claim_next_leased()` so
-    /// concurrent `notify_waiters()` calls cannot be lost between unlock and await.
     pub async fn claim_next_leased(&self) -> JobLease {
         loop {
             let notified = self.notify.notified();
@@ -456,7 +375,6 @@ impl PriorityScheduler {
         }
     }
 
-    /// Explicitly release a worker's concurrency slot (e.g., after a canceled job finishes unwinding).
     pub fn release_slot(&self, job_id: &str) -> bool {
         let mut inner = self.lock_inner();
         let removed = inner.in_flight.remove(job_id);
@@ -466,7 +384,7 @@ impl PriorityScheduler {
                 .get(job_id)
                 .is_some_and(|e| SchedulerInner::is_terminal(e.snapshot.status))
         {
-            inner.record_finished(job_id.to_string());
+            inner.record_finished(job_id.into());
         }
         drop(inner);
         if removed {
@@ -478,85 +396,59 @@ impl PriorityScheduler {
     fn finish_job(&self, job_id: &str, error: Option<String>) -> bool {
         let mut inner = self.lock_inner();
         let released = inner.in_flight.remove(job_id);
-        let completed_ok = match inner.jobs.get_mut(job_id) {
-            Some(entry) if entry.snapshot.status == JobStatus::Canceled => false,
-            Some(entry) => {
-                entry.snapshot.status = if error.is_some() {
+        let ok = match inner.jobs.get_mut(job_id) {
+            Some(e) if e.snapshot.status == JobStatus::Canceled => false,
+            Some(e) => {
+                e.snapshot.status = if error.is_some() {
                     JobStatus::Failed
                 } else {
                     JobStatus::Completed
                 };
                 if error.is_some() {
-                    entry.snapshot.error = error;
+                    e.snapshot.error = error;
                 }
-                entry.snapshot.updated_at_ms = unix_now_ms();
+                e.snapshot.updated_at_ms = unix_now_ms();
                 true
             }
             None => false,
         };
-        if completed_ok || released {
-            inner.record_finished(job_id.to_string());
+        if ok || released {
+            inner.record_finished(job_id.into());
         }
         drop(inner);
-        if completed_ok || released {
+        if ok || released {
             self.notify.notify_waiters();
         }
-        completed_ok
+        ok
     }
 
     pub fn mark_completed(&self, job_id: &str) -> bool {
         self.finish_job(job_id, None)
     }
-
     pub fn mark_failed(&self, job_id: &str, error: impl Into<String>) -> bool {
         self.finish_job(job_id, Some(error.into()))
     }
 
-    pub fn cancel(&self, job_id: &str) -> bool {
-        let mut inner = self.lock_inner();
-        let Some(entry) = inner.jobs.get_mut(job_id) else {
-            return false;
-        };
-        if SchedulerInner::is_terminal(entry.snapshot.status) {
-            return false;
-        }
-        entry.snapshot.status = JobStatus::Canceled;
-        entry.snapshot.updated_at_ms = unix_now_ms();
-        entry.cancel_token.cancel();
-        // Keep `in_flight` slot occupied until the winding-down worker explicitly releases it.
-        if !inner.in_flight.contains(job_id) {
-            inner.record_finished(job_id.to_string());
-        }
-        drop(inner);
-        self.notify.notify_waiters();
-        true
-    }
-
     fn cancel_matching(&self, pred: impl Fn(&JobSnapshot) -> bool) -> usize {
-        let mut inner = self.lock_inner();
-        let now = unix_now_ms();
-        let mut newly_finished = Vec::new();
-        let mut count = 0;
+        let (mut inner, now, mut done, mut count) =
+            (self.lock_inner(), unix_now_ms(), Vec::new(), 0);
         let SchedulerInner {
             jobs, in_flight, ..
         } = &mut *inner;
-        for entry in jobs.values_mut() {
-            if pred(&entry.snapshot)
-                && matches!(
-                    entry.snapshot.status,
-                    JobStatus::Queued | JobStatus::Running
-                )
+        for e in jobs.values_mut() {
+            if pred(&e.snapshot)
+                && matches!(e.snapshot.status, JobStatus::Queued | JobStatus::Running)
             {
-                entry.snapshot.status = JobStatus::Canceled;
-                entry.snapshot.updated_at_ms = now;
-                entry.cancel_token.cancel();
-                if !in_flight.contains(&entry.snapshot.id) {
-                    newly_finished.push(entry.snapshot.id.clone());
+                (e.snapshot.status, e.snapshot.updated_at_ms) = (JobStatus::Canceled, now);
+                e.cancel_token.cancel();
+                // Keep `in_flight` slot occupied until the winding-down worker releases it.
+                if !in_flight.contains(&e.snapshot.id) {
+                    done.push(e.snapshot.id.clone());
                 }
                 count += 1;
             }
         }
-        for id in newly_finished {
+        for id in done {
             inner.record_finished(id);
         }
         drop(inner);
@@ -566,17 +458,15 @@ impl PriorityScheduler {
         count
     }
 
+    pub fn cancel(&self, job_id: &str) -> bool {
+        self.cancel_matching(|s| s.id == job_id) > 0
+    }
     pub fn cancel_book(&self, book_id: &str) -> usize {
         self.cancel_matching(|s| s.book_id == book_id)
     }
-
-    /// Preempt queued or running background jobs for a specific page (e.g. before a manual
-    /// `P0Interactive` reparse).
-    #[allow(dead_code)]
     pub fn cancel_page_jobs(&self, book_id: &str, page_idx: u32) -> usize {
         self.cancel_matching(|s| s.book_id == book_id && s.page_idx == Some(page_idx))
     }
-
     pub fn get_job(&self, job_id: &str) -> Option<JobSnapshot> {
         self.lock_inner()
             .jobs
@@ -585,25 +475,31 @@ impl PriorityScheduler {
     }
 
     pub fn list_jobs(&self) -> Vec<JobSnapshot> {
-        let inner = self.lock_inner();
-        let mut out: Vec<JobSnapshot> = inner.jobs.values().map(|e| e.snapshot.clone()).collect();
+        let mut out: Vec<JobSnapshot> = self
+            .lock_inner()
+            .jobs
+            .values()
+            .map(|e| e.snapshot.clone())
+            .collect();
         out.sort_by_key(|s| {
-            let status_rank = match s.status {
-                JobStatus::Running => 0_u8,
-                JobStatus::Queued => 1,
-                JobStatus::Failed => 2,
-                JobStatus::Completed => 3,
-                JobStatus::Canceled => 4,
-            };
-            (status_rank, s.priority, s.seq)
+            (
+                match s.status {
+                    JobStatus::Running => 0_u8,
+                    JobStatus::Queued => 1,
+                    JobStatus::Failed => 2,
+                    JobStatus::Completed => 3,
+                    JobStatus::Canceled => 4,
+                },
+                s.priority,
+                s.seq,
+            )
         });
         out
     }
 
     pub fn clear_finished(&self) -> usize {
         let mut inner = self.lock_inner();
-        let before = inner.jobs.len();
-        let in_flight = inner.in_flight.clone();
+        let (before, in_flight) = (inner.jobs.len(), inner.in_flight.clone());
         inner.jobs.retain(|id, e| {
             in_flight.contains(id)
                 || matches!(e.snapshot.status, JobStatus::Queued | JobStatus::Running)
@@ -613,26 +509,56 @@ impl PriorityScheduler {
     }
 }
 
-fn page_priority_for(
-    page: u32,
-    vis_set: &HashSet<u32>,
-    vis_empty: bool,
-    radius: u32,
-) -> JobPriority {
-    if vis_set.contains(&page) || (vis_empty && page == 0) {
+fn page_priority(page: u32, vis: &HashSet<u32>, empty: bool, radius: u32) -> JobPriority {
+    if vis.contains(&page) || (empty && page == 0) {
         JobPriority::P1VisiblePage
-    } else if vis_set.iter().any(|&vp| vp.abs_diff(page) <= radius) {
+    } else if vis.iter().any(|&vp| vp.abs_diff(page) <= radius) {
         JobPriority::P2AdjacentPreload
     } else {
         JobPriority::P3BackgroundIndex
     }
 }
 
-/// Orchestrate Flash-then-Refine import scheduling:
-/// 1. Enqueues `FlashPreIndex` for every page so background pages stay searchable
-///    even when a higher MinerU tier is unavailable.
-/// 2. Enqueues `Standard`/`Advanced` refine jobs prioritized by viewport:
-///    visible -> `P1VisiblePage`, adjacent (`±2`) -> `P2AdjacentPreload`, rest -> `P3BackgroundIndex`.
+fn submit_page_pass(
+    scheduler: &PriorityScheduler,
+    book_id: &str,
+    page_count: u32,
+    visible_pages: &[u32],
+    tier: ParseTier,
+    engine_id: &str,
+    refine_label: bool,
+) -> Vec<JobHandle> {
+    let (vis, radius) = (
+        visible_pages.iter().copied().collect(),
+        scheduler.lock_inner().preload_radius,
+    );
+    let kind = match tier {
+        ParseTier::Flash => JobKind::FlashPreIndex,
+        ParseTier::Advanced => JobKind::AdvancedRefine,
+        _ => JobKind::StandardRefine,
+    };
+    (0..page_count)
+        .map(|page| {
+            let label = if tier == ParseTier::Flash {
+                format!("第 {} 页预索引（预览·待精排）", page + 1)
+            } else if refine_label {
+                format!("第 {} 页精排（{}）", page + 1, tier.as_str())
+            } else {
+                format!("第 {} 页解析（{}）", page + 1, tier.as_str())
+            };
+            scheduler.submit(JobSpec {
+                book_id: book_id.into(),
+                page_idx: Some(page),
+                priority: page_priority(page, &vis, visible_pages.is_empty(), radius),
+                kind,
+                tier: Some(tier),
+                engine_id: engine_id.into(),
+                label,
+            })
+        })
+        .collect()
+}
+
 pub fn enqueue_flash_then_refine(
     scheduler: &PriorityScheduler,
     book_id: &str,
@@ -641,51 +567,29 @@ pub fn enqueue_flash_then_refine(
     refine_tier: ParseTier,
     engine_id: &str,
 ) -> Vec<JobHandle> {
-    let mut handles = Vec::new();
-    let vis_set: HashSet<u32> = visible_pages.iter().copied().collect();
-    let radius = scheduler.lock_inner().preload_radius;
-    let vis_empty = visible_pages.is_empty();
-
-    for page in 0..page_count {
-        handles.push(scheduler.submit(JobSpec {
-            book_id: book_id.to_string(),
-            page_idx: Some(page),
-            priority: page_priority_for(page, &vis_set, vis_empty, radius),
-            kind: JobKind::FlashPreIndex,
-            tier: Some(ParseTier::Flash),
-            engine_id: engine_id.to_string(),
-            label: format!("第 {} 页预索引（预览·待精排）", page + 1),
-        }));
+    let mut handles = submit_page_pass(
+        scheduler,
+        book_id,
+        page_count,
+        visible_pages,
+        ParseTier::Flash,
+        engine_id,
+        false,
+    );
+    if refine_tier != ParseTier::Flash {
+        handles.extend(submit_page_pass(
+            scheduler,
+            book_id,
+            page_count,
+            visible_pages,
+            refine_tier,
+            engine_id,
+            true,
+        ));
     }
-
-    if refine_tier == ParseTier::Flash {
-        return handles;
-    }
-
-    let refine_kind = match refine_tier {
-        ParseTier::Advanced => JobKind::AdvancedRefine,
-        _ => JobKind::StandardRefine,
-    };
-    let tier_label = refine_tier.as_str();
-    for page in 0..page_count {
-        handles.push(scheduler.submit(JobSpec {
-            book_id: book_id.to_string(),
-            page_idx: Some(page),
-            priority: page_priority_for(page, &vis_set, vis_empty, radius),
-            kind: refine_kind,
-            tier: Some(refine_tier),
-            engine_id: engine_id.to_string(),
-            label: format!("第 {} 页精排（{tier_label}）", page + 1),
-        }));
-    }
-
     handles
 }
 
-/// Smart single-pass scheduling: keeps Flash+Refine only for `mineru_local` PDFs where
-/// `target_tier != Flash`, and submits a single `target_tier` pass for `ovis_ocr3`, cloud
-/// OCR, Apple Vision, and non-PDF images to eliminate duplicate VLM parses.
-#[allow(dead_code)]
 pub fn enqueue_pages_smart(
     scheduler: &PriorityScheduler,
     book_id: &str,
@@ -705,41 +609,17 @@ pub fn enqueue_pages_smart(
             engine_id,
         );
     }
-    let mut handles = Vec::with_capacity(page_count as usize);
-    let vis_set: HashSet<u32> = visible_pages.iter().copied().collect();
-    let radius = scheduler.lock_inner().preload_radius;
-    let vis_empty = visible_pages.is_empty();
-    let kind = match target_tier {
-        ParseTier::Flash => JobKind::FlashPreIndex,
-        ParseTier::Advanced => JobKind::AdvancedRefine,
-        _ => JobKind::StandardRefine,
-    };
-    let tier_label = target_tier.as_str();
-    for page in 0..page_count {
-        let label = if target_tier == ParseTier::Flash {
-            format!("第 {} 页预索引（预览·待精排）", page + 1)
-        } else {
-            format!("第 {} 页解析（{tier_label}）", page + 1)
-        };
-        handles.push(scheduler.submit(JobSpec {
-            book_id: book_id.to_string(),
-            page_idx: Some(page),
-            priority: page_priority_for(page, &vis_set, vis_empty, radius),
-            kind,
-            tier: Some(target_tier),
-            engine_id: engine_id.to_string(),
-            label,
-        }));
-    }
-    handles
+    submit_page_pass(
+        scheduler,
+        book_id,
+        page_count,
+        visible_pages,
+        target_tier,
+        engine_id,
+        false,
+    )
 }
 
-/// Persist a parsed document's raw `middle_json` snapshot (`zstd` compressed)
-/// and indexed blocks (`blocks`, `blocks_fts`, `blocks_trigram`) into SQLite.
-///
-/// Performs Jieba tokenization, JSON serialization, and zstd compression outside the
-/// SQLite actor/transaction, then writes all pages and snapshot in a single transaction
-/// with `prepare_cached` statements.
 pub async fn persist_parsed_document(
     db: &DbHandle,
     doc: &ParsedDocument,
@@ -748,54 +628,46 @@ pub async fn persist_parsed_document(
     if doc.pages.is_empty() && raw_middle_json.is_empty() {
         return Ok(0);
     }
-    let now = unix_now_ms();
-    let book_id = doc.doc_id.clone();
-    let tier = doc.tier.as_str().to_string();
-    let engine_id = doc.engine_id.clone();
-    let schema_version = doc.schema_version.clone();
-    let pages_owned = doc.pages.clone();
-    let raw_snapshot = raw_middle_json.to_vec();
-
+    let (now, book_id, tier, engine_id, schema_version, pages, raw) = (
+        unix_now_ms(),
+        doc.doc_id.clone(),
+        doc.tier.as_str().to_string(),
+        doc.engine_id.clone(),
+        doc.schema_version.clone(),
+        doc.pages.clone(),
+        raw_middle_json.to_vec(),
+    );
     let (compressed_snapshot, prepared_pages, total_blocks) =
         tokio::task::spawn_blocking(move || -> Result<_, DbError> {
-            let compressed_snapshot = if !pages_owned.is_empty() && !raw_snapshot.is_empty() {
-                let snapshot_page_idx = if pages_owned.len() == 1 {
-                    pages_owned[0].page_idx
-                } else {
-                    DOC_SNAPSHOT_PAGE_IDX
-                };
-                Some((
-                    snapshot_page_idx,
-                    tier,
-                    engine_id,
-                    schema_version,
-                    crate::core::db::compress_zstd(&raw_snapshot)?,
-                ))
-            } else {
-                None
-            };
-
-            let mut total_blocks = 0usize;
-            let mut prepared_pages = Vec::with_capacity(pages_owned.len());
-            for page in pages_owned {
+            let snap = (!pages.is_empty() && !raw.is_empty())
+                .then(|| {
+                    let pidx = if pages.len() == 1 {
+                        pages[0].page_idx
+                    } else {
+                        DOC_SNAPSHOT_PAGE_IDX
+                    };
+                    crate::core::db::compress_zstd(&raw)
+                        .map(|z| (pidx, tier, engine_id, schema_version, z))
+                })
+                .transpose()?;
+            let (mut total, mut prepared) = (0usize, Vec::with_capacity(pages.len()));
+            for page in pages {
                 let mut rows = Vec::with_capacity(page.blocks.len());
                 for blk in page.blocks {
-                    let bbox_json = serde_json::to_string(&blk.bbox)
-                        .map_err(|e| DbError::Json(e.to_string()))?;
-                    let tokenized_text = if !blk.text.trim().is_empty() {
-                        tokenize_for_fts(&blk.text)
-                    } else {
-                        String::new()
-                    };
                     rows.push(ParsedBlockRow {
                         id: blk.id,
                         book_id: book_id.clone(),
                         page_idx: page.page_idx,
                         block_index: blk.index,
-                        block_type: blk.block_type.as_str().to_string(),
-                        bbox_json,
+                        block_type: blk.block_type.as_str().into(),
+                        bbox_json: serde_json::to_string(&blk.bbox)
+                            .map_err(|e| DbError::Json(e.to_string()))?,
+                        tokenized_text: if blk.text.trim().is_empty() {
+                            String::new()
+                        } else {
+                            tokenize_for_fts(&blk.text)
+                        },
                         text: blk.text,
-                        tokenized_text,
                         content_html: blk.content_html,
                         latex: blk.latex,
                         image_path: blk.image_path,
@@ -803,44 +675,25 @@ pub async fn persist_parsed_document(
                         rotation_deg: blk.rotation_deg,
                     });
                 }
-                total_blocks += rows.len();
-                prepared_pages.push((page.page_idx, rows));
+                total += rows.len();
+                prepared.push((page.page_idx, rows));
             }
-            Ok((compressed_snapshot, prepared_pages, total_blocks))
+            Ok((snap, prepared, total))
         })
         .await
         .map_err(|e| DbError::ActorPanic(e.to_string()))??;
-
     let book_id = doc.doc_id.clone();
     db.call(move |conn| {
         let tx = conn.transaction()?;
-        if let Some((snapshot_page_idx, tier, engine_id, schema_version, compressed)) =
-            compressed_snapshot
-        {
+        if let Some((pidx, tier, engine_id, schema_version, compressed)) = compressed_snapshot {
             tx.prepare_cached(
-                "INSERT INTO parse_snapshots (book_id, page_idx, tier, engine_id, schema_version, payload_zstd, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(book_id, page_idx, tier, engine_id) DO UPDATE SET
-                   schema_version = excluded.schema_version,
-                   payload_zstd = excluded.payload_zstd,
-                   updated_at = excluded.updated_at",
-            )?
-            .execute(params![
-                book_id,
-                snapshot_page_idx,
-                tier,
-                engine_id,
-                schema_version,
-                compressed,
-                now,
-            ])?;
+                "INSERT INTO parse_snapshots (book_id, page_idx, tier, engine_id, schema_version, payload_zstd, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(book_id, page_idx, tier, engine_id) DO UPDATE SET schema_version = excluded.schema_version, payload_zstd = excluded.payload_zstd, updated_at = excluded.updated_at",
+            )?.execute(params![book_id, pidx, tier, engine_id, schema_version, compressed, now])?;
         }
         replace_book_blocks_tx(&tx, &book_id, &prepared_pages)?;
         tx.commit()?;
         Ok(())
-    })
-    .await?;
-
+    }).await?;
     Ok(total_blocks)
 }
 

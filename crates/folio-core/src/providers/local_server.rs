@@ -24,9 +24,10 @@ use crate::providers::model_hub::{
 };
 use crate::providers::ocr::vlm::VlmOcrProfile;
 
-const MAX_STDERR_TAIL_LINES: usize = 64;
-const MAX_STDERR_LINE_BYTES: usize = 512;
+const MAX_STDERR_LINES: usize = 64;
+const MAX_STDERR_BYTES: usize = 512;
 pub(crate) const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_millis(800);
+const FAST_READY_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
 pub enum LocalServerError {
@@ -54,18 +55,19 @@ impl ManagedLocalServer {
     pub fn new() -> Self {
         Self::default()
     }
-
     pub fn last_stderr_tail(&self) -> Vec<String> {
-        let g = self.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
-        g.iter().cloned().collect()
+        self.stderr_tail
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
     }
-
     pub fn is_running(&mut self) -> bool {
         self.child
             .as_mut()
             .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
     }
-
     pub fn check_exited(&mut self) -> Option<String> {
         match self.child.as_mut()?.try_wait() {
             Ok(Some(status)) => {
@@ -102,13 +104,12 @@ impl ManagedLocalServer {
             reclaim_listener(port, substr)?;
         }
         let mut cmd = Command::new(binary);
-        for var in &proxy_env.remove_vars {
+        for var in proxy_env.remove_vars.iter().chain(if offline_lock {
+            PROXY_ENV_VARS.iter()
+        } else {
+            [].iter()
+        }) {
             cmd.env_remove(var);
-        }
-        if offline_lock {
-            for var in PROXY_ENV_VARS {
-                cmd.env_remove(var);
-            }
         }
         cmd.args(args)
             .env("NO_PROXY", SUBPROCESS_NO_PROXY)
@@ -119,7 +120,6 @@ impl ManagedLocalServer {
             .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
-
         let mut child = cmd
             .spawn()
             .map_err(|e| LocalServerError::Spawn(format!("{}: {e}", binary.display())))?;
@@ -130,16 +130,13 @@ impl ManagedLocalServer {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
                     let s = redact_proxy_credentials(&line);
-                    let entry = if s.len() > MAX_STDERR_LINE_BYTES {
-                        format!(
-                            "{}…",
-                            s.chars().take(MAX_STDERR_LINE_BYTES).collect::<String>()
-                        )
+                    let entry = if s.len() > MAX_STDERR_BYTES {
+                        format!("{}…", s.chars().take(MAX_STDERR_BYTES).collect::<String>())
                     } else {
                         s
                     };
                     let mut g = tail.lock().unwrap_or_else(|e| e.into_inner());
-                    if g.len() >= MAX_STDERR_TAIL_LINES {
+                    if g.len() >= MAX_STDERR_LINES {
                         g.pop_front();
                     }
                     g.push_back(entry);
@@ -220,10 +217,7 @@ where
         if cancel.is_cancelled() {
             return Err(LocalServerError::Canceled);
         }
-        let (ok, val) = tokio::select! {
-            _ = cancel.cancelled() => return Err(LocalServerError::Canceled),
-            r = probe() => r,
-        };
+        let (ok, val) = tokio::select! { _ = cancel.cancelled() => return Err(LocalServerError::Canceled), r = probe() => r };
         if ok {
             return Ok(val);
         }
@@ -235,38 +229,44 @@ where
             return Err(LocalServerError::Spawn(reason));
         }
         if Instant::now() >= deadline {
-            let tail = last_stderr_tail().await;
-            return Err(LocalServerError::HealthTimeout(format_timeout(&val, &tail)));
+            return Err(LocalServerError::HealthTimeout(format_timeout(
+                &val,
+                &last_stderr_tail().await,
+            )));
         }
-        tokio::select! {
-            _ = cancel.cancelled() => return Err(LocalServerError::Canceled),
-            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
-        }
+        tokio::select! { _ = cancel.cancelled() => return Err(LocalServerError::Canceled), _ = tokio::time::sleep(Duration::from_millis(150)) => {} }
     }
 }
 
+fn first_bin<'a>(abs: &'a str, fallback: &'a str) -> &'a str {
+    if Path::new(abs).is_file() {
+        abs
+    } else {
+        fallback
+    }
+}
+
+fn kill_target(target: &str, signal: &str) {
+    let _ = std::process::Command::new(first_bin("/bin/kill", "kill"))
+        .args([signal, "--", target])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 #[cfg(unix)]
-pub(crate) fn signal_process_group(pgid: u32, signal: &str) {
+pub fn signal_process_group(pgid: u32, signal: &str) {
     if pgid != 0 {
-        let _ = std::process::Command::new("/bin/kill")
-            .args([signal, "--", &format!("-{pgid}")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        kill_target(&format!("-{pgid}"), signal);
     }
 }
 
 fn ps_field(pid: u32, field: &str) -> String {
-    let bin = if Path::new("/bin/ps").is_file() {
-        "/bin/ps"
-    } else {
-        "ps"
-    };
-    std::process::Command::new(bin)
+    std::process::Command::new(first_bin("/bin/ps", "ps"))
         .args(["-p", &pid.to_string(), "-o", field])
         .output()
         .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().into())
         .unwrap_or_default()
 }
 
@@ -275,12 +275,7 @@ pub(crate) fn process_command_line(pid: u32) -> String {
 }
 
 fn listener_pids(port: u16, substr: &str) -> Vec<u32> {
-    let lsof = if Path::new("/usr/sbin/lsof").is_file() {
-        "/usr/sbin/lsof"
-    } else {
-        "lsof"
-    };
-    let Ok(out) = std::process::Command::new(lsof)
+    let Ok(out) = std::process::Command::new(first_bin("/usr/sbin/lsof", "lsof"))
         .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
         .output()
     else {
@@ -299,61 +294,43 @@ fn signal_listener(pid: u32, signal: &str) {
         signal_process_group(pid, signal);
         return;
     }
-    let kill = if Path::new("/bin/kill").is_file() {
-        "/bin/kill"
-    } else {
-        "kill"
-    };
-    let _ = std::process::Command::new(kill)
-        .args([signal, "--", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    kill_target(&pid.to_string(), signal);
 }
 
-pub fn reclaim_listener(
-    port: u16,
-    expected_binary_substring: &str,
-) -> Result<(), LocalServerError> {
-    let pids = listener_pids(port, expected_binary_substring);
+pub fn reclaim_listener(port: u16, substr: &str) -> Result<(), LocalServerError> {
+    let pids = listener_pids(port, substr);
     if pids.is_empty() {
         return Ok(());
     }
-    for pid in pids {
-        signal_listener(pid, "-TERM");
-    }
+    pids.into_iter().for_each(|p| signal_listener(p, "-TERM"));
     let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
     while Instant::now() < deadline {
-        if listener_pids(port, expected_binary_substring).is_empty() {
+        if listener_pids(port, substr).is_empty() {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    for pid in listener_pids(port, expected_binary_substring) {
-        signal_listener(pid, "-KILL");
-    }
+    listener_pids(port, substr)
+        .into_iter()
+        .for_each(|p| signal_listener(p, "-KILL"));
     std::thread::sleep(Duration::from_millis(100));
-    if listener_pids(port, expected_binary_substring).is_empty() {
-        Ok(())
-    } else {
-        Err(LocalServerError::Spawn(format!(
-            "端口 {port} 上仍有未退出的 {expected_binary_substring}"
-        )))
-    }
+    listener_pids(port, substr)
+        .is_empty()
+        .then_some(())
+        .ok_or_else(|| LocalServerError::Spawn(format!("端口 {port} 上仍有未退出的 {substr}")))
 }
 
 pub(crate) fn is_executable_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| {
-        if !m.is_file() {
-            return false;
-        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            m.permissions().mode() & 0o111 != 0
+            m.is_file() && m.permissions().mode() & 0o111 != 0
         }
         #[cfg(not(unix))]
-        true
+        {
+            m.is_file()
+        }
     })
 }
 
@@ -368,6 +345,7 @@ pub struct LlamaServerCapabilities {
     pub batch_size: bool,
     pub ubatch_size: bool,
     pub cache_reuse: bool,
+    pub cache_ram: bool,
 }
 
 impl LlamaServerCapabilities {
@@ -382,6 +360,7 @@ impl LlamaServerCapabilities {
             batch_size: help.contains("--batch-size"),
             ubatch_size: help.contains("--ubatch-size"),
             cache_reuse: help.contains("--cache-reuse"),
+            cache_ram: help.contains("--cache-ram"),
         }
     }
 }
@@ -390,25 +369,19 @@ pub fn probe_llama_server_capabilities(binary: &Path) -> LlamaServerCapabilities
     static CACHE: OnceLock<StdMutex<HashMap<PathBuf, LlamaServerCapabilities>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| StdMutex::new(HashMap::new()));
     let key = std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
-    if let Some(c) = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-        .cloned()
-    {
-        return c;
+    if let Some(c) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return c.clone();
     }
     let caps = std::process::Command::new(binary)
         .arg("--help")
         .output()
         .ok()
         .map(|o| {
-            let help = format!(
+            LlamaServerCapabilities::from_help_text(&format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&o.stdout),
                 String::from_utf8_lossy(&o.stderr)
-            );
-            LlamaServerCapabilities::from_help_text(&help)
+            ))
         })
         .unwrap_or_default();
     cache
@@ -421,27 +394,22 @@ pub fn probe_llama_server_capabilities(binary: &Path) -> LlamaServerCapabilities
 pub fn resolve_llama_server_binary() -> Option<PathBuf> {
     let explicit = std::env::var("FOLIO_LLAMA_SERVER_BIN")
         .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty());
     let mineru_bin = resolve_mineru_api_binary();
     let mut venvs = Vec::new();
-    for cand in [
+    for v in [
         Some(mineru_bin.clone()),
         std::fs::canonicalize(&mineru_bin).ok(),
     ]
     .into_iter()
     .flatten()
+    .filter_map(|p| p.parent().and_then(Path::parent).map(Path::to_path_buf))
+    .chain([expand_user_path("~/mineru-venv")])
     {
-        if let Some(v) = cand.parent().and_then(Path::parent).map(Path::to_path_buf) {
-            if !venvs.contains(&v) {
-                venvs.push(v);
-            }
+        if !venvs.contains(&v) {
+            venvs.push(v);
         }
-    }
-    let def_venv = expand_user_path("~/mineru-venv");
-    if !venvs.contains(&def_venv) {
-        venvs.push(def_venv);
     }
     let mut bins = vec![
         PathBuf::from("/opt/homebrew/bin"),
@@ -467,10 +435,9 @@ pub(crate) fn resolve_llama_server_binary_in(
         return Some(p.to_path_buf());
     }
     for venv in venv_roots {
-        let Ok(rd) = std::fs::read_dir(venv.join("lib")) else {
-            continue;
-        };
-        let mut py_dirs: Vec<PathBuf> = rd
+        let mut py_dirs: Vec<PathBuf> = std::fs::read_dir(venv.join("lib"))
+            .into_iter()
+            .flatten()
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
@@ -481,11 +448,12 @@ pub(crate) fn resolve_llama_server_binary_in(
             })
             .collect();
         py_dirs.sort();
-        for d in py_dirs {
-            let cand = d.join("site-packages/mineru_llama_cpp/bin/llama-server");
-            if is_executable_file(&cand) {
-                return Some(cand);
-            }
+        if let Some(c) = py_dirs
+            .into_iter()
+            .map(|d| d.join("site-packages/mineru_llama_cpp/bin/llama-server"))
+            .find(|p| is_executable_file(p))
+        {
+            return Some(c);
         }
     }
     bin_dirs
@@ -514,68 +482,62 @@ pub fn resolve_local_vlm_weights(
     requested_model_id: Option<&str>,
     model_dir: &Path,
 ) -> Result<ResolvedVlmWeights, LocalServerError> {
-    let is_real_dir = |p: &Path| {
+    let real_dir = |p: &Path| {
         std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
     };
-    if !is_real_dir(model_dir) {
+    if !real_dir(model_dir) {
         return Err(LocalServerError::MissingWeights(format!(
             "模型目录无效：{}",
             model_dir.display()
         )));
     }
-    let canonical_root = std::fs::canonicalize(model_dir)?;
+    let canon_root = std::fs::canonicalize(model_dir)?;
+    let mut names = vec![profile.model_hub_id.to_string()];
+    if let Some(e) = find_model_entry(profile.model_hub_id) {
+        names.push(e.hf_repo);
+        if let Some(ms) = e.modelscope_repo {
+            names.push(ms);
+        }
+    }
     let mut dirs = Vec::new();
-    let mut add_dir = |name: &str| {
+    for name in &names {
         if let Ok(d) = safe_model_dir_name(name) {
             let p = model_dir.join(d);
             if !dirs.contains(&p) {
                 dirs.push(p);
             }
         }
-    };
-    add_dir(profile.model_hub_id);
-    if let Some(entry) = find_model_entry(profile.model_hub_id) {
-        add_dir(&entry.hf_repo);
-        if let Some(ms) = entry.modelscope_repo.as_deref() {
-            add_dir(ms);
-        }
     }
-
     let (mut models, mut mmprojs) = (Vec::new(), Vec::new());
-    for dir in dirs {
-        if !is_real_dir(&dir)
-            || !std::fs::canonicalize(&dir).is_ok_and(|c| c.starts_with(&canonical_root))
-        {
-            continue;
-        }
+    for dir in dirs.into_iter().filter(|d| {
+        real_dir(d) && std::fs::canonicalize(d).is_ok_and(|c| c.starts_with(&canon_root))
+    }) {
         let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
             .into_iter()
             .flatten()
             .flatten()
             .filter_map(|ent| {
-                let p = ent.path();
+                let (p, name) = (ent.path(), ent.file_name().to_string_lossy().into_owned());
                 let m = std::fs::symlink_metadata(&p).ok()?;
-                let raw_name = ent.file_name().to_string_lossy().into_owned();
-                let low = raw_name.to_ascii_lowercase();
                 if m.file_type().is_symlink()
                     || !m.is_file()
                     || m.len() < 1024
-                    || !low.ends_with(".gguf")
-                    || !is_safe_gguf_quant(&raw_name)
+                    || !name.to_ascii_lowercase().ends_with(".gguf")
+                    || !is_safe_gguf_quant(&name)
                 {
                     return None;
                 }
-                let c = std::fs::canonicalize(&p).ok()?;
-                c.starts_with(&canonical_root).then_some(c)
+                std::fs::canonicalize(&p)
+                    .ok()
+                    .filter(|c| c.starts_with(&canon_root))
             })
             .collect();
         files.sort();
         for f in files {
-            let is_mm = f
-                .file_name()
+            if f.file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(|n| n.to_ascii_lowercase().contains("mmproj"));
-            if is_mm {
+                .is_some_and(|n| n.to_ascii_lowercase().contains("mmproj"))
+            {
                 mmprojs.push(f);
             } else {
                 models.push(f);
@@ -590,8 +552,7 @@ pub fn resolve_local_vlm_weights(
             profile.model_hub_id
         )));
     }
-
-    let pick = |list: &[PathBuf], needle: &str| -> Option<PathBuf> {
+    let pick = |list: &[PathBuf], needle: &str| {
         let low = needle.to_ascii_lowercase();
         list.iter()
             .find(|p| {
@@ -621,15 +582,13 @@ pub fn resolve_local_vlm_weights(
         .and_then(|s| s.to_str())
         .map(|s| s.replace('.', "-"))
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| profile.default_model_id.to_string());
+        .unwrap_or_else(|| profile.default_model_id.into());
     Ok(ResolvedVlmWeights {
         model_path,
         mmproj_path,
         active_model_id,
     })
 }
-
-const FAST_READY_TTL: Duration = Duration::from_secs(30);
 
 pub fn recommended_vlm_parallel(total_mem_mb: u32) -> u32 {
     if total_mem_mb >= 24_576 {
@@ -640,7 +599,6 @@ pub fn recommended_vlm_parallel(total_mem_mb: u32) -> u32 {
         4
     }
 }
-
 pub fn recommended_vlm_ctx(parallel: u32) -> u32 {
     match parallel {
         8.. => 16_384,
@@ -650,32 +608,23 @@ pub fn recommended_vlm_ctx(parallel: u32) -> u32 {
     }
 }
 
-fn detected_host_memory_mb() -> u32 {
+pub fn detected_host_memory_mb() -> u32 {
     static MEM: OnceLock<u32> = OnceLock::new();
     *MEM.get_or_init(|| {
         #[cfg(target_os = "macos")]
+        if let Ok(out) = std::process::Command::new("/usr/sbin/sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
         {
-            if let Ok(out) = std::process::Command::new("/usr/sbin/sysctl")
-                .args(["-n", "hw.memsize"])
-                .output()
-            {
-                if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
-                    let mb = bytes / (1024 * 1024);
-                    if mb > 0 {
-                        return mb.min(u64::from(u32::MAX)) as u32;
-                    }
+            if let Ok(bytes) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
+                let mb = bytes / (1024 * 1024);
+                if mb > 0 {
+                    return mb.min(u64::from(u32::MAX)) as u32;
                 }
             }
         }
         crate::engine::memory_guard::DEFAULT_TOTAL_UNIFIED_MEMORY_MB
     })
-}
-
-fn normalize_requested_model(requested_model_id: Option<&str>) -> Option<String> {
-    requested_model_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
 }
 
 #[derive(Debug, Clone)]
@@ -716,13 +665,22 @@ pub fn build_llama_server_args(
     if caps.kv_unified {
         args.push("--kv-unified".into());
     }
-    let min_tok = profile.min_image_tokens.to_string();
-    let max_tok = profile.max_image_tokens.to_string();
-    for (enabled, flag, val) in [
+    let cache_ram = if detected_host_memory_mb() >= 24_576 {
+        "1024"
+    } else {
+        "512"
+    };
+    let (min_tok, max_tok) = (
+        profile.min_image_tokens.to_string(),
+        profile.max_image_tokens.to_string(),
+    );
+    for (on, flag, val) in [
         (caps.cache_type_k, "-ctk", "q8_0"),
         (caps.cache_type_v, "-ctv", "q8_0"),
         (caps.batch_size, "-b", "2048"),
         (caps.ubatch_size, "-ub", "512"),
+        (caps.cache_reuse, "--cache-reuse", "256"),
+        (caps.cache_ram, "--cache-ram", cache_ram),
         (
             profile.disable_thinking && caps.reasoning_budget,
             "--reasoning-budget",
@@ -739,7 +697,7 @@ pub fn build_llama_server_args(
             max_tok.as_str(),
         ),
     ] {
-        if enabled {
+        if on {
             args.extend([flag.into(), val.into()]);
         }
     }
@@ -804,10 +762,14 @@ impl LocalVlmRuntimeManager {
     pub fn last_stderr_tail(&self) -> Vec<String> {
         self.server.last_stderr_tail()
     }
-    /// Clear the cached fast-path readiness entry so the next `ensure_local_vlm_ready`
-    /// runs a full health check / restart (e.g. after an inference connection error).
     pub fn invalidate_fast_path(&self) {
         *self.fast_ready.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn clear_active(&mut self) {
+        self.active_signature = None;
+        self.active_port.store(0, Ordering::Release);
+        self.invalidate_fast_path();
     }
 
     fn record_fast_ready(
@@ -822,7 +784,7 @@ impl LocalVlmRuntimeManager {
             profile_id,
             model_dir: model_dir.to_path_buf(),
             requested_model,
-            base_url: base_url.to_string(),
+            base_url: base_url.into(),
             weights: weights.clone(),
             verified_at: Instant::now(),
         });
@@ -831,18 +793,14 @@ impl LocalVlmRuntimeManager {
     pub fn is_running(&mut self) -> bool {
         let ok = self.server.is_running();
         if !ok {
-            self.active_signature = None;
-            self.active_port.store(0, Ordering::Release);
-            self.invalidate_fast_path();
+            self.clear_active();
         }
         ok
     }
     pub fn check_exited(&mut self) -> Option<String> {
         let res = self.server.check_exited();
         if res.is_some() {
-            self.active_signature = None;
-            self.active_port.store(0, Ordering::Release);
-            self.invalidate_fast_path();
+            self.clear_active();
         }
         res
     }
@@ -861,7 +819,7 @@ impl LocalVlmRuntimeManager {
     ) -> Option<String> {
         let raw = base_url_override?.trim().trim_end_matches('/');
         let default_url = format!("http://127.0.0.1:{}/v1", profile.default_port);
-        (!raw.is_empty() && !raw.eq_ignore_ascii_case(&default_url)).then(|| raw.to_string())
+        (!raw.is_empty() && !raw.eq_ignore_ascii_case(&default_url)).then(|| raw.into())
     }
 
     fn spawn_prepared(
@@ -872,25 +830,21 @@ impl LocalVlmRuntimeManager {
         caps: &LlamaServerCapabilities,
         port: u16,
     ) -> Result<String, LocalServerError> {
-        let mut launch_profile = *profile;
+        let mut lp = *profile;
         let rec_par = recommended_vlm_parallel(detected_host_memory_mb());
-        if launch_profile.id == "ovis_ocr3" {
-            launch_profile.default_parallel = rec_par;
-            launch_profile.ctx_size = recommended_vlm_ctx(rec_par);
+        lp.default_parallel = if lp.id == "ovis_ocr3" {
+            rec_par
         } else {
-            launch_profile.default_parallel = launch_profile.default_parallel.min(rec_par).max(1);
-            launch_profile.ctx_size = launch_profile
-                .ctx_size
-                .min(recommended_vlm_ctx(launch_profile.default_parallel));
-        }
-        let args = build_llama_server_args(
-            &launch_profile,
-            &weights.model_path,
-            &weights.mmproj_path,
-            port,
-            caps,
-        );
-        self.invalidate_fast_path();
+            lp.default_parallel.min(rec_par).max(1)
+        };
+        lp.ctx_size = if lp.id == "ovis_ocr3" {
+            recommended_vlm_ctx(rec_par)
+        } else {
+            lp.ctx_size.min(recommended_vlm_ctx(lp.default_parallel))
+        };
+        let args =
+            build_llama_server_args(&lp, &weights.model_path, &weights.mmproj_path, port, caps);
+        self.clear_active();
         self.server.spawn(
             binary,
             &args,
@@ -913,20 +867,20 @@ impl LocalVlmRuntimeManager {
 
     pub async fn stop(&mut self) {
         let port = self.active_signature.take().map(|s| s.port);
-        self.active_port.store(0, Ordering::Release);
-        self.invalidate_fast_path();
+        self.clear_active();
         self.server
             .stop(port.map(|p| (p, "llama-server".into())))
             .await;
     }
 
     pub async fn stop_if_idle(&mut self, idle_secs: u64) -> bool {
-        if idle_secs == 0 || !self.is_running() || self.in_flight_count() > 0 {
-            return false;
-        }
         let now = unix_now_ms().max(0) as u64;
-        let last = self.last_used_ms();
-        if last > 0 && now.saturating_sub(last) >= idle_secs.saturating_mul(1_000) {
+        if idle_secs > 0
+            && self.is_running()
+            && self.in_flight_count() == 0
+            && self.last_used_ms() > 0
+            && now.saturating_sub(self.last_used_ms()) >= idle_secs.saturating_mul(1_000)
+        {
             self.stop().await;
             return true;
         }
@@ -936,8 +890,7 @@ impl LocalVlmRuntimeManager {
 
 pub async fn check_llama_server_health(http: &HttpClient, base_url: &str) -> (bool, String) {
     let trimmed = base_url.trim_end_matches('/');
-    let origin = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
-    let url = format!("{origin}/health");
+    let url = format!("{}/health", trimmed.strip_suffix("/v1").unwrap_or(trimmed));
     let Ok(req) = http.request(reqwest::Method::GET, &url) else {
         return (false, format!("invalid health url: {url}"));
     };
@@ -1003,33 +956,32 @@ pub async fn ensure_local_vlm_ready(
     if let Some(ext) =
         LocalVlmRuntimeManager::external_endpoint_override(profile, base_url_override)
     {
-        if http.is_offline_locked() {
-            let parsed = url::Url::parse(&ext)
-                .map_err(|e| LocalServerError::Spawn(format!("端点 URL 无效: {e}")))?;
-            if !is_loopback_or_unix_url(&parsed) {
-                return Err(LocalServerError::Spawn(format!(
-                    "严格离线锁已开启，已阻止连接非本机端点 {ext}"
-                )));
-            }
+        if http.is_offline_locked()
+            && !is_loopback_or_unix_url(
+                &url::Url::parse(&ext)
+                    .map_err(|e| LocalServerError::Spawn(format!("端点 URL 无效: {e}")))?,
+            )
+        {
+            return Err(LocalServerError::Spawn(format!(
+                "严格离线锁已开启，已阻止连接非本机端点 {ext}"
+            )));
         }
-        let active_model_id = requested_model_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(profile.default_model_id)
-            .to_string();
         let weights = ResolvedVlmWeights {
             model_path: PathBuf::new(),
             mmproj_path: PathBuf::new(),
-            active_model_id,
+            active_model_id: requested_model_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(profile.default_model_id)
+                .into(),
         };
-        let guard = manager.lock().await.acquire_in_flight();
-        return Ok((ext, weights, guard));
+        return Ok((ext, weights, manager.lock().await.acquire_in_flight()));
     }
-
-    let req_norm = normalize_requested_model(requested_model_id);
-    // Lock-free-I/O fast path: if already verified within FAST_READY_TTL for the same
-    // `(profile.id, model_dir, requested_model)` and child is still alive, return immediately
-    // with zero `spawn_blocking` FS scans, zero `lifecycle.lock()`, and zero HTTP `/health`.
+    let req_norm = requested_model_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    // Lock-free fast path within FAST_READY_TTL avoids FS scans, lifecycle lock, and /health round-trips.
     if let Ok(mut g) = manager.try_lock() {
         let cached = g
             .fast_ready
@@ -1045,16 +997,12 @@ pub async fn ensure_local_vlm_ready(
             .map(|c| (c.base_url.clone(), c.weights.clone()));
         if let Some((url, weights)) = cached {
             if g.is_running() {
-                let guard = g.acquire_in_flight();
-                return Ok((url, weights, guard));
+                return Ok((url, weights, g.acquire_in_flight()));
             }
         }
     }
-
-    // Resolve weights, binary, and capability probe off the Tokio worker & outside manager.lock().
-    let prof_copy = *profile;
-    let req_owned = req_norm.clone();
-    let model_dir_owned = model_dir.to_path_buf();
+    let (prof_copy, req_owned, model_dir_owned) =
+        (*profile, req_norm.clone(), model_dir.to_path_buf());
     let (weights, binary, caps) = tokio::task::spawn_blocking(move || {
         let weights =
             resolve_local_vlm_weights(&prof_copy, req_owned.as_deref(), &model_dir_owned)?;
@@ -1069,50 +1017,40 @@ pub async fn ensure_local_vlm_ready(
     .await
     .map_err(|e| LocalServerError::Spawn(format!("准备本地视觉引擎失败: {e}")))??;
 
-    // Serialize start/restart/quant-switch lifecycle transitions without holding manager.lock() across I/O.
     let (lifecycle, in_flight_counter) = {
         let g = manager.lock().await;
         (Arc::clone(&g.lifecycle), Arc::clone(&g.in_flight))
     };
-    let _life = tokio::select! {
-        _ = cancel.cancelled() => return Err(LocalServerError::Canceled),
-        guard = lifecycle.lock() => guard,
-    };
-
-    // Running-match path: wait for readiness before ever restarting.
+    let _life = tokio::select! { _ = cancel.cancelled() => return Err(LocalServerError::Canceled), guard = lifecycle.lock() => guard };
     let running_match_url = {
         let mut g = manager.lock().await;
-        if g.is_running() {
-            g.active_signature
-                .as_ref()
-                .filter(|s| {
-                    s.profile_id == profile.id
-                        && s.model_path == weights.model_path
-                        && s.mmproj_path == weights.mmproj_path
-                })
-                .map(|s| format!("http://127.0.0.1:{}/v1", s.port))
-        } else {
-            None
-        }
+        g.is_running()
+            .then(|| {
+                g.active_signature
+                    .as_ref()
+                    .filter(|s| {
+                        s.profile_id == profile.id
+                            && s.model_path == weights.model_path
+                            && s.mmproj_path == weights.mmproj_path
+                    })
+                    .map(|s| format!("http://127.0.0.1:{}/v1", s.port))
+            })
+            .flatten()
     };
-
     if let Some(url) = running_match_url {
-        let healthy = check_llama_server_health(http, &url).await.0
+        if check_llama_server_health(http, &url).await.0
             || wait_vlm_ready_unlocked(manager, http, &url, timeout, cancel.clone())
                 .await
-                .is_ok();
-        if healthy {
+                .is_ok()
+        {
             let g = manager.lock().await;
             g.record_fast_ready(profile.id, model_dir, req_norm, &url, &weights);
-            let guard = g.acquire_in_flight();
-            return Ok((url, weights, guard));
+            return Ok((url, weights, g.acquire_in_flight()));
         }
         if cancel.is_cancelled() {
             return Err(LocalServerError::Canceled);
         }
     }
-
-    // Switching quants/profiles or recovering a dead/unhealthy child: wait for active requests to drain first.
     let drain_deadline = Instant::now() + Duration::from_secs(30);
     while in_flight_counter.load(Ordering::Acquire) > 0 {
         if cancel.is_cancelled() {
@@ -1123,43 +1061,38 @@ pub async fn ensure_local_vlm_ready(
                 "等待当前本地视觉 OCR 请求完成超时，无法切换模型".into(),
             ));
         }
-        tokio::select! {
-            _ = cancel.cancelled() => return Err(LocalServerError::Canceled),
-            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
-        }
+        tokio::select! { _ = cancel.cancelled() => return Err(LocalServerError::Canceled), _ = tokio::time::sleep(Duration::from_millis(25)) => {} }
     }
-
-    // Stop any previous child before reclaiming/binding port.
     {
         let mut g = manager.lock().await;
         if g.is_running() || g.active_signature.is_some() {
             g.stop().await;
         }
     }
-
     let default_port = profile.default_port;
     let port = tokio::task::spawn_blocking(move || -> Result<u16, LocalServerError> {
         if let Err(err) = reclaim_listener(default_port, "llama-server") {
             eprintln!("[local_vlm] reclaim port {default_port} warning: {err}");
         }
-        if TcpListener::bind(("127.0.0.1", default_port)).is_ok() {
-            Ok(default_port)
-        } else {
-            Ok(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
-        }
+        Ok(match TcpListener::bind(("127.0.0.1", default_port)) {
+            Ok(_) => default_port,
+            Err(_) => TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port(),
+        })
     })
     .await
     .map_err(|e| LocalServerError::Spawn(format!("分配本地端口失败: {e}")))??;
 
-    let base_url = {
-        let mut g = manager.lock().await;
-        g.spawn_prepared(profile, &weights, &binary, &caps, port)?
-    };
-    wait_vlm_ready_unlocked(manager, http, &base_url, timeout, cancel).await?;
+    let base_url = manager
+        .lock()
+        .await
+        .spawn_prepared(profile, &weights, &binary, &caps, port)?;
+    if let Err(err) = wait_vlm_ready_unlocked(manager, http, &base_url, timeout, cancel).await {
+        manager.lock().await.stop().await;
+        return Err(err);
+    }
     let g = manager.lock().await;
     g.record_fast_ready(profile.id, model_dir, req_norm, &base_url, &weights);
-    let guard = g.acquire_in_flight();
-    Ok((base_url, weights, guard))
+    Ok((base_url, weights, g.acquire_in_flight()))
 }
 
 #[cfg(test)]
@@ -1170,7 +1103,7 @@ mod tests {
     #[test]
     fn capability_probe_parses_optional_flags_and_gates_cli_args() {
         let full = LlamaServerCapabilities::from_help_text(
-            "--kv-unified\n--reasoning-budget N\n--image-min-tokens N\n--image-max-tokens N\n-ctk, --cache-type-k TYPE\n-ctv, --cache-type-v TYPE\n-b, --batch-size N\n-ub, --ubatch-size N\n--cache-reuse N\n",
+            "--kv-unified\n--reasoning-budget N\n--image-min-tokens N\n--image-max-tokens N\n-ctk, --cache-type-k TYPE\n-ctv, --cache-type-v TYPE\n-b, --batch-size N\n-ub, --ubatch-size N\n--cache-reuse N\n--cache-ram N\n",
         );
         assert!(
             full.kv_unified
@@ -1182,6 +1115,7 @@ mod tests {
                 && full.batch_size
                 && full.ubatch_size
                 && full.cache_reuse
+                && full.cache_ram
         );
         let args_full = build_llama_server_args(
             &OVIS_OCR3_PROFILE,
@@ -1196,6 +1130,8 @@ mod tests {
             "-ctv",
             "-b",
             "-ub",
+            "--cache-reuse",
+            "--cache-ram",
             "--reasoning-budget",
             "--image-min-tokens",
             "--image-max-tokens",
@@ -1206,6 +1142,15 @@ mod tests {
         ] {
             assert!(args_full.contains(&flag.to_string()), "missing {flag}");
         }
+        let reuse_pos = args_full.iter().position(|a| a == "--cache-reuse").unwrap();
+        assert_eq!(args_full[reuse_pos + 1], "256");
+        let ram_pos = args_full.iter().position(|a| a == "--cache-ram").unwrap();
+        let expected_ram = if detected_host_memory_mb() >= 24_576 {
+            "1024"
+        } else {
+            "512"
+        };
+        assert_eq!(args_full[ram_pos + 1], expected_ram);
         let old = LlamaServerCapabilities::from_help_text("--model FILE\n--port N\n");
         let args_old = build_llama_server_args(
             &OVIS_OCR3_PROFILE,
@@ -1220,6 +1165,8 @@ mod tests {
             "-ctv",
             "-b",
             "-ub",
+            "--cache-reuse",
+            "--cache-ram",
             "--reasoning-budget",
             "--image-min-tokens",
             "--image-max-tokens",

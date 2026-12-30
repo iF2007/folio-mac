@@ -6,11 +6,15 @@ pub mod protocol;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use commands::AppState;
+use commands::*;
+use folio_core::providers::local_server::detected_host_memory_mb;
 use folio_core::{
-    default_app_settings, AppSettings, DbHandle, FileDekStore, HttpClient, LocalVlmRuntimeManager,
-    MemoryGuard, MinerULaunchConfig, MinerUManager, PriorityScheduler, SecretVault, TileCache,
+    default_app_settings, recommended_app_safe_limit_mb, recommended_tile_cache_bytes,
+    recommended_vlm_parallel, AppSettings, DbHandle, FileDekStore, HttpClient,
+    LocalVlmRuntimeManager, McpServerConfig, MemoryGuard, MinerULaunchConfig, MinerUManager,
+    PriorityScheduler, SecretVault, TileCache,
 };
 use tauri::Manager;
 
@@ -21,415 +25,340 @@ pub fn run() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .register_asynchronous_uri_scheme_protocol("folio", |ctx, request, responder| {
-            let app_handle = ctx.app_handle().clone();
+        .register_asynchronous_uri_scheme_protocol("folio", |ctx, req, responder| {
+            let app = ctx.app_handle().clone();
             tauri::async_runtime::spawn_blocking(move || {
-                let state = app_handle.state::<AppState>();
-                let opener = |doc_id: &str| {
-                    let path = state
-                        .book_paths
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(doc_id)
-                        .cloned();
-                    if let Some(path) = path {
-                        let _ = state.pdf_backend.open_document(doc_id, &path);
+                let st = app.state::<AppState>();
+                let open = |id: &str| {
+                    if let Some(p) = lock_unpoison(&st.book_paths).get(id).cloned() {
+                        let _ = st.pdf_backend.open_document(id, &p);
                     }
                 };
-                let resp = protocol::handle_folio_protocol_with_opener(
-                    &state.asset_root,
-                    state.pdf_backend.as_ref(),
-                    &state.tile_cache,
-                    request,
-                    Some(&opener),
-                );
-                responder.respond(resp);
+                responder.respond(protocol::handle_folio_protocol_with_opener(
+                    &st.asset_root,
+                    st.pdf_backend.as_ref(),
+                    &st.tile_cache,
+                    req,
+                    Some(&open),
+                ));
             });
         })
         .setup(|app| {
-            let data_dir = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&data_dir)?;
-            let asset_root = data_dir.join("library");
-            std::fs::create_dir_all(&asset_root)?;
-
-            let db = DbHandle::open(data_dir.join("folio.db"))
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
-
-            let initial_settings = tauri::async_runtime::block_on(async {
-                match db.get_setting(commands::SETTINGS_DB_KEY.to_string()).await {
-                    Ok(Some(raw)) => serde_json::from_str::<AppSettings>(&raw)
-                        .unwrap_or_else(|_| default_app_settings()),
-                    _ => default_app_settings(),
-                }
-            });
-            let initial_offline = initial_settings.service_hub.offline_lock;
-
-            // Single-DEK envelope encryption: Keychain on macOS release builds,
-            // 0600 restricted file fallback for dev/ad-hoc/Linux.
-            let secrets = init_secret_vault(db.clone(), &data_dir)
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
-
-            let initial_proxy_password = tauri::async_runtime::block_on(async {
-                secrets
-                    .get_key(folio_core::PROXY_PASSWORD_SECRET_ID)
-                    .await
-                    .ok()
-                    .flatten()
-            });
-
-            let http = match HttpClient::with_proxy(
-                Arc::new(AtomicBool::new(initial_offline)),
-                initial_settings.proxy.clone(),
-                initial_proxy_password,
-            ) {
-                Ok(client) => client,
-                Err(err) => {
-                    tracing::warn!(
-                        error = %folio_core::redact_proxy_credentials(&err.to_string()),
-                        "已保存的自定义代理配置无效，启动时回退为系统代理模式"
-                    );
-                    HttpClient::new(Arc::new(AtomicBool::new(initial_offline)))
-                        .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?
-                }
-            };
-
-            let mineru_home = data_dir.join("mineru");
-            let mut mineru_cfg =
-                MinerULaunchConfig::default_m1_pro_16gb(mineru_home, String::new());
-            mineru_cfg.model_dir = folio_core::default_folio_model_dir();
-            mineru_cfg.offline_lock = initial_offline;
-            mineru_cfg.proxy_env = http.subprocess_proxy_env();
-            let mineru_base_url = mineru_cfg.base_url();
-            let mineru_port = mineru_cfg.port;
-            let mut local_vlm_mgr = LocalVlmRuntimeManager::new();
-            local_vlm_mgr.set_network_policy(initial_offline, http.subprocess_proxy_env());
-            let local_vlm_port = local_vlm_mgr.active_port_handle();
-            #[cfg(target_os = "macos")]
-            let (pdf_backend, macos_pdf): (
-                Arc<dyn folio_core::NativePdfBackend>,
-                Option<Arc<pdf_bridge::MacOsPdfBridge>>,
-            ) = {
-                let bridge = Arc::new(pdf_bridge::MacOsPdfBridge::default());
-                (
-                    Arc::clone(&bridge) as Arc<dyn folio_core::NativePdfBackend>,
-                    Some(bridge),
-                )
-            };
-            #[cfg(not(target_os = "macos"))]
-            let pdf_backend: Arc<dyn folio_core::NativePdfBackend> =
-                Arc::from(pdf_bridge::create_platform_pdf_backend());
-
-            let host_mb =
-                commands::host_memory_mb().unwrap_or(folio_core::DEFAULT_TOTAL_UNIFIED_MEMORY_MB);
-            let local_vlm_parallel = folio_core::recommended_vlm_parallel(host_mb).max(2) as usize;
-
-            app.manage(AppState {
-                db: Arc::new(tokio::sync::RwLock::new(Some(db))),
-                http,
-                secrets: Arc::new(secrets),
-                data_dir,
-                asset_root,
-                mineru_models_root: folio_core::mineru_models_dir(),
-                memory_guard: Arc::new(Mutex::new(detect_memory_guard())),
-                scheduler: PriorityScheduler::new(local_vlm_parallel + 2),
-                mineru: Arc::new(tokio::sync::Mutex::new(MinerUManager::new(mineru_cfg))),
-                local_vlm: Arc::new(tokio::sync::Mutex::new(local_vlm_mgr)),
-                local_vlm_port,
-                mineru_sem: Arc::new(tokio::sync::Semaphore::new(1)),
-                local_vlm_sem: Arc::new(tokio::sync::Semaphore::new(local_vlm_parallel)),
-                mineru_base_url: Arc::new(Mutex::new(mineru_base_url)),
-                mineru_port: Arc::new(AtomicU16::new(mineru_port)),
-                mineru_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
-                mineru_lifecycle_epoch: Arc::new(AtomicU64::new(0)),
-                mineru_start_cancel: Arc::new(Mutex::new(None)),
-                mineru_install_state: Arc::new(Mutex::new(None)),
-                shutdown_once: Arc::new(tokio::sync::OnceCell::new()),
-                pdf_backend,
-                #[cfg(target_os = "macos")]
-                macos_pdf,
-                tile_cache: Arc::new(TileCache::default()),
-                dict_cache: Arc::new(Mutex::new(HashMap::new())),
-                mcp_config: Arc::new(Mutex::new(folio_core::McpServerConfig::default())),
-                mcp_server: Arc::new(tokio::sync::Mutex::new(None)),
-                download_tokens: Arc::new(Mutex::new(HashMap::new())),
-                model_ops_lock: Arc::new(Mutex::new(HashMap::new())),
-                pack_sync: Arc::new(Mutex::new(())),
-                book_paths: Arc::new(Mutex::new(HashMap::new())),
-                source_bytes: Mutex::new(None),
-                settings_cache: Arc::new(tokio::sync::RwLock::new(None)),
-                mineru_tiers_cache: Arc::new(Mutex::new(None)),
-            });
+            let state = build_app_state(app.path().app_data_dir()?)?;
+            app.manage(state);
             #[cfg(unix)]
-            {
-                let sig_handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    use tokio::signal::unix::{signal, SignalKind};
-                    let mut sigterm = signal(SignalKind::terminate()).ok();
-                    let mut sigint = signal(SignalKind::interrupt()).ok();
-                    match (sigterm.as_mut(), sigint.as_mut()) {
-                        (Some(term), Some(int)) => {
-                            tokio::select! {
-                                _ = term.recv() => {
-                                    tracing::info!("收到 SIGTERM，开始清理子进程并退出");
-                                }
-                                _ = int.recv() => {
-                                    tracing::info!("收到 SIGINT，开始清理子进程并退出");
-                                }
-                            }
-                        }
-                        (Some(term), None) => {
-                            let _ = term.recv().await;
-                        }
-                        (None, Some(int)) => {
-                            let _ = int.recv().await;
-                        }
-                        (None, None) => return,
-                    }
-                    let state = sig_handle.state::<AppState>();
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_millis(2_000),
-                        commands::shutdown_app_state(&state),
-                    )
-                    .await;
-                    std::process::exit(0);
-                });
-            }
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                parse_worker::bootstrap_runtime(handle).await;
-            });
+            spawn_signal_shutdown(app.handle().clone());
+            let h = app.handle().clone();
+            tauri::async_runtime::spawn(async move { parse_worker::bootstrap_runtime(h).await });
             fit_main_window_to_work_area(app.handle(), false);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::get_settings,
-            commands::save_settings,
-            commands::set_offline_lock,
-            commands::get_presets,
-            commands::list_providers,
-            commands::list_ocr_engine_descriptors,
-            commands::get_secret_status,
-            commands::set_secret,
-            commands::delete_secret,
-            commands::get_app_info,
-            commands::check_app_update,
-            commands::install_app_update,
-            commands::open_release_page,
-            commands::get_memory_budget,
-            commands::list_model_catalog,
-            commands::set_model_source,
-            commands::set_pypi_mirror,
-            commands::open_model_dir,
-            commands::reveal_model_in_finder,
-            commands::install_mineru,
-            commands::cancel_mineru_install,
-            commands::download_model,
-            commands::delete_model,
-            commands::cancel_model_download,
-            commands::list_parse_jobs,
-            commands::cancel_parse_job,
-            commands::update_viewport_priority,
-            commands::get_setup_status,
-            commands::check_mineru_health,
-            commands::start_mineru,
-            commands::stop_mineru,
-            commands::workspace::get_native_pdf_available,
-            commands::workspace::list_books,
-            commands::workspace::import_book,
-            commands::workspace::delete_book,
-            commands::workspace::update_book_progress,
-            commands::workspace::get_book_blocks,
-            commands::workspace::list_page_snapshots,
-            commands::workspace::get_snapshot_payload,
-            commands::workspace::reparse_page,
-            commands::workspace::get_book_native_blocks,
-            commands::workspace::get_book_toc,
-            commands::workspace::get_epub_chapter,
-            commands::workspace::test_provider_connection,
-            commands::workspace::check_chat_readiness,
-            commands::workspace::list_conversations,
-            commands::workspace::list_messages,
-            commands::workspace::delete_conversation,
-            commands::workspace::ask_companion,
-            commands::workspace::translate_blocks,
-            commands::workspace::list_excerpts,
-            commands::workspace::save_excerpt,
-            commands::workspace::delete_excerpt,
-            commands::workspace::export_excerpts_to_file,
-            commands::workspace::list_dictionaries,
-            commands::workspace::add_dictionary,
-            commands::workspace::remove_dictionary,
-            commands::workspace::lookup_word,
-            commands::workspace::parse_benchmark_log,
-            commands::workspace::compare_benchmark_reports,
-            commands::workspace::export_backup,
-            commands::workspace::restore_backup,
-            commands::workspace::get_mcp_config,
-            commands::workspace::set_mcp_config,
+            get_settings,
+            save_settings,
+            set_offline_lock,
+            get_presets,
+            list_providers,
+            list_ocr_engine_descriptors,
+            get_secret_status,
+            set_secret,
+            delete_secret,
+            get_app_info,
+            check_app_update,
+            install_app_update,
+            open_release_page,
+            get_memory_budget,
+            list_model_catalog,
+            set_model_source,
+            set_pypi_mirror,
+            open_model_dir,
+            reveal_model_in_finder,
+            install_mineru,
+            cancel_mineru_install,
+            download_model,
+            delete_model,
+            cancel_model_download,
+            list_parse_jobs,
+            cancel_parse_job,
+            update_viewport_priority,
+            get_setup_status,
+            check_mineru_health,
+            start_mineru,
+            stop_mineru,
+            get_native_pdf_available,
+            list_books,
+            import_book,
+            delete_book,
+            update_book_progress,
+            get_book_blocks,
+            list_page_snapshots,
+            get_snapshot_payload,
+            reparse_page,
+            get_book_native_blocks,
+            get_book_toc,
+            get_epub_chapter,
+            test_provider_connection,
+            check_chat_readiness,
+            list_conversations,
+            list_messages,
+            delete_conversation,
+            ask_companion,
+            translate_blocks,
+            list_excerpts,
+            save_excerpt,
+            delete_excerpt,
+            export_excerpts_to_file,
+            list_dictionaries,
+            add_dictionary,
+            remove_dictionary,
+            lookup_word,
+            parse_benchmark_log,
+            compare_benchmark_reports,
+            export_backup,
+            restore_backup,
+            get_mcp_config,
+            set_mcp_config,
         ])
         .build(tauri::generate_context!())
         .expect("Folio 启动失败")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Ready) {
                 fit_main_window_to_work_area(app, true);
-            }
-            if matches!(event, tauri::RunEvent::Exit) {
-                let state = app.state::<AppState>();
+            } else if matches!(event, tauri::RunEvent::Exit) {
+                let st = app.state::<AppState>();
                 tauri::async_runtime::block_on(async {
-                    let _ = tokio::time::timeout(
-                        std::time::Duration::from_millis(2_000),
-                        commands::shutdown_app_state(&state),
-                    )
-                    .await;
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(2_000), shutdown_app_state(&st))
+                            .await;
                 });
             }
         });
 }
 
-static COLD_LAUNCH_WINDOW_FITTED: AtomicBool = AtomicBool::new(false);
-
-/// Compute the initial physical window frame `(x, y, inner_w, inner_h)` so the main window
-/// fills 100% of the monitor work area's vertical height (`outer_h == work_h`, `y == work_y`)
-/// while preserving current width clamped to `work_w` and compensating for any window chrome delta.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn compute_initial_window_frame_phys(
-    work_x: i32,
-    work_y: i32,
-    work_w: u32,
-    work_h: u32,
-    cur_inner_w: u32,
-    cur_x: i32,
-    chrome_w: u32,
-    chrome_h: u32,
-) -> (i32, i32, u32, u32) {
-    let max_inner_w = work_w.saturating_sub(chrome_w).max(1);
-    let next_inner_w = cur_inner_w.clamp(1, max_inner_w);
-    let next_outer_w = next_inner_w.saturating_add(chrome_w).min(work_w.max(1));
-    let next_inner_h = work_h.saturating_sub(chrome_h).max(1);
-    let max_x = work_x.saturating_add(work_w.saturating_sub(next_outer_w) as i32);
-    let next_x = if cur_x < work_x {
-        work_x
-    } else if cur_x > max_x {
-        max_x
-    } else {
-        cur_x
+fn build_app_state(data_dir: std::path::PathBuf) -> Result<AppState, Box<dyn std::error::Error>> {
+    let asset_root = data_dir.join("library");
+    std::fs::create_dir_all(&asset_root)?;
+    let db = DbHandle::open(data_dir.join("folio.db"))?;
+    let init = tauri::async_runtime::block_on(async {
+        db.get_setting(SETTINGS_DB_KEY.into())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| serde_json::from_str::<AppSettings>(&r).ok())
+            .unwrap_or_else(default_app_settings)
+    });
+    let offline = init.service_hub.offline_lock;
+    let secrets = init_secret_vault(db.clone(), &data_dir)?;
+    let pw = tauri::async_runtime::block_on(async {
+        secrets
+            .get_key(folio_core::PROXY_PASSWORD_SECRET_ID)
+            .await
+            .ok()
+            .flatten()
+    });
+    let http = HttpClient::with_proxy(Arc::new(AtomicBool::new(offline)), init.proxy.clone(), pw)
+        .or_else(|e| {
+            tracing::warn!(error = %folio_core::redact_proxy_credentials(&e.to_string()), "代理配置无效，回退为系统代理");
+            HttpClient::new(Arc::new(AtomicBool::new(offline)))
+        })?;
+    let mut mcfg = MinerULaunchConfig::default_m1_pro_16gb(data_dir.join("mineru"), String::new());
+    mcfg.model_dir = folio_core::default_folio_model_dir();
+    mcfg.offline_lock = offline;
+    mcfg.proxy_env = http.subprocess_proxy_env();
+    let (m_url, m_port) = (mcfg.base_url(), mcfg.port);
+    let mut vlm_mgr = LocalVlmRuntimeManager::new();
+    vlm_mgr.set_network_policy(offline, http.subprocess_proxy_env());
+    let vlm_port = vlm_mgr.active_port_handle();
+    #[cfg(target_os = "macos")]
+    let (pdf_backend, macos_pdf) = {
+        let b = Arc::new(pdf_bridge::MacOsPdfBridge::default());
+        (
+            Arc::clone(&b) as Arc<dyn folio_core::NativePdfBackend>,
+            Some(b),
+        )
     };
-    (next_x, work_y, next_inner_w, next_inner_h)
+    #[cfg(not(target_os = "macos"))]
+    let pdf_backend: Arc<dyn folio_core::NativePdfBackend> =
+        Arc::from(pdf_bridge::create_platform_pdf_backend());
+    let host_mb = detected_host_memory_mb();
+    let vlm_par = recommended_vlm_parallel(host_mb).max(2) as usize;
+    Ok(AppState {
+        db: Arc::new(tokio::sync::RwLock::new(Some(db))),
+        http,
+        secrets: Arc::new(secrets),
+        data_dir,
+        asset_root,
+        mineru_models_root: folio_core::mineru_models_dir(),
+        memory_guard: Arc::new(Mutex::new(memory_guard_for_host_mb(host_mb))),
+        scheduler: PriorityScheduler::new(vlm_par + 2),
+        mineru: Arc::new(tokio::sync::Mutex::new(MinerUManager::new(mcfg))),
+        local_vlm: Arc::new(tokio::sync::Mutex::new(vlm_mgr)),
+        local_vlm_port: vlm_port,
+        mineru_sem: Arc::new(tokio::sync::Semaphore::new(1)),
+        local_vlm_sem: Arc::new(tokio::sync::Semaphore::new(vlm_par)),
+        mineru_base_url: Arc::new(Mutex::new(m_url)),
+        mineru_port: Arc::new(AtomicU16::new(m_port)),
+        mineru_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
+        mineru_lifecycle_epoch: Arc::new(AtomicU64::new(0)),
+        mineru_start_cancel: Arc::new(Mutex::new(None)),
+        mineru_install_state: Arc::new(Mutex::new(None)),
+        shutdown_once: Arc::new(tokio::sync::OnceCell::new()),
+        pdf_backend,
+        #[cfg(target_os = "macos")]
+        macos_pdf,
+        tile_cache: Arc::new(TileCache::new(recommended_tile_cache_bytes(u64::from(
+            host_mb,
+        )))),
+        dict_cache: Arc::new(Mutex::new(HashMap::new())),
+        mcp_config: Arc::new(Mutex::new(McpServerConfig::default())),
+        mcp_server: Arc::new(tokio::sync::Mutex::new(None)),
+        download_tokens: Arc::new(Mutex::new(HashMap::new())),
+        model_ops_lock: Arc::new(Mutex::new(HashMap::new())),
+        pack_sync: Arc::new(Mutex::new(())),
+        book_paths: Arc::new(Mutex::new(HashMap::new())),
+        source_bytes: Mutex::new(None),
+        settings_cache: Arc::new(tokio::sync::RwLock::new(None)),
+        engine_cfg_cache: Arc::new(Mutex::new(None)),
+        mineru_tiers_cache: Arc::new(Mutex::new(None)),
+    })
 }
 
-fn fit_main_window_to_work_area(app: &tauri::AppHandle, mark_ready_done: bool) {
-    if mark_ready_done && COLD_LAUNCH_WINDOW_FITTED.load(Ordering::Acquire) {
+#[cfg(unix)]
+fn spawn_signal_shutdown(sig_handle: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (t, i) = (
+            signal(SignalKind::terminate()).ok(),
+            signal(SignalKind::interrupt()).ok(),
+        );
+        match (t, i) {
+            (Some(mut t), Some(mut i)) => tokio::select! {
+                _ = t.recv() => tracing::info!("收到 SIGTERM，开始清理子进程并退出"),
+                _ = i.recv() => tracing::info!("收到 SIGINT，开始清理子进程并退出"),
+            },
+            (Some(mut s), None) | (None, Some(mut s)) => {
+                let _ = s.recv().await;
+            }
+            (None, None) => return,
+        }
+        let st = sig_handle.state::<AppState>();
+        let _ = tokio::time::timeout(Duration::from_millis(2_000), shutdown_app_state(&st)).await;
+        std::process::exit(0);
+    });
+}
+
+static COLD_LAUNCH_WINDOW_FITTED: AtomicBool = AtomicBool::new(false);
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_initial_window_frame_phys(
+    wx: i32,
+    wy: i32,
+    ww: u32,
+    wh: u32,
+    cur_iw: u32,
+    cur_x: i32,
+    cw: u32,
+    ch: u32,
+) -> (i32, i32, u32, u32) {
+    let iw = cur_iw.clamp(1, ww.saturating_sub(cw).max(1));
+    let max_x = wx.saturating_add(ww.saturating_sub(iw.saturating_add(cw).min(ww.max(1))) as i32);
+    (
+        cur_x.clamp(wx, max_x.max(wx)),
+        wy,
+        iw,
+        wh.saturating_sub(ch).max(1),
+    )
+}
+
+fn fit_main_window_to_work_area(app: &tauri::AppHandle, mark_done: bool) {
+    if mark_done && COLD_LAUNCH_WINDOW_FITTED.load(Ordering::Acquire) {
         return;
     }
-    let Some(window) = app.get_webview_window("main") else {
+    let Some(win) = app.get_webview_window("main") else {
         return;
     };
-    let monitor = window
+    let Some(mon) = win
         .current_monitor()
         .ok()
         .flatten()
-        .or_else(|| window.primary_monitor().ok().flatten());
-    let Some(monitor) = monitor else {
+        .or_else(|| win.primary_monitor().ok().flatten())
+    else {
         return;
     };
-    let work = monitor.work_area();
-    if work.size.width < 320 || work.size.height < 240 {
+    let w = mon.work_area();
+    if w.size.width < 320 || w.size.height < 240 {
         return;
     }
-    let Ok(outer) = window.outer_size() else {
+    let (Ok(out), Ok(inn), Ok(pos)) = (win.outer_size(), win.inner_size(), win.outer_position())
+    else {
         return;
     };
-    let Ok(inner) = window.inner_size() else {
-        return;
-    };
-    let Ok(pos) = window.outer_position() else {
-        return;
-    };
-    let chrome_w = outer.width.saturating_sub(inner.width);
-    let chrome_h = outer.height.saturating_sub(inner.height);
-    let (next_x, next_y, next_inner_w, next_inner_h) = compute_initial_window_frame_phys(
-        work.position.x,
-        work.position.y,
-        work.size.width,
-        work.size.height,
-        inner.width,
+    let (nx, ny, nw, nh) = compute_initial_window_frame_phys(
+        w.position.x,
+        w.position.y,
+        w.size.width,
+        w.size.height,
+        inn.width,
         pos.x,
-        chrome_w,
-        chrome_h,
+        out.width.saturating_sub(inn.width),
+        out.height.saturating_sub(inn.height),
     );
-    // Move to the top of the work area BEFORE resizing so macOS AppKit does not clamp
-    // the expanded height against the pre-move centered `y` coordinate, then re-assert
-    // position after resize.
-    let target_pos = tauri::PhysicalPosition::new(next_x, next_y);
-    let pos_ok = window.set_position(target_pos).is_ok();
-    let size_ok = window
-        .set_size(tauri::PhysicalSize::new(next_inner_w, next_inner_h))
-        .is_ok();
-    let reassert_ok = window.set_position(target_pos).is_ok();
-    if mark_ready_done && pos_ok && size_ok && reassert_ok {
+    let tp = tauri::PhysicalPosition::new(nx, ny);
+    // Move to work-area top before resizing so AppKit does not clamp height against centered `y`.
+    if win.set_position(tp).is_ok()
+        && win.set_size(tauri::PhysicalSize::new(nw, nh)).is_ok()
+        && win.set_position(tp).is_ok()
+        && mark_done
+    {
         COLD_LAUNCH_WINDOW_FITTED.store(true, Ordering::Release);
     }
 }
 
-fn detect_memory_guard() -> MemoryGuard {
-    let total_mb = commands::host_memory_mb().unwrap_or(16_384);
-    memory_guard_for_host_mb(total_mb)
-}
-
 fn memory_guard_for_host_mb(total_mb: u32) -> MemoryGuard {
-    let safe_mb = folio_core::recommended_app_safe_limit_mb(total_mb);
-    let profile = commands::device_profile_for_host_mb(total_mb);
-    MemoryGuard::with_budget(profile, total_mb, safe_mb, 90)
+    MemoryGuard::with_budget(
+        device_profile_for_host_mb(total_mb),
+        total_mb,
+        recommended_app_safe_limit_mb(total_mb),
+        90,
+    )
 }
 
 fn init_secret_vault(
     db: DbHandle,
     data_dir: &std::path::Path,
 ) -> Result<SecretVault, folio_core::SecretError> {
+    let dek_path = data_dir.join("master.dek");
     #[cfg(all(target_os = "macos", not(debug_assertions)))]
     {
+        let marker = data_dir.join(".keychain_vault");
         let store = folio_core::KeychainDekStore::new("com.folio-mac.app", "master-dek-v1");
         match SecretVault::open(db.clone(), &store) {
-            Ok(vault) => return Ok(vault),
+            Ok(v) => {
+                let _ = std::fs::write(&marker, b"1");
+                return Ok(v);
+            }
             Err(err) => {
-                tracing::error!(
-                    error = %err,
-                    "macOS 钥匙串访问失败，无法加载主密钥（DEK）"
-                );
-                let has_existing_secrets =
-                    match tauri::async_runtime::block_on(db.list_secret_ids()) {
-                        Ok(ids) => !ids.is_empty(),
-                        Err(db_err) => {
-                            tracing::error!(
-                                error = %db_err,
-                                "检查 secrets 表状态失败，拒绝回退到文件主密钥"
-                            );
-                            return Err(err);
-                        }
-                    };
-                let file_dek_path = data_dir.join("master.dek");
-                let allow_file_dek =
-                    std::env::var("FOLIO_ALLOW_FILE_DEK").ok().as_deref() == Some("1");
-                if has_existing_secrets && !file_dek_path.is_file() && !allow_file_dek {
-                    tracing::error!(
-                        "数据库已存在加密密钥，拒绝生成新的文件主密钥以免造成混合 DEK 损坏"
-                    );
+                let has_secrets = match tauri::async_runtime::block_on(db.list_secret_ids()) {
+                    Ok(ids) => !ids.is_empty(),
+                    Err(e) => {
+                        tracing::error!(error = %e, "检查 secrets 表失败");
+                        return Err(err);
+                    }
+                };
+                let allow = std::env::var("FOLIO_ALLOW_FILE_DEK").ok().as_deref() == Some("1");
+                let (has_dek, kc_only) = (dek_path.is_file(), marker.exists());
+                if !allow && (kc_only || (has_secrets && !has_dek)) {
+                    tracing::error!(error = %err, kc_only, has_secrets, has_dek, "拒绝创建不匹配的 master.dek");
                     return Err(err);
                 }
-                // Ad-hoc signed alpha builds change identity across installs, so Keychain
-                // often rejects the previous item. Reuse an existing master.dek, honor
-                // FOLIO_ALLOW_FILE_DEK=1, or create a file DEK when the secrets table is empty.
-                tracing::warn!("钥匙串不可用，回退到受限权限文件主密钥");
-                let _ = err;
+                tracing::warn!(error = %err, has_dek, "钥匙串不可用，回退文件主密钥（可设 FOLIO_ALLOW_FILE_DEK=1）");
             }
         }
     }
-    let file_store = FileDekStore::new(data_dir.join("master.dek"));
-    SecretVault::open(db, &file_store)
+    SecretVault::open(db, &FileDekStore::new(dek_path))
 }
 
 #[cfg(test)]

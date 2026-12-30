@@ -23,7 +23,8 @@ pub use core::http::{
 };
 pub use core::ocr_engine::{
     normalize_dpi_for_engine, normalize_tier_for_engine, ocr_engine_descriptor,
-    ocr_engine_descriptors, OcrEngineDescriptor, OcrParseProfileOption,
+    ocr_engine_descriptor_for, ocr_engine_descriptors, ocr_engine_descriptors_for,
+    OcrEngineDescriptor, OcrParseProfileOption,
 };
 pub use core::presets::{
     active_cloud_count, default_app_settings, default_service_hub_config, local_runtime_presets,
@@ -40,8 +41,8 @@ pub use core::secrets::{
 };
 pub use core::setup::{
     inspect_local_runtime, inspect_local_runtime_for_mirror, inspect_local_runtime_with_sync,
-    required_mineru_model_ids, resolve_install_command_spec, LocalRuntimeStatus, MinerUInstallPlan,
-    SetupDownloadItem,
+    invalidate_runtime_probe_cache, required_mineru_model_ids, resolve_install_command_spec,
+    LocalRuntimeStatus, MinerUInstallPlan, SetupDownloadItem,
 };
 pub use core::types::{
     default_proxy_port, default_translation_target_lang, AppSettings, BlockType, CapabilityId,
@@ -68,7 +69,8 @@ pub use engine::bench::{
 };
 pub use engine::dict::{adler32, DictEntry, DictError, MdxDictionary, MAX_LINK_DEPTH};
 pub use engine::epub::{
-    extract_epub_chapter_at, extract_epub_chapters, EpubChapter, EpubError, MAX_EPUB_CHAPTER_BYTES,
+    extract_epub_chapter_at, extract_epub_chapters, extract_epub_toc_fast, EpubChapter, EpubError,
+    MAX_EPUB_CHAPTER_BYTES,
 };
 pub use engine::mcp::{
     handle_mcp_jsonrpc, is_loopback_bind_addr, mcp_tools_list, start_mcp_http_server,
@@ -83,9 +85,10 @@ pub use engine::memory_guard::{
 };
 pub use engine::pdf_native::{
     dark_filter_preserve_images, encode_png_rgba, normalize_pdf_rect_to_top_left, parse_tile_query,
-    validate_doc_id, FallbackPdfBackend, NativePdfBackend, PdfNativeError, PdfPageInfo,
-    PdfTocEntry, RenderedImage, TileCache, TileCacheKey, TileCacheStats, TileRequest, TileResult,
-    DEFAULT_TILE_CACHE_BYTES, MAX_TILE_BYTES, MAX_TILE_EDGE_PX,
+    recommended_tile_cache_bytes, validate_doc_id, FallbackPdfBackend, NativePdfBackend,
+    PdfNativeError, PdfPageInfo, PdfTocEntry, RenderedImage, TileCache, TileCacheKey,
+    TileCacheStats, TileRequest, TileResult, DEFAULT_TILE_CACHE_BYTES, MAX_TILE_BYTES,
+    MAX_TILE_EDGE_PX,
 };
 pub use engine::rag::{
     binary_hamming_distance, cosine_f32_f16, encode_vector_f16_and_binary, f16_bits_to_f32,
@@ -116,11 +119,12 @@ pub use providers::llm::{
     StreamEvent, ThinkingMode, VisionLlmOcrDriver,
 };
 pub use providers::local_server::{
-    build_llama_server_args, check_llama_server_health, ensure_local_vlm_ready,
-    probe_llama_server_capabilities, reclaim_listener, recommended_vlm_ctx,
+    build_llama_server_args, check_llama_server_health, detected_host_memory_mb,
+    ensure_local_vlm_ready, probe_llama_server_capabilities, reclaim_listener, recommended_vlm_ctx,
     recommended_vlm_parallel, resolve_llama_server_binary, resolve_local_vlm_weights,
-    wait_vlm_ready_unlocked, LlamaServerCapabilities, LoadedVlmSignature, LocalServerError,
-    LocalVlmRuntimeManager, ManagedLocalServer, ResolvedVlmWeights, VlmInFlightGuard,
+    signal_process_group, wait_vlm_ready_unlocked, LlamaServerCapabilities, LoadedVlmSignature,
+    LocalServerError, LocalVlmRuntimeManager, ManagedLocalServer, ResolvedVlmWeights,
+    VlmInFlightGuard,
 };
 pub use providers::mineru::{
     build_mineru_api_args, build_mineru_env, check_mineru_health_endpoint,
@@ -133,10 +137,10 @@ pub use providers::model_hub::{
     clear_mineru_deleted_marker, default_folio_model_dir, delete_installed_model,
     download_verified_file, download_verified_file_with_progress, ensure_mineru_complete_manifests,
     existing_download_outcome_checked, expand_user_path, find_model_entry,
-    has_mineru_deleted_marker, is_mineru_manifest_pack, is_mineru_pack, is_model_file_ready,
-    is_model_installed, is_safe_gguf_quant, legacy_folio_model_dir,
-    list_model_catalog_status_with_mineru, mineru_deleted_marker_path, mineru_home_dir,
-    mineru_models_dir, mirror_env_vars, model_capability_meta, model_registry,
+    has_mineru_deleted_marker, is_disallowed_reveal_extension, is_mineru_manifest_pack,
+    is_mineru_pack, is_model_file_ready, is_model_installed, is_safe_gguf_quant,
+    legacy_folio_model_dir, list_model_catalog_status_with_mineru, mineru_deleted_marker_path,
+    mineru_home_dir, mineru_models_dir, mirror_env_vars, model_capability_meta, model_registry,
     resolve_download_url, resolve_installed_model_dir, resolve_model_target_path,
     safe_model_dir_name, sync_mineru_packs, sync_mineru_packs_from_sources,
     validate_model_filename, write_mineru_deleted_marker, DeleteModelOutcome, DownloadOutcome,
@@ -145,11 +149,11 @@ pub use providers::model_hub::{
 };
 pub use providers::ocr::{
     apply_source_transform_bbox, clean_truncated_repeats, extract_mineru_zip,
-    has_visual_table_grid, interpolate_unaligned_bboxes, is_placeholder_rect, normalize_azure_v4,
-    normalize_llamaparse_bbox, normalize_llamaparse_v2, normalize_mistral_ocr_4_1,
-    normalize_paddleocr_vl, normalize_reducto_parse, normalize_textin_xparse,
-    parse_docvortex_middle_json, parse_ovis_markdown_blocks, parse_ovis_structured_blocks,
-    repair_inline_math_from_native, repair_ocr_recognition_text,
+    has_uncovered_ink_region, has_visual_table_grid, interpolate_unaligned_bboxes,
+    is_placeholder_rect, normalize_azure_v4, normalize_llamaparse_bbox, normalize_llamaparse_v2,
+    normalize_mistral_ocr_4_1, normalize_paddleocr_vl, normalize_reducto_parse,
+    normalize_textin_xparse, parse_docvortex_middle_json, parse_ovis_markdown_blocks,
+    parse_ovis_structured_blocks, repair_inline_math_from_native, repair_ocr_recognition_text,
     repair_parsed_document_from_native, repair_parsed_document_ocr_text,
     validate_llamaparse_tier_version, validate_mineru_filename, validate_mistral_ocr_model,
     validate_textin_dpi, vlm_ocr_profile, BboxAligner, DocumentParser, ExtractedMinerUZip,

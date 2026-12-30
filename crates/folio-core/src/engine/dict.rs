@@ -1,9 +1,9 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use flate2::read::ZlibDecoder;
 use memmap2::Mmap;
@@ -12,12 +12,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::core::decode_html_entities;
+use crate::engine::pdf_native::ByteLruCache;
 
-/// Maximum depth for following `@@@LINK=` redirect chains (prevents cycles).
 pub const MAX_LINK_DEPTH: usize = 8;
-/// Bounded decompression cap per block (16 MiB) to prevent decompression bombs.
 pub const MAX_DICT_BLOCK_BYTES: usize = 16 * 1024 * 1024;
-/// Bounded LRU cache limits for decompressed record blocks (avoids repeated zlib decompression).
 const MAX_CACHED_RECORD_BLOCKS: usize = 64;
 const MAX_RECORD_CACHE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -56,13 +54,11 @@ struct DictHeader {
     utf16: bool,
     encrypted: u32,
 }
-
 #[derive(Debug, Clone, Copy)]
 struct KeyLocation {
     record_offset: u64,
     record_end: u64,
 }
-
 #[derive(Debug, Clone, Copy)]
 struct RecordBlockMeta {
     comp_size: u64,
@@ -71,93 +67,45 @@ struct RecordBlockMeta {
     decomp_start: u64,
 }
 
-#[derive(Default)]
-struct RecordBlockCache {
-    bytes_used: usize,
-    order: VecDeque<usize>,
-    blocks: HashMap<usize, Vec<u8>>,
-}
-
-impl RecordBlockCache {
-    fn get(&mut self, block_idx: usize) -> Option<&[u8]> {
-        if !self.blocks.contains_key(&block_idx) {
-            return None;
-        }
-        if self.order.back().copied() != Some(block_idx) {
-            if let Some(pos) = self.order.iter().position(|&idx| idx == block_idx) {
-                self.order.remove(pos);
-            }
-            self.order.push_back(block_idx);
-        }
-        self.blocks.get(&block_idx).map(Vec::as_slice)
-    }
-
-    fn insert(&mut self, block_idx: usize, data: Vec<u8>) {
-        let len = data.len();
-        if len > MAX_RECORD_CACHE_BYTES / 2 {
-            return;
-        }
-        if let Some(prev) = self.blocks.remove(&block_idx) {
-            self.bytes_used = self.bytes_used.saturating_sub(prev.len());
-            if let Some(pos) = self.order.iter().position(|&idx| idx == block_idx) {
-                self.order.remove(pos);
-            }
-        }
-        while self.blocks.len() >= MAX_CACHED_RECORD_BLOCKS
-            || self.bytes_used + len > MAX_RECORD_CACHE_BYTES
-        {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(evicted) = self.blocks.remove(&oldest) {
-                self.bytes_used = self.bytes_used.saturating_sub(evicted.len());
-            }
-        }
-        self.bytes_used += len;
-        self.order.push_back(block_idx);
-        self.blocks.insert(block_idx, data);
-    }
-}
-
-/// Clean-room pure Rust read-only `.mdx` (v1.2 / v2.0) dictionary reader backed by `memmap2`.
 pub struct MdxDictionary {
     mmap: Mmap,
     header: DictHeader,
     entries: HashMap<String, (String, KeyLocation)>,
     record_blocks: Vec<RecordBlockMeta>,
     total_decomp: u64,
-    record_cache: Mutex<RecordBlockCache>,
+    record_cache: Mutex<ByteLruCache<usize, Arc<[u8]>>>,
+}
+
+fn fmt_err(msg: &str) -> DictError {
+    DictError::InvalidFormat(msg.into())
+}
+fn checked_end(pos: usize, len: u64, limit: usize, msg: &str) -> Result<usize, DictError> {
+    let end = pos.checked_add(len as usize).ok_or_else(|| fmt_err(msg))?;
+    (end <= limit).then_some(end).ok_or_else(|| fmt_err(msg))
 }
 
 impl MdxDictionary {
     pub fn open(path: &Path) -> Result<Self, DictError> {
         let file = File::open(path)?;
-        // SAFETY: read-only file mapping for immutable dictionary inspection.
-        let mmap = unsafe { Mmap::map(&file)? };
-        Self::from_mmap(mmap)
+        // SAFETY: read-only mapping for immutable dictionary inspection.
+        Self::from_mmap(unsafe { Mmap::map(&file)? })
     }
 
     fn from_mmap(mmap: Mmap) -> Result<Self, DictError> {
         let buf: &[u8] = &mmap;
         if buf.len() < 8 {
-            return Err(DictError::InvalidFormat("文件长度不足".into()));
+            return Err(fmt_err("文件长度不足"));
         }
-
-        let header_len = read_u32_be(buf, 0)? as usize;
-        let header_end = 4usize
-            .checked_add(header_len)
-            .ok_or_else(|| DictError::InvalidFormat("头部长度溢出".into()))?;
-        if header_end + 4 > buf.len() {
-            return Err(DictError::InvalidFormat("头部越界".into()));
-        }
-        let header_bytes = &buf[4..header_end];
-        let header_checksum = read_u32_le(buf, header_end)?;
-        if adler32(header_bytes) != header_checksum {
+        let header_end = checked_end(
+            4,
+            read_u32_be(buf, 0)? as u64,
+            buf.len().saturating_sub(4),
+            "头部越界",
+        )?;
+        if adler32(&buf[4..header_end]) != read_u32_le(buf, header_end)? {
             return Err(DictError::ChecksumMismatch);
         }
-
-        let header_text = decode_utf16le_lossy(header_bytes);
-        let header = parse_mdx_header(&header_text)?;
+        let header = parse_mdx_header(&decode_utf16le_lossy(&buf[4..header_end]))?;
         if header.version_f >= 3.0 {
             return Err(DictError::UnsupportedVersion(header.version_str));
         }
@@ -165,152 +113,102 @@ impl MdxDictionary {
             return Err(DictError::UnsupportedEncryption(header.encrypted));
         }
 
-        let mut pos = header_end + 4;
-        let is_v2 = header.version_f >= 2.0;
-        let num_width = if is_v2 { 8usize } else { 4usize };
-
-        // Key section header
-        let key_header_len = if is_v2 { 40usize } else { 16usize };
-        if pos + key_header_len > buf.len() {
-            return Err(DictError::InvalidFormat("索引头越界".into()));
-        }
-        let key_header_bytes = &buf[pos..pos + key_header_len];
-        let num_key_blocks = read_num(buf, pos, num_width)?;
-        let num_entries = read_num(buf, pos + num_width, num_width)?;
-        let key_index_decomp_size = if is_v2 {
-            read_num(buf, pos + num_width * 2, num_width)?
+        let (is_v2, w) = (
+            header.version_f >= 2.0,
+            if header.version_f >= 2.0 {
+                8usize
+            } else {
+                4usize
+            },
+        );
+        let mut pos = checked_end(header_end + 4, 0, buf.len(), "索引头越界")?;
+        let kh_len = if is_v2 { 40 } else { 16 };
+        let kh_end = checked_end(pos, kh_len as u64, buf.len(), "索引头越界")?;
+        let (num_kb, num_ent) = (read_num(buf, pos, w)?, read_num(buf, pos + w, w)?);
+        let key_idx_decomp = if is_v2 {
+            read_num(buf, pos + w * 2, w)?
         } else {
             0
         };
-        let key_index_comp_size = read_num(
-            buf,
-            pos + num_width * (if is_v2 { 3 } else { 2 }),
-            num_width,
-        )?;
-        let key_blocks_size = read_num(
-            buf,
-            pos + num_width * (if is_v2 { 4 } else { 3 }),
-            num_width,
-        )?;
-        pos += key_header_len;
-
+        let key_idx_comp = read_num(buf, pos + w * if is_v2 { 3 } else { 2 }, w)?;
+        let kb_size = read_num(buf, pos + w * if is_v2 { 4 } else { 3 }, w)?;
         if is_v2 {
-            if pos + 4 > buf.len() {
-                return Err(DictError::InvalidFormat("索引头校验越界".into()));
+            if kh_end + 4 > buf.len() {
+                return Err(fmt_err("索引头校验越界"));
             }
-            let expected = read_u32_be(buf, pos)?;
-            if adler32(key_header_bytes) != expected {
+            if adler32(&buf[pos..kh_end]) != read_u32_be(buf, kh_end)? {
                 return Err(DictError::ChecksumMismatch);
             }
-            pos += 4;
+            pos = kh_end + 4;
+        } else {
+            pos = kh_end;
         }
 
-        // Key block info
-        let info_end = pos
-            .checked_add(key_index_comp_size as usize)
-            .ok_or_else(|| DictError::InvalidFormat("索引压缩区溢出".into()))?;
-        if info_end > buf.len() {
-            return Err(DictError::InvalidFormat("索引压缩区越界".into()));
-        }
-        let raw_info = &buf[pos..info_end];
+        let info_end = checked_end(pos, key_idx_comp, buf.len(), "索引压缩区越界")?;
         let mut scratch = Vec::new();
-        let key_block_info: &[u8] = if is_v2 {
+        let key_info: &[u8] = if is_v2 {
             decode_block_into(
-                raw_info,
+                &buf[pos..info_end],
                 (header.encrypted & 0x02) != 0,
-                key_index_decomp_size as usize,
+                key_idx_decomp as usize,
                 &mut scratch,
             )?;
             &scratch
         } else {
-            raw_info
+            &buf[pos..info_end]
         };
-        pos = info_end;
-
-        let block_sizes =
-            parse_key_block_info(key_block_info, num_key_blocks as usize, is_v2, header.utf16)?;
-
-        // Key blocks (reuse `scratch` decompression buffer across all blocks)
-        let key_blocks_end = pos
-            .checked_add(key_blocks_size as usize)
-            .ok_or_else(|| DictError::InvalidFormat("词条块溢出".into()))?;
-        if key_blocks_end > buf.len() {
-            return Err(DictError::InvalidFormat("词条块越界".into()));
-        }
-
-        let mut ordered_keys: Vec<(String, u64)> =
-            Vec::with_capacity((num_entries as usize).min(250_000));
-        let mut kb_pos = pos;
+        let block_sizes = parse_key_block_info(key_info, num_kb as usize, is_v2, header.utf16)?;
+        let kb_end = checked_end(info_end, kb_size, buf.len(), "词条块越界")?;
+        let (mut ordered_keys, mut kb_pos) = (
+            Vec::with_capacity((num_ent as usize).min(250_000)),
+            info_end,
+        );
         for (comp_sz, decomp_sz) in block_sizes {
-            let end = kb_pos
-                .checked_add(comp_sz as usize)
-                .ok_or_else(|| DictError::InvalidFormat("词条块边界溢出".into()))?;
-            if end > key_blocks_end {
-                return Err(DictError::InvalidFormat("词条块越界".into()));
-            }
+            let end = checked_end(kb_pos, comp_sz, kb_end, "词条块越界")?;
             decode_block_into(&buf[kb_pos..end], false, decomp_sz as usize, &mut scratch)?;
-            parse_key_block_entries(&scratch, num_width, header.utf16, &mut ordered_keys)?;
+            parse_key_block_entries(&scratch, w, header.utf16, &mut ordered_keys)?;
             kb_pos = end;
         }
         drop(scratch);
-        pos = key_blocks_end;
 
-        // Record section header
-        let rec_header_len = num_width * 4;
-        if pos + rec_header_len > buf.len() {
-            return Err(DictError::InvalidFormat("记录头越界".into()));
-        }
-        let num_rec_blocks = read_num(buf, pos, num_width)? as usize;
-        let _num_rec_entries = read_num(buf, pos + num_width, num_width)?;
-        let rec_info_size = read_num(buf, pos + num_width * 2, num_width)? as usize;
-        let _rec_data_size = read_num(buf, pos + num_width * 3, num_width)?;
-        pos += rec_header_len;
-
-        let rec_info_end = pos
-            .checked_add(rec_info_size)
-            .ok_or_else(|| DictError::InvalidFormat("记录索引溢出".into()))?;
-        if rec_info_end > buf.len() {
-            return Err(DictError::InvalidFormat("记录索引越界".into()));
-        }
-
-        let mut record_blocks = Vec::with_capacity(num_rec_blocks.min(100_000));
-        let mut info_pos = pos;
-        let mut data_file_offset = rec_info_end;
-        let mut decomp_cursor = 0_u64;
+        let rh_end = checked_end(kb_end, (w * 4) as u64, buf.len(), "记录头越界")?;
+        let num_rec_blocks = read_num(buf, kb_end, w)? as usize;
+        let rec_info_size = read_num(buf, kb_end + w * 2, w)?;
+        let rec_info_end = checked_end(rh_end, rec_info_size, buf.len(), "记录索引越界")?;
+        let (mut record_blocks, mut ip, mut file_off, mut total_decomp) = (
+            Vec::with_capacity(num_rec_blocks.min(100_000)),
+            rh_end,
+            rec_info_end,
+            0_u64,
+        );
         for _ in 0..num_rec_blocks {
-            if info_pos + num_width * 2 > rec_info_end {
-                return Err(DictError::InvalidFormat("记录索引项越界".into()));
+            if ip + w * 2 > rec_info_end {
+                return Err(fmt_err("记录索引项越界"));
             }
-            let comp_size = read_num(buf, info_pos, num_width)?;
-            let decomp_size = read_num(buf, info_pos + num_width, num_width)?;
-            info_pos += num_width * 2;
+            let (comp_size, decomp_size) = (read_num(buf, ip, w)?, read_num(buf, ip + w, w)?);
+            ip += w * 2;
             record_blocks.push(RecordBlockMeta {
                 comp_size,
                 decomp_size,
-                file_offset: data_file_offset,
-                decomp_start: decomp_cursor,
+                file_offset: file_off,
+                decomp_start: total_decomp,
             });
-            data_file_offset = data_file_offset
+            file_off = file_off
                 .checked_add(comp_size as usize)
-                .ok_or_else(|| DictError::InvalidFormat("记录块偏移溢出".into()))?;
-            decomp_cursor = decomp_cursor
+                .ok_or_else(|| fmt_err("记录块偏移溢出"))?;
+            total_decomp = total_decomp
                 .checked_add(decomp_size)
-                .ok_or_else(|| DictError::InvalidFormat("记录解压偏移溢出".into()))?;
+                .ok_or_else(|| fmt_err("记录解压偏移溢出"))?;
         }
-        let total_decomp = decomp_cursor;
-
-        // Compute `record_end` for each key without allocating a HashMap<u64, u64>.
-        let mut sorted_offsets: Vec<u64> = ordered_keys.iter().map(|(_, off)| *off).collect();
-        if !sorted_offsets.windows(2).all(|w| w[0] <= w[1]) {
-            sorted_offsets.sort_unstable();
+        let mut sorted: Vec<u64> = ordered_keys.iter().map(|(_, o)| *o).collect();
+        if !sorted.windows(2).all(|p| p[0] <= p[1]) {
+            sorted.sort_unstable();
         }
-        sorted_offsets.dedup();
-
+        sorted.dedup();
         let mut entries = HashMap::with_capacity(ordered_keys.len());
         for (word, offset) in ordered_keys {
-            let next_idx = sorted_offsets.partition_point(|&o| o <= offset);
-            let record_end = sorted_offsets
-                .get(next_idx)
+            let record_end = sorted
+                .get(sorted.partition_point(|&o| o <= offset))
                 .copied()
                 .unwrap_or(total_decomp)
                 .min(total_decomp);
@@ -324,25 +222,25 @@ impl MdxDictionary {
                 )
             });
         }
-
         Ok(Self {
             mmap,
             header,
             entries,
             record_blocks,
             total_decomp,
-            record_cache: Mutex::new(RecordBlockCache::default()),
+            record_cache: Mutex::new(ByteLruCache::new(
+                MAX_RECORD_CACHE_BYTES,
+                MAX_CACHED_RECORD_BLOCKS,
+            )),
         })
     }
 
     pub fn title(&self) -> &str {
         &self.header.title
     }
-
     pub fn format_version(&self) -> &str {
         &self.header.version_str
     }
-
     pub fn entry_count(&self) -> u64 {
         self.entries.len() as u64
     }
@@ -354,28 +252,23 @@ impl MdxDictionary {
                 *dst = src.to_ascii_lowercase();
             }
             // SAFETY: ASCII lowercase preserves valid UTF-8.
-            let key = unsafe { std::str::from_utf8_unchecked(&stack[..trimmed.len()]) };
-            self.entries.get(key)
+            self.entries
+                .get(unsafe { std::str::from_utf8_unchecked(&stack[..trimmed.len()]) })
         } else {
-            let norm = normalize_key(trimmed);
-            self.entries.get(&norm)
+            self.entries.get(&normalize_key(trimmed))
         }
     }
 
     pub fn lookup(&self, word: &str) -> Result<Option<DictEntry>, DictError> {
         let trimmed_word = word.trim();
-        let mut current: Cow<'_, str> = Cow::Borrowed(trimmed_word);
-        let mut visited: Option<HashSet<String>> = None;
+        let (mut current, mut visited) = (Cow::Borrowed(trimmed_word), None::<HashSet<String>>);
         for step in 0..=MAX_LINK_DEPTH {
-            if step > 0 {
-                let set = visited.get_or_insert_with(|| {
-                    let mut s = HashSet::with_capacity(4);
-                    s.insert(normalize_key(trimmed_word));
-                    s
-                });
-                if !set.insert(normalize_key(&current)) {
-                    return Err(DictError::LinkCycle(current.into_owned()));
-                }
+            if step > 0
+                && !visited
+                    .get_or_insert_with(|| [normalize_key(trimmed_word)].into_iter().collect())
+                    .insert(normalize_key(&current))
+            {
+                return Err(DictError::LinkCycle(current.into_owned()));
             }
             let Some((display_word, loc)) = self.lookup_entry(&current) else {
                 return Ok(None);
@@ -383,124 +276,101 @@ impl MdxDictionary {
             let html = self.read_record_text(*loc)?;
             let trimmed = html.trim();
             if let Some(target) = trimmed.strip_prefix("@@@LINK=") {
-                current = Cow::Owned(target.trim().to_string());
+                current = Cow::Owned(target.trim().into());
                 continue;
             }
             return Ok(Some(DictEntry {
-                word: trimmed_word.to_string(),
+                word: trimmed_word.into(),
                 resolved_word: display_word.clone(),
-                html: trimmed.to_string(),
+                html: trimmed.into(),
             }));
         }
-        Err(DictError::LinkCycle(word.to_string()))
+        Err(DictError::LinkCycle(word.into()))
     }
 
     fn read_record_text(&self, loc: KeyLocation) -> Result<String, DictError> {
-        let target_offset = loc.record_offset;
-        if target_offset >= self.total_decomp {
-            return Err(DictError::InvalidFormat("记录偏移超出范围".into()));
+        let (start, end) = (loc.record_offset, loc.record_end.min(self.total_decomp));
+        if start >= self.total_decomp {
+            return Err(fmt_err("记录偏移超出范围"));
         }
-        let target_end = loc.record_end.min(self.total_decomp);
-        if target_end < target_offset {
-            return Err(DictError::InvalidFormat("记录结束偏移小于起始偏移".into()));
+        if end < start {
+            return Err(fmt_err("记录结束偏移小于起始偏移"));
         }
-        if target_end - target_offset > MAX_DICT_BLOCK_BYTES as u64 {
+        if end - start > MAX_DICT_BLOCK_BYTES as u64 {
             return Err(DictError::Decompress("词条内容超过 16 MiB 上限".into()));
         }
-
-        let mut idx = self
-            .record_blocks
-            .partition_point(|b| b.decomp_start + b.decomp_size <= target_offset);
-        let mut raw = Vec::with_capacity((target_end - target_offset) as usize);
-        let mut cursor = target_offset;
-
-        while cursor < target_end {
-            let Some(&meta) = self.record_blocks.get(idx) else {
-                return Err(DictError::InvalidFormat("记录块索引超出范围".into()));
-            };
-            let local_start_u64 = cursor
-                .checked_sub(meta.decomp_start)
-                .ok_or_else(|| DictError::InvalidFormat("记录块解压长度与偏移不连续".into()))?;
-            let local_start = usize::try_from(local_start_u64)
-                .map_err(|_| DictError::InvalidFormat("记录块内偏移溢出".into()))?;
-
-            // Fast path: slice directly from bounded in-memory decompressed block cache.
-            let cached_step = {
-                let mut cache = self.record_cache.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(decomp) = cache.get(idx) {
-                    Some(append_record_slice(
-                        decomp,
-                        meta.decomp_start,
-                        local_start,
-                        target_end,
-                        &mut raw,
-                    )?)
-                } else {
-                    None
-                }
-            };
-            if let Some(next_cursor) = cached_step {
-                cursor = next_cursor;
-                idx += 1;
-                continue;
-            }
-
-            let end = meta
-                .file_offset
-                .checked_add(meta.comp_size as usize)
-                .ok_or_else(|| DictError::InvalidFormat("记录块长度溢出".into()))?;
-            if end > self.mmap.len() {
-                return Err(DictError::InvalidFormat("记录块越界".into()));
-            }
-            let mut decomp = Vec::new();
-            decode_block_into(
-                &self.mmap[meta.file_offset..end],
-                false,
-                meta.decomp_size as usize,
-                &mut decomp,
-            )?;
-            if decomp.len() as u64 != meta.decomp_size {
-                return Err(DictError::InvalidFormat(
-                    "记录块实际解压长度与声明不符".into(),
-                ));
-            }
-            let next_cursor = append_record_slice(
-                &decomp,
-                meta.decomp_start,
-                local_start,
-                target_end,
-                &mut raw,
-            )?;
-            self.record_cache
+        let (mut idx, mut raw, mut cursor) = (
+            self.record_blocks
+                .partition_point(|b| b.decomp_start + b.decomp_size <= start),
+            Vec::with_capacity((end - start) as usize),
+            start,
+        );
+        while cursor < end {
+            let meta = *self
+                .record_blocks
+                .get(idx)
+                .ok_or_else(|| fmt_err("记录块索引超出范围"))?;
+            let local_start = usize::try_from(
+                cursor
+                    .checked_sub(meta.decomp_start)
+                    .ok_or_else(|| fmt_err("记录块解压长度与偏移不连续"))?,
+            )
+            .map_err(|_| fmt_err("记录块内偏移溢出"))?;
+            let cached = self
+                .record_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(idx, decomp);
-            cursor = next_cursor;
+                .get(&idx)
+                .cloned();
+            let decomp = if let Some(buf) = cached {
+                buf
+            } else {
+                let fend = checked_end(
+                    meta.file_offset,
+                    meta.comp_size,
+                    self.mmap.len(),
+                    "记录块越界",
+                )?;
+                let mut d = Vec::new();
+                decode_block_into(
+                    &self.mmap[meta.file_offset..fend],
+                    false,
+                    meta.decomp_size as usize,
+                    &mut d,
+                )?;
+                if d.len() as u64 != meta.decomp_size {
+                    return Err(fmt_err("记录块实际解压长度与声明不符"));
+                }
+                let (len, arc): (usize, Arc<[u8]>) = (d.len(), Arc::from(d));
+                if len <= MAX_RECORD_CACHE_BYTES / 2 {
+                    self.record_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(idx, Arc::clone(&arc), len);
+                }
+                arc
+            };
+            cursor = append_record_slice(&decomp, meta.decomp_start, local_start, end, &mut raw)?;
             idx += 1;
         }
-
-        let text = if self.header.utf16 {
-            decode_utf16le_lossy(&raw)
-        } else {
-            while raw.last() == Some(&0) {
-                raw.pop();
-            }
-            match String::from_utf8(raw) {
-                Ok(s) => return Ok(s),
-                Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-            }
-        };
-        Ok(text)
+        if self.header.utf16 {
+            return Ok(decode_utf16le_lossy(&raw));
+        }
+        while raw.last() == Some(&0) {
+            raw.pop();
+        }
+        Ok(String::from_utf8(raw)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
     }
 }
 
 #[inline]
 fn normalize_key(word: &str) -> String {
-    let trimmed = word.trim();
-    if trimmed.is_ascii() {
-        trimmed.to_ascii_lowercase()
+    let t = word.trim();
+    if t.is_ascii() {
+        t.to_ascii_lowercase()
     } else {
-        trimmed.to_lowercase()
+        t.to_lowercase()
     }
 }
 
@@ -512,23 +382,23 @@ fn append_record_slice(
     raw: &mut Vec<u8>,
 ) -> Result<u64, DictError> {
     if local_start >= decomp.len() {
-        return Err(DictError::InvalidFormat("记录块内偏移越界".into()));
+        return Err(fmt_err("记录块内偏移越界"));
     }
-    let block_end_global = decomp_start.saturating_add(decomp.len() as u64);
-    let take_until_global = target_end.min(block_end_global);
-    let local_end_u64 = take_until_global
-        .checked_sub(decomp_start)
-        .ok_or_else(|| DictError::InvalidFormat("记录块偏移倒挂".into()))?;
-    let local_end = usize::try_from(local_end_u64)
-        .map_err(|_| DictError::InvalidFormat("记录块结束偏移溢出".into()))?;
+    let take_until = target_end.min(decomp_start.saturating_add(decomp.len() as u64));
+    let local_end = usize::try_from(
+        take_until
+            .checked_sub(decomp_start)
+            .ok_or_else(|| fmt_err("记录块偏移倒挂"))?,
+    )
+    .map_err(|_| fmt_err("记录块结束偏移溢出"))?;
     if local_end <= local_start || local_end > decomp.len() {
-        return Err(DictError::InvalidFormat("记录块切片范围无效".into()));
+        return Err(fmt_err("记录块切片范围无效"));
     }
     if raw.len().saturating_add(local_end - local_start) > MAX_DICT_BLOCK_BYTES {
         return Err(DictError::Decompress("词条内容超过 16 MiB 上限".into()));
     }
     raw.extend_from_slice(&decomp[local_start..local_end]);
-    Ok(take_until_global)
+    Ok(take_until)
 }
 
 fn decode_block_into(
@@ -539,14 +409,21 @@ fn decode_block_into(
 ) -> Result<(), DictError> {
     out.clear();
     if raw.len() < 8 {
-        return Err(DictError::InvalidFormat("压缩块头部不足 8 字节".into()));
+        return Err(fmt_err("压缩块头部不足 8 字节"));
     }
-    let comp_type = read_u32_le(raw, 0)?;
-    let expected_adler = read_u32_be(raw, 4)?;
+    let (comp_type, expected_adler) = (read_u32_le(raw, 0)?, read_u32_be(raw, 4)?);
     let payload: Cow<'_, [u8]> = if encrypted_0x02 {
-        let mut decrypted = raw[8..].to_vec();
-        decrypt_mdx_key_index(&mut decrypted, &raw[4..8]);
-        Cow::Owned(decrypted)
+        let mut dec = raw[8..].to_vec();
+        let mut h = Ripemd128::new();
+        h.update(&raw[4..8]);
+        h.update(0x3695_u32.to_le_bytes());
+        let (key, mut prev) = (h.finalize(), 0x36_u8);
+        for (i, b) in dec.iter_mut().enumerate() {
+            let t = (*b).rotate_left(4) ^ prev ^ (i as u8) ^ key[i % key.len()];
+            prev = *b;
+            *b = t;
+        }
+        Cow::Owned(dec)
     } else {
         Cow::Borrowed(&raw[8..])
     };
@@ -558,13 +435,14 @@ fn decode_block_into(
             out.extend_from_slice(&payload);
         }
         2 => {
-            let cap = expected_decomp.clamp(64, MAX_DICT_BLOCK_BYTES);
-            if out.capacity() < cap {
-                out.reserve(cap);
-            }
-            let mut decoder = ZlibDecoder::new(payload.as_ref());
-            let mut limited = (&mut decoder).take((MAX_DICT_BLOCK_BYTES as u64) + 1);
-            limited
+            out.reserve(
+                expected_decomp
+                    .clamp(64, MAX_DICT_BLOCK_BYTES)
+                    .saturating_sub(out.capacity()),
+            );
+            let mut dec = ZlibDecoder::new(payload.as_ref());
+            (&mut dec)
+                .take((MAX_DICT_BLOCK_BYTES as u64) + 1)
                 .read_to_end(out)
                 .map_err(|e| DictError::Decompress(e.to_string()))?;
             if out.len() > MAX_DICT_BLOCK_BYTES {
@@ -579,143 +457,105 @@ fn decode_block_into(
     Ok(())
 }
 
-/// MDict `0x02` key-index decryption using RIPEMD-128(`checksum_be || 0x95360000`).
-fn decrypt_mdx_key_index(data: &mut [u8], checksum_be: &[u8]) {
-    let mut hasher = Ripemd128::new();
-    hasher.update(checksum_be);
-    hasher.update(0x3695_u32.to_le_bytes());
-    let key = hasher.finalize();
-    let mut prev = 0x36_u8;
-    for (i, byte) in data.iter_mut().enumerate() {
-        let mut t = (*byte).rotate_left(4);
-        t = t ^ prev ^ (i as u8) ^ key[i % key.len()];
-        prev = *byte;
-        *byte = t;
-    }
-}
-
 fn parse_key_block_info(
     info: &[u8],
     num_blocks: usize,
     is_v2: bool,
     utf16: bool,
 ) -> Result<Vec<(u64, u64)>, DictError> {
-    let num_width = if is_v2 { 8usize } else { 4usize };
-    let text_term = if utf16 { 2usize } else { 1usize };
-    let mut pos = 0usize;
-    let mut out = Vec::with_capacity(num_blocks.min(100_000));
+    let (w, term, mut pos, mut out) = (
+        if is_v2 { 8 } else { 4 },
+        if utf16 { 2 } else { 1 },
+        0usize,
+        Vec::with_capacity(num_blocks.min(100_000)),
+    );
+    let skip_key = |p: usize| -> Result<usize, DictError> {
+        let len = if is_v2 {
+            read_u16_be(info, p)? as usize
+        } else {
+            *info.get(p).ok_or_else(|| fmt_err("key len 越界"))? as usize
+        };
+        p.checked_add(if is_v2 { 2 } else { 1 })
+            .and_then(|q| {
+                q.checked_add(if utf16 { len * 2 } else { len } + if is_v2 { term } else { 0 })
+            })
+            .ok_or_else(|| fmt_err("key 越界"))
+    };
     for _ in 0..num_blocks {
-        // skip num_entries
         pos = pos
-            .checked_add(num_width)
-            .ok_or_else(|| DictError::InvalidFormat("key block info 溢出".into()))?;
-        // first key length
-        let first_len = if is_v2 {
-            read_u16_be(info, pos)? as usize
-        } else {
-            *info
-                .get(pos)
-                .ok_or_else(|| DictError::InvalidFormat("first_len 越界".into()))?
-                as usize
-        };
-        pos += if is_v2 { 2 } else { 1 };
-        let step1 =
-            if utf16 { first_len * 2 } else { first_len } + if is_v2 { text_term } else { 0 };
-        pos = pos
-            .checked_add(step1)
-            .ok_or_else(|| DictError::InvalidFormat("first key 越界".into()))?;
-        // last key length
-        let last_len = if is_v2 {
-            read_u16_be(info, pos)? as usize
-        } else {
-            *info
-                .get(pos)
-                .ok_or_else(|| DictError::InvalidFormat("last_len 越界".into()))?
-                as usize
-        };
-        pos += if is_v2 { 2 } else { 1 };
-        let step2 = if utf16 { last_len * 2 } else { last_len } + if is_v2 { text_term } else { 0 };
-        pos = pos
-            .checked_add(step2)
-            .ok_or_else(|| DictError::InvalidFormat("last key 越界".into()))?;
-        let comp_sz = read_num(info, pos, num_width)?;
-        let decomp_sz = read_num(info, pos + num_width, num_width)?;
-        pos += num_width * 2;
-        out.push((comp_sz, decomp_sz));
+            .checked_add(w)
+            .ok_or_else(|| fmt_err("key block info 溢出"))?;
+        pos = skip_key(skip_key(pos)?)?;
+        out.push((read_num(info, pos, w)?, read_num(info, pos + w, w)?));
+        pos += w * 2;
     }
     Ok(out)
 }
 
 fn parse_key_block_entries(
     decomp: &[u8],
-    num_width: usize,
+    w: usize,
     utf16: bool,
     out: &mut Vec<(String, u64)>,
 ) -> Result<(), DictError> {
     let mut pos = 0usize;
-    while pos + num_width < decomp.len() {
-        let rec_offset = read_num(decomp, pos, num_width)?;
-        pos += num_width;
-        if utf16 {
-            let mut end = pos;
+    while pos + w < decomp.len() {
+        let rec_off = read_num(decomp, pos, w)?;
+        pos += w;
+        let mut end = pos;
+        let word = if utf16 {
             while end + 1 < decomp.len() && !(decomp[end] == 0 && decomp[end + 1] == 0) {
                 end += 2;
             }
-            let word = decode_utf16le_lossy(&decomp[pos..end]);
-            out.push((word, rec_offset));
+            let s = decode_utf16le_lossy(&decomp[pos..end]);
             pos = (end + 2).min(decomp.len());
+            s
         } else {
-            let mut end = pos;
             while end < decomp.len() && decomp[end] != 0 {
                 end += 1;
             }
-            let word = String::from_utf8_lossy(&decomp[pos..end]).into_owned();
-            out.push((word, rec_offset));
+            let s = String::from_utf8_lossy(&decomp[pos..end]).into_owned();
             pos = (end + 1).min(decomp.len());
-        }
+            s
+        };
+        out.push((word, rec_off));
     }
     Ok(())
 }
 
 fn parse_mdx_header(xml: &str) -> Result<DictHeader, DictError> {
-    let version_str =
-        extract_attr(xml, "GeneratedByEngineVersion").unwrap_or_else(|| "2.0".to_string());
-    let version_f = version_str.trim().parse::<f32>().unwrap_or(2.0);
-    let title = extract_attr(xml, "Title").unwrap_or_else(|| "未命名词典".to_string());
-    let encoding = extract_attr(xml, "Encoding").unwrap_or_else(|| "UTF-8".to_string());
-    let utf16 =
-        encoding.eq_ignore_ascii_case("UTF-16") || encoding.eq_ignore_ascii_case("UTF-16LE");
-    let encrypted = extract_attr(xml, "Encrypted")
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0);
+    let version_str = extract_attr(xml, "GeneratedByEngineVersion").unwrap_or_else(|| "2.0".into());
+    let enc = extract_attr(xml, "Encoding").unwrap_or_else(|| "UTF-8".into());
     Ok(DictHeader {
-        title,
+        version_f: version_str.trim().parse().unwrap_or(2.0),
         version_str,
-        version_f,
-        utf16,
-        encrypted,
+        title: extract_attr(xml, "Title").unwrap_or_else(|| "未命名词典".into()),
+        utf16: enc.eq_ignore_ascii_case("UTF-16") || enc.eq_ignore_ascii_case("UTF-16LE"),
+        encrypted: extract_attr(xml, "Encrypted")
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0),
     })
 }
 
 fn extract_attr(xml: &str, attr: &str) -> Option<String> {
     let mut search = 0;
     while let Some(rel) = xml[search..].find(attr) {
-        let pos = search + rel;
-        let boundary_ok = pos == 0
+        let (pos, after) = (search + rel, search + rel + attr.len());
+        if pos == 0
             || xml[..pos]
                 .chars()
                 .next_back()
-                .is_some_and(|c| c.is_whitespace() || c == '<');
-        let after = pos + attr.len();
-        if boundary_ok {
-            let rest = xml[after..].trim_start();
-            if let Some(val_rest) = rest.strip_prefix('=') {
-                let val_rest = val_rest.trim_start();
-                let quote = val_rest.chars().next()?;
-                if quote == '"' || quote == '\'' {
-                    let inner = &val_rest[quote.len_utf8()..];
-                    let end = inner.find(quote)?;
-                    return Some(decode_html_entities(&inner[..end]).into_owned());
+                .is_some_and(|c| c.is_whitespace() || c == '<')
+        {
+            if let Some(vr) = xml[after..]
+                .trim_start()
+                .strip_prefix('=')
+                .map(str::trim_start)
+            {
+                let q = vr.chars().next()?;
+                if q == '"' || q == '\'' {
+                    let inner = &vr[q.len_utf8()..];
+                    return Some(decode_html_entities(&inner[..inner.find(q)?]).into_owned());
                 }
             }
         }
@@ -733,55 +573,54 @@ fn decode_utf16le_lossy(bytes: &[u8]) -> String {
         .collect();
     String::from_utf16_lossy(&units)
         .trim_end_matches('\0')
-        .to_string()
+        .into()
 }
-
 fn read_u16_be(buf: &[u8], pos: usize) -> Result<u16, DictError> {
-    let s = buf
-        .get(pos..pos + 2)
-        .ok_or_else(|| DictError::InvalidFormat("u16 越界".into()))?;
-    Ok(u16::from_be_bytes([s[0], s[1]]))
+    Ok(u16::from_be_bytes(
+        buf.get(pos..pos + 2)
+            .ok_or_else(|| fmt_err("u16 越界"))?
+            .try_into()
+            .unwrap(),
+    ))
 }
-
 fn read_u32_be(buf: &[u8], pos: usize) -> Result<u32, DictError> {
-    let s = buf
-        .get(pos..pos + 4)
-        .ok_or_else(|| DictError::InvalidFormat("u32 BE 越界".into()))?;
-    Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    Ok(u32::from_be_bytes(
+        buf.get(pos..pos + 4)
+            .ok_or_else(|| fmt_err("u32 BE 越界"))?
+            .try_into()
+            .unwrap(),
+    ))
 }
-
 fn read_u32_le(buf: &[u8], pos: usize) -> Result<u32, DictError> {
-    let s = buf
-        .get(pos..pos + 4)
-        .ok_or_else(|| DictError::InvalidFormat("u32 LE 越界".into()))?;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    Ok(u32::from_le_bytes(
+        buf.get(pos..pos + 4)
+            .ok_or_else(|| fmt_err("u32 LE 越界"))?
+            .try_into()
+            .unwrap(),
+    ))
 }
-
-fn read_num(buf: &[u8], pos: usize, width: usize) -> Result<u64, DictError> {
-    if width == 8 {
-        let s = buf
-            .get(pos..pos + 8)
-            .ok_or_else(|| DictError::InvalidFormat("u64 越界".into()))?;
-        Ok(u64::from_be_bytes(s.try_into().unwrap()))
+fn read_num(buf: &[u8], pos: usize, w: usize) -> Result<u64, DictError> {
+    if w == 8 {
+        Ok(u64::from_be_bytes(
+            buf.get(pos..pos + 8)
+                .ok_or_else(|| fmt_err("u64 越界"))?
+                .try_into()
+                .unwrap(),
+        ))
     } else {
         Ok(read_u32_be(buf, pos)? as u64)
     }
 }
 
-/// Standard chunked Adler-32 checksum (mod once per 5552 bytes, zero extra dependencies).
 pub fn adler32(data: &[u8]) -> u32 {
-    const MOD: u32 = 65_521;
-    // Largest N such that 255 * N * (N + 1) / 2 + (N + 1) * (MOD - 1) <= u32::MAX.
-    const NMAX: usize = 5552;
-    let mut a = 1_u32;
-    let mut b = 0_u32;
-    for chunk in data.chunks(NMAX) {
+    let (mut a, mut b) = (1_u32, 0_u32);
+    for chunk in data.chunks(5552) {
         for &byte in chunk {
             a += u32::from(byte);
             b += a;
         }
-        a %= MOD;
-        b %= MOD;
+        a %= 65_521;
+        b %= 65_521;
     }
     (b << 16) | a
 }

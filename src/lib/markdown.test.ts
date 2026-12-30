@@ -1,7 +1,7 @@
-import { describe, expect, it } from 'vitest'
+import DOMPurify from 'dompurify'
+import { describe, expect, it, vi } from 'vitest'
 import {
   estimateBlockHeightPx,
-  extractAndValidateCitations,
   prepareMarkdownWithCitations,
   renderLatexCached,
   sanitizeHtml,
@@ -33,12 +33,20 @@ describe('markdown & safety pipeline', () => {
     expect(bad.error).toBeTruthy()
   })
 
-  it('extracts valid [n] citations and filters out-of-range references', () => {
-    const parts = extractAndValidateCitations('参见[1]，但忽略[2]并结合[3]。', new Set([1, 3]))
-    expect(parts.filter((p) => p.type === 'citation').map((p) => p.refId)).toEqual([1, 3])
-    expect(parts.map((p) => (p.type === 'text' ? p.value : `[${p.refId}]`)).join('')).toBe(
-      '参见[1]，但忽略并结合[3]。',
-    )
+  it('caches sanitized HTML in the LRU cache while stripping scripts and event handlers', () => {
+    const spy = vi.spyOn(DOMPurify, 'sanitize')
+    const dirty = '<div><p>cache-check</p><script>alert(1)</script><img src="x" onerror="alert(2)"></div>'
+    try {
+      const first = sanitizeHtml(dirty)
+      const second = sanitizeHtml(dirty)
+      expect(second).toBe(first)
+      expect(spy).toHaveBeenCalledTimes(1)
+      expect(first).toContain('<p>cache-check</p>')
+      expect(first).not.toContain('<script')
+      expect(first).not.toContain('onerror')
+    } finally {
+      spy.mockRestore()
+    }
   })
 
   it('transforms valid prose citations while preserving code brackets and math spans (P1-8)', () => {

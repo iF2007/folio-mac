@@ -7,8 +7,6 @@ import {
 } from './features/settings/defaults'
 import App from './App'
 import {
-  BANNED_COPY_WORDS,
-  EXCLUDED_SCOPE_TERMS,
   MODEL_SOURCE_META,
   NAV_ITEMS,
   PYPI_MIRROR_META,
@@ -18,6 +16,7 @@ import {
   STATUS_COPY,
   TIER_META,
 } from './lib/copy'
+import { BANNED_COPY_WORDS, EXCLUDED_SCOPE_TERMS } from './test/copyPolicies'
 import { ipc, type AppSettings } from './lib/ipc'
 
 function assertCleanCopy(text: string, label: string) {
@@ -141,7 +140,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.4',
+      version: '0.1.1-alpha.5',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -317,7 +316,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.4',
+      version: '0.1.1-alpha.5',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -413,7 +412,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.4',
+      version: '0.1.1-alpha.5',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -670,7 +669,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.4',
+      version: '0.1.1-alpha.5',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -787,7 +786,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.4',
+      version: '0.1.1-alpha.5',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -951,7 +950,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.4',
+      version: '0.1.1-alpha.5',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1125,7 +1124,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.4',
+      version: '0.1.1-alpha.5',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1390,7 +1389,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.4',
+      version: '0.1.1-alpha.5',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1608,7 +1607,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.4',
+      version: '0.1.1-alpha.5',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1843,7 +1842,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.4',
+      version: '0.1.1-alpha.5',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -2167,7 +2166,7 @@ describe('Quiet Atelier Shell', () => {
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.4',
+      version: '0.1.1-alpha.5',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',

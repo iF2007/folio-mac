@@ -15,8 +15,6 @@ pub const GOOGLE_TRANSLATE_FREE_BASE_URL: &str =
     "https://translate.googleapis.com/translate_a/single";
 pub const GOOGLE_TRANSLATE_FREE_MODEL_ID: &str = "google-translate-free";
 pub const GOOGLE_TRANSLATE_MAX_ENCODED_QUERY_BYTES: usize = 1_400;
-
-/// Supported translation target language codes shared across Rust & TypeScript.
 pub const SUPPORTED_TRANSLATION_TARGET_LANGS: [&str; 10] = [
     "auto", "zh-CN", "zh-TW", "en", "ja", "ko", "fr", "de", "es", "ru",
 ];
@@ -65,107 +63,89 @@ pub struct TranslateBlockResult {
     pub resolved_target_lang: Option<String>,
 }
 
-/// Deterministic Unicode script heuristic for initial source-language detection.
-///
-/// Returns one of `"ja"`, `"ko"`, `"zh"`, `"ru"`, or `"en"`.
 pub fn detect_language_hint(text: &str) -> &'static str {
-    let mut cjk_ideographs = 0usize;
-    let mut kana = 0usize;
-    let mut hangul = 0usize;
-    let mut cyrillic = 0usize;
-
-    for ch in text.chars() {
-        let cp = ch as u32;
+    let (mut cjk, mut kana, mut hangul, mut cyr) = (0usize, 0usize, 0usize, 0usize);
+    for cp in text.chars().map(|c| c as u32) {
         if matches!(cp, 0x3040..=0x309F | 0x30A0..=0x30FF | 0x31F0..=0x31FF) {
             kana += 1;
         } else if matches!(cp, 0xAC00..=0xD7AF | 0x1100..=0x11FF | 0x3130..=0x318F) {
             hangul += 1;
         } else if matches!(cp, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF) {
-            cjk_ideographs += 1;
+            cjk += 1;
         } else if (0x0400..=0x04FF).contains(&cp) {
-            cyrillic += 1;
+            cyr += 1;
         }
     }
     if kana > 0 {
         "ja"
     } else if hangul > 0 {
         "ko"
-    } else if cjk_ideographs > 0 {
+    } else if cjk > 0 {
         "zh"
-    } else if cyrillic > 0 {
+    } else if cyr > 0 {
         "ru"
     } else {
         "en"
     }
 }
 
-fn is_zh_lang_code(code: &str) -> bool {
-    let lower = code.trim().to_ascii_lowercase();
-    lower == "zh" || lower.starts_with("zh-") || lower.starts_with("zh_")
+fn is_auto(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t.eq_ignore_ascii_case("auto")
 }
-
+fn is_zh_lang_code(code: &str) -> bool {
+    let l = code.trim().to_ascii_lowercase();
+    l == "zh" || l.starts_with("zh-") || l.starts_with("zh_")
+}
 fn normalize_explicit_target_lang(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("zh") || trimmed.eq_ignore_ascii_case("zh-cn") {
-        "zh-CN".to_string()
-    } else if trimmed.eq_ignore_ascii_case("zh-tw") || trimmed.eq_ignore_ascii_case("zh-hk") {
-        "zh-TW".to_string()
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("zh") || t.eq_ignore_ascii_case("zh-cn") {
+        "zh-CN".into()
+    } else if t.eq_ignore_ascii_case("zh-tw") || t.eq_ignore_ascii_case("zh-hk") {
+        "zh-TW".into()
     } else {
-        trimmed.to_string()
+        t.into()
     }
 }
 
-/// Resolve the concrete translation target language code.
-///
-/// When `requested_target` is empty or `"auto"`, implements default zh↔en bidirectional
-/// routing: Chinese source → `"en"`, non-Chinese source → `"zh-CN"`.
 pub fn resolve_target_lang(
     source_text: &str,
     detected_source: Option<&str>,
     requested_target: &str,
 ) -> String {
-    let req = requested_target.trim();
-    if req.is_empty() || req.eq_ignore_ascii_case("auto") {
+    if is_auto(requested_target) {
         let src = detected_source
             .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+            .filter(|s| !is_auto(s))
             .unwrap_or_else(|| detect_language_hint(source_text));
         if is_zh_lang_code(src) {
-            "en".to_string()
+            "en".into()
         } else {
-            "zh-CN".to_string()
+            "zh-CN".into()
         }
     } else {
-        normalize_explicit_target_lang(req)
+        normalize_explicit_target_lang(requested_target)
     }
 }
 
-fn shield_latex_with_delimiters(input: &str, open: &str, close: &str) -> (String, Vec<String>) {
-    let mut out = String::with_capacity(input.len());
-    let mut slots = Vec::new();
-    let mut i = 0;
-
+fn shield_latex_with(input: &str, open: &str, close: &str) -> (String, Vec<String>) {
+    let (mut out, mut slots, mut i) = (String::with_capacity(input.len()), Vec::new(), 0);
     'outer: while i < input.len() {
         let rest = &input[i..];
-        // Escaped dollar `\$` stays literal.
         if rest.starts_with("\\$") {
             out.push_str("\\$");
             i += 2;
             continue;
         }
-        // Multi-char math delimiters: $$...$$, \[...\], \(...\)
-        for (start_d, end_d) in [("$$", "$$"), ("\\[", "\\]"), ("\\(", "\\)")] {
-            if let Some(after) = rest.strip_prefix(start_d) {
-                if let Some(end_rel) = after.find(end_d) {
-                    let end = i + start_d.len() + end_rel + end_d.len();
-                    out.push_str(&format!("{open}{}{close}", slots.len()));
-                    slots.push(input[i..end].to_string());
-                    i = end;
-                    continue 'outer;
-                }
+        for (sd, ed) in [("$$", "$$"), ("\\[", "\\]"), ("\\(", "\\)")] {
+            if let Some(end_rel) = rest.strip_prefix(sd).and_then(|a| a.find(ed)) {
+                let end = i + sd.len() + end_rel + ed.len();
+                out.push_str(&format!("{open}{}{close}", slots.len()));
+                slots.push(input[i..end].into());
+                i = end;
+                continue 'outer;
             }
         }
-        // Inline math: $ ... $ (single line, non-empty, not currency range)
         if rest.starts_with('$') {
             if let Some(end) = find_closing_single_dollar(input, i + 1) {
                 let span = &input[i..=end];
@@ -174,7 +154,7 @@ fn shield_latex_with_delimiters(input: &str, open: &str, close: &str) -> (String
                     && !looks_like_currency_span(input, i, end)
                 {
                     out.push_str(&format!("{open}{}{close}", slots.len()));
-                    slots.push(span.to_string());
+                    slots.push(span.into());
                     i = end + 1;
                     continue;
                 }
@@ -184,34 +164,23 @@ fn shield_latex_with_delimiters(input: &str, open: &str, close: &str) -> (String
         out.push(ch);
         i += ch.len_utf8();
     }
-
     (out, slots)
 }
 
-/// Replace LaTeX math spans (`$$...$$`, `\[...\]`, `\(...\)`, `$...$`) with stable
-/// `⟪M{i}⟫` placeholder tokens so translators never corrupt formulas.
 pub fn shield_latex(input: &str) -> (String, Vec<String>) {
-    shield_latex_with_delimiters(input, "⟪M", "⟫")
+    shield_latex_with(input, "⟪M", "⟫")
 }
-
-/// Replace LaTeX math spans with Google-Translate-safe ASCII tokens `[[FM{i}]]`.
 pub fn shield_latex_google(input: &str) -> (String, Vec<String>) {
-    shield_latex_with_delimiters(input, "[[FM", "]]")
+    shield_latex_with(input, "[[FM", "]]")
 }
 
 fn is_open_bracket(ch: char) -> bool {
     matches!(ch, '[' | '【' | '［')
 }
-
 fn is_close_bracket(ch: char) -> bool {
     matches!(ch, ']' | '】' | '］')
 }
 
-/// Parse one Google-safe placeholder starting at byte offset `start` in `text`,
-/// tolerating whitespace, fullwidth brackets (`【【FM0】】`, `［［FM 0］］`),
-/// and case variations (`fm0`) introduced by machine translation.
-///
-/// Returns `Some((end_byte_offset, slot_index))`.
 fn match_google_placeholder_at(text: &str, start: usize) -> Option<(usize, usize)> {
     let mut chars = text[start..].char_indices().peekable();
     let skip_ws = |it: &mut std::iter::Peekable<std::str::CharIndices<'_>>| {
@@ -219,22 +188,18 @@ fn match_google_placeholder_at(text: &str, start: usize) -> Option<(usize, usize
             it.next();
         }
     };
-    let take_match = |it: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
-                      pred: fn(char) -> bool| {
+    let take = |it: &mut std::iter::Peekable<std::str::CharIndices<'_>>, p: fn(char) -> bool| {
         skip_ws(it);
-        let (off, ch) = it.next()?;
-        pred(ch).then_some((off, ch))
+        let (o, c) = it.next()?;
+        p(c).then_some((o, c))
     };
-
-    let (_, c1) = chars.next()?;
-    if !is_open_bracket(c1) {
+    if !is_open_bracket(chars.next()?.1) {
         return None;
     }
-    take_match(&mut chars, is_open_bracket)?;
-    take_match(&mut chars, |c| matches!(c, 'F' | 'f'))?;
-    take_match(&mut chars, |c| matches!(c, 'M' | 'm'))?;
+    take(&mut chars, is_open_bracket)?;
+    take(&mut chars, |c| matches!(c, 'F' | 'f'))?;
+    take(&mut chars, |c| matches!(c, 'M' | 'm'))?;
     skip_ws(&mut chars);
-
     let mut digits = String::new();
     while let Some(&(_, cd)) = chars.peek() {
         if cd.is_ascii_digit() {
@@ -247,8 +212,8 @@ fn match_google_placeholder_at(text: &str, start: usize) -> Option<(usize, usize
         chars.next();
     }
     let idx = digits.parse::<usize>().ok()?;
-    take_match(&mut chars, is_close_bracket)?;
-    let (r2_off, r2) = take_match(&mut chars, is_close_bracket)?;
+    take(&mut chars, is_close_bracket)?;
+    let (r2_off, r2) = take(&mut chars, is_close_bracket)?;
     Some((start + r2_off + r2.len_utf8(), idx))
 }
 
@@ -256,114 +221,129 @@ fn restore_placeholders(
     translated: &str,
     slots: &[String],
     spans: Vec<(usize, usize, usize)>,
-    fmt_token: impl Fn(usize) -> String,
+    fmt_tok: impl Fn(usize) -> String,
 ) -> Result<String, ShieldError> {
     let mut counts: HashMap<usize, usize> = HashMap::new();
     for &(_, _, idx) in &spans {
         *counts.entry(idx).or_insert(0) += 1;
     }
-    let total_found: usize = counts.values().sum();
-    if total_found != slots.len() {
+    let actual: usize = counts.values().sum();
+    if actual != slots.len() {
         return Err(ShieldError::CountMismatch {
             expected: slots.len(),
-            actual: total_found,
+            actual,
         });
     }
     for idx in 0..slots.len() {
         match counts.get(&idx).copied().unwrap_or(0) {
             0 => {
                 return Err(ShieldError::MissingPlaceholder {
-                    token: fmt_token(idx),
+                    token: fmt_tok(idx),
                 })
             }
             1 => {}
             _ => {
                 return Err(ShieldError::DuplicatePlaceholder {
-                    token: fmt_token(idx),
+                    token: fmt_tok(idx),
                 })
             }
         }
     }
-    let mut restored = String::with_capacity(translated.len());
-    let mut last = 0usize;
-    for (start, end, idx) in spans {
-        restored.push_str(&translated[last..start]);
-        restored.push_str(&slots[idx]);
-        last = end;
+    let (mut out, mut last) = (String::with_capacity(translated.len()), 0);
+    for (s, e, idx) in spans {
+        out.push_str(&translated[last..s]);
+        out.push_str(&slots[idx]);
+        last = e;
     }
-    restored.push_str(&translated[last..]);
-    Ok(restored)
+    out.push_str(&translated[last..]);
+    Ok(out)
 }
 
-/// Strictly verify 1-to-1 preservation of all `[[FM{i}]]` placeholders (tolerating
-/// spacing/fullwidth bracket mangling) and restore original LaTeX in a single scan.
 pub fn restore_latex_google(translated: &str, slots: &[String]) -> Result<String, ShieldError> {
     if slots.is_empty() {
-        return Ok(translated.to_string());
+        return Ok(translated.into());
     }
-    let mut spans = Vec::with_capacity(slots.len());
-    let mut offset = 0usize;
-    while offset < translated.len() {
-        let ch = translated[offset..].chars().next().unwrap();
+    let (mut spans, mut off) = (Vec::with_capacity(slots.len()), 0);
+    while off < translated.len() {
+        let ch = translated[off..].chars().next().unwrap();
         if is_open_bracket(ch) {
-            if let Some((end, idx)) = match_google_placeholder_at(translated, offset) {
-                spans.push((offset, end, idx));
-                offset = end;
+            if let Some((end, idx)) = match_google_placeholder_at(translated, off) {
+                spans.push((off, end, idx));
+                off = end;
                 continue;
             }
         }
-        offset += ch.len_utf8();
+        off += ch.len_utf8();
     }
-    restore_placeholders(translated, slots, spans, |idx| format!("[[FM{idx}]]"))
+    restore_placeholders(translated, slots, spans, |i| format!("[[FM{i}]]"))
 }
 
-fn looks_like_currency_span(input: &str, start_dollar: usize, end_dollar: usize) -> bool {
-    let inner = &input[start_dollar + 1..end_dollar];
-    let bytes = input.as_bytes();
-    // If immediately followed by a digit (e.g. `$5-$10`, `$5~$10`, `$10/$20`), treat as currency range.
-    if end_dollar + 1 < bytes.len() && bytes[end_dollar + 1].is_ascii_digit() {
+pub fn restore_latex(translated: &str, slots: &[String]) -> Result<String, ShieldError> {
+    if slots.is_empty() {
+        return Ok(translated.into());
+    }
+    let (mut spans, mut off, open_len, close_len) = (
+        Vec::with_capacity(slots.len()),
+        0,
+        "⟪M".len(),
+        '⟫'.len_utf8(),
+    );
+    while let Some(rel) = translated[off..].find("⟪M") {
+        let start = off + rel;
+        let after = start + open_len;
+        let Some(re) = translated[after..].find('⟫') else {
+            break;
+        };
+        let end = after + re + close_len;
+        if let Ok(idx) = translated[after..after + re].parse::<usize>() {
+            spans.push((start, end, idx));
+        }
+        off = end;
+    }
+    restore_placeholders(translated, slots, spans, |i| format!("⟪M{i}⟫"))
+}
+
+fn looks_like_currency_span(input: &str, start: usize, end: usize) -> bool {
+    if input
+        .as_bytes()
+        .get(end + 1)
+        .is_some_and(|b| b.is_ascii_digit())
+    {
         return true;
     }
-    let starts_digit = inner.chars().next().is_some_and(|c| c.is_ascii_digit());
-    let has_math_syntax = inner.chars().any(|c| {
+    let inner = &input[start + 1..end];
+    let has_math = inner.chars().any(|c| {
         matches!(
             c,
             '\\' | '=' | '+' | '*' | '^' | '_' | '{' | '}' | '(' | ')'
         )
     });
-    if starts_digit && !has_math_syntax {
-        let ends_range_sep = inner
+    inner.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && !has_math
+        && (inner
             .chars()
             .last()
-            .is_some_and(|c| matches!(c, '-' | '–' | '—' | '~' | '/'));
-        let only_numeric_currency = inner.chars().all(|c| {
-            c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '–' | '—' | '~' | '/' | ' ')
-        });
-        if ends_range_sep || only_numeric_currency {
-            return true;
-        }
-    }
-    false
+            .is_some_and(|c| matches!(c, '-' | '–' | '—' | '~' | '/'))
+            || inner.chars().all(|c| {
+                c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '–' | '—' | '~' | '/' | ' ')
+            }))
 }
 
 fn find_closing_single_dollar(input: &str, start: usize) -> Option<usize> {
-    let bytes = input.as_bytes();
-    if start >= bytes.len() || bytes[start].is_ascii_whitespace() {
+    let b = input.as_bytes();
+    if start >= b.len() || b[start].is_ascii_whitespace() {
         return None;
     }
     let mut j = start;
-    while j < bytes.len() {
-        if bytes[j] == b'\\' {
+    while j < b.len() {
+        if b[j] == b'\\' {
             j += 2;
             continue;
         }
-        if bytes[j] == b'$' {
-            if j > start && !bytes[j - 1].is_ascii_whitespace() {
-                return Some(j);
-            }
-            return None;
+        if b[j] == b'$' {
+            return (j > start && !b[j - 1].is_ascii_whitespace()).then_some(j);
         }
-        if bytes[j] == b'\n' {
+        if b[j] == b'\n' {
             return None;
         }
         j += 1;
@@ -371,31 +351,6 @@ fn find_closing_single_dollar(input: &str, start: usize) -> Option<usize> {
     None
 }
 
-/// Strictly verify 1-to-1 preservation of all `⟪M{i}⟫` placeholders and restore original LaTeX
-/// in a single scan so placeholder-like text inside restored formulas is never re-expanded.
-pub fn restore_latex(translated: &str, slots: &[String]) -> Result<String, ShieldError> {
-    if slots.is_empty() {
-        return Ok(translated.to_string());
-    }
-    let mut spans = Vec::with_capacity(slots.len());
-    let mut offset = 0usize;
-    let (open_len, close_len) = ("⟪M".len(), '⟫'.len_utf8());
-    while let Some(rel_start) = translated[offset..].find("⟪M") {
-        let start = offset + rel_start;
-        let after_open = start + open_len;
-        let Some(rel_end) = translated[after_open..].find('⟫') else {
-            break;
-        };
-        let end = after_open + rel_end + close_len;
-        if let Ok(idx) = translated[after_open..after_open + rel_end].parse::<usize>() {
-            spans.push((start, end, idx));
-        }
-        offset = end;
-    }
-    restore_placeholders(translated, slots, spans, |idx| format!("⟪M{idx}⟫"))
-}
-
-/// Compute stable cache key covering source text, model, language pair, and glossary hash.
 pub fn translation_cache_key(
     source_text: &str,
     model_id: &str,
@@ -403,133 +358,110 @@ pub fn translation_cache_key(
     target_lang: &str,
     glossary_hash: &str,
 ) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(source_text.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(model_id.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(source_lang.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(target_lang.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(glossary_hash.as_bytes());
-    hex::encode(hasher.finalize())
-}
-
-/// Percent-encoded byte length of `text` as a URL query parameter value (`application/x-www-form-urlencoded`).
-pub fn encoded_query_value_len(text: &str) -> usize {
-    let mut len = 0usize;
-    for b in text.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(*b, b'-' | b'_' | b'.' | b'~' | b' ') {
-            len += 1;
-        } else {
-            len += 3;
+    let mut h = Sha256::new();
+    for (i, part) in [
+        source_text,
+        model_id,
+        source_lang,
+        target_lang,
+        glossary_hash,
+    ]
+    .iter()
+    .enumerate()
+    {
+        if i > 0 {
+            h.update(b"\0");
         }
+        h.update(part.as_bytes());
     }
-    len
+    hex::encode(h.finalize())
 }
 
-/// If `rest[..split_at]` ends inside a `[[FM\d+]]` Google-safe LaTeX placeholder token
-/// (or a partial opening prefix like `[`, `[[`, `[[F`, `[[FM`, `[[FM0`, `[[FM0]`),
-/// move `split_at` back to the start of that token so placeholders are never cut in half
-/// across HTTP chunks.
+pub fn encoded_query_value_len(text: &str) -> usize {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b' ') {
+                1
+            } else {
+                3
+            }
+        })
+        .sum()
+}
+
 fn adjust_split_for_google_placeholder(rest: &str, split_at: usize) -> usize {
     if split_at == 0 || split_at >= rest.len() {
         return split_at;
     }
     let prefix = &rest[..split_at];
-
-    // Case 1: `prefix` contains an unclosed `[[FM` whose closing `]]` occurs after `split_at`
-    // (or right at `split_at` with only the first `]` inside `prefix`).
-    if let Some(open_pos) = prefix.rfind("[[FM") {
-        let after_open_in_prefix = &prefix[open_pos + 4..];
-        let closed_in_prefix = after_open_in_prefix.contains("]]");
-        if !closed_in_prefix {
-            let after_open_full = &rest[open_pos + 4..];
-            let digits_end = after_open_full
-                .bytes()
-                .take_while(|b| b.is_ascii_digit())
-                .count();
-            if digits_end > 0 && after_open_full[digits_end..].starts_with("]]") {
-                let token_end = open_pos + 4 + digits_end + 2;
-                if token_end > split_at && open_pos > 0 {
-                    return open_pos;
-                }
-            }
+    let back_to = |open_pos: usize| {
+        let after = &rest[open_pos + 4..];
+        let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        (open_pos > 0
+            && digits > 0
+            && after[digits..].starts_with("]]")
+            && open_pos + 4 + digits + 2 > split_at)
+            .then_some(open_pos)
+    };
+    if let Some(op) = prefix
+        .rfind("[[FM")
+        .filter(|&op| !prefix[op + 4..].contains("]]"))
+    {
+        if let Some(p) = back_to(op) {
+            return p;
         }
     }
-
-    // Case 2: `split_at` lands inside the 4-byte prefix `[[FM` itself (`[` / `[[` / `[[F`).
     for lead in ["[[F", "[[", "["] {
-        if let Some(stripped) = prefix.strip_suffix(lead) {
-            let open_pos = stripped.len();
-            if let Some(after_open_full) = rest[open_pos..].strip_prefix("[[FM") {
-                let digits_end = after_open_full
-                    .bytes()
-                    .take_while(|b| b.is_ascii_digit())
-                    .count();
-                if digits_end > 0 && after_open_full[digits_end..].starts_with("]]") && open_pos > 0
-                {
-                    return open_pos;
-                }
+        if let Some(op) = prefix
+            .strip_suffix(lead)
+            .map(str::len)
+            .filter(|&op| rest[op..].starts_with("[[FM"))
+        {
+            if let Some(p) = back_to(op) {
+                return p;
             }
         }
     }
-
     split_at
 }
 
-/// Split `text` into chunks whose percent-encoded query value length is strictly
-/// `<= max_encoded_bytes`, preferring line breaks and sentence punctuation boundaries
-/// and never splitting inside `[[FM{i}]]` LaTeX placeholders.
 pub fn chunk_text_for_google_query(text: &str, max_encoded_bytes: usize) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
     let limit = max_encoded_bytes.max(12);
-    if encoded_query_value_len(text) <= limit {
-        return vec![text.to_string()];
-    }
-
-    let mut chunks = Vec::new();
-    let mut rest = text;
+    let (mut chunks, mut rest) = (Vec::new(), text);
     while !rest.is_empty() {
         if encoded_query_value_len(rest) <= limit {
-            chunks.push(rest.to_string());
+            chunks.push(rest.into());
             break;
         }
-        // Find the largest valid UTF-8 prefix whose encoded query length <= limit.
-        let mut acc = 0usize;
-        let mut max_end = 0usize;
+        let (mut acc, mut max_end) = (0usize, 0usize);
         for (idx, ch) in rest.char_indices() {
-            let ch_len = encoded_query_value_len(ch.encode_utf8(&mut [0u8; 4]));
-            if acc + ch_len > limit {
+            let l = encoded_query_value_len(ch.encode_utf8(&mut [0u8; 4]));
+            if acc + l > limit {
                 break;
             }
-            acc += ch_len;
+            acc += l;
             max_end = idx + ch.len_utf8();
         }
         if max_end == 0 {
-            let ch = rest.chars().next().unwrap();
-            max_end = ch.len_utf8();
+            max_end = rest.chars().next().unwrap().len_utf8();
         }
-        let window = &rest[..max_end];
-        let min_preferred = max_end / 3;
-        let raw_split_at = ["\n", "。", ". ", "; ", " "]
+        let (window, min_pref) = (&rest[..max_end], max_end / 3);
+        let raw = ["\n", "。", ". ", "; ", " "]
             .iter()
-            .find_map(|sep| {
+            .find_map(|s| {
                 window
-                    .rfind(sep)
-                    .map(|p| p + sep.len())
-                    .filter(|&p| p >= min_preferred)
+                    .rfind(s)
+                    .map(|p| p + s.len())
+                    .filter(|&p| p >= min_pref)
             })
             .unwrap_or(max_end);
-
-        let split_at = adjust_split_for_google_placeholder(rest, raw_split_at);
-        chunks.push(rest[..split_at].to_string());
+        let split_at = adjust_split_for_google_placeholder(rest, raw);
+        chunks.push(rest[..split_at].into());
         rest = &rest[split_at..];
     }
-
     chunks
 }
 
@@ -543,30 +475,24 @@ pub struct GoogleFreeTranslation {
 fn parse_google_free_single_response(
     raw: &str,
 ) -> Result<(String, Option<String>), TranslateError> {
-    let val: serde_json::Value = serde_json::from_str(raw).map_err(|_| {
+    let bad = || {
         TranslateError::GoogleFree(
             "Google 翻译返回非预期内容（可能触发风控或需要代理），请检查网络与代理设置。".into(),
         )
+    };
+    let val: serde_json::Value = serde_json::from_str(raw).map_err(|_| bad())?;
+    let root = val.as_array().ok_or_else(bad)?;
+    let segments = root.first().and_then(|v| v.as_array()).ok_or_else(|| {
+        TranslateError::GoogleFree("Google 翻译响应缺少译文分段，请稍后重试。".into())
     })?;
-    let Some(root) = val.as_array() else {
+    let out: String = segments
+        .iter()
+        .filter_map(|s| s.as_array()?.first()?.as_str())
+        .collect();
+    if out.is_empty() {
         return Err(TranslateError::GoogleFree(
-            "Google 翻译返回非预期内容（可能触发风控或需要代理），请检查网络与代理设置。".into(),
+            "Google 翻译返回空译文，请稍后重试。".into(),
         ));
-    };
-    let Some(segments) = root.first().and_then(|v| v.as_array()) else {
-        return Err(TranslateError::GoogleFree(
-            "Google 翻译响应缺少译文分段，请稍后重试。".into(),
-        ));
-    };
-    let mut out = String::new();
-    for seg in segments {
-        if let Some(piece) = seg
-            .as_array()
-            .and_then(|a| a.first())
-            .and_then(|v| v.as_str())
-        {
-            out.push_str(piece);
-        }
     }
     let detected = root
         .get(2)
@@ -574,11 +500,6 @@ fn parse_google_free_single_response(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    if out.is_empty() {
-        return Err(TranslateError::GoogleFree(
-            "Google 翻译返回空译文，请稍后重试。".into(),
-        ));
-    }
     Ok((out, detected))
 }
 
@@ -604,21 +525,15 @@ async fn call_google_free_chunk(
         ],
     )
     .map_err(|e| TranslateError::GoogleFree(format!("Google 翻译接口地址无效: {e}")))?;
-
     let req = http
         .request(reqwest::Method::GET, url.as_str())?
         .timeout(Duration::from_secs(20));
-
-    let resp = tokio::select! {
-        _ = cancel.cancelled() => return Err(TranslateError::Canceled),
-        res = req.send() => res?,
-    };
+    let resp = tokio::select! { _ = cancel.cancelled() => return Err(TranslateError::Canceled), res = req.send() => res? };
     let status = resp.status();
     let body = resp
         .text()
         .await
         .map_err(|e| TranslateError::GoogleFree(format!("读取 Google 翻译响应失败: {e}")))?;
-
     if status.as_u16() == 429 {
         return Err(TranslateError::GoogleFree(
             "Google 翻译请求过于频繁（HTTP 429），请稍后重试或切换代理节点。".into(),
@@ -634,23 +549,14 @@ async fn call_google_free_chunk(
 }
 
 fn same_lang_family(detected: &str, target: &str) -> bool {
-    let d = detected.trim().to_ascii_lowercase();
-    let t = target.trim().to_ascii_lowercase();
-    if d == t {
-        return true;
-    }
-    let d_root = d.split(['-', '_']).next().unwrap_or("");
-    let t_root = t.split(['-', '_']).next().unwrap_or("");
-    !d_root.is_empty() && d_root == t_root
+    let (d, t) = (
+        detected.trim().to_ascii_lowercase(),
+        target.trim().to_ascii_lowercase(),
+    );
+    let dr = d.split(['-', '_']).next().unwrap_or("");
+    d == t || (!dr.is_empty() && dr == t.split(['-', '_']).next().unwrap_or(""))
 }
 
-/// Translate text using the keyless Google Translate `gtx` endpoint via [`HttpClient`].
-///
-/// Resolves `(sl, tl)` on the full block first, chunks strictly within
-/// [`GOOGLE_TRANSLATE_MAX_ENCODED_QUERY_BYTES`] (1400 bytes percent-encoded),
-/// performs a second-pass auto-target correction when `requested_target == "auto"`
-/// and Google's detected `resp[2]` language matches the initial target family, and
-/// ensures all chunks share one consistent target language.
 pub async fn translate_via_google_free(
     http: &HttpClient,
     base_url: &str,
@@ -659,21 +565,17 @@ pub async fn translate_via_google_free(
     requested_target: &str,
     cancel: CancellationToken,
 ) -> Result<GoogleFreeTranslation, TranslateError> {
-    let effective_base = base_url.trim();
-    let base = if effective_base.is_empty() {
+    let base = if base_url.trim().is_empty() {
         GOOGLE_TRANSLATE_FREE_BASE_URL
     } else {
-        effective_base
+        base_url.trim()
     };
-    let sl = if source_lang.trim().is_empty() || source_lang.trim().eq_ignore_ascii_case("auto") {
+    let sl = if is_auto(source_lang) {
         "auto"
     } else {
         source_lang.trim()
     };
-    let is_auto_target =
-        requested_target.trim().is_empty() || requested_target.trim().eq_ignore_ascii_case("auto");
     let mut tl = resolve_target_lang(source_text, None, requested_target);
-
     let chunks = chunk_text_for_google_query(source_text, GOOGLE_TRANSLATE_MAX_ENCODED_QUERY_BYTES);
     if chunks.is_empty() {
         return Ok(GoogleFreeTranslation {
@@ -682,29 +584,29 @@ pub async fn translate_via_google_free(
             resolved_target_lang: tl,
         });
     }
-
     let (mut first_out, detected) =
         call_google_free_chunk(http, base, sl, &tl, &chunks[0], &cancel).await?;
-    if is_auto_target {
+    if is_auto(requested_target) {
         if let Some(det) = detected.as_deref().filter(|d| same_lang_family(d, &tl)) {
-            let corrected_tl = resolve_target_lang(source_text, Some(det), "auto");
-            if corrected_tl != tl {
-                tl = corrected_tl;
+            let corrected = resolve_target_lang(source_text, Some(det), "auto");
+            if corrected != tl {
+                tl = corrected;
                 (first_out, _) =
                     call_google_free_chunk(http, base, sl, &tl, &chunks[0], &cancel).await?;
             }
         }
     }
-    let mut translated_parts = Vec::with_capacity(chunks.len());
-    translated_parts.push(first_out);
-
+    let mut parts = Vec::with_capacity(chunks.len());
+    parts.push(first_out);
     for chunk in &chunks[1..] {
-        let (part, _) = call_google_free_chunk(http, base, sl, &tl, chunk, &cancel).await?;
-        translated_parts.push(part);
+        parts.push(
+            call_google_free_chunk(http, base, sl, &tl, chunk, &cancel)
+                .await?
+                .0,
+        );
     }
-
     Ok(GoogleFreeTranslation {
-        translated_text: translated_parts.concat(),
+        translated_text: parts.concat(),
         detected_source_lang: detected,
         resolved_target_lang: tl,
     })
@@ -727,7 +629,25 @@ enum BlockBackend<'a> {
     },
 }
 
-#[allow(clippy::too_many_arguments)]
+fn block_res(
+    blk: TranslateBlockInput,
+    translated_text: String,
+    from_cache: bool,
+    shield_fallback: bool,
+    detected_source_lang: Option<String>,
+    resolved_target_lang: Option<String>,
+) -> TranslateBlockResult {
+    TranslateBlockResult {
+        block_id: blk.block_id,
+        source_text: blk.text,
+        translated_text,
+        from_cache,
+        shield_fallback,
+        detected_source_lang,
+        resolved_target_lang,
+    }
+}
+
 async fn translate_blocks_cached_with(
     db: &DbHandle,
     backend: BlockBackend<'_>,
@@ -739,23 +659,15 @@ async fn translate_blocks_cached_with(
 ) -> Result<Vec<TranslateBlockResult>, TranslateError> {
     let mut results = Vec::with_capacity(blocks.len());
     for blk in blocks {
-        if cancel.is_cancelled() && matches!(backend, BlockBackend::GoogleFree { .. }) {
+        if cancel.is_cancelled() {
             return Err(TranslateError::Canceled);
         }
         let trimmed = blk.text.trim();
         if trimmed.is_empty() {
-            results.push(TranslateBlockResult {
-                block_id: blk.block_id,
-                source_text: blk.text,
-                translated_text: String::new(),
-                from_cache: true,
-                shield_fallback: false,
-                detected_source_lang: None,
-                resolved_target_lang: None,
-            });
+            results.push(block_res(blk, String::new(), true, false, None, None));
             continue;
         }
-        let (is_google, model_id, key_source, key_target, llm_det_hint) = match &backend {
+        let (is_g, model_id, k_src, k_tl, llm_det) = match &backend {
             BlockBackend::GoogleFree {
                 norm_source,
                 norm_target,
@@ -775,45 +687,43 @@ async fn translate_blocks_cached_with(
                 ..
             } => {
                 let det = src_is_auto.then(|| detect_language_hint(trimmed).to_string());
-                let resolved = resolve_target_lang(trimmed, det.as_deref(), target_lang);
-                (false, *model_id, *source_lang, resolved, det)
+                let tl = resolve_target_lang(trimmed, det.as_deref(), target_lang);
+                (false, *model_id, *source_lang, tl, det)
             }
         };
-        let cache_key =
-            translation_cache_key(trimmed, model_id, key_source, &key_target, glossary_hash);
+        let cache_key = translation_cache_key(trimmed, model_id, k_src, &k_tl, glossary_hash);
         if let Some(hit) = db
             .get_translation(cache_key.clone())
             .await?
             .filter(|h| !h.shield_fallback)
         {
-            let (det, res_tl) = if is_google {
+            let (det, res_tl) = if is_g {
                 (
                     (!hit.source_lang.is_empty() && hit.source_lang != "auto")
                         .then_some(hit.source_lang),
                     (!hit.target_lang.is_empty()).then_some(hit.target_lang),
                 )
             } else {
-                (llm_det_hint, Some(key_target))
+                (llm_det, Some(k_tl))
             };
-            results.push(TranslateBlockResult {
-                block_id: blk.block_id,
-                source_text: blk.text,
-                translated_text: hit.translated_text,
-                from_cache: true,
-                shield_fallback: false,
-                detected_source_lang: det,
-                resolved_target_lang: res_tl,
-            });
+            results.push(block_res(
+                blk,
+                hit.translated_text,
+                true,
+                false,
+                det,
+                res_tl,
+            ));
             continue;
         }
-        let (payload_text, slots) = if !latex_shield {
-            (trimmed.to_string(), Vec::new())
-        } else if is_google {
+        let (payload, slots) = if !latex_shield {
+            (trimmed.into(), vec![])
+        } else if is_g {
             shield_latex_google(trimmed)
         } else {
             shield_latex(trimmed)
         };
-        let (raw_translated, store_src, det_out, res_tl_out) = match &backend {
+        let (raw, store_src, det_out, res_tl) = match &backend {
             BlockBackend::GoogleFree {
                 http,
                 base_url,
@@ -823,7 +733,7 @@ async fn translate_blocks_cached_with(
                 let tr = translate_via_google_free(
                     http,
                     base_url,
-                    &payload_text,
+                    &payload,
                     norm_source,
                     norm_target,
                     cancel.clone(),
@@ -832,7 +742,7 @@ async fn translate_blocks_cached_with(
                 let src = tr
                     .detected_source_lang
                     .clone()
-                    .unwrap_or_else(|| (*norm_source).to_string());
+                    .unwrap_or_else(|| (*norm_source).into());
                 (
                     tr.translated_text,
                     src,
@@ -849,9 +759,9 @@ async fn translate_blocks_cached_with(
                 ..
             } => {
                 let prompt = if *src_is_auto {
-                    format!("自动识别以下学术段落的原始语言并翻译为 {key_target}。保留所有 ⟪M0⟫、⟪M1⟫ 等占位符原样不改，仅输出译文：\n\n{payload_text}")
+                    format!("自动识别以下学术段落的原始语言并翻译为 {k_tl}。保留所有 ⟪M0⟫、⟪M1⟫ 等占位符原样不改，仅输出译文：\n\n{payload}")
                 } else {
-                    format!("将以下学术段落从 {source_lang} 翻译为 {key_target}。保留所有 ⟪M0⟫、⟪M1⟫ 等占位符原样不改，仅输出译文：\n\n{payload_text}")
+                    format!("将以下学术段落从 {source_lang} 翻译为 {k_tl}。保留所有 ⟪M0⟫、⟪M1⟫ 等占位符原样不改，仅输出译文：\n\n{payload}")
                 };
                 let resp = gateway
                     .complete(
@@ -863,57 +773,41 @@ async fn translate_blocks_cached_with(
                         cancel.clone(),
                     )
                     .await?;
-                (
-                    resp.content,
-                    (*source_lang).to_string(),
-                    llm_det_hint,
-                    key_target,
-                )
+                (resp.content, (*source_lang).into(), llm_det, k_tl)
             }
         };
-        let out_trimmed = raw_translated.trim();
-        let (final_text, shield_fallback) = if !latex_shield {
-            (out_trimmed.to_string(), false)
+        let (final_text, fb) = if !latex_shield {
+            (raw.trim().into(), false)
         } else {
-            let restored = if is_google {
-                restore_latex_google(out_trimmed, &slots)
+            let r = if is_g {
+                restore_latex_google(raw.trim(), &slots)
             } else {
-                restore_latex(out_trimmed, &slots)
+                restore_latex(raw.trim(), &slots)
             };
-            restored.map_or_else(|_| (trimmed.to_string(), true), |ok| (ok, false))
+            r.map_or_else(|_| (trimmed.into(), true), |ok| (ok, false))
         };
-        if !shield_fallback && (!is_google || !final_text.trim().is_empty()) {
+        if !fb && (!is_g || !final_text.trim().is_empty()) {
             db.put_translation(TranslationCacheRecord {
                 cache_key,
                 book_id: book_id.map(str::to_string),
                 page_idx: Some(blk.page_idx),
                 block_id: Some(blk.block_id.clone()),
-                model_id: model_id.to_string(),
+                model_id: model_id.into(),
                 source_lang: store_src,
-                target_lang: res_tl_out.clone(),
-                glossary_hash: glossary_hash.to_string(),
-                source_text: trimmed.to_string(),
+                target_lang: res_tl.clone(),
+                glossary_hash: glossary_hash.into(),
+                source_text: trimmed.into(),
                 translated_text: final_text.clone(),
                 shield_fallback: false,
                 updated_at: unix_now_ms(),
             })
             .await?;
         }
-        results.push(TranslateBlockResult {
-            block_id: blk.block_id,
-            source_text: blk.text,
-            translated_text: final_text,
-            from_cache: false,
-            shield_fallback,
-            detected_source_lang: det_out,
-            resolved_target_lang: Some(res_tl_out),
-        });
+        results.push(block_res(blk, final_text, false, fb, det_out, Some(res_tl)));
     }
     Ok(results)
 }
 
-/// Translate a batch of blocks using the keyless Google Translate engine with SQLite
-/// hash caching and Google-safe LaTeX shielding (`[[FM{i}]]`).
 #[allow(clippy::too_many_arguments)]
 pub async fn translate_blocks_google_free_cached(
     db: &DbHandle,
@@ -927,18 +821,16 @@ pub async fn translate_blocks_google_free_cached(
     blocks: Vec<TranslateBlockInput>,
     cancel: CancellationToken,
 ) -> Result<Vec<TranslateBlockResult>, TranslateError> {
-    let norm_source =
-        if source_lang.trim().is_empty() || source_lang.trim().eq_ignore_ascii_case("auto") {
-            "auto"
-        } else {
-            source_lang.trim()
-        };
-    let norm_target =
-        if target_lang.trim().is_empty() || target_lang.trim().eq_ignore_ascii_case("auto") {
-            "auto".to_string()
-        } else {
-            normalize_explicit_target_lang(target_lang)
-        };
+    let norm_source = if is_auto(source_lang) {
+        "auto"
+    } else {
+        source_lang.trim()
+    };
+    let norm_target = if is_auto(target_lang) {
+        "auto".into()
+    } else {
+        normalize_explicit_target_lang(target_lang)
+    };
     translate_blocks_cached_with(
         db,
         BlockBackend::GoogleFree {
@@ -956,7 +848,6 @@ pub async fn translate_blocks_google_free_cached(
     .await
 }
 
-/// Translate a batch of blocks using SQLite hash caching and LaTeX placeholder protection.
 #[allow(clippy::too_many_arguments)]
 pub async fn translate_blocks_cached(
     db: &DbHandle,
@@ -971,8 +862,6 @@ pub async fn translate_blocks_cached(
     blocks: Vec<TranslateBlockInput>,
     cancel: CancellationToken,
 ) -> Result<Vec<TranslateBlockResult>, TranslateError> {
-    let src_is_auto =
-        source_lang.trim().is_empty() || source_lang.trim().eq_ignore_ascii_case("auto");
     translate_blocks_cached_with(
         db,
         BlockBackend::Llm {
@@ -981,7 +870,7 @@ pub async fn translate_blocks_cached(
             model_id,
             source_lang,
             target_lang,
-            src_is_auto,
+            src_is_auto: is_auto(source_lang),
         },
         book_id,
         glossary_hash,

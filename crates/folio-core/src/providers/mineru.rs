@@ -90,8 +90,8 @@ fn parse_shebang_python(script: &Path) -> Option<PathBuf> {
     let mut lines = std::str::from_utf8(&buf[..n]).ok()?.lines();
     let rest = lines.next()?.trim().strip_prefix("#!")?.trim();
     let path = if rest == "/bin/sh" {
-        let second = lines.next()?;
-        let after = &second[second.find("exec' \"")? + 7..];
+        let s = lines.next()?;
+        let after = &s[s.find("exec' \"")? + 7..];
         PathBuf::from(&after[..after.find('"')?])
     } else {
         PathBuf::from(rest.split_whitespace().next()?)
@@ -123,45 +123,41 @@ pub fn mineru_version_near(api_bin: &Path) -> Option<String> {
             }
         }
     }
-    for venv in roots {
-        for ent in std::fs::read_dir(venv.join("lib"))
+    roots.into_iter().find_map(|venv| {
+        std::fs::read_dir(venv.join("lib"))
             .into_iter()
             .flatten()
             .flatten()
-        {
-            for pkg in std::fs::read_dir(ent.path().join("site-packages"))
-                .into_iter()
-                .flatten()
-                .flatten()
-            {
-                let n = pkg.file_name().to_string_lossy().into_owned();
-                if n.starts_with("mineru-") && n.ends_with(".dist-info") {
-                    if let Ok(txt) = std::fs::read_to_string(pkg.path().join("METADATA")) {
-                        if let Some(v) = txt
+            .find_map(|ent| {
+                std::fs::read_dir(ent.path().join("site-packages"))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .find_map(|pkg| {
+                        let n = pkg.file_name().to_string_lossy().into_owned();
+                        if !(n.starts_with("mineru-") && n.ends_with(".dist-info")) {
+                            return None;
+                        }
+                        std::fs::read_to_string(pkg.path().join("METADATA"))
+                            .ok()?
                             .lines()
                             .find_map(|l| l.strip_prefix("Version: ").map(str::trim))
                             .filter(|v| !v.is_empty())
-                        {
-                            return Some(v.into());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
+                            .map(str::to_string)
+                    })
+            })
+    })
 }
 
 pub fn mineru_version_supported(version: Option<&str>) -> bool {
     let Some(raw) = version.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
-    let mut parts = raw.split('.');
-    let Some(major) = parts.next().and_then(parse_leading_u32) else {
+    let mut p = raw.split('.');
+    let Some(maj) = p.next().and_then(parse_leading_u32) else {
         return false;
     };
-    let minor = parts.next().and_then(parse_leading_u32).unwrap_or(0);
-    major > 4 || (major == 4 && minor >= 5)
+    maj > 4 || (maj == 4 && p.next().and_then(parse_leading_u32).unwrap_or(0) >= 5)
 }
 
 fn mineru_candidate_dirs() -> Vec<PathBuf> {
@@ -293,7 +289,6 @@ impl MinerULaunchConfig {
             proxy_env: SubprocessProxyEnv::default(),
         }
     }
-
     pub fn effective_model_source(&self) -> ModelSource {
         if self.offline_lock {
             ModelSource::Local
@@ -301,22 +296,17 @@ impl MinerULaunchConfig {
             self.model_source
         }
     }
-
-    pub fn apply_engine_config(&mut self, engine: &crate::core::engine_config::FolioEngineConfig) {
-        let m = &engine.mineru;
-        self.tier_ceiling = m.tier_ceiling;
-        self.small_backend = m.small_backend;
-        self.vlm_engine = m.vlm_engine;
-        self.preload_models = m.preload_models;
-        self.disable_image_analysis = !m.image_analysis;
-        self.pdf_render_dpi = m.pdf_render_dpi;
-        self.auto_upscale = m.auto_upscale;
-        self.processing_window_size = m.processing_window_size;
-        self.max_concurrent_windows = m.max_concurrent_windows;
-    }
-
     pub fn base_url(&self) -> String {
         format!("http://{}:{}/v1", self.host, self.port)
+    }
+    pub fn apply_engine_config(&mut self, engine: &crate::core::engine_config::FolioEngineConfig) {
+        let m = &engine.mineru;
+        (self.tier_ceiling, self.small_backend, self.vlm_engine) =
+            (m.tier_ceiling, m.small_backend, m.vlm_engine);
+        (self.preload_models, self.disable_image_analysis) = (m.preload_models, !m.image_analysis);
+        (self.pdf_render_dpi, self.auto_upscale) = (m.pdf_render_dpi, m.auto_upscale);
+        (self.processing_window_size, self.max_concurrent_windows) =
+            (m.processing_window_size, m.max_concurrent_windows);
     }
 }
 
@@ -386,8 +376,10 @@ pub fn build_mineru_env(cfg: &MinerULaunchConfig) -> BTreeMap<String, String> {
     ]);
     env.extend(mirror_env_vars(cfg.effective_model_source()));
     if cfg.offline_lock {
-        env.insert("MINERU_MODEL_SOURCE".into(), "local".into());
-        env.insert("HF_HUB_OFFLINE".into(), "1".into());
+        env.extend([
+            ("MINERU_MODEL_SOURCE".into(), "local".into()),
+            ("HF_HUB_OFFLINE".into(), "1".into()),
+        ]);
     } else {
         env.extend(cfg.proxy_env.set_vars.iter().cloned());
     }
@@ -403,11 +395,10 @@ pub async fn check_mineru_health_endpoint(http: &HttpClient, base_url: &str) -> 
         device: None,
         endpoint: endpoint.clone(),
     };
-    let req = match http.request(reqwest::Method::GET, &endpoint) {
-        Ok(r) => r.timeout(Duration::from_secs(3)),
-        Err(e) => return failed(e.to_string()),
+    let Ok(req) = http.request(reqwest::Method::GET, &endpoint) else {
+        return failed("invalid health url".into());
     };
-    match req.send().await {
+    match req.timeout(Duration::from_secs(3)).send().await {
         Ok(r) if r.status().is_success() => {
             let b = r.json::<serde_json::Value>().await.unwrap_or_default();
             MinerUHealthStatus {
@@ -434,8 +425,7 @@ pub async fn list_mineru_tiers_endpoint(http: &HttpClient, base_url: &str) -> Ve
     if !resp.status().is_success() {
         return Vec::new();
     }
-    let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
-    body["data"]
+    resp.json::<serde_json::Value>().await.unwrap_or_default()["data"]
         .as_array()
         .map(|a| {
             a.iter()
@@ -445,13 +435,41 @@ pub async fn list_mineru_tiers_endpoint(http: &HttpClient, base_url: &str) -> Ve
         .unwrap_or_default()
 }
 
-fn format_health_timeout(status: &MinerUHealthStatus, tail: &[String]) -> String {
-    let note = if tail.is_empty() {
-        String::new()
-    } else {
-        format!("；stderr 尾部：{}", tail.join(" | "))
-    };
-    format!("{}（最后状态：{}{}）", status.endpoint, status.status, note)
+async fn wait_mineru_ready_impl<'a, C, L>(
+    base_url: String,
+    http: HttpClient,
+    check_exited: C,
+    last_stderr_tail: L,
+    timeout: Duration,
+    cancel: CancellationToken,
+) -> Result<MinerUHealthStatus, MinerUError>
+where
+    C: FnMut() -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>>,
+    L: FnMut() -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<String>> + Send + 'a>>,
+{
+    wait_ready_unlocked(
+        move || {
+            let (h, b) = (http.clone(), base_url.clone());
+            async move {
+                let s = check_mineru_health_endpoint(&h, &b).await;
+                (s.reachable && s.status == "ok", s)
+            }
+        },
+        check_exited,
+        last_stderr_tail,
+        timeout,
+        cancel,
+        |s, tail| {
+            let note = if tail.is_empty() {
+                String::new()
+            } else {
+                format!("；stderr 尾部：{}", tail.join(" | "))
+            };
+            format!("{}（最后状态：{}{}）", s.endpoint, s.status, note)
+        },
+    )
+    .await
+    .map_err(Into::into)
 }
 
 pub async fn wait_mineru_ready_unlocked(
@@ -461,23 +479,15 @@ pub async fn wait_mineru_ready_unlocked(
     timeout: Duration,
     cancel: CancellationToken,
 ) -> Result<MinerUHealthStatus, MinerUError> {
-    let (base, http_probe) = (base_url.to_string(), http.clone());
-    wait_ready_unlocked(
-        move || {
-            let (h, b) = (http_probe.clone(), base.clone());
-            async move {
-                let s = check_mineru_health_endpoint(&h, &b).await;
-                (s.reachable && s.status == "ok", s)
-            }
-        },
+    wait_mineru_ready_impl(
+        base_url.into(),
+        http.clone(),
         || Box::pin(async { manager.lock().await.check_exited() }),
         || Box::pin(async { manager.lock().await.last_stderr_tail() }),
         timeout,
         cancel,
-        format_health_timeout,
     )
     .await
-    .map_err(Into::into)
 }
 
 pub struct MinerUManager {
@@ -536,27 +546,16 @@ impl MinerUManager {
         http: &HttpClient,
         timeout: Duration,
     ) -> Result<MinerUHealthStatus, MinerUError> {
-        let (base_url, http_probe, server) = (
+        let server = std::cell::RefCell::new(&mut self.server);
+        wait_mineru_ready_impl(
             self.config.base_url(),
             http.clone(),
-            std::cell::RefCell::new(&mut self.server),
-        );
-        wait_ready_unlocked(
-            || {
-                let (h, b) = (http_probe.clone(), base_url.clone());
-                async move {
-                    let s = check_mineru_health_endpoint(&h, &b).await;
-                    (s.reachable && s.status == "ok", s)
-                }
-            },
             || Box::pin(std::future::ready(server.borrow_mut().check_exited())),
             || Box::pin(std::future::ready(server.borrow().last_stderr_tail())),
             timeout,
             CancellationToken::new(),
-            format_health_timeout,
         )
         .await
-        .map_err(Into::into)
     }
 
     pub async fn stop(&mut self) {
@@ -595,13 +594,8 @@ pub fn prepare_mineru_runtime(cfg: &MinerULaunchConfig) -> Result<(), MinerUErro
         .to_string()
         .replace('\\', "\\\\")
         .replace('"', "\\\"");
-    let body = format!(
-        "model:\n  base_dir: \"{base_dir}\"\n  source: {source}\n  small_backend: {}\n  vlm:\n    engine: {}\n",
-        cfg.small_backend.as_mineru_value(),
-        cfg.vlm_engine.as_mineru_value(),
-    );
-    std::fs::write(cfg.mineru_home.join("config.yaml"), body)?;
-    Ok(())
+    let body = format!("model:\n  base_dir: \"{base_dir}\"\n  source: {source}\n  small_backend: {}\n  vlm:\n    engine: {}\n", cfg.small_backend.as_mineru_value(), cfg.vlm_engine.as_mineru_value());
+    Ok(std::fs::write(cfg.mineru_home.join("config.yaml"), body)?)
 }
 
 #[cfg(test)]

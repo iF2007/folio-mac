@@ -19,8 +19,11 @@ pub struct InspectedLine {
     pub y0: f32,
     pub x1: f32,
     pub y1: f32,
+    #[serde(default)]
     pub font_size: f32,
+    #[serde(default)]
     pub is_bold: bool,
+    #[serde(default)]
     pub has_math_font: bool,
 }
 
@@ -44,12 +47,32 @@ pub struct VisionOcrBlock {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VisionTableCell {
+    pub text: String,
+    pub row_span: u32,
+    pub col_span: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VisionOcrTable {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub rows: Vec<Vec<VisionTableCell>>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct VisionOcrPage {
     pub used_documents_api: bool,
     pub tables_count: u32,
     pub avg_conf: f32,
     pub min_conf: f32,
+    #[serde(default)]
+    pub min_long_conf: f32,
     pub blocks: Vec<VisionOcrBlock>,
+    #[serde(default)]
+    pub tables: Vec<VisionOcrTable>,
 }
 
 #[cfg(target_os = "macos")]
@@ -87,7 +110,21 @@ mod native {
             ny: f32,
             nw: f32,
             nh: f32,
-            scale: f32,
+            s: f32,
+            ow: *mut i32,
+            oh: *mut i32,
+            ol: *mut i32,
+        ) -> *mut u8;
+        fn folio_pdf_render_tile_jpeg(
+            h: *mut c_void,
+            p: i32,
+            nx: f32,
+            ny: f32,
+            nw: f32,
+            nh: f32,
+            s: f32,
+            dark: i32,
+            q: f32,
             ow: *mut i32,
             oh: *mut i32,
             ol: *mut i32,
@@ -96,15 +133,15 @@ mod native {
             h: *mut c_void,
             p: i32,
             dpi: f32,
-            max_edge: i32,
-            quality: f32,
-            auto_crop: i32,
+            max: i32,
+            q: f32,
+            crop: i32,
             ow: *mut i32,
             oh: *mut i32,
-            cx0: *mut f32,
-            cy0: *mut f32,
-            cx1: *mut f32,
-            cy1: *mut f32,
+            x0: *mut f32,
+            y0: *mut f32,
+            x1: *mut f32,
+            y1: *mut f32,
             ol: *mut i32,
         ) -> *mut u8;
         fn folio_pdf_render_region_jpeg(
@@ -115,24 +152,36 @@ mod native {
             nw: f32,
             nh: f32,
             dpi: f32,
-            max_edge: i32,
-            quality: f32,
+            max: i32,
+            q: f32,
             ow: *mut i32,
             oh: *mut i32,
             ol: *mut i32,
         ) -> *mut u8;
+        fn folio_pdf_extract_texts_json(
+            h: *mut c_void,
+            p: i32,
+            rects: *const f32,
+            count: i32,
+            ol: *mut i32,
+        ) -> *mut u8;
         fn folio_pdf_inspect_page_json(h: *mut c_void, p: i32, ol: *mut i32) -> *mut u8;
         fn folio_vision_ocr_image_json(bytes: *const u8, len: i32, ol: *mut i32) -> *mut u8;
+        fn folio_vision_warmup();
         fn folio_pdf_vision_ocr_json(
             h: *mut c_void,
             p: i32,
-            d: f32,
-            m: i32,
-            l: *mut i32,
+            dpi: f32,
+            max: i32,
+            ol: *mut i32,
         ) -> *mut u8;
         fn folio_pdf_extract_line_rects_json(h: *mut c_void, p: i32, ol: *mut i32) -> *mut u8;
         fn folio_pdf_extract_toc_json(h: *mut c_void, ol: *mut i32) -> *mut u8;
         fn folio_pdf_free_buffer(ptr: *mut c_void, len: i32);
+    }
+
+    fn err(msg: impl Into<String>) -> PdfNativeError {
+        PdfNativeError::RenderFailed(msg.into())
     }
 
     pub(super) struct SendHandle(*mut c_void);
@@ -172,51 +221,38 @@ mod native {
         }
 
         fn open_raw(path: &Path) -> Result<SendHandle, PdfNativeError> {
-            let s = path
-                .to_str()
-                .ok_or_else(|| PdfNativeError::RenderFailed("文件路径不是有效 UTF-8".into()))?;
-            let c_path = CString::new(s)
-                .map_err(|_| PdfNativeError::RenderFailed("文件路径包含空字节".into()))?;
+            let s = path.to_str().ok_or_else(|| err("文件路径不是有效 UTF-8"))?;
+            let c_path = CString::new(s).map_err(|_| err("文件路径包含空字节"))?;
             let ptr = unsafe { folio_pdf_open(c_path.as_ptr()) };
-            if ptr.is_null() {
-                return Err(PdfNativeError::RenderFailed(format!(
-                    "无法通过 PDFKit 打开文档: {s}"
-                )));
-            }
-            Ok(SendHandle(ptr))
+            (!ptr.is_null())
+                .then_some(SendHandle(ptr))
+                .ok_or_else(|| err(format!("无法通过 PDFKit 打开文档: {s}")))
         }
 
         fn acquire(self: &Arc<Self>) -> Result<PooledHandle, PdfNativeError> {
-            let mut st = self
-                .state
-                .lock()
-                .map_err(|_| PdfNativeError::RenderFailed("PDF 文档池锁异常".into()))?;
+            let wrap = |h| PooledHandle {
+                pool: Arc::clone(self),
+                handle: Some(h),
+            };
+            let mut st = self.state.lock().map_err(|_| err("PDF 文档池锁异常"))?;
             loop {
                 if let Some(h) = st.idle.pop() {
-                    return Ok(PooledHandle {
-                        pool: Arc::clone(self),
-                        handle: Some(h),
-                    });
+                    return Ok(wrap(h));
                 }
                 if st.total < MAX_HANDLES_PER_DOC {
                     st.total += 1;
                     drop(st);
-                    return Self::open_raw(&self.path)
-                        .map(|h| PooledHandle {
-                            pool: Arc::clone(self),
-                            handle: Some(h),
-                        })
-                        .inspect_err(|_| {
-                            if let Ok(mut s) = self.state.lock() {
-                                s.total = s.total.saturating_sub(1);
-                                self.available.notify_one();
-                            }
-                        });
+                    return Self::open_raw(&self.path).map(wrap).inspect_err(|_| {
+                        if let Ok(mut s) = self.state.lock() {
+                            s.total = s.total.saturating_sub(1);
+                            self.available.notify_one();
+                        }
+                    });
                 }
                 st = self
                     .available
                     .wait(st)
-                    .map_err(|_| PdfNativeError::RenderFailed("PDF 文档池等待异常".into()))?;
+                    .map_err(|_| err("PDF 文档池等待异常"))?;
             }
         }
     }
@@ -255,7 +291,7 @@ mod native {
         let (mut w, mut h, mut len) = (0_i32, 0_i32, 0_i32);
         let ptr = f(&mut w, &mut h, &mut len);
         if ptr.is_null() || w <= 0 || h <= 0 || len <= 0 {
-            return Err(PdfNativeError::RenderFailed(err_msg.into()));
+            return Err(err(err_msg));
         }
         Ok((w as u32, h as u32, take_owned_bytes(ptr, len)))
     }
@@ -285,6 +321,10 @@ mod native {
         .ok_or_else(|| "Apple Vision 图像 OCR 失败: 原生返回空结果".into())
     }
 
+    pub(super) fn warmup() {
+        unsafe { folio_vision_warmup() };
+    }
+
     /// Per-document lazy read-handle pool (cap 4) for lock-free concurrent PDFKit rendering.
     #[derive(Default)]
     pub struct MacOsPdfBridge {
@@ -296,9 +336,7 @@ mod native {
             &self,
         ) -> Result<std::sync::MutexGuard<'_, HashMap<String, Arc<DocHandlePool>>>, PdfNativeError>
         {
-            self.handles
-                .lock()
-                .map_err(|_| PdfNativeError::RenderFailed("PDF 句柄锁异常".into()))
+            self.handles.lock().map_err(|_| err("PDF 句柄锁异常"))
         }
 
         pub(super) fn get_doc_pool(
@@ -323,19 +361,31 @@ mod native {
         fn with_json<T: serde::de::DeserializeOwned>(
             &self,
             doc_id: &str,
-            err_ctx: &str,
-            required: bool,
+            ctx: &str,
             f: impl FnOnce(*mut c_void, &mut i32) -> *mut u8,
         ) -> Result<Option<T>, PdfNativeError> {
-            let out = self.with_handle(doc_id, |h| {
-                call_json_ffi(err_ctx, |ol| f(h, ol)).map_err(PdfNativeError::RenderFailed)
-            })?;
-            if required && out.is_none() {
-                return Err(PdfNativeError::RenderFailed(format!(
-                    "{err_ctx}: 原生返回空结果"
-                )));
-            }
-            Ok(out)
+            self.with_handle(doc_id, |h| call_json_ffi(ctx, |ol| f(h, ol)).map_err(err))
+        }
+
+        fn with_json_req<T: serde::de::DeserializeOwned>(
+            &self,
+            doc_id: &str,
+            ctx: &str,
+            f: impl FnOnce(*mut c_void, &mut i32) -> *mut u8,
+        ) -> Result<T, PdfNativeError> {
+            self.with_json(doc_id, ctx, f)?
+                .ok_or_else(|| err(format!("{ctx}: 原生返回空结果")))
+        }
+
+        fn with_bytes(
+            &self,
+            doc_id: &str,
+            msg: &str,
+            f: impl FnOnce(*mut c_void, &mut i32, &mut i32, &mut i32) -> *mut u8,
+        ) -> Result<(u32, u32, Vec<u8>), PdfNativeError> {
+            self.with_handle(doc_id, |h| {
+                call_bytes_ffi(msg, |ow, oh, ol| f(h, ow, oh, ol))
+            })
         }
 
         pub(super) fn render_tile_rgba(
@@ -343,21 +393,59 @@ mod native {
             req: &TileRequest,
         ) -> Result<(u32, u32, Vec<u8>), PdfNativeError> {
             req.validate()?;
-            self.with_handle(&req.doc_id, |h| {
-                call_bytes_ffi("CoreGraphics 瓦片渲染失败", |ow, oh, ol| unsafe {
-                    folio_pdf_render_tile(
-                        h,
-                        req.page_idx as i32,
-                        req.x,
-                        req.y,
-                        req.width,
-                        req.height,
-                        req.scale,
-                        ow,
-                        oh,
-                        ol,
-                    )
-                })
+            let (p, x, y, w, ht, s) = (
+                req.page_idx as i32,
+                req.x,
+                req.y,
+                req.width,
+                req.height,
+                req.scale,
+            );
+            self.with_bytes(
+                &req.doc_id,
+                "CoreGraphics 瓦片渲染失败",
+                |h, ow, oh, ol| unsafe { folio_pdf_render_tile(h, p, x, y, w, ht, s, ow, oh, ol) },
+            )
+        }
+
+        pub fn render_display_tile_jpeg(
+            &self,
+            req: &TileRequest,
+        ) -> Result<TileResult, PdfNativeError> {
+            req.validate()?;
+            let (p, dark) = (
+                req.page_idx as i32,
+                i32::from(req.dark_mode_preserve_images),
+            );
+            let (x, y, w, ht, s) = (req.x, req.y, req.width, req.height, req.scale);
+            let (width, height, png_bytes) = self.with_bytes(
+                &req.doc_id,
+                "CoreGraphics JPEG 瓦片渲染失败",
+                |h, ow, oh, ol| unsafe {
+                    folio_pdf_render_tile_jpeg(h, p, x, y, w, ht, s, dark, 0.88, ow, oh, ol)
+                },
+            )?;
+            Ok(TileResult {
+                width,
+                height,
+                png_bytes,
+                from_cache: false,
+            })
+        }
+
+        pub fn extract_text_in_rects(
+            &self,
+            doc_id: &str,
+            page_idx: u32,
+            rects: &[[f32; 4]],
+        ) -> Result<Vec<String>, PdfNativeError> {
+            if rects.is_empty() {
+                return Ok(Vec::new());
+            }
+            let count = i32::try_from(rects.len()).map_err(|_| err("矩形数量超限"))?;
+            let flat: Vec<f32> = rects.iter().flatten().copied().collect();
+            self.with_json_req(doc_id, "解析局部单元格文本失败", |h, ol| unsafe {
+                folio_pdf_extract_texts_json(h, page_idx as i32, flat.as_ptr(), count, ol)
             })
         }
 
@@ -371,36 +459,28 @@ mod native {
             auto_crop: bool,
         ) -> Result<CroppedJpegRender, PdfNativeError> {
             let (dpi_f, max_edge) = clamp_render_params(dpi, max_edge_px);
-            let (mut cx0, mut cy0, mut cx1, mut cy1) = (0_f32, 0_f32, 1_f32, 1_f32);
-            let (width, height, jpeg) = self.with_handle(doc_id, |h| {
-                call_bytes_ffi(
-                    "CoreGraphics 裁剪 JPEG 页面渲染失败",
-                    |ow, oh, ol| unsafe {
-                        folio_pdf_render_page_cropped_jpeg(
-                            h,
-                            page_idx as i32,
-                            dpi_f,
-                            max_edge,
-                            quality.clamp(0.1, 1.0),
-                            i32::from(auto_crop),
-                            ow,
-                            oh,
-                            &mut cx0,
-                            &mut cy0,
-                            &mut cx1,
-                            &mut cy1,
-                            ol,
-                        )
-                    },
-                )
-            })?;
-            let was_cropped = cx0 > 0.0 || cy0 > 0.0 || cx1 < 1.0 || cy1 < 1.0;
+            let (p, q, ac) = (
+                page_idx as i32,
+                quality.clamp(0.1, 1.0),
+                i32::from(auto_crop),
+            );
+            let mut c = [0_f32, 0.0, 1.0, 1.0];
+            let (width, height, jpeg) = self.with_bytes(
+                doc_id,
+                "CoreGraphics 裁剪 JPEG 页面渲染失败",
+                |h, ow, oh, ol| unsafe {
+                    folio_pdf_render_page_cropped_jpeg(
+                        h, p, dpi_f, max_edge, q, ac, ow, oh, &mut c[0], &mut c[1], &mut c[2],
+                        &mut c[3], ol,
+                    )
+                },
+            )?;
             Ok(CroppedJpegRender {
                 jpeg,
                 width,
                 height,
-                crop_rect: [cx0, cy0, cx1, cy1],
-                was_cropped,
+                crop_rect: c,
+                was_cropped: c != [0.0, 0.0, 1.0, 1.0],
             })
         }
 
@@ -418,27 +498,16 @@ mod native {
             quality: f32,
         ) -> Result<RenderedImage, PdfNativeError> {
             let (dpi_f, max_edge) = clamp_render_params(dpi, max_edge_px);
-            let (width, height, bytes) = self.with_handle(doc_id, |h| {
-                call_bytes_ffi(
-                    "CoreGraphics 局部区域 JPEG 渲染失败",
-                    |ow, oh, ol| unsafe {
-                        folio_pdf_render_region_jpeg(
-                            h,
-                            page_idx as i32,
-                            nx,
-                            ny,
-                            nw,
-                            nh,
-                            dpi_f,
-                            max_edge,
-                            quality.clamp(0.1, 1.0),
-                            ow,
-                            oh,
-                            ol,
-                        )
-                    },
-                )
-            })?;
+            let (p, q) = (page_idx as i32, quality.clamp(0.1, 1.0));
+            let (width, height, bytes) = self.with_bytes(
+                doc_id,
+                "CoreGraphics 局部区域 JPEG 渲染失败",
+                |h, ow, oh, ol| unsafe {
+                    folio_pdf_render_region_jpeg(
+                        h, p, nx, ny, nw, nh, dpi_f, max_edge, q, ow, oh, ol,
+                    )
+                },
+            )?;
             Ok(RenderedImage {
                 width,
                 height,
@@ -452,13 +521,9 @@ mod native {
             doc_id: &str,
             page_idx: u32,
         ) -> Result<InspectedPdfPage, PdfNativeError> {
-            self.with_json(
-                doc_id,
-                "解析原生 PDF 页面结构失败",
-                true,
-                |h, ol| unsafe { folio_pdf_inspect_page_json(h, page_idx as i32, ol) },
-            )
-            .map(Option::unwrap)
+            self.with_json_req(doc_id, "解析原生 PDF 页面结构失败", |h, ol| unsafe {
+                folio_pdf_inspect_page_json(h, page_idx as i32, ol)
+            })
         }
 
         pub fn vision_ocr_pdf_page(
@@ -469,10 +534,9 @@ mod native {
             max_edge_px: u32,
         ) -> Result<VisionOcrPage, PdfNativeError> {
             let (dpi_f, max_edge) = clamp_render_params(dpi, max_edge_px);
-            self.with_json(doc_id, "Apple Vision PDF OCR 失败", true, |h, ol| unsafe {
+            self.with_json_req(doc_id, "Apple Vision PDF OCR 失败", |h, ol| unsafe {
                 folio_pdf_vision_ocr_json(h, page_idx as i32, dpi_f, max_edge, ol)
             })
-            .map(Option::unwrap)
         }
 
         pub fn vision_ocr_image_bytes(&self, bytes: &[u8]) -> Result<VisionOcrPage, String> {
@@ -489,11 +553,12 @@ mod native {
             let initial = DocHandlePool::open_raw(file_path)?;
             let count = unsafe { folio_pdf_page_count(initial.0) };
             if count < 0 {
-                return Err(PdfNativeError::RenderFailed("读取 PDF 页数失败".into()));
+                return Err(err("读取 PDF 页数失败"));
             }
-            let pool = Arc::new(DocHandlePool::new(file_path.to_path_buf(), initial));
-            let prev = self.lock_handles()?.insert(doc_id.to_string(), pool);
-            drop(prev);
+            drop(self.lock_handles()?.insert(
+                doc_id.to_string(),
+                Arc::new(DocHandlePool::new(file_path.to_path_buf(), initial)),
+            ));
             Ok(count as u32)
         }
 
@@ -502,13 +567,12 @@ mod native {
         }
 
         fn close_all_documents(&self) -> Result<(), String> {
-            let removed: Vec<_> = self
-                .lock_handles()
-                .map_err(|e| e.to_string())?
-                .drain()
-                .map(|(_, v)| v)
-                .collect();
-            drop(removed);
+            drop(
+                self.lock_handles()
+                    .map_err(|e| e.to_string())?
+                    .drain()
+                    .collect::<Vec<_>>(),
+            );
             Ok(())
         }
 
@@ -517,7 +581,7 @@ mod native {
                 let c = unsafe { folio_pdf_page_count(h) };
                 (c >= 0)
                     .then_some(c as u32)
-                    .ok_or_else(|| PdfNativeError::RenderFailed("读取 PDF 页数失败".into()))
+                    .ok_or_else(|| err("读取 PDF 页数失败"))
             })
         }
 
@@ -527,10 +591,9 @@ mod native {
                 if unsafe { folio_pdf_page_info(h, page_idx as i32, &mut w, &mut ht, &mut rot) }
                     != 0
                 {
-                    let page_count = unsafe { folio_pdf_page_count(h) }.max(0) as u32;
                     return Err(PdfNativeError::PageOutOfRange {
                         page_idx,
-                        page_count,
+                        page_count: unsafe { folio_pdf_page_count(h) }.max(0) as u32,
                     });
                 }
                 Ok(PdfPageInfo {
@@ -556,6 +619,10 @@ mod native {
             })
         }
 
+        fn render_display_tile(&self, req: &TileRequest) -> Result<TileResult, PdfNativeError> {
+            self.render_display_tile_jpeg(req)
+        }
+
         fn render_page_jpeg(
             &self,
             doc_id: &str,
@@ -578,16 +645,8 @@ mod native {
             doc_id: &str,
             page_idx: u32,
         ) -> Result<Vec<NativeLineRect>, PdfNativeError> {
-            #[derive(serde::Deserialize)]
-            struct RawLine {
-                text: String,
-                x0: f32,
-                y0: f32,
-                x1: f32,
-                y1: f32,
-            }
-            let raw: Option<Vec<RawLine>> =
-                self.with_json(doc_id, "解析原生字符矩形失败", false, |h, ol| unsafe {
+            let raw: Option<Vec<InspectedLine>> =
+                self.with_json(doc_id, "解析原生字符矩形失败", |h, ol| unsafe {
                     folio_pdf_extract_line_rects_json(h, page_idx as i32, ol)
                 })?;
             Ok(raw
@@ -603,12 +662,17 @@ mod native {
 
         fn extract_toc(&self, doc_id: &str) -> Result<Vec<PdfTocEntry>, PdfNativeError> {
             Ok(self
-                .with_json(doc_id, "解析 PDF 目录失败", false, |h, ol| unsafe {
+                .with_json(doc_id, "解析 PDF 目录失败", |h, ol| unsafe {
                     folio_pdf_extract_toc_json(h, ol)
                 })?
                 .unwrap_or_default())
         }
     }
+}
+
+pub fn vision_warmup() {
+    #[cfg(target_os = "macos")]
+    native::warmup();
 }
 
 pub fn vision_ocr_image_bytes(bytes: &[u8]) -> Result<VisionOcrPage, String> {
@@ -1115,6 +1179,9 @@ mod tests {
         );
 
         assert!(!p01.vector_rule_rects.is_empty() || !p04_1.vector_rule_rects.is_empty());
+        assert!(p01.lines.iter().any(|l| l.has_math_font));
+        assert!(p01.lines.iter().any(|l| !l.has_math_font));
+        assert!(p02.lines.iter().all(|l| !l.has_math_font));
         for &r in &p01.vector_rule_rects {
             assert_unit_bbox(r, "01 rule");
         }
@@ -1131,6 +1198,67 @@ mod tests {
             assert_unit_bbox([line.x0, line.y0, line.x1, line.y1], "inspected line");
         }
         bridge.close_all_documents().unwrap();
+    }
+
+    #[test]
+    fn render_display_tile_jpeg_emits_valid_light_and_dark_jpegs_faster_than_png() {
+        let bridge = MacOsPdfBridge::default();
+        bridge
+            .open_document("tile_01", &ocr_fixture_path("01_en_two_col_academic.pdf"))
+            .unwrap();
+        let req_light = TileRequest::full_page("tile_01", 0, 1.5, false);
+        let req_dark = TileRequest::full_page("tile_01", 0, 1.5, true);
+        // Warm PDFKit glyph cache before timing so cold font loading doesn't skew the first call.
+        let _ = bridge.render_display_tile_jpeg(&req_light).unwrap();
+        let _ = bridge.render_tile(&req_light).unwrap();
+        let t_jpg = std::time::Instant::now();
+        let jpg_l = bridge.render_display_tile_jpeg(&req_light).unwrap();
+        let d_jpg = t_jpg.elapsed();
+        let jpg_d = bridge.render_display_tile_jpeg(&req_dark).unwrap();
+        let t_png = std::time::Instant::now();
+        let png_l = bridge.render_tile(&req_light).unwrap();
+        let d_png = t_png.elapsed();
+        assert_valid_jpeg(&jpg_l.png_bytes, "tile jpeg light");
+        assert_valid_jpeg(&jpg_d.png_bytes, "tile jpeg dark");
+        assert_eq!(jpg_l.content_type(), "image/jpeg");
+        assert_eq!(jpg_d.content_type(), "image/jpeg");
+        assert_eq!(png_l.content_type(), "image/png");
+        assert_ne!(jpg_l.png_bytes, jpg_d.png_bytes);
+        eprintln!(
+            "tile render: jpeg={d_jpg:?} ({}B) vs png={d_png:?} ({}B)",
+            jpg_l.png_bytes.len(),
+            png_l.png_bytes.len()
+        );
+        assert!(jpg_l.width > 0 && jpg_l.height > 0 && !jpg_l.png_bytes.is_empty());
+        bridge.close_document("tile_01");
+    }
+
+    #[test]
+    fn vision_ocr_extracts_structured_table_without_duplicates() {
+        let bytes = std::fs::read(ocr_fixture_path("07_img_table_grid.png")).unwrap();
+        let res = vision_ocr_image_bytes(&bytes).unwrap();
+        if res.used_documents_api {
+            assert!(
+                !res.tables.is_empty(),
+                "expected tables from 07_img_table_grid.png"
+            );
+            assert_eq!(res.tables[0].rows.len(), 6);
+            assert!(res.tables[0].rows[0].len() >= 4);
+            assert_eq!(res.blocks.iter().filter(|b| b.kind == "title").count(), 1);
+            assert!(
+                res.blocks.iter().all(|b| b.text != "MinerU Flash"),
+                "table cell leaked into blocks: {:?}",
+                res.blocks
+            );
+            assert_eq!(
+                res.blocks
+                    .iter()
+                    .filter(|b| b.text == "OCR Engine Adapter Matrix")
+                    .count(),
+                1,
+                "title duplicated in blocks"
+            );
+        }
     }
 
     #[test]

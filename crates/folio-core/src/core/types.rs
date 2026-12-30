@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Validation error for [`NormalizedRect`].
 #[derive(Debug, Error, Clone, PartialEq)]
 pub enum RectError {
     #[error("坐标包含非有限值: [{x0}, {y0}, {x1}, {y1}]")]
@@ -22,21 +21,6 @@ struct RawNormalizedRect {
     y1: f32,
 }
 
-#[inline]
-fn normalize_zero(v: f32) -> f32 {
-    if v == 0.0 {
-        0.0
-    } else {
-        v
-    }
-}
-
-/// Canonical normalized bounding box in `[0.0, 1.0]` with top-left origin.
-///
-/// Invariants:
-/// - All coordinates are finite (`!is_nan() && !is_infinite()`)
-/// - `0.0 <= x0 < x1 <= 1.0`
-/// - `0.0 <= y0 < y1 <= 1.0`
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "RawNormalizedRect")]
 pub struct NormalizedRect {
@@ -48,9 +32,8 @@ pub struct NormalizedRect {
 
 impl TryFrom<RawNormalizedRect> for NormalizedRect {
     type Error = RectError;
-
-    fn try_from(raw: RawNormalizedRect) -> Result<Self, Self::Error> {
-        Self::new(raw.x0, raw.y0, raw.x1, raw.y1)
+    fn try_from(r: RawNormalizedRect) -> Result<Self, Self::Error> {
+        Self::new(r.x0, r.y0, r.x1, r.y1)
     }
 }
 
@@ -59,8 +42,15 @@ impl NormalizedRect {
         if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
             return Err(RectError::NonFinite { x0, y0, x1, y1 });
         }
-        let norm = |v: f32| normalize_zero(if clamp { v.clamp(0.0, 1.0) } else { v });
-        let (x0, y0, x1, y1) = (norm(x0), norm(y0), norm(x1), norm(y1));
+        let n = |v: f32| {
+            let v = if clamp { v.clamp(0.0, 1.0) } else { v };
+            if v == 0.0 {
+                0.0
+            } else {
+                v
+            }
+        };
+        let (x0, y0, x1, y1) = (n(x0), n(y0), n(x1), n(y1));
         if !clamp && [x0, y0, x1, y1].iter().any(|v| !(0.0..=1.0).contains(v)) {
             return Err(RectError::OutOfRange { x0, y0, x1, y1 });
         }
@@ -69,137 +59,224 @@ impl NormalizedRect {
         }
         Ok(Self { x0, y0, x1, y1 })
     }
-
-    /// Validate coordinates strictly without clamping.
     pub fn new(x0: f32, y0: f32, x1: f32, y1: f32) -> Result<Self, RectError> {
         Self::from_checked(x0, y0, x1, y1, false)
     }
-
-    /// Clamp finite coordinates into `[0.0, 1.0]` and verify positive width/height.
     pub fn clamped(x0: f32, y0: f32, x1: f32, y1: f32) -> Result<Self, RectError> {
         Self::from_checked(x0, y0, x1, y1, true)
     }
-
     #[inline]
     pub fn width(&self) -> f32 {
         self.x1 - self.x0
     }
-
     #[inline]
     pub fn height(&self) -> f32 {
         self.y1 - self.y0
     }
-
     #[inline]
     pub fn center(&self) -> (f32, f32) {
         ((self.x0 + self.x1) * 0.5, (self.y0 + self.y1) * 0.5)
     }
-
     #[inline]
-    pub fn intersects(&self, other: &Self) -> bool {
-        self.x0 < other.x1 && self.x1 > other.x0 && self.y0 < other.y1 && self.y1 > other.y0
+    pub fn intersects(&self, o: &Self) -> bool {
+        self.x0 < o.x1 && self.x1 > o.x0 && self.y0 < o.y1 && self.y1 > o.y0
     }
 }
 
-/// All 16 top-level and 13 nested `docvortex.middle 2.0` block types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BlockType {
-    // 16 top-level PageBlockTypes
-    Image,
-    Table,
-    Chart,
-    Text,
-    Equation,
-    List,
-    Index,
-    Code,
-    RefText,
-    Header,
-    Footer,
-    PageNumber,
-    AsideText,
-    PageFootnote,
-    DocTitle,
-    ParagraphTitle,
-
-    // 13 nested sub-block types
-    ImageBody,
-    ImageCaption,
-    ImageFootnote,
-    TableBody,
-    TableCaption,
-    TableFootnote,
-    ChartBody,
-    ChartCaption,
-    ChartFootnote,
-    CodeBody,
-    AlgorithmBody,
-    CodeCaption,
-    CodeFootnote,
+macro_rules! wire_enum {
+    ($name:ident { $($var:ident),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name { $($var),+ }
+    };
+    ($name:ident default { $($body:tt)+ }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name { $($body)+ }
+    };
+    (str $name:ident { $($var:ident => $str:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name { $($var),+ }
+        impl $name {
+            pub const fn as_str(self) -> &'static str { match self { $(Self::$var => $str),+ } }
+        }
+    };
 }
 
+wire_enum!(str BlockType {
+    Image => "image", Table => "table", Chart => "chart", Text => "text",
+    Equation => "equation", List => "list", Index => "index", Code => "code",
+    RefText => "ref_text", Header => "header", Footer => "footer", PageNumber => "page_number",
+    AsideText => "aside_text", PageFootnote => "page_footnote", DocTitle => "doc_title", ParagraphTitle => "paragraph_title",
+    ImageBody => "image_body", ImageCaption => "image_caption", ImageFootnote => "image_footnote",
+    TableBody => "table_body", TableCaption => "table_caption", TableFootnote => "table_footnote",
+    ChartBody => "chart_body", ChartCaption => "chart_caption", ChartFootnote => "chart_footnote",
+    CodeBody => "code_body", AlgorithmBody => "algorithm_body", CodeCaption => "code_caption", CodeFootnote => "code_footnote",
+});
 impl BlockType {
-    /// Canonical `snake_case` wire/DB name matching `#[serde(rename_all = "snake_case")]`.
-    pub const fn as_str(self) -> &'static str {
+    pub fn is_top_level(self) -> bool {
+        (self as u8) <= (Self::ParagraphTitle as u8)
+    }
+}
+
+wire_enum!(str CapabilityId {
+    Ocr => "ocr", Chat => "chat", VisionQa => "vision_qa", Translation => "translation",
+    Embedding => "embedding", Reranker => "reranker", Dictionary => "dictionary", Postprocess => "postprocess",
+});
+impl CapabilityId {
+    pub const ALL: [CapabilityId; 8] = [
+        Self::Ocr,
+        Self::Chat,
+        Self::VisionQa,
+        Self::Translation,
+        Self::Embedding,
+        Self::Reranker,
+        Self::Dictionary,
+        Self::Postprocess,
+    ];
+}
+
+wire_enum!(str ModelSource { Huggingface => "huggingface", HfMirror => "hf_mirror", Modelscope => "modelscope", Local => "local" });
+wire_enum!(ParseMode { Auto, Txt, Ocr });
+wire_enum!(PresetId {
+    LocalOffline,
+    HybridFast,
+    CloudLite,
+    Custom
+});
+wire_enum!(ProviderKind { Local, Cloud });
+wire_enum!(ProviderRegion {
+    Local,
+    Cn,
+    Us,
+    Custom
+});
+wire_enum!(ProviderProtocol {
+    MineruLocalV1,
+    MineruCloudV4,
+    LocalVlmOcr,
+    OpenaiCompat,
+    AnthropicMessages,
+    StructuredOcrApi,
+    LocalMdx,
+    Ollama,
+    GoogleTranslateFree
+});
+wire_enum!(RouteTargetKind {
+    Local,
+    Cloud,
+    FollowChat,
+    Disabled
+});
+wire_enum!(ReasoningLevel {
+    Off,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max
+});
+wire_enum!(FallbackPolicy default { #[default] NeverEscalateToCloud, AskBeforeCloud });
+wire_enum!(CustomGatewayProtocol default { #[default] ChatCompletions, Responses });
+wire_enum!(ProxyMode default { Direct, #[default] System, Custom });
+wire_enum!(CustomProxyProtocol default { #[default] Http, Socks5 });
+wire_enum!(ThemeMode default { #[default] Dark, Light, System });
+wire_enum!(ViewMode default { #[default] Split, Reflow, Original, Pip });
+wire_enum!(MinerUSetupChoice default { #[default] Local, Later });
+wire_enum!(MinerUPackChoice default { #[default] Recommended, SmallOnly, Later });
+
+impl ReasoningLevel {
+    pub const fn as_effort_str(self) -> &'static str {
         match self {
-            Self::Image => "image",
-            Self::Table => "table",
-            Self::Chart => "chart",
-            Self::Text => "text",
-            Self::Equation => "equation",
-            Self::List => "list",
-            Self::Index => "index",
-            Self::Code => "code",
-            Self::RefText => "ref_text",
-            Self::Header => "header",
-            Self::Footer => "footer",
-            Self::PageNumber => "page_number",
-            Self::AsideText => "aside_text",
-            Self::PageFootnote => "page_footnote",
-            Self::DocTitle => "doc_title",
-            Self::ParagraphTitle => "paragraph_title",
-            Self::ImageBody => "image_body",
-            Self::ImageCaption => "image_caption",
-            Self::ImageFootnote => "image_footnote",
-            Self::TableBody => "table_body",
-            Self::TableCaption => "table_caption",
-            Self::TableFootnote => "table_footnote",
-            Self::ChartBody => "chart_body",
-            Self::ChartCaption => "chart_caption",
-            Self::ChartFootnote => "chart_footnote",
-            Self::CodeBody => "code_body",
-            Self::AlgorithmBody => "algorithm_body",
-            Self::CodeCaption => "code_caption",
-            Self::CodeFootnote => "code_footnote",
+            Self::Off => "none",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
         }
     }
+}
 
-    /// Returns true if this is one of the 16 top-level DocVortex block types.
-    pub fn is_top_level(self) -> bool {
-        matches!(
-            self,
-            Self::Image
-                | Self::Table
-                | Self::Chart
-                | Self::Text
-                | Self::Equation
-                | Self::List
-                | Self::Index
-                | Self::Code
-                | Self::RefText
-                | Self::Header
-                | Self::Footer
-                | Self::PageNumber
-                | Self::AsideText
-                | Self::PageFootnote
-                | Self::DocTitle
-                | Self::ParagraphTitle
-        )
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PypiMirror {
+    #[default]
+    Aliyun,
+    Tsinghua,
+    Official,
+}
+impl PypiMirror {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Aliyun => "aliyun",
+            Self::Tsinghua => "tsinghua",
+            Self::Official => "official",
+        }
+    }
+    pub const fn index_url(self) -> &'static str {
+        match self {
+            Self::Aliyun => "https://mirrors.aliyun.com/pypi/simple",
+            Self::Tsinghua => "https://pypi.tuna.tsinghua.edu.cn/simple",
+            Self::Official => "https://pypi.org/simple",
+        }
+    }
+    pub const fn host(self) -> &'static str {
+        match self {
+            Self::Aliyun => "mirrors.aliyun.com",
+            Self::Tsinghua => "pypi.tuna.tsinghua.edu.cn",
+            Self::Official => "pypi.org",
+        }
     }
 }
 
-/// Inline span matching `docvortex/content/spans.py`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParseTier {
+    Flash,
+    Basic,
+    Standard,
+    Advanced,
+}
+
+impl<'de> Deserialize<'de> for ParseTier {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(d)?;
+        Self::from_mineru_wire(&raw).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "unknown parse tier `{raw}` (expected flash/basic/standard/advanced)"
+            ))
+        })
+    }
+}
+
+impl ParseTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Flash => "flash",
+            Self::Basic => "basic",
+            Self::Standard => "standard",
+            Self::Advanced => "advanced",
+        }
+    }
+    pub const fn mineru_tier(self) -> &'static str {
+        self.as_str()
+    }
+    pub const fn as_mineru_tier(self) -> &'static str {
+        self.as_str()
+    }
+    pub fn from_mineru_wire(val: &str) -> Option<Self> {
+        match val.trim().to_ascii_lowercase().as_str() {
+            "flash" => Some(Self::Flash),
+            "basic" | "medium" => Some(Self::Basic),
+            "standard" | "high" => Some(Self::Standard),
+            "advanced" | "xhigh" => Some(Self::Advanced),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InlineSpan {
@@ -253,78 +330,6 @@ pub struct ParsedPage {
     pub blocks: Vec<DocumentBlock>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ParseTier {
-    Flash,
-    Basic,
-    Standard,
-    Advanced,
-}
-
-impl<'de> Deserialize<'de> for ParseTier {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        Self::from_mineru_wire(&raw).ok_or_else(|| {
-            serde::de::Error::custom(format!(
-                "unknown parse tier `{raw}` (expected flash/basic/standard/advanced)"
-            ))
-        })
-    }
-}
-
-impl ParseTier {
-    /// Canonical MinerU 4.5.6 tier name (`flash` / `basic` / `standard` / `advanced`).
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Flash => "flash",
-            Self::Basic => "basic",
-            Self::Standard => "standard",
-            Self::Advanced => "advanced",
-        }
-    }
-
-    /// Corresponding MinerU API/CLI `--tier` value (`flash` / `basic` / `standard` / `advanced`).
-    pub const fn mineru_tier(self) -> &'static str {
-        self.as_str()
-    }
-
-    /// Alias for [`Self::mineru_tier`], preserved for [`crate::MinerUTierCeiling`] compatibility.
-    pub const fn as_mineru_tier(self) -> &'static str {
-        self.as_str()
-    }
-
-    /// Map MinerU wire metadata (`extensions.mineru.effort` or `extensions.mineru.tier`)
-    /// and legacy tier names (`medium` / `high` / `xhigh`) to [`ParseTier`]
-    /// (case-insensitive, surrounding whitespace ignored).
-    pub fn from_mineru_wire(val: &str) -> Option<Self> {
-        let trimmed = val.trim();
-        if trimmed.eq_ignore_ascii_case("flash") {
-            Some(Self::Flash)
-        } else if trimmed.eq_ignore_ascii_case("basic") || trimmed.eq_ignore_ascii_case("medium") {
-            Some(Self::Basic)
-        } else if trimmed.eq_ignore_ascii_case("standard") || trimmed.eq_ignore_ascii_case("high") {
-            Some(Self::Standard)
-        } else if trimmed.eq_ignore_ascii_case("advanced") || trimmed.eq_ignore_ascii_case("xhigh")
-        {
-            Some(Self::Advanced)
-        } else {
-            None
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ParseMode {
-    Auto,
-    Txt,
-    Ocr,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParsedDocument {
     pub schema_version: String,
@@ -335,196 +340,26 @@ pub struct ParsedDocument {
     pub pages: Vec<ParsedPage>,
 }
 
-/// The 8 independently routable capabilities in Unified Service Hub.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CapabilityId {
-    Ocr,
-    Chat,
-    VisionQa,
-    Translation,
-    Embedding,
-    Reranker,
-    Dictionary,
-    Postprocess,
-}
-
-impl CapabilityId {
-    pub const ALL: [CapabilityId; 8] = [
-        Self::Ocr,
-        Self::Chat,
-        Self::VisionQa,
-        Self::Translation,
-        Self::Embedding,
-        Self::Reranker,
-        Self::Dictionary,
-        Self::Postprocess,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ocr => "ocr",
-            Self::Chat => "chat",
-            Self::VisionQa => "vision_qa",
-            Self::Translation => "translation",
-            Self::Embedding => "embedding",
-            Self::Reranker => "reranker",
-            Self::Dictionary => "dictionary",
-            Self::Postprocess => "postprocess",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PresetId {
-    LocalOffline,
-    HybridFast,
-    CloudLite,
-    Custom,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelSource {
-    Huggingface,
-    HfMirror,
-    Modelscope,
-    Local,
-}
-
-impl ModelSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Huggingface => "huggingface",
-            Self::HfMirror => "hf_mirror",
-            Self::Modelscope => "modelscope",
-            Self::Local => "local",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PypiMirror {
-    #[default]
-    Aliyun,
-    Tsinghua,
-    Official,
-}
-
-impl PypiMirror {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Aliyun => "aliyun",
-            Self::Tsinghua => "tsinghua",
-            Self::Official => "official",
-        }
-    }
-
-    pub const fn index_url(self) -> &'static str {
-        match self {
-            Self::Aliyun => "https://mirrors.aliyun.com/pypi/simple",
-            Self::Tsinghua => "https://pypi.tuna.tsinghua.edu.cn/simple",
-            Self::Official => "https://pypi.org/simple",
-        }
-    }
-
-    pub const fn host(self) -> &'static str {
-        match self {
-            Self::Aliyun => "mirrors.aliyun.com",
-            Self::Tsinghua => "pypi.tuna.tsinghua.edu.cn",
-            Self::Official => "pypi.org",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FallbackPolicy {
-    #[default]
-    NeverEscalateToCloud,
-    AskBeforeCloud,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProviderKind {
-    Local,
-    Cloud,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProviderRegion {
-    Local,
-    Cn,
-    Us,
-    Custom,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProviderProtocol {
-    MineruLocalV1,
-    MineruCloudV4,
-    LocalVlmOcr,
-    OpenaiCompat,
-    AnthropicMessages,
-    StructuredOcrApi,
-    LocalMdx,
-    Ollama,
-    GoogleTranslateFree,
-}
-
-/// Wire protocol for user-configured custom OpenAI-compatible gateways.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CustomGatewayProtocol {
-    #[default]
-    ChatCompletions,
-    Responses,
-}
-
-/// Configured reasoning intensity for custom local OpenAI-compatible gateways.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReasoningLevel {
-    Off,
-    Low,
-    Medium,
-    High,
-    Xhigh,
-    Max,
-}
-
-impl ReasoningLevel {
-    pub const fn as_effort_str(self) -> &'static str {
-        match self {
-            Self::Off => "none",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::Xhigh => "xhigh",
-            Self::Max => "max",
-        }
-    }
-}
-
+pub const PROXY_PASSWORD_SECRET_ID: &str = "proxy_password";
 pub const fn default_custom_cloud_protocol() -> ProviderProtocol {
     ProviderProtocol::OpenaiCompat
 }
+pub const fn default_proxy_port() -> u16 {
+    7890
+}
+pub fn default_translation_target_lang() -> String {
+    "auto".into()
+}
+fn default_true() -> bool {
+    true
+}
 
-/// User-defined custom cloud gateway persisted in [`ServiceHubConfig`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomCloudGateway {
-    /// Stable ID prefixed with `"custom_cloud_"` (validated ASCII alphanumeric + `_` + `-`, <= 48 chars, unique).
     pub id: String,
     pub name: String,
-    /// `ProviderProtocol::OpenaiCompat` or `ProviderProtocol::AnthropicMessages`.
     #[serde(default = "default_custom_cloud_protocol")]
     pub protocol: ProviderProtocol,
-    /// Non-empty valid `http://` or `https://` URL.
     pub base_url: String,
     #[serde(default)]
     pub capabilities: Vec<CapabilityId>,
@@ -532,14 +367,10 @@ pub struct CustomCloudGateway {
     pub default_models: Vec<String>,
     #[serde(default)]
     pub notes: String,
-    /// Optional explicit SecretVault key ID; defaults to `format!("{id}_api_key")` when `None`.
-    /// Preserved for lossless migration of removed legacy presets (e.g. `"siliconflow"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_key_id: Option<String>,
 }
-
 impl CustomCloudGateway {
-    /// Resolve the SecretVault key ID for this custom cloud gateway.
     pub fn effective_secret_key_id(&self) -> String {
         self.secret_key_id
             .as_deref()
@@ -550,36 +381,6 @@ impl CustomCloudGateway {
     }
 }
 
-/// SecretVault key identifier storing the optional encrypted proxy password.
-pub const PROXY_PASSWORD_SECRET_ID: &str = "proxy_password";
-
-/// Global outbound network proxy mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProxyMode {
-    Direct,
-    #[default]
-    System,
-    Custom,
-}
-
-/// Protocol for user-configured custom proxy server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CustomProxyProtocol {
-    #[default]
-    Http,
-    Socks5,
-}
-
-pub const fn default_proxy_port() -> u16 {
-    7890
-}
-
-/// Global outbound proxy configuration persisted in `AppSettings`.
-///
-/// The optional proxy password is never stored here; it lives exclusively in
-/// `SecretVault` under [`PROXY_PASSWORD_SECRET_ID`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyConfig {
     #[serde(default)]
@@ -593,7 +394,6 @@ pub struct ProxyConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
 }
-
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
@@ -619,34 +419,20 @@ pub struct ProviderProfile {
     pub capabilities: Vec<CapabilityId>,
     #[serde(default)]
     pub default_models: Vec<String>,
-    /// Keychain / SecretVault identifier (never stores plaintext secrets).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_key_id: Option<String>,
     #[serde(default)]
     pub requires_api_key: bool,
-    /// Estimated unified memory footprint in MB for local runtimes.
     #[serde(default)]
     pub estimated_memory_mb: u32,
-    /// GLM-5.3+ rejects `thinking.type: "disabled"` and supports `clear_thinking`.
     #[serde(default)]
     pub supports_clear_thinking: bool,
     #[serde(default)]
     pub rejects_thinking_disabled: bool,
-    /// OpenRouter provider routing/pinning support.
     #[serde(default)]
     pub supports_provider_pin: bool,
-    /// Concise factual note displayed in ServiceHub.
     #[serde(default)]
     pub notes: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RouteTargetKind {
-    Local,
-    Cloud,
-    FollowChat,
-    Disabled,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -676,7 +462,6 @@ pub struct MemoryBudget {
     pub auto_upscale: bool,
 }
 
-/// User-persisted overrides for a provider profile (kept separate from static capability flags).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProviderOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -685,25 +470,16 @@ pub struct ProviderOverride {
     pub clear_thinking_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_pin: Option<String>,
-    /// Protocol for custom gateway (`chat_completions` | `responses`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_protocol: Option<CustomGatewayProtocol>,
-    /// Selected or manually entered default model ID for this provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
-    /// Configured reasoning level for custom local gateways (`None` = omit / provider default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_level: Option<ReasoningLevel>,
-    /// Custom HTTP request headers (`header-name -> header-value`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub custom_headers: BTreeMap<String, String>,
-    /// Extra JSON object merged into outbound chat/responses request body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
-}
-
-pub fn default_translation_target_lang() -> String {
-    "auto".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -730,25 +506,6 @@ pub struct ServiceHubConfig {
     pub custom_cloud_gateways: Vec<CustomCloudGateway>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThemeMode {
-    #[default]
-    Dark,
-    Light,
-    System,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ViewMode {
-    #[default]
-    Split,
-    Reflow,
-    Original,
-    Pip,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReaderTypography {
     pub font_family: String,
@@ -760,34 +517,12 @@ pub struct ReaderTypography {
     pub view_mode: ViewMode,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MinerUSetupChoice {
-    #[default]
-    Local,
-    Later,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MinerUPackChoice {
-    /// ONNX small models plus the GGUF VLM pack used by the default `standard` tier.
-    #[default]
-    Recommended,
-    /// ONNX small models only. Enough for `flash` and `basic`.
-    SmallOnly,
-    Later,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupPreferences {
-    /// User finished or skipped the first-run sheet.
     #[serde(default)]
     pub completed: bool,
-    /// User chose Later. Folio keeps a quiet library prompt and does not reopen the sheet.
     #[serde(default)]
     pub deferred: bool,
-    /// Start `mineru-api` after Folio launches when the local runtime is ready.
     #[serde(default = "default_true")]
     pub auto_start_mineru: bool,
     #[serde(default)]
@@ -795,11 +530,6 @@ pub struct SetupPreferences {
     #[serde(default)]
     pub pack_choice: MinerUPackChoice,
 }
-
-fn default_true() -> bool {
-    true
-}
-
 impl Default for SetupPreferences {
     fn default() -> Self {
         Self {
@@ -819,7 +549,6 @@ pub struct UpdatePreferences {
     #[serde(default)]
     pub auto_update: bool,
 }
-
 impl Default for UpdatePreferences {
     fn default() -> Self {
         Self {
@@ -1180,18 +909,11 @@ mod tests {
                 serde_json::from_str::<NormalizedRect>(raw).is_err(),
                 "serde_json must reject {raw}"
             );
-            assert!(
-                sonic_rs::from_str::<NormalizedRect>(raw).is_err(),
-                "sonic_rs must reject {raw}"
-            );
         }
 
         let valid = r#"{"x0":-0.0,"y0":-0.0,"x1":1.0,"y1":1.0}"#;
         let r1: NormalizedRect = serde_json::from_str(valid).unwrap();
-        let r2: NormalizedRect = sonic_rs::from_str(valid).unwrap();
-        assert_eq!(r1, r2);
         assert!(!r1.x0.is_sign_negative() && !r1.y0.is_sign_negative());
-        assert!(!r2.x0.is_sign_negative() && !r2.y0.is_sign_negative());
 
         let r3 = NormalizedRect::new(-0.0, -0.0, 0.5, 0.5).unwrap();
         assert!(!r3.x0.is_sign_negative() && !r3.y0.is_sign_negative());

@@ -189,9 +189,7 @@ pub fn validate_github_release_url(url: &str, repo: &str) -> Result<(), String> 
 /// Parse `shasum -a 256` output lines (`<64hex>  <filename>` or `<64hex> *<filename>`).
 pub fn parse_sha256sums(content: &str, filename: &str) -> Option<String> {
     let target = filename.trim();
-    if target.is_empty() {
-        return None;
-    }
+    (!target.is_empty()).then_some(())?;
     content.lines().find_map(|raw| {
         let line = raw.trim();
         let (hash, rest) = line.split_once(char::is_whitespace)?;
@@ -209,7 +207,7 @@ fn pick_asset<'a>(
     assets: &'a [GhAsset],
     repo: &str,
     suffix: &str,
-    prefer_arm: bool,
+    arm: bool,
 ) -> Option<&'a GhAsset> {
     assets
         .iter()
@@ -219,25 +217,13 @@ fn pick_asset<'a>(
                 && (suffix != "sha256sums.txt" || low == suffix)
                 && validate_github_release_url(&a.browser_download_url, repo).is_ok()
         })
-        .max_by_key(|a| prefer_arm && a.name.to_ascii_lowercase().contains("aarch64"))
+        .max_by_key(|a| arm && a.name.to_ascii_lowercase().contains("aarch64"))
 }
 
 fn map_http_err(err: HttpError) -> String {
     match err {
         HttpError::BlockedByOfflineLock { .. } => err.to_string(),
         other => format!("检查更新网络请求失败: {other}"),
-    }
-}
-
-fn attach_github_auth(req: HttpRequest) -> HttpRequest {
-    match std::env::var("FOLIO_GITHUB_TOKEN")
-        .or_else(|_| std::env::var("GITHUB_TOKEN"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        Some(token) => req.bearer_auth(token),
-        None => req,
     }
 }
 
@@ -254,11 +240,18 @@ fn github_get(
     if let Some(t) = timeout {
         req = req.timeout(t);
     }
-    Ok(attach_github_auth(req))
+    if let Some(tok) = std::env::var("FOLIO_GITHUB_TOKEN")
+        .or_else(|_| std::env::var("GITHUB_TOKEN"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    {
+        req = req.bearer_auth(tok.trim());
+    }
+    Ok(req)
 }
 
-fn ua_header(user_agent: &str) -> Result<HeaderValue, String> {
-    HeaderValue::from_str(user_agent).map_err(|_| "无效的 User-Agent 请求头。".into())
+fn ua_header(ua: &str) -> Result<HeaderValue, String> {
+    HeaderValue::from_str(ua).map_err(|_| "无效的 User-Agent 请求头。".into())
 }
 
 /// Check GitHub Releases (including prereleases, excluding drafts) via [`HttpClient`].
@@ -271,11 +264,14 @@ pub async fn check_latest_github_release(
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page={RELEASES_PER_PAGE}");
     let ua = HeaderValue::from_str(&format!("folio-mac/{}", current_version.trim()))
         .unwrap_or_else(|_| HeaderValue::from_static("folio-mac"));
-    let req = github_get(http, &url, ua, Some(CHECK_TIMEOUT))?.header(
-        ACCEPT,
-        HeaderValue::from_static("application/vnd.github+json"),
-    );
-    let resp = req.send().await.map_err(map_http_err)?;
+    let resp = github_get(http, &url, ua, Some(CHECK_TIMEOUT))?
+        .header(
+            ACCEPT,
+            HeaderValue::from_static("application/vnd.github+json"),
+        )
+        .send()
+        .await
+        .map_err(map_http_err)?;
     match resp.status().as_u16() {
         404 => return Err("仓库暂未公开发布或暂无 Release。".into()),
         403 | 429 => return Err("GitHub API 限流，请稍后再试。".into()),
@@ -344,21 +340,48 @@ fn select_latest_release(
     })
 }
 
+fn infer_github_repo(url: &str) -> String {
+    let parsed = Url::parse(url).ok();
+    let from_path = parsed.as_ref().and_then(|u| {
+        let segs: Vec<&str> = u.path_segments()?.collect();
+        let (owner, name) = match u.host_str()?.to_ascii_lowercase().as_str() {
+            "github.com" if segs.get(2) == Some(&"releases") => (segs[0], segs[1]),
+            "api.github.com"
+                if segs.first() == Some(&"repos") && segs.get(3) == Some(&"releases") =>
+            {
+                (segs[1], segs[2])
+            }
+            _ => return None,
+        };
+        normalize_repo(&format!("{owner}/{name}")).ok()
+    });
+    from_path.unwrap_or_else(|| DEFAULT_GITHUB_REPO.to_string())
+}
+
+async fn send_validated_github_get(
+    http: &HttpClient,
+    url: &str,
+    user_agent: &str,
+    timeout: Option<Duration>,
+) -> Result<reqwest::Response, String> {
+    let repo = infer_github_repo(url);
+    validate_github_release_url(url, &repo)?;
+    let resp = github_get(http, url, ua_header(user_agent)?, timeout)?
+        .send()
+        .await
+        .map_err(map_http_err)?;
+    validate_github_release_url(resp.url().as_str(), &repo)?;
+    Ok(resp)
+}
+
 /// Fetch UTF-8 text from a validated GitHub release asset URL (e.g., `SHA256SUMS.txt`).
 pub async fn fetch_github_release_text(
     http: &HttpClient,
     url: &str,
     user_agent: &str,
 ) -> Result<String, String> {
-    let resp = github_get(
-        http,
-        url,
-        ua_header(user_agent)?,
-        Some(Duration::from_secs(20)),
-    )?
-    .send()
-    .await
-    .map_err(map_http_err)?;
+    let resp =
+        send_validated_github_get(http, url, user_agent, Some(Duration::from_secs(20))).await?;
     if !resp.status().is_success() {
         return Err(format!("下载校验文件失败（HTTP {}）。", resp.status()));
     }
@@ -376,10 +399,7 @@ pub async fn download_github_release_asset<F: FnMut(u64, Option<u64>)>(
     expected_size: Option<u64>,
     mut on_progress: F,
 ) -> Result<u64, String> {
-    let mut resp = github_get(http, url, ua_header(user_agent)?, None)?
-        .send()
-        .await
-        .map_err(map_http_err)?;
+    let mut resp = send_validated_github_get(http, url, user_agent, None).await?;
     if !resp.status().is_success() {
         return Err(format!("下载更新包失败（HTTP {}）。", resp.status()));
     }

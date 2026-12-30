@@ -2,12 +2,8 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { useState } from 'react'
 import { describe, expect, it, vi } from 'vitest'
 import { TooltipProvider } from '@/components/ui/tooltip'
-import {
-  BANNED_COPY_WORDS,
-  EXCLUDED_SCOPE_TERMS,
-  MODEL_SOURCE_META,
-  SERVICE_HUB_COPY,
-} from '@/lib/copy'
+import { MODEL_SOURCE_META, SERVICE_HUB_COPY } from '@/lib/copy'
+import { BANNED_COPY_WORDS, EXCLUDED_SCOPE_TERMS } from '@/test/copyPolicies'
 import { PROXY_PASSWORD_SECRET_ID, type AppSettings } from '@/lib/ipc'
 import {
   createDefaultAppSettings,

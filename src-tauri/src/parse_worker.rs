@@ -1,21 +1,15 @@
-//! Background parse worker sized to `recommended_vlm_parallel + 2`, overlapping CPU rendering
-//! and DB writes with bounded MinerU batching and concurrent local VLM slots.
+//! Background parse worker sized to `recommended_vlm_parallel + 2`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use folio_core::{
-    enqueue_pages_smart, inspect_local_runtime_for_mirror, load_or_create_engine_config,
-    normalize_tier_for_engine, recommended_vlm_parallel, sync_mineru_packs, AppSettings,
-    BookRecord, CapabilityId, JobLease, JobPriority, McpServerConfig, MinerUSetupChoice, ParseTier,
-};
+use folio_core::providers::local_server::detected_host_memory_mb;
+use folio_core::*;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::commands::workspace::{reparse_mineru_batch_inner, reparse_page_inner};
-use crate::commands::{
-    apply_runtime_settings, host_memory_mb, load_app_settings, start_mineru_and_wait, AppState,
-};
+use crate::commands::workspace::*;
+use crate::commands::*;
 
 #[derive(Clone, serde::Serialize)]
 struct ParseJobEvent {
@@ -25,48 +19,39 @@ struct ParseJobEvent {
     error: Option<String>,
 }
 
-fn ocr_provider(s: &AppSettings, only_enabled: bool) -> Option<&str> {
-    s.service_hub
-        .routes
-        .iter()
-        .find(|r| r.capability == CapabilityId::Ocr && (!only_enabled || r.enabled))
-        .and_then(|r| r.provider_id.as_deref())
+fn ocr_provider(s: &AppSettings) -> Option<&str> {
+    find_enabled_route(s, CapabilityId::Ocr).and_then(|r| r.provider_id.as_deref())
 }
 
-fn should_auto_start_local_mineru(s: &AppSettings) -> bool {
+fn auto_start_ok(s: &AppSettings) -> bool {
     s.setup.auto_start_mineru
         && s.setup.mineru_choice != MinerUSetupChoice::Later
-        && ocr_provider(s, true) == Some("mineru_local")
-}
-
-fn insert_book_paths(state: &AppState, books: &[BookRecord]) {
-    let mut paths = state.book_paths.lock().unwrap_or_else(|e| e.into_inner());
-    for book in books {
-        paths.insert(book.id.clone(), PathBuf::from(&book.file_path));
-    }
+        && ocr_provider(s) == Some("mineru_local")
 }
 
 pub async fn bootstrap_runtime(app: AppHandle) {
-    let state = app.state::<AppState>();
-    if let Ok(settings) = load_app_settings(&state).await {
-        apply_runtime_settings(&state, &settings).await;
+    let _ = std::thread::Builder::new()
+        .name("vision-warmup".into())
+        .spawn(crate::pdf_bridge::vision_warmup);
+    let st = app.state::<AppState>();
+    if let Ok(s) = load_app_settings_cached(&st).await {
+        apply_runtime_settings(&st, &s).await;
     }
-    let books = match state.db_handle().await {
+    let books = match st.db_handle().await {
         Ok(db) => db.list_books().await.unwrap_or_default(),
         Err(_) => Vec::new(),
     };
-    insert_book_paths(&state, &books);
-
+    {
+        let mut p = lock_unpoison(&st.book_paths);
+        books.iter().for_each(|b| {
+            p.insert(b.id.clone(), PathBuf::from(&b.file_path));
+        });
+    }
     tokio::spawn(auto_start_mineru_if_ready(app.clone()));
     tokio::spawn(run_vlm_idle_unloader(app.clone()));
-    tokio::join!(
-        restore_mcp_config(&app),
-        refresh_library_runtime_with_books(&app, books)
-    );
-
-    let host_mb = host_memory_mb().unwrap_or(folio_core::DEFAULT_TOTAL_UNIFIED_MEMORY_MB);
-    let worker_count = (recommended_vlm_parallel(host_mb).max(2) as usize) + 2;
-    for _ in 1..worker_count {
+    tokio::join!(restore_mcp(&app), refresh_books(&app, books));
+    let workers = (recommended_vlm_parallel(detected_host_memory_mb()).max(2) as usize) + 2;
+    for _ in 1..workers {
         tokio::spawn(run_parse_worker(app.clone()));
     }
     run_parse_worker(app).await;
@@ -77,149 +62,132 @@ async fn run_vlm_idle_unloader(app: AppHandle) {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tick.tick().await;
-        let state = app.state::<AppState>();
-        let idle = load_app_settings(&state)
+        let st = app.state::<AppState>();
+        let idle = load_app_settings_cached(&st)
             .await
             .map(|s| u64::from(s.service_hub.memory_budget.vlm_idle_unload_secs))
-            .unwrap_or(folio_core::DEFAULT_VLM_IDLE_UNLOAD_SECS);
-        if state.local_vlm.lock().await.stop_if_idle(idle).await {
-            tracing::info!(idle, "本地 VLM OCR 进程空闲超时，已自动卸载释放统一内存");
+            .unwrap_or(DEFAULT_VLM_IDLE_UNLOAD_SECS);
+        if st.local_vlm.lock().await.stop_if_idle(idle).await {
+            tracing::info!(idle, "本地 VLM OCR 空闲超时，已卸载释放统一内存");
         }
     }
 }
 
 async fn auto_start_mineru_if_ready(app: AppHandle) {
-    let state = app.state::<AppState>();
-    let Ok(s) = load_app_settings(&state).await else {
+    let st = app.state::<AppState>();
+    let Ok(s) = load_app_settings_cached(&st).await else {
         return;
     };
-    if !should_auto_start_local_mineru(&s) {
+    if !auto_start_ok(&s) {
         return;
     }
-    let model_dir = folio_core::expand_user_path(&s.service_hub.model_dir);
-    let (data_dir, mineru_models, sync) = (
-        state.data_dir.clone(),
-        state.mineru_models_root.clone(),
-        Arc::clone(&state.pack_sync),
+    let (eng, md, mm, sync) = (
+        cached_engine_config(&st),
+        expand_user_path(&s.service_hub.model_dir),
+        st.mineru_models_root.clone(),
+        Arc::clone(&st.pack_sync),
     );
-    let (tier, pack, mirror) = (
+    let (tier, pack, mir) = (
         s.service_hub.default_parse_tier,
         s.setup.pack_choice,
         s.service_hub.pypi_mirror,
     );
     let ready = tokio::task::spawn_blocking(move || {
-        let engine = load_or_create_engine_config(&data_dir).unwrap_or_default();
-        let _g = sync.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = sync_mineru_packs(&mineru_models, &model_dir);
-        inspect_local_runtime_for_mirror(&model_dir, &engine, tier, pack, mirror, false)
-            .runtime_ready
+        let _g = lock_unpoison(&sync);
+        let _ = sync_mineru_packs(&mm, &md);
+        inspect_local_runtime_for_mirror(&md, &eng, tier, pack, mir, false).runtime_ready
     })
     .await
     .unwrap_or(false);
     if !ready {
         return;
     }
-    if let Ok(latest) = load_app_settings(&state).await {
-        if should_auto_start_local_mineru(&latest) && !state.mineru.lock().await.is_running() {
-            apply_runtime_settings(&state, &latest).await;
-            if let Err(err) =
-                start_mineru_and_wait(&state, Duration::from_secs(120), "MinerU 健康检查未通过")
-                    .await
+    if let Ok(latest) = load_app_settings_cached(&st).await {
+        if auto_start_ok(&latest) && !st.mineru.lock().await.is_running() {
+            apply_runtime_settings(&st, &latest).await;
+            if let Err(e) =
+                start_mineru_and_wait(&st, Duration::from_secs(120), "MinerU 健康检查未通过").await
             {
-                tracing::warn!(error = %err, "启动时未能自动拉起 MinerU");
+                tracing::warn!(error = %e, "启动时未能自动拉起 MinerU");
             }
         }
     }
 }
 
 pub async fn refresh_library_runtime(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    if let Ok(db) = state.db_handle().await {
+    let st = app.state::<AppState>();
+    if let Ok(db) = st.db_handle().await {
         if let Ok(books) = db.list_books().await {
-            insert_book_paths(&state, &books);
-            refresh_library_runtime_with_books(app, books).await;
+            {
+                let mut p = lock_unpoison(&st.book_paths);
+                books.iter().for_each(|b| {
+                    p.insert(b.id.clone(), PathBuf::from(&b.file_path));
+                });
+            }
+            refresh_books(app, books).await;
         }
     }
 }
 
-async fn refresh_library_runtime_with_books(app: &AppHandle, books: Vec<BookRecord>) {
-    let state = app.state::<AppState>();
-    let Ok(db) = state.db_handle().await else {
-        return;
-    };
-    let settings = load_app_settings(&state).await.ok();
-    let raw_tier = settings
-        .as_ref()
-        .map(|s| s.service_hub.default_parse_tier)
-        .unwrap_or(ParseTier::Standard);
-    let ocr = settings
-        .as_ref()
-        .and_then(|s| ocr_provider(s, false))
-        .unwrap_or("mineru_local")
-        .to_string();
-    let tier = normalize_tier_for_engine(&ocr, raw_tier);
-
-    for mut book in books {
-        if book.file_format == "pdf" && state.pdf_backend.is_available() {
-            let (pdf, id, path) = (
-                Arc::clone(&state.pdf_backend),
-                book.id.clone(),
-                PathBuf::from(&book.file_path),
-            );
-            if let Ok(Ok(n)) =
-                tokio::task::spawn_blocking(move || pdf.open_document(&id, &path)).await
-            {
-                if n > 0 && book.page_count != n {
-                    book.page_count = n;
-                    let _ = db.upsert_book(book.clone()).await;
-                }
-            }
-        }
-        if book.file_format == "epub" {
-            let _ = crate::commands::workspace::ensure_epub_indexed(&state, &book).await;
+async fn refresh_books(app: &AppHandle, books: Vec<BookRecord>) {
+    let st = app.state::<AppState>();
+    let Ok(db) = st.db_handle().await else { return };
+    let settings = load_app_settings_cached(&st).await.ok();
+    let ocr = settings.as_ref().and_then(ocr_provider).map(str::to_string);
+    let tier = ocr.as_deref().map(|eng| {
+        normalize_tier_for_engine(
+            eng,
+            settings
+                .as_ref()
+                .map(|s| s.service_hub.default_parse_tier)
+                .unwrap_or(ParseTier::Standard),
+        )
+    });
+    // Never eagerly open PDFs here; `folio://` opener and `ensure_pdf_open` open them lazily.
+    for b in books {
+        if b.file_format == "epub" {
+            let _ = ensure_epub_indexed(&st, &b).await;
             continue;
         }
+        let (Some(ocr), Some(tier)) = (ocr.as_deref(), tier) else {
+            continue;
+        };
         if !matches!(
-            book.file_format.as_str(),
+            b.file_format.as_str(),
             "pdf" | "png" | "jpg" | "jpeg" | "webp"
         ) {
             continue;
         }
-        let indexed = db
-            .list_indexed_pages(book.id.clone())
+        let idx = db
+            .list_indexed_pages(b.id.clone())
             .await
             .unwrap_or_default();
-        let pages = book.page_count.max(1);
-        if (0..pages).any(|p| !indexed.contains(&p)) {
-            let vis = [book.last_page_idx.min(pages.saturating_sub(1))];
+        let pages = b.page_count.max(1);
+        if (0..pages).any(|p| !idx.contains(&p)) {
+            let vis = [b.last_page_idx.min(pages.saturating_sub(1))];
             enqueue_pages_smart(
-                &state.scheduler,
-                &book.id,
+                &st.scheduler,
+                &b.id,
                 pages,
                 &vis,
                 tier,
-                &ocr,
-                book.file_format == "pdf",
+                ocr,
+                b.file_format == "pdf",
             );
         }
     }
 }
 
-async fn restore_mcp_config(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let Ok(db) = state.db_handle().await else {
-        return;
-    };
-    let Ok(Some(raw)) = db
-        .get_setting(crate::commands::MCP_CONFIG_DB_KEY.into())
-        .await
-    else {
+async fn restore_mcp(app: &AppHandle) {
+    let st = app.state::<AppState>();
+    let Ok(db) = st.db_handle().await else { return };
+    let Ok(Some(raw)) = db.get_setting(MCP_CONFIG_DB_KEY.into()).await else {
         return;
     };
     let Ok(cfg) = serde_json::from_str::<McpServerConfig>(&raw) else {
         return;
     };
-    if !folio_core::is_loopback_bind_addr(&cfg.bind_addr) {
+    if !is_loopback_bind_addr(&cfg.bind_addr) {
         return;
     }
     let enforced = McpServerConfig {
@@ -227,134 +195,110 @@ async fn restore_mcp_config(app: &AppHandle) {
         ..cfg
     };
     if enforced.enabled {
-        if let Ok(h) = folio_core::start_mcp_http_server(db, enforced.clone()).await {
-            *state.mcp_server.lock().await = Some(h);
+        if let Ok(h) = start_mcp_http_server(db, enforced.clone()).await {
+            *st.mcp_server.lock().await = Some(h);
         }
     }
-    *state.mcp_config.lock().unwrap_or_else(|e| e.into_inner()) = enforced;
+    *lock_unpoison(&st.mcp_config) = enforced;
 }
 
-fn finish_lease(
-    app: &AppHandle,
-    lease: JobLease,
-    book_id: &str,
-    status: &str,
-    error: Option<String>,
-) {
-    let page_idx = Some(lease.snapshot.page_idx.unwrap_or(0));
+fn finish_lease(app: &AppHandle, l: JobLease, book_id: &str, status: &str, err: Option<String>) {
     let _ = app.emit(
         "parse-job-updated",
         ParseJobEvent {
             book_id: book_id.into(),
-            page_idx,
+            page_idx: Some(l.snapshot.page_idx.unwrap_or(0)),
             status: status.into(),
-            error: error.clone(),
+            error: err.clone(),
         },
     );
-    match (status, error) {
+    match (status, err) {
         ("completed", _) => {
-            lease.mark_completed();
+            l.mark_completed();
         }
         ("failed", Some(e)) => {
-            lease.mark_failed(e);
+            l.mark_failed(e);
         }
         _ => {
-            lease.release();
+            l.release();
         }
+    }
+}
+
+async fn run_mineru_batch(
+    app: &AppHandle,
+    st: &AppState,
+    first: JobLease,
+    extra: Vec<JobLease>,
+    book_id: &str,
+    tier: ParseTier,
+) {
+    let mut leases = Vec::with_capacity(1 + extra.len());
+    leases.push(first);
+    leases.extend(extra);
+    let pages: Vec<u32> = leases.iter().filter_map(|l| l.snapshot.page_idx).collect();
+    let cancel = leases[0].cancel_token.clone();
+    let res = reparse_mineru_batch_inner(st, book_id.into(), &pages, tier, cancel.clone()).await;
+    for l in leases {
+        let (status, err) = match &res {
+            Ok(done) if done.contains(&l.snapshot.page_idx.unwrap_or(0)) => ("completed", None),
+            Ok(_) => ("failed", Some("批量解析未返回该页结果。".into())),
+            Err(_) if cancel.is_cancelled() => ("canceled", None),
+            Err(e) => ("failed", Some(e.clone())),
+        };
+        finish_lease(app, l, book_id, status, err);
     }
 }
 
 async fn run_parse_worker(app: AppHandle) {
     loop {
-        let state = app.state::<AppState>();
-        let lease = state.scheduler.claim_next_leased().await;
+        let st = app.state::<AppState>();
+        let lease = st.scheduler.claim_next_leased().await;
         if lease.cancel_token.is_cancelled() {
             lease.release();
             continue;
         }
-        let (book_id, page_idx, tier, engine_id, priority) = (
+        let (bid, pidx, tier, eng, prio) = (
             lease.snapshot.book_id.clone(),
             lease.snapshot.page_idx.unwrap_or(0),
             lease.snapshot.tier.unwrap_or(ParseTier::Flash),
             lease.snapshot.engine_id.clone(),
             lease.snapshot.priority,
         );
-        // MinerU holds `mineru_sem` (1 window) and batches contiguous non-P1 pages;
-        // local VLM takes `local_vlm_sem` strictly around GPU inference inside `parse_via_provider`.
-        let _mineru_permit = if engine_id == "mineru_local" {
-            state.mineru_sem.acquire().await.ok()
+        let is_mineru = eng == "mineru_local";
+        let _permit = if is_mineru {
+            st.mineru_sem.acquire().await.ok()
         } else {
             None
         };
-        if engine_id == "mineru_local" && priority != JobPriority::P1VisiblePage {
-            let extra = state.scheduler.claim_contiguous_pending_pages(
-                &book_id,
-                &engine_id,
-                tier,
-                page_idx + 1,
-                15,
-            );
+        if is_mineru && prio != JobPriority::P1VisiblePage {
+            let win = cached_engine_config(&st).mineru.processing_window_size;
+            let max_extra = (win.saturating_sub(1)).clamp(1, 31) as usize;
+            let extra =
+                st.scheduler
+                    .claim_contiguous_pending_pages(&bid, &eng, tier, pidx + 1, max_extra);
             if !extra.is_empty() {
-                let mut leases = Vec::with_capacity(1 + extra.len());
-                leases.push(lease);
-                leases.extend(extra);
-                let pages: Vec<u32> = leases.iter().filter_map(|l| l.snapshot.page_idx).collect();
-                let cancel = leases[0].cancel_token.clone();
-                match reparse_mineru_batch_inner(
-                    &state,
-                    book_id.clone(),
-                    &pages,
-                    tier,
-                    cancel.clone(),
-                )
-                .await
-                {
-                    Ok(done) => {
-                        for l in leases {
-                            if done.contains(&l.snapshot.page_idx.unwrap_or(0)) {
-                                finish_lease(&app, l, &book_id, "completed", None);
-                            } else {
-                                finish_lease(
-                                    &app,
-                                    l,
-                                    &book_id,
-                                    "failed",
-                                    Some("批量解析未返回该页结果。".into()),
-                                );
-                            }
-                        }
-                    }
-                    Err(_) if cancel.is_cancelled() => {
-                        for l in leases {
-                            finish_lease(&app, l, &book_id, "canceled", None);
-                        }
-                    }
-                    Err(err) => {
-                        for l in leases {
-                            finish_lease(&app, l, &book_id, "failed", Some(err.clone()));
-                        }
-                    }
-                }
+                run_mineru_batch(&app, &st, lease, extra, &bid, tier).await;
                 continue;
             }
         }
-        match reparse_page_inner(
-            &state,
-            book_id.clone(),
-            page_idx,
+        let cancel = lease.cancel_token.clone();
+        let (status, err) = match reparse_page_inner(
+            &st,
+            bid.clone(),
+            pidx,
             tier,
             None,
-            Some(engine_id),
-            lease.cancel_token.clone(),
+            Some(eng),
+            cancel.clone(),
             false,
         )
         .await
         {
-            Ok(_) => finish_lease(&app, lease, &book_id, "completed", None),
-            Err(_) if lease.cancel_token.is_cancelled() => {
-                finish_lease(&app, lease, &book_id, "canceled", None);
-            }
-            Err(err) => finish_lease(&app, lease, &book_id, "failed", Some(err)),
-        }
+            Ok(_) => ("completed", None),
+            Err(_) if cancel.is_cancelled() => ("canceled", None),
+            Err(e) => ("failed", Some(e)),
+        };
+        finish_lease(&app, lease, &bid, status, err);
     }
 }

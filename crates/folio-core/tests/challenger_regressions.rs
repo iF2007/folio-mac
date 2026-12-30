@@ -1292,14 +1292,14 @@ async fn probe_db_v3_migration_idempotency_batch_atomicity_concurrency_and_panic
     let tmp = TempDirGuard::new("db_robustness");
     let db_path = tmp.path().join("folio_probe.db");
 
-    // 1) Migration v3 idempotency across repeated opens + upgrade from v2
+    // 1) Migration v4 idempotency across repeated opens + upgrade from v2
     {
         let db = DbHandle::open(&db_path).unwrap();
         let migrations = db.applied_migrations().await.unwrap();
-        assert_eq!(migrations.len(), 3);
+        assert_eq!(migrations.len(), 4);
         db.close().await;
 
-        // Simulate a v2 database by dropping v3 indexes & removing schema_migrations v3 row
+        // Simulate a v2 database by dropping v3 indexes & removing schema_migrations v3+ rows
         {
             let conn = rusqlite::Connection::open(&db_path).unwrap();
             conn.execute_batch(
@@ -1311,12 +1311,12 @@ async fn probe_db_v3_migration_idempotency_batch_atomicity_concurrency_and_panic
             .unwrap();
         }
 
-        // Reopen: must upgrade v2 -> v3 cleanly and recreate all 3 indexes
+        // Reopen: must upgrade v2 -> v4 cleanly and recreate all 3 indexes
         for _ in 0..3 {
             let reopened = DbHandle::open(&db_path).unwrap();
             let migs = reopened.applied_migrations().await.unwrap();
-            assert_eq!(migs.len(), 3);
-            assert_eq!(migs.last().unwrap().version, 3);
+            assert_eq!(migs.len(), 4);
+            assert_eq!(migs.last().unwrap().version, 4);
             let idxs: Vec<String> = reopened
                 .call(|conn| {
                     let mut st = conn.prepare(
