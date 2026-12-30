@@ -229,6 +229,7 @@ describe('blockCopy pure formatters', () => {
       ].join('\n\n'),
     )
     expect(formatPageBlocks(blocks, translations, 'latex')).toBe('x > 0\n\ny = \\log x')
+    expect(formatPageBlocks([{ ...blocks[0], text: 'Corrected heading' }], translations, 'bilingual')).toBe('Corrected heading')
   })
 
   it('inserts spaces between nested block elements in table cells, clamps excessive rowspan, and avoids double-wrapping $$...$$ equations', () => {

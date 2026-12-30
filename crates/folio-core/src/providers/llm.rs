@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::core::http::{HttpClient, HttpError};
+use crate::core::http::{redact_reqwest_error, HttpClient, HttpError};
 #[cfg(test)]
 use crate::core::types::{BlockType, ParseMode, ParseTier};
 use crate::core::types::{
@@ -83,8 +83,9 @@ fn parse_custom_headers(
         }
         let hn = HeaderName::from_bytes(n.as_bytes())
             .map_err(|_| bad(format!("自定义请求头名称不合法: {n}")))?;
-        let hv = HeaderValue::from_str(rv)
+        let mut hv = HeaderValue::from_str(rv)
             .map_err(|_| bad(format!("自定义请求头 {n} 的值包含非法字符。")))?;
+        hv.set_sensitive(true);
         out.push((hn, hv));
     }
     Ok(out)
@@ -262,6 +263,10 @@ pub struct RerankItem {
 #[async_trait]
 pub trait LlmGateway: Send + Sync {
     fn provider_id(&self) -> &str;
+    /// Endpoint used by completions, for partitioning results by route.
+    fn completion_endpoint(&self) -> Option<Url> {
+        None
+    }
     async fn complete(
         &self,
         req: ChatRequest,
@@ -469,7 +474,7 @@ fn parse_json(t: &str) -> Result<Value, LlmError> {
     serde_json::from_str(t).map_err(|e| LlmError::Parse(e.to_string()))
 }
 fn parse_url(u: String) -> Result<Url, LlmError> {
-    Url::parse(&u).map_err(|e| LlmError::InvalidUrl(format!("{u}: {e}")))
+    Url::parse(&u).map_err(|e| LlmError::InvalidUrl(e.to_string()))
 }
 fn check_err(v: &Value, skip_null: bool) -> Result<(), LlmError> {
     let e = if skip_null {
@@ -512,6 +517,11 @@ pub(crate) struct SseFrame {
     pub(crate) event: Option<String>,
     pub(crate) data: String,
 }
+pub(crate) fn strip_sse_data_prefix(line: &str) -> Option<&str> {
+    line.strip_prefix("data:")
+        .map(|data| data.strip_prefix(' ').unwrap_or(data))
+}
+
 pub(crate) enum SseReadError {
     Canceled,
     Stream(String),
@@ -534,11 +544,8 @@ pub(crate) struct SseLineReader<S> {
     ev: Option<String>,
     data: Vec<String>,
 }
-impl<
-        S: futures_util::Stream<Item = Result<B, E>> + Unpin,
-        B: AsRef<[u8]>,
-        E: std::fmt::Display,
-    > SseLineReader<S>
+impl<S: futures_util::Stream<Item = Result<B, reqwest::Error>> + Unpin, B: AsRef<[u8]>>
+    SseLineReader<S>
 {
     pub(crate) fn new(stream: S) -> Self {
         Self {
@@ -548,10 +555,6 @@ impl<
             ev: None,
             data: vec![],
         }
-    }
-    pub(crate) fn strip_data_prefix(l: &str) -> Option<&str> {
-        l.strip_prefix("data:")
-            .map(|d| d.strip_prefix(' ').unwrap_or(d))
     }
     fn take(&mut self) -> Option<SseFrame> {
         if self.data.is_empty() {
@@ -572,7 +575,7 @@ impl<
         if let Some(e) = l.strip_prefix("event:") {
             let t = e.trim();
             self.ev = (!t.is_empty()).then(|| t.into());
-        } else if let Some(d) = Self::strip_data_prefix(&l) {
+        } else if let Some(d) = strip_sse_data_prefix(&l) {
             self.data.push(d.into());
         }
         None
@@ -601,7 +604,7 @@ impl<
             match tokio::select! { _ = cancel.cancelled() => return Err(SseReadError::Canceled), c = self.stream.next() => c }
             {
                 Some(Ok(c)) => self.buf.extend_from_slice(c.as_ref()),
-                Some(Err(e)) => return Err(SseReadError::Stream(e.to_string())),
+                Some(Err(e)) => return Err(SseReadError::Stream(redact_reqwest_error(e))),
                 None => self.eof = true,
             }
         }
@@ -698,6 +701,7 @@ impl SseState {
                 Some("response.failed" | "error") => {
                     return Err(LlmError::EmptyContent(em("Responses 流式响应失败")))
                 }
+                Some("response.incomplete") => return Err(incomplete_response(&v["response"])),
                 _ => {}
             },
             _ => match v["type"].as_str() {
@@ -757,7 +761,7 @@ impl<'a> Call<'a> {
             .await?
             .text()
             .await
-            .map_err(|e| LlmError::Reqwest(e.to_string()))
+            .map_err(|e| LlmError::Reqwest(redact_reqwest_error(e)))
     }
 }
 async fn emit_err(tx: &mpsc::Sender<StreamEvent>, e: LlmError) -> LlmError {
@@ -839,8 +843,9 @@ fn parse_model_ids(text: &str) -> Result<Vec<String>, LlmError> {
         .collect())
 }
 fn extract_responses_text_and_reasoning(v: &Value) -> (String, String) {
+    let aggregate_text = v["output_text"].as_str().filter(|s| !s.is_empty());
     let (mut txt, mut rsn) = (
-        v["output_text"].as_str().unwrap_or("").to_string(),
+        aggregate_text.unwrap_or_default().to_string(),
         String::new(),
     );
     for it in v["output"].as_array().into_iter().flatten() {
@@ -850,7 +855,7 @@ fn extract_responses_text_and_reasoning(v: &Value) -> (String, String) {
                     rsn.push_str(e["text"].as_str().unwrap_or(""));
                 }
             }
-        } else if txt.is_empty() {
+        } else if aggregate_text.is_none() {
             for p in it["content"].as_array().into_iter().flatten() {
                 if matches!(p["type"].as_str().unwrap_or(""), "output_text" | "text") {
                     txt.push_str(p["text"].as_str().unwrap_or(""));
@@ -860,10 +865,20 @@ fn extract_responses_text_and_reasoning(v: &Value) -> (String, String) {
     }
     (txt, rsn)
 }
+fn incomplete_response(v: &Value) -> LlmError {
+    let reason = v["incomplete_details"]["reason"]
+        .as_str()
+        .unwrap_or("未知原因");
+    LlmError::EmptyContent(format!("Responses 响应未完成：{reason}"))
+}
 pub fn parse_openai_responses_response(text: &str, fb: &str) -> Result<ChatResponse, LlmError> {
     let v = parse_json(text)?;
     check_err(&v, true)?;
-    if v["status"].as_str() == Some("failed") {
+    let status = v["status"].as_str();
+    if status == Some("incomplete") {
+        return Err(incomplete_response(&v));
+    }
+    if status == Some("failed") {
         return Err(LlmError::EmptyContent(
             v["incomplete_details"]["reason"]
                 .as_str()
@@ -977,24 +992,33 @@ impl OpenAiCompatDriver {
             cancel,
         })
     }
-    fn url_body(&self, req: &ChatRequest) -> Result<(Url, Value), LlmError> {
+    fn completion_path(&self) -> &'static str {
         match self.api_protocol {
+            CustomGatewayProtocol::ChatCompletions => "chat/completions",
+            CustomGatewayProtocol::Responses => "responses",
+        }
+    }
+    fn url_body(&self, req: &ChatRequest) -> Result<(Url, Value), LlmError> {
+        let body = match self.api_protocol {
             CustomGatewayProtocol::ChatCompletions => {
                 let mut b = build_openai_chat_payload(&self.profile, req)?;
                 merge_extra_body(&mut b, self.extra_body.as_ref(), &req.model, req.stream);
-                Ok((self.endpoint("chat/completions")?, b))
+                b
             }
-            CustomGatewayProtocol::Responses => Ok((
-                self.endpoint("responses")?,
-                build_openai_responses_payload(req, self.extra_body.as_ref()),
-            )),
-        }
+            CustomGatewayProtocol::Responses => {
+                build_openai_responses_payload(req, self.extra_body.as_ref())
+            }
+        };
+        Ok((self.endpoint(self.completion_path())?, body))
     }
 }
 #[async_trait]
 impl LlmGateway for OpenAiCompatDriver {
     fn provider_id(&self) -> &str {
         &self.profile.id
+    }
+    fn completion_endpoint(&self) -> Option<Url> {
+        self.endpoint(self.completion_path()).ok()
     }
     async fn complete(
         &self,
@@ -1207,6 +1231,9 @@ impl LlmGateway for AnthropicDriver {
     fn provider_id(&self) -> &str {
         &self.profile.id
     }
+    fn completion_endpoint(&self) -> Option<Url> {
+        self.endpoint("messages").ok()
+    }
     async fn complete(
         &self,
         mut req: ChatRequest,
@@ -1267,7 +1294,10 @@ impl LlmGateway for AnthropicDriver {
         let (u, c) = (self.endpoint("models")?, self.call(http, 20, None)?);
         let m = match c.text(&u, None).await {
             Ok(t) => parse_model_ids(&t)?,
-            Err(LlmError::ApiStatus { .. }) => vec![],
+            // Some Messages-compatible gateways do not implement model listing.
+            Err(LlmError::ApiStatus {
+                status: 404 | 405, ..
+            }) => vec![],
             Err(e) => return Err(e),
         };
         Ok(if m.is_empty() {
@@ -1388,6 +1418,9 @@ impl LlmGateway for OverrideLlmGateway {
     fn provider_id(&self) -> &str {
         self.inner.provider_id()
     }
+    fn completion_endpoint(&self) -> Option<Url> {
+        self.inner.completion_endpoint()
+    }
     async fn complete(
         &self,
         mut r: ChatRequest,
@@ -1440,6 +1473,14 @@ mod tests {
     use tokio::net::TcpListener;
 
     async fn serve_http_once(content_type: &'static str, body: String) -> String {
+        serve_http_once_with_status("200 OK", content_type, body).await
+    }
+
+    async fn serve_http_once_with_status(
+        status: &'static str,
+        content_type: &'static str,
+        body: String,
+    ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1447,7 +1488,7 @@ mod tests {
             let mut buf = [0u8; 4096];
             let _ = sock.read(&mut buf).await;
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
@@ -1508,6 +1549,61 @@ mod tests {
             parse_openai_chat_response(raw, "test"),
             Err(LlmError::EmptyContent(_))
         ));
+    }
+
+    #[test]
+    fn responses_uses_aggregate_text_once_and_rejects_incomplete_output() {
+        let mut response = json!({
+            "status": "completed",
+            "output_text": "one two",
+            "output": [
+                {"type":"message","content":[{"type":"output_text","text":"one "}]},
+                {"type":"message","content":[{"type":"output_text","text":"two"}]}
+            ]
+        });
+        assert_eq!(
+            parse_openai_responses_response(&response.to_string(), "mock-model")
+                .unwrap()
+                .content,
+            "one two"
+        );
+        response["status"] = json!("incomplete");
+        response["incomplete_details"] = json!({ "reason": "max_output_tokens" });
+        assert!(matches!(
+            parse_openai_responses_response(&response.to_string(), "mock-model"),
+            Err(LlmError::EmptyContent(ref msg)) if msg.contains("max_output_tokens")
+        ));
+    }
+
+    #[tokio::test]
+    async fn responses_stream_does_not_complete_an_incomplete_reply() {
+        let sse = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"delta\":\"partial\"}\n\n",
+            "event: response.incomplete\n",
+            "data: {\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n"
+        );
+        let mut drv = OpenAiCompatDriver::new(find_preset("custom_local"), None);
+        drv.api_protocol = CustomGatewayProtocol::Responses;
+        drv.base_url_override = Some(serve_http_once("text/event-stream", sse.into()).await);
+        let http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        let result = drv
+            .stream_chat(
+                ChatRequest::simple("mock-model", vec![ChatMessage::text(ChatRole::User, "hi")]),
+                &http,
+                tx,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(LlmError::EmptyContent(ref msg)) if msg.contains("max_output_tokens"))
+        );
+        assert!(matches!(rx.try_recv(), Ok(StreamEvent::Delta { text }) if text == "partial"));
+        assert!(
+            matches!(rx.try_recv(), Ok(StreamEvent::Error { message }) if message.contains("max_output_tokens"))
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -1632,6 +1728,32 @@ mod tests {
         server.await.unwrap();
         assert_eq!(res.content, "ok");
         assert_eq!(res.reasoning_content.as_deref(), Some("step"));
+    }
+
+    #[tokio::test]
+    async fn anthropic_model_listing_reports_auth_and_server_errors() {
+        let http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
+        let mut drv = AnthropicDriver::new(find_preset("anthropic"), Some("test".into()));
+        assert!(!drv.profile.default_models.is_empty());
+        for (code, status) in [
+            (401, "401 Unauthorized"),
+            (403, "403 Forbidden"),
+            (503, "503 Service Unavailable"),
+        ] {
+            drv.base_url_override =
+                Some(serve_http_once_with_status(status, "application/json", "{}".into()).await);
+            assert!(matches!(
+                drv.list_models(&http).await,
+                Err(LlmError::ApiStatus { status, .. }) if status == code
+            ));
+        }
+        drv.base_url_override = Some(
+            serve_http_once_with_status("404 Not Found", "application/json", "{}".into()).await,
+        );
+        assert_eq!(
+            drv.list_models(&http).await.unwrap(),
+            drv.profile.default_models
+        );
     }
 
     #[test]

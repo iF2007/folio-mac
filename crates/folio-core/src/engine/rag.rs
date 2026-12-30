@@ -6,12 +6,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::core::db::{
-    get_blocks_by_ids_conn, get_embedding_f16_by_ids_conn, list_embedding_bins_conn,
-    query_fts_conn, DbError, DbHandle, EmbeddingRecord, SearchHit,
+    get_embedding_f16_by_ids_conn, list_embedding_bins_conn, query_fts_conn, query_in_chunks,
+    DbError, DbHandle, EmbeddingRecord, SearchHit,
 };
 
 /// Lazy-initialized 256 KiB IEEE 754 `f16 -> f32` lookup table (L2-cache resident).
 static F16_LUT: OnceLock<Box<[f32; 65_536]>> = OnceLock::new();
+const CITATION_CHARS: usize = 400;
 
 #[inline]
 fn f16_lut() -> &'static [f32; 65_536] {
@@ -584,7 +585,8 @@ pub async fn hybrid_retrieve(
     if let Some((q_vec, space)) = query_embedding {
         check_query_dim(q_vec.len(), space.dim)?;
     }
-    let fts_query = sanitize_fts_query(&tokenize_for_fts(query));
+    let tokenized_query = tokenize_for_fts(query);
+    let fts_query = sanitize_fts_query(&tokenized_query);
     let trimmed = query.trim();
     let tri_query =
         (trimmed.chars().count() >= 3).then(|| format!("\"{}\"", trimmed.replace('"', "")));
@@ -597,19 +599,19 @@ pub async fn hybrid_retrieve(
             space.clone(),
         ))
     });
-    Ok(db
-        .call_read(move |conn| {
+    let (fused, rows) = db
+        .call_read_snapshot(move |conn| {
             let mut lists = Vec::with_capacity(3);
             for (is_fts, q) in [
-                (true, (!fts_query.is_empty()).then_some(fts_query)),
-                (false, tri_query),
+                (true, (!fts_query.is_empty()).then_some(fts_query.as_str())),
+                (false, tri_query.as_deref()),
             ] {
                 if let Some(q) = q {
                     lists.push(query_fts_conn(
                         conn,
                         is_fts,
                         book_id.as_deref(),
-                        &q,
+                        q,
                         top_k * 3,
                     )?);
                 }
@@ -652,29 +654,100 @@ pub async fn hybrid_retrieve(
                 }
             }
             let fused = reciprocal_rank_fusion(&lists, top_k);
-            let ids: Vec<_> = fused.iter().map(|h| h.block_id.clone()).collect();
-            let mut by_id: HashMap<_, _> = get_blocks_by_ids_conn(conn, &ids)?
-                .into_iter()
-                .map(|r| (r.id.clone(), r))
-                .collect();
-            Ok(fused
-                .into_iter()
-                .enumerate()
-                .filter_map(|(idx, hit)| {
-                    let r = by_id.remove(&hit.block_id)?;
-                    Some(CitationCandidate {
-                        ref_id: (idx + 1) as u32,
-                        block_id: r.id,
-                        book_id: r.book_id,
-                        page_idx: r.page_idx,
-                        snippet: r.text.chars().take(400).collect(),
-                        bbox_json: r.bbox_json,
-                        score: hit.score as f32,
-                    })
-                })
-                .collect())
+            let ids: Vec<_> = fused.iter().map(|h| h.block_id.as_str()).collect();
+            let rows = query_in_chunks(
+                conn,
+                "SELECT id, book_id, page_idx, text, bbox_json,
+                    CASE WHEN ?1 != '' AND length(text) > ?2 THEN (
+                        SELECT snippet(blocks_fts, 3, char(30), char(31), '', 16)
+                        FROM blocks_fts WHERE rowid = blocks.rowid AND blocks_fts MATCH ?1
+                    ) END
+                 FROM blocks WHERE id IN (",
+                &ids,
+                &[&fts_query, &(CITATION_CHARS as i64)],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        (
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                        ),
+                    ))
+                },
+            )?;
+            Ok((fused, rows))
         })
-        .await?)
+        .await?;
+    let phrase = trimmed.replace('"', "").to_lowercase();
+    let words = tokenized_query.to_lowercase();
+    let mut terms: Vec<_> = words
+        .split_whitespace()
+        .filter(|s| s.chars().any(char::is_alphanumeric))
+        .collect();
+    terms.sort_by_key(|term| std::cmp::Reverse(term.len()));
+    let mut by_id: HashMap<_, _> = rows.into_iter().collect();
+    Ok(fused
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, hit)| {
+            let (book_id, page_idx, text, bbox_json, fts_matches) = by_id.remove(&hit.block_id)?;
+            Some(CitationCandidate {
+                ref_id: (idx + 1) as u32,
+                block_id: hit.block_id,
+                book_id,
+                page_idx,
+                snippet: citation_snippet(text, &phrase, &terms, fts_matches.as_deref()),
+                bbox_json,
+                score: hit.score as f32,
+            })
+        })
+        .collect())
+}
+
+fn citation_snippet(
+    text: String,
+    phrase: &str,
+    terms: &[&str],
+    fts_matches: Option<&str>,
+) -> String {
+    if text.chars().nth(CITATION_CHARS).is_none() {
+        return text;
+    }
+    let folded = text.to_lowercase();
+    let find = |term: &str| {
+        folded
+            .find(term)
+            .map(|offset| (offset, term.chars().count()))
+    };
+    let hit = (!phrase.is_empty())
+        .then(|| find(phrase))
+        .flatten()
+        .or_else(|| {
+            // FTS may match an accent-folded term. Its markers retain the original spelling.
+            fts_matches
+                .unwrap_or_default()
+                .split(char::from(30))
+                .skip(1)
+                .filter_map(|part| part.split_once(char::from(31)))
+                .find_map(|(term, _)| find(&term.to_lowercase()))
+        })
+        .or_else(|| terms.iter().find_map(|term| find(term)));
+    let start = hit.map_or(0, |(offset, match_len)| {
+        // Lowercasing can expand characters, so map the offset back to the original.
+        let mut bytes = 0;
+        let match_start = text
+            .chars()
+            .take_while(|ch| {
+                bytes += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+                bytes <= offset
+            })
+            .count();
+        match_start.saturating_sub(CITATION_CHARS.saturating_sub(match_len) / 2)
+    });
+    text.chars().skip(start).take(CITATION_CHARS).collect()
 }
 
 fn sanitize_fts_query(tokenized: &str) -> String {
@@ -724,7 +797,7 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
         if mant == 0 {
             return f32::from_bits(sign);
         }
-        let mut e = -1_i32;
+        let mut e = 0_i32;
         while (mant & 0x0400) == 0 {
             mant <<= 1;
             e -= 1;
@@ -747,6 +820,9 @@ mod tests {
             let decoded = f16_bits_to_f32(f32_to_f16_bits(x));
             assert!((decoded - x).abs() < 1e-3, "x={x}, decoded={decoded}");
         }
+        assert_eq!(f16_bits_to_f32(0x0001), 2_f32.powi(-24));
+        assert_eq!(f16_bits_to_f32(0x83ff), -1023.0 * 2_f32.powi(-24));
+        assert_eq!(f16_bits_to_f32(0x0400), 2_f32.powi(-14));
 
         let space = EmbeddingSpace {
             model_id: "embeddinggemma-2".into(),
@@ -959,6 +1035,11 @@ mod tests {
     async fn hybrid_retrieve_ignores_non_finite_query_embedding_without_nan_scores() {
         use crate::core::db::{BookRecord, ParsedBlockRow};
         let db = DbHandle::open_in_memory().unwrap();
+        let chapter = format!(
+            "章首 {} 注意力机制优化 Café {} FINALTOKEN",
+            "序".repeat(500),
+            "后".repeat(500)
+        );
         db.upsert_book(BookRecord {
             id: "bk_nan".into(),
             title: "Nan Test".into(),
@@ -986,8 +1067,8 @@ mod tests {
                 block_index: 0,
                 block_type: "text".into(),
                 bbox_json: "{}".into(),
-                text: "注意力机制优化".into(),
-                tokenized_text: tokenize_for_fts("注意力机制优化"),
+                tokenized_text: format!("{} Café", tokenize_for_fts(&chapter)),
+                text: chapter,
                 content_html: None,
                 latex: None,
                 image_path: None,
@@ -1037,5 +1118,22 @@ mod tests {
         .unwrap();
         assert!(!fts_hits.is_empty());
         assert!(fts_hits.iter().all(|h| h.score.is_finite()));
+        assert!(fts_hits[0].snippet.contains("注意力机制"));
+        assert!(fts_hits[0].snippet.chars().count() <= 400);
+        let last = hybrid_retrieve(
+            &db,
+            Some("bk_nan".into()),
+            "find finaltoken please",
+            None,
+            5,
+        )
+        .await
+        .unwrap();
+        assert!(last[0].snippet.ends_with("FINALTOKEN"));
+        assert!(last[0].snippet.chars().count() <= 400);
+        let accent = hybrid_retrieve(&db, Some("bk_nan".into()), "cafe", None, 5)
+            .await
+            .unwrap();
+        assert!(accent[0].snippet.contains("Café"));
     }
 }

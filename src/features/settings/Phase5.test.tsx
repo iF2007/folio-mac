@@ -93,10 +93,10 @@ describe('Phase 5 CommandPalette and SystemToolsSection', () => {
     render(
       <SystemToolsSection
         onNotice={vi.fn()}
-        appVersion="0.1.1-alpha.5"
+        appVersion="0.1.1-alpha.6"
         updates={{ auto_check: true, auto_update: false }}
         updateInfo={{
-          current_version: '0.1.1-alpha.5',
+          current_version: '0.1.1-alpha.6',
           latest_version: '0.1.2-alpha.1',
           latest_tag: 'v0.1.2-alpha.1',
           release_url: 'https://github.com/example/folio-mac/releases/tag/v0.1.2-alpha.1',
@@ -116,7 +116,7 @@ describe('Phase 5 CommandPalette and SystemToolsSection', () => {
     )
 
     expect(screen.getByTestId('app-update-card')).toBeInTheDocument()
-    expect(screen.getByTestId('app-version-badge')).toHaveTextContent('v0.1.1-alpha.5')
+    expect(screen.getByTestId('app-version-badge')).toHaveTextContent('v0.1.1-alpha.6')
     expect(screen.getByTestId('app-update-status-badge')).toHaveTextContent('发现新版本 v0.1.2-alpha.1')
     expect(screen.getByTestId('app-update-progress')).toHaveTextContent('正在下载更新包')
     expect(screen.getByTestId('app-update-progress')).toHaveTextContent('50%')

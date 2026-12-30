@@ -10,6 +10,7 @@ pub struct CroppedJpegRender {
     pub height: u32,
     pub crop_rect: [f32; 4],
     pub was_cropped: bool,
+    pub vision: Option<VisionOcrPage>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -96,6 +97,7 @@ mod native {
         fn folio_pdf_open(path_utf8: *const c_char) -> *mut c_void;
         fn folio_pdf_close(h: *mut c_void);
         fn folio_pdf_page_count(h: *mut c_void) -> i32;
+        fn folio_pdf_copy_pages(h: *mut c_void, first: i32, count: i32, ol: *mut i32) -> *mut u8;
         fn folio_pdf_page_info(
             h: *mut c_void,
             p: i32,
@@ -143,6 +145,8 @@ mod native {
             x1: *mut f32,
             y1: *mut f32,
             ol: *mut i32,
+            vision: *mut *mut u8,
+            vision_len: *mut i32,
         ) -> *mut u8;
         fn folio_pdf_render_region_jpeg(
             h: *mut c_void,
@@ -367,6 +371,24 @@ mod native {
             self.with_handle(doc_id, |h| call_json_ffi(ctx, |ol| f(h, ol)).map_err(err))
         }
 
+        pub fn copy_pages(
+            &self,
+            id: &str,
+            first: u32,
+            count: u32,
+        ) -> Result<Vec<u8>, PdfNativeError> {
+            let first = i32::try_from(first).map_err(|_| err("PDF 起始页超出范围"))?;
+            let count = i32::try_from(count).map_err(|_| err("PDF 页数超出范围"))?;
+            self.with_handle(id, |h| {
+                let mut len = 0;
+                let ptr = unsafe { folio_pdf_copy_pages(h, first, count, &mut len) };
+                if ptr.is_null() || len <= 0 {
+                    return Err(err("无法提取请求的 PDF 页"));
+                }
+                Ok(take_owned_bytes(ptr, len))
+            })
+        }
+
         fn with_json_req<T: serde::de::DeserializeOwned>(
             &self,
             doc_id: &str,
@@ -449,6 +471,7 @@ mod native {
             })
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub fn render_page_cropped_jpeg(
             &self,
             doc_id: &str,
@@ -457,6 +480,7 @@ mod native {
             max_edge_px: u32,
             quality: f32,
             auto_crop: bool,
+            recognize_vision: bool,
         ) -> Result<CroppedJpegRender, PdfNativeError> {
             let (dpi_f, max_edge) = clamp_render_params(dpi, max_edge_px);
             let (p, q, ac) = (
@@ -465,13 +489,31 @@ mod native {
                 i32::from(auto_crop),
             );
             let mut c = [0_f32, 0.0, 1.0, 1.0];
+            let (mut vision, mut vision_len) = (std::ptr::null_mut(), 0);
             let (width, height, jpeg) = self.with_bytes(
                 doc_id,
                 "CoreGraphics 裁剪 JPEG 页面渲染失败",
                 |h, ow, oh, ol| unsafe {
                     folio_pdf_render_page_cropped_jpeg(
-                        h, p, dpi_f, max_edge, q, ac, ow, oh, &mut c[0], &mut c[1], &mut c[2],
-                        &mut c[3], ol,
+                        h,
+                        p,
+                        dpi_f,
+                        max_edge,
+                        q,
+                        ac,
+                        ow,
+                        oh,
+                        &mut c[0],
+                        &mut c[1],
+                        &mut c[2],
+                        &mut c[3],
+                        ol,
+                        if recognize_vision {
+                            &mut vision
+                        } else {
+                            std::ptr::null_mut()
+                        },
+                        &mut vision_len,
                     )
                 },
             )?;
@@ -481,6 +523,9 @@ mod native {
                 height,
                 crop_rect: c,
                 was_cropped: c != [0.0, 0.0, 1.0, 1.0],
+                vision: (!vision.is_null() && vision_len > 0)
+                    .then(|| serde_json::from_slice(&take_owned_bytes(vision, vision_len)).ok())
+                    .flatten(),
             })
         }
 
@@ -630,8 +675,15 @@ mod native {
             dpi: u32,
             max_edge_px: u32,
         ) -> Result<RenderedImage, PdfNativeError> {
-            let r =
-                self.render_page_cropped_jpeg(doc_id, page_idx, dpi, max_edge_px, 0.85, false)?;
+            let r = self.render_page_cropped_jpeg(
+                doc_id,
+                page_idx,
+                dpi,
+                max_edge_px,
+                0.85,
+                false,
+                false,
+            )?;
             Ok(RenderedImage {
                 width: r.width,
                 height: r.height,
@@ -779,6 +831,34 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../tests/ocr_cases/inputs")
             .join(name)
+    }
+
+    #[test]
+    fn cloud_pdf_subset_keeps_only_requested_pages_and_their_native_text() {
+        let dir = temp_test_dir("pdf_subset");
+        let bridge = MacOsPdfBridge::default();
+        let source = ocr_fixture_path("04_multipage_reading_order.pdf");
+        assert_eq!(bridge.open_document("source", &source).unwrap(), 3);
+        let subset = dir.join("subset.pdf");
+        std::fs::write(&subset, bridge.copy_pages("source", 1, 2).unwrap()).unwrap();
+        assert_eq!(bridge.open_document("subset", &subset).unwrap(), 2);
+        for page in 0..2 {
+            let source_lines = bridge.extract_line_rects("source", page + 1).unwrap();
+            assert!(!source_lines.is_empty());
+            let text = |lines: Vec<NativeLineRect>| {
+                lines
+                    .into_iter()
+                    .map(|line| line.text)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            };
+            let actual = text(bridge.extract_line_rects("subset", page).unwrap());
+            let expected = text(source_lines);
+            assert!(actual.split_whitespace().eq(expected.split_whitespace()));
+        }
+        assert_eq!(bridge.page_count("source").unwrap(), 3);
+        assert!(bridge.copy_pages("source", 2, 2).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn assert_unit_bbox(b: [f32; 4], label: &str) {
@@ -1107,14 +1187,14 @@ mod tests {
             .unwrap();
 
         let uncropped = bridge
-            .render_page_cropped_jpeg("crop_01", 0, 144, 1536, 0.85, false)
+            .render_page_cropped_jpeg("crop_01", 0, 144, 1536, 0.85, false, false)
             .unwrap();
         assert!(!uncropped.was_cropped);
         assert_eq!(uncropped.crop_rect, [0.0, 0.0, 1.0, 1.0]);
         assert_valid_jpeg(&uncropped.jpeg, "uncropped 01");
 
         let cropped = bridge
-            .render_page_cropped_jpeg("crop_01", 0, 144, 1536, 0.85, true)
+            .render_page_cropped_jpeg("crop_01", 0, 144, 1536, 0.85, true, false)
             .unwrap();
         assert_valid_jpeg(&cropped.jpeg, "cropped 01");
         assert_unit_bbox(cropped.crop_rect, "cropped 01");
@@ -1322,7 +1402,9 @@ mod tests {
                     for iter in 0..4_u32 {
                         let page_idx = (t + iter) % count;
                         let rendered = b
-                            .render_page_cropped_jpeg("pool_04", page_idx, 120, 1024, 0.85, true)
+                            .render_page_cropped_jpeg(
+                                "pool_04", page_idx, 120, 1024, 0.85, true, false,
+                            )
                             .unwrap();
                         assert_valid_jpeg(&rendered.jpeg, "pool_04");
                         let ins = b.inspect_page("pool_04", page_idx).unwrap();

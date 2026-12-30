@@ -15,16 +15,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use folio_core::engine::translate::{translate_blocks_cached_with, TranslationBackend};
 use folio_core::{
     build_llm_gateway_with_override, chunk_text_for_google_query, detect_language_hint,
     download_verified_file, encoded_query_value_len, export_library_backup, find_model_entry,
     normalize_openai_base_url, provider_presets, redact_proxy_credentials, resolve_download_url,
     resolve_installed_model_dir, resolve_target_lang, restore_latex_google, restore_library_backup,
-    shield_latex_google, translate_blocks_google_free_cached, translate_via_google_free,
-    validate_custom_headers, ChatMessage, ChatRequest, ChatRole, CustomGatewayProtocol,
-    CustomProxyProtocol, DbHandle, HttpClient, HttpError, LlmError, ModelHubError, ModelSource,
-    ProviderOverride, ProxyConfig, ProxyMode, StreamEvent, TranslateBlockInput, TranslateError,
-    GOOGLE_TRANSLATE_MAX_ENCODED_QUERY_BYTES,
+    shield_latex_google, translate_blocks_cached, translate_blocks_google_free_cached,
+    translate_via_google_free, validate_custom_headers, ChatMessage, ChatRequest, ChatRole,
+    CustomGatewayProtocol, CustomProxyProtocol, DbHandle, HttpClient, HttpError, LlmError,
+    ModelHubError, ModelSource, OverrideLlmGateway, ProviderOverride, ProxyConfig, ProxyMode,
+    StreamEvent, TranslateBlockInput, TranslateError, GOOGLE_TRANSLATE_MAX_ENCODED_QUERY_BYTES,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -752,7 +753,7 @@ async fn custom_gateway_chat_completions_and_responses_with_headers_extra_body_a
                     } else {
                         (
                             "application/json",
-                            r#"{"id":"resp_1","model":"qwen3-resp","output":[{"type":"reasoning","summary":[{"text":"step-by-step"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Responses Sync OK"}]}],"usage":{"input_tokens":12,"output_tokens":7}}"#
+                            r#"{"id":"resp_1","model":"qwen3-resp","output":[{"type":"reasoning","summary":[{"text":"step-by-step"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Responses "}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Sync OK"}]}],"usage":{"input_tokens":12,"output_tokens":7}}"#
                                 .to_string(),
                         )
                     }
@@ -1602,6 +1603,179 @@ async fn model_download_strict_no_fallback_and_finder_reveal_resolution() {
 // =============================================================================
 // 5. Gate 2 Adversarial Regression Tests (Redirects + Google Placeholder Boundary)
 // =============================================================================
+
+#[tokio::test]
+async fn gateway_custom_headers_only_follow_same_origin_redirects() {
+    let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = origin.local_addr().unwrap();
+    let next = destination.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for (target, location) in [
+            ("/v1/models", "/next".into()),
+            ("/next", format!("http://{next}/models")),
+        ] {
+            let (mut sock, _) = origin.accept().await.unwrap();
+            let request = read_http_request(&mut sock).await;
+            assert_eq!(request.target, target);
+            assert_eq!(request.headers["x-routing"], "fixture-a");
+            let response = format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            sock.write_all(response.as_bytes()).await.unwrap();
+        }
+        let (mut sock, _) = destination.accept().await.unwrap();
+        let request = read_http_request(&mut sock).await;
+        let body = r#"{"data":[{"id":"model-from-redirect"}]}"#;
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        sock.write_all(response.as_bytes()).await.unwrap();
+        request.headers.contains_key("x-routing")
+    });
+    let profile = provider_presets()
+        .into_iter()
+        .find(|p| p.id == "custom_local")
+        .unwrap();
+    let gateway = build_llm_gateway_with_override(
+        profile,
+        None,
+        Some(&ProviderOverride {
+            base_url: Some(format!("http://{addr}/v1")),
+            custom_headers: BTreeMap::from([("X-Routing".into(), "fixture-a".into())]),
+            ..Default::default()
+        }),
+    );
+    let http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
+    assert_eq!(
+        gateway.list_models(&http).await.unwrap(),
+        ["model-from-redirect"]
+    );
+    assert!(!server.await.unwrap());
+}
+
+#[tokio::test]
+async fn google_translation_transport_errors_omit_query_text() {
+    let http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
+    for reply in [
+        "",
+        "HTTP/1.1 200 OK\r\nContent-Length: 99\r\nConnection: close\r\n\r\n[",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut sock).await;
+            assert!(request.target.contains("q=private-fixture-text"));
+            sock.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let err = translate_via_google_free(
+            &http,
+            &format!("http://{addr}/translate_a/single"),
+            "private-fixture-text",
+            "en",
+            "zh-CN",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        server.await.unwrap();
+        assert!(!err.to_string().contains("private-fixture-text"));
+        if reply.is_empty() {
+            assert!(err.to_string().contains("/translate_a/single"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn llm_translation_cache_partitions_provider_endpoint_and_formula_protection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for count in 1..=5 {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            let body =
+                serde_json::json!({"choices":[{"message":{"content":format!("译文 {count}")}}]})
+                    .to_string();
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            sock.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let gateway = |id: &str, path: &str| {
+        let profile = provider_presets().into_iter().find(|p| p.id == id).unwrap();
+        OverrideLlmGateway {
+            inner: build_llm_gateway_with_override(
+                profile,
+                None,
+                Some(&ProviderOverride {
+                    base_url: Some(format!("http://{addr}/{path}")),
+                    ..Default::default()
+                }),
+            ),
+            clear_thinking: None,
+            provider_pin: None,
+            reasoning_level: None,
+        }
+    };
+    let a = gateway("custom_local", "first");
+    let b = gateway("custom_local", "second");
+    let c = gateway("omlx", "second");
+    let http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
+    let db = DbHandle::open_in_memory().unwrap();
+    for (gateway, shield, force, text, cached) in [
+        (&a, false, false, "译文 1", false),
+        (&a, false, false, "译文 1", true),
+        (&b, false, false, "译文 2", false),
+        (&c, false, false, "译文 3", false),
+        (&c, true, false, "译文 4", false),
+        (&c, true, false, "译文 4", true),
+        (&c, true, true, "译文 5", false),
+        (&c, true, false, "译文 5", true),
+    ] {
+        let blocks = vec![TranslateBlockInput {
+            block_id: "b".into(),
+            page_idx: 0,
+            text: "sample text".into(),
+        }];
+        let result = if force {
+            translate_blocks_cached_with(
+                &db,
+                TranslationBackend::Llm {
+                    gateway,
+                    model_id: "same-model",
+                },
+                &http,
+                None,
+                "en",
+                "zh-CN",
+                "",
+                shield,
+                blocks,
+                CancellationToken::new(),
+                true,
+            )
+            .await
+        } else {
+            translate_blocks_cached(
+                &db,
+                gateway,
+                &http,
+                None,
+                "same-model",
+                "en",
+                "zh-CN",
+                "",
+                shield,
+                blocks,
+                CancellationToken::new(),
+            )
+            .await
+        }
+        .unwrap();
+        assert_eq!(
+            (result[0].translated_text.as_str(), result[0].from_cache),
+            (text, cached)
+        );
+    }
+    server.await.unwrap();
+}
 
 #[tokio::test]
 async fn redirects_reselect_direct_vs_proxy_transport_on_every_hop_and_enforce_offline_lock() {

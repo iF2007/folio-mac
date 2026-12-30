@@ -127,6 +127,8 @@ pub fn run() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Ready) {
                 fit_main_window_to_work_area(app, true);
+                #[cfg(target_os = "macos")]
+                acknowledge_app_update();
             } else if matches!(event, tauri::RunEvent::Exit) {
                 let st = app.state::<AppState>();
                 tauri::async_runtime::block_on(async {
@@ -139,6 +141,7 @@ pub fn run() {
 }
 
 fn build_app_state(data_dir: std::path::PathBuf) -> Result<AppState, Box<dyn std::error::Error>> {
+    commands::workspace::recover_interrupted_restore(&data_dir)?;
     let asset_root = data_dir.join("library");
     std::fs::create_dir_all(&asset_root)?;
     let db = DbHandle::open(data_dir.join("folio.db"))?;
@@ -192,6 +195,7 @@ fn build_app_state(data_dir: std::path::PathBuf) -> Result<AppState, Box<dyn std
     vlm_mgr.set_parallel_override(Some(init.service_hub.memory_budget.llama_parallel));
     Ok(AppState {
         db: Arc::new(tokio::sync::RwLock::new(Some(db))),
+        library_ops: tokio::sync::RwLock::new(()),
         http,
         secrets: Arc::new(secrets),
         data_dir,
@@ -211,6 +215,7 @@ fn build_app_state(data_dir: std::path::PathBuf) -> Result<AppState, Box<dyn std
         mineru_start_cancel: Arc::new(Mutex::new(None)),
         mineru_install_state: Arc::new(Mutex::new(None)),
         shutdown_once: Arc::new(tokio::sync::OnceCell::new()),
+        update_install: tokio::sync::Mutex::new(()),
         pdf_backend,
         #[cfg(target_os = "macos")]
         macos_pdf,
@@ -225,6 +230,7 @@ fn build_app_state(data_dir: std::path::PathBuf) -> Result<AppState, Box<dyn std
         pack_sync: Arc::new(Mutex::new(())),
         book_paths: Arc::new(Mutex::new(HashMap::new())),
         source_bytes: Mutex::new(None),
+        settings_write: tokio::sync::Mutex::new(()),
         settings_cache: Arc::new(tokio::sync::RwLock::new(None)),
         engine_cfg_cache: Arc::new(Mutex::new(None)),
         mineru_tiers_cache: Arc::new(Mutex::new(None)),
@@ -335,40 +341,111 @@ fn init_secret_vault(
     db: DbHandle,
     data_dir: &std::path::Path,
 ) -> Result<SecretVault, folio_core::SecretError> {
-    let dek_path = data_dir.join("master.dek");
+    let file = FileDekStore::new(data_dir.join("master.dek"));
     #[cfg(all(target_os = "macos", not(debug_assertions)))]
     {
         let marker = data_dir.join(".keychain_vault");
         let store = folio_core::KeychainDekStore::new("com.folio-mac.app", "master-dek-v1");
-        match SecretVault::open(db.clone(), &store) {
-            Ok(v) => {
-                let _ = std::fs::write(&marker, b"1");
-                return Ok(v);
-            }
-            Err(err) => {
-                let has_secrets = match tauri::async_runtime::block_on(db.list_secret_ids()) {
-                    Ok(ids) => !ids.is_empty(),
-                    Err(e) => {
-                        tracing::error!(error = %e, "检查 secrets 表失败");
-                        return Err(err);
-                    }
-                };
-                let allow = std::env::var("FOLIO_ALLOW_FILE_DEK").ok().as_deref() == Some("1");
-                let (has_dek, kc_only) = (dek_path.is_file(), marker.exists());
-                if !allow && (kc_only || (has_secrets && !has_dek)) {
-                    tracing::error!(error = %err, kc_only, has_secrets, has_dek, "拒绝创建不匹配的 master.dek");
-                    return Err(err);
-                }
-                tracing::warn!(error = %err, has_dek, "钥匙串不可用，回退文件主密钥（可设 FOLIO_ALLOW_FILE_DEK=1）");
-            }
+        let allow = std::env::var("FOLIO_ALLOW_FILE_DEK").ok().as_deref() == Some("1");
+        tauri::async_runtime::block_on(open_release_vault(db, &file, &store, &marker, allow))
+    }
+    #[cfg(not(all(target_os = "macos", not(debug_assertions))))]
+    tauri::async_runtime::block_on(async {
+        let ids = db.list_secret_ids().await?;
+        if ids.is_empty() {
+            SecretVault::open(db, &file)
+        } else {
+            SecretVault::open_existing(db, &file, &ids).await
+        }
+    })
+}
+
+#[cfg(any(test, all(target_os = "macos", not(debug_assertions))))]
+async fn open_release_vault(
+    db: DbHandle,
+    file: &FileDekStore,
+    primary: &dyn folio_core::DekStore,
+    marker: &std::path::Path,
+    allow_file: bool,
+) -> Result<SecretVault, folio_core::SecretError> {
+    let ids = db.list_secret_ids().await?;
+    let previously_primary = marker.exists();
+    let existing_file = || SecretVault::open_existing(db.clone(), file, &ids);
+    if !ids.is_empty() && !previously_primary {
+        if let Ok(vault) = existing_file().await {
+            return Ok(vault);
         }
     }
-    SecretVault::open(db, &FileDekStore::new(dek_path))
+    let primary_vault = if ids.is_empty() {
+        SecretVault::open(db.clone(), primary)
+    } else {
+        SecretVault::open_existing(db.clone(), primary, &ids).await
+    };
+    match primary_vault {
+        Ok(vault) => {
+            let _ = std::fs::write(marker, b"1");
+            Ok(vault)
+        }
+        Err(err) if !ids.is_empty() && previously_primary => {
+            let vault = existing_file().await.map_err(|_| err)?;
+            let _ = std::fs::remove_file(marker);
+            Ok(vault)
+        }
+        Err(err) if ids.is_empty() && (!previously_primary || allow_file) => {
+            tracing::warn!(error = %err, "钥匙串不可用，使用文件主密钥");
+            SecretVault::open(db, file)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn release_vault_keeps_the_file_dek_that_decrypts_saved_keys() {
+        let dir = std::env::temp_dir().join(format!("folio-dek-{}", folio_core::new_uuid()));
+        let file = FileDekStore::new(dir.join("master.dek"));
+        let marker = dir.join(".keychain_vault");
+        let absent_primary = FileDekStore::new(dir.join("fake-keychain.dek"));
+        let db = DbHandle::open_in_memory().unwrap();
+        SecretVault::open(db.clone(), &file)
+            .unwrap()
+            .set_key("fixture", "synthetic value")
+            .await
+            .unwrap();
+        let vault = open_release_vault(db.clone(), &file, &absent_primary, &marker, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            vault.get_key("fixture").await.unwrap().as_deref(),
+            Some("synthetic value")
+        );
+        assert!(!absent_primary.path().exists());
+        assert!(!marker.exists());
+
+        std::fs::write(&marker, b"1").unwrap();
+        let wrong_primary = folio_core::InMemoryDekStore::new_random();
+        let vault = open_release_vault(db.clone(), &file, &wrong_primary, &marker, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            vault.get_key("fixture").await.unwrap().as_deref(),
+            Some("synthetic value")
+        );
+        assert!(!marker.exists());
+
+        let missing_file = FileDekStore::new(dir.join("missing.dek"));
+        assert!(
+            open_release_vault(db, &missing_file, &absent_primary, &marker, true)
+                .await
+                .is_err()
+        );
+        assert!(!missing_file.path().exists());
+        assert!(!absent_primary.path().exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn memory_guard_16gb_uses_recommended_8704_mb_safe_limit() {

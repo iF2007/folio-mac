@@ -22,12 +22,12 @@ import {
   applyPresetToConfig, bindTauriEvent, compareProviderNames, CUSTOM_CLOUD_ID_PREFIX, DEFAULT_TYPOGRAPHY,
   effectiveCustomCloudSecretKeyId, ipc, ipcErrorMessage, isCustomCloudGatewayId, isMineruModelId,
   isTauriRuntime, listenModelDownloadProgress, migrateLegacyModelId, normalizeParseTier,
-  OVIS_OCR3_MODEL_HUB_ID, OVIS_OCR3_PROVIDER_ID, PROXY_PASSWORD_SECRET_ID, resolveProvidersWithCustomGateways,
+  OVIS_OCR3_MODEL_HUB_ID, OVIS_OCR3_PROVIDER_ID, PROXY_PASSWORD_SECRET_ID, TEXTIN_APP_ID_SECRET_ID, resolveProvidersWithCustomGateways,
   restartMineruIfRunning, runWithErrorToast, withSyncedParseTier,
   type AppSettings, type CapabilityId, type CapabilityRoute, type CustomCloudGateway, type FallbackPolicy,
   type MemoryBudgetReport, type MinerUHealthStatus, type ModelCatalogStatus, type ModelSource,
   type OcrEngineDescriptor, type ParseMode, type PresetBundle, type PresetId, type ProviderOverride,
-  type ProviderProfile, type ProviderProtocol, type ProxyConfig, type PurposeGroup, type PypiMirror,
+  type ProviderProfile, type ProviderProtocol, type ProxyConfig, type PurposeGroup, type PypiMirror, type SaveSettings,
   type ReaderTypography, type RouteTargetKind, type ServiceHubConfig, type UpdateCheckResult,
   type UpdatePreferences, type UpdateProgressEvent, type ViewMode,
 } from '@/lib/ipc'
@@ -36,7 +36,7 @@ import { cn } from '@/lib/utils'
 import { CustomCloudGatewayFields, type CustomCloudWireProtocol } from './CustomCloudGatewayFields'
 import {
   buildRouteProviderPatch, buildRouteTargetOptions, buildRouteTargetPatch, computeActiveCloudCount,
-  computeDynamicMemoryMb, DEFAULT_MODEL_DIR, DEFAULT_PROXY_CONFIG, FALLBACK_MODELS, FALLBACK_PRESETS,
+  computeDynamicMemoryMb, createDefaultAppSettings, DEFAULT_MODEL_DIR, DEFAULT_PROXY_CONFIG, FALLBACK_MODELS, FALLBACK_PRESETS,
   FALLBACK_PROVIDERS, filterModelsForCapability, filterModelsForProvider, mergeRouteUpdate, pickModelForCapability,
 } from './defaults'
 import { ProviderEditor, validateHttpBaseUrl, type ConnectionTestResult, type SaveProviderConfigPayload, type TestConnectionDraftOptions } from './ProviderEditor'
@@ -65,11 +65,14 @@ export interface ServiceHubProps {
   onOfflineLockChange: (locked: boolean) => void | Promise<void>; onOfflineLockSync?: (locked: boolean) => void
   onActiveCloudCountChange: (count: number) => void; onTypographyChange?: (next: ReaderTypography) => void
   onSettingsLoaded?: (settings: AppSettings) => void; onSettingsChange?: (settings: AppSettings) => void
+  settings?: AppSettings | null; onSaveSettings?: SaveSettings
   onProvidersChanged?: (providers: ProviderProfile[], descriptors?: OcrEngineDescriptor[]) => void
   onSecretsChanged?: () => void; onLibraryRestored?: () => void
   onMineruHealthChange?: (health: MinerUHealthStatus) => void; onModelsChanged?: () => void
   setupNeeded?: boolean; onOpenSetup?: () => void
 }
+
+type SettingsCommitOptions = { successNotice?: string; errorFallback?: string; syncOfflineLock?: boolean; refreshBudget?: boolean; syncProviders?: boolean; onRollback?: () => void }
 
 const clampBudgetInt = (raw: string, min: number, max: number, fallback: number): number => {
   const parsed = Number.parseInt(raw, 10)
@@ -184,7 +187,7 @@ export function ServiceHub({
   offlineLock, initialTab = 'overview', initialProviderId = 'ovis_ocr3', typography: typographyProp,
   ocrDescriptors: ocrDescriptorsProp, appVersion, updateInfo, updateProgress, updateChecking, updateInstalling, updateError,
   onCheckUpdate, onInstallUpdate, onOpenReleasePage, onOfflineLockChange, onOfflineLockSync, onActiveCloudCountChange,
-  onTypographyChange, onSettingsLoaded, onSettingsChange, onProvidersChanged, onSecretsChanged, onLibraryRestored,
+  onTypographyChange, onSettingsLoaded, onSettingsChange, settings: settingsProp, onSaveSettings, onProvidersChanged, onSecretsChanged, onLibraryRestored,
   onMineruHealthChange, onModelsChanged, setupNeeded = false, onOpenSetup,
 }: ServiceHubProps) {
   const desktopConnected = isTauriRuntime()
@@ -195,7 +198,8 @@ export function ServiceHub({
   const [config, setConfig] = useState<ServiceHubConfig>(() => ({ ...FALLBACK_PRESETS.hybrid_fast, offline_lock: offlineLock }))
   const [proxyConfig, setProxyConfig] = useState<ProxyConfig>(() => ({ ...DEFAULT_PROXY_CONFIG }))
   const [proxySaving, setProxySaving] = useState(false)
-  const [appSettings, setAppSettings] = useState<AppSettings | null>(null)
+  const [localSettings, setLocalSettings] = useState<AppSettings | null>(null)
+  const appSettings = settingsProp ?? localSettings
   const [localTypography, setLocalTypography] = useState<ReaderTypography>(typographyProp ?? DEFAULT_TYPOGRAPHY)
   const [models, setModels] = useState<ModelCatalogStatus[]>(FALLBACK_MODELS)
   const [keyStatusMap, setKeyStatusMap] = useState<Record<string, boolean>>({})
@@ -227,7 +231,7 @@ export function ServiceHub({
   const configRef = useRef(config); configRef.current = config
   const providersRef = useRef(providers); providersRef.current = providers
   const proxyConfigRef = useRef(proxyConfig); proxyConfigRef.current = proxyConfig
-  const appSettingsRef = useRef(appSettings); appSettingsRef.current = appSettings
+  const appSettingsRef = useRef(appSettings)
   const modelsRef = useRef(models); modelsRef.current = models
   const persistQueueRef = useRef<Promise<void>>(Promise.resolve())
   const providerListRef = useRef<HTMLDivElement | null>(null)
@@ -271,6 +275,7 @@ export function ServiceHub({
 
   useEffect(() => { setActiveTab(initialTab) }, [initialTab])
   useEffect(() => { setSelectedProviderId(initialProviderId) }, [initialProviderId])
+  useEffect(() => { if (settingsProp) applyNormalizedSettings(settingsProp) }, [settingsProp])
   useEffect(() => { setConfig((prev) => (prev.offline_lock === offlineLock ? prev : { ...prev, offline_lock: offlineLock })) }, [offlineLock])
   useEffect(() => { onActiveCloudCountChange(computeActiveCloudCount(config)) }, [config, onActiveCloudCountChange])
 
@@ -284,20 +289,21 @@ export function ServiceHub({
   useEffect(() => {
     if (!desktopConnected) return
     let cancelled = false
-    Promise.all([ipc.getSettings(), ipc.getPresets(), ipc.listProviders(), ipc.listModelCatalog(), ipc.getMemoryBudget()])
+    Promise.all([onSaveSettings ? Promise.resolve(null) : ipc.getSettings(), ipc.getPresets(), ipc.listProviders(), ipc.listModelCatalog(), ipc.getMemoryBudget()])
       .then(async ([settings, presetBundle, providerList, catalog, budget]) => {
         if (cancelled) return
-        const normalized = applyNormalizedSettings(settings, 'load')
-        setLocalTypography(normalized.typography)
+        if (settings) {
+          const normalized = applyNormalizedSettings(settings, 'load')
+          setLocalTypography(normalized.typography); onOfflineLockSync?.(normalized.service_hub.offline_lock)
+        }
         setPresets({
           local_offline: normalizeServiceHubConfig(presetBundle.local_offline),
           hybrid_fast: normalizeServiceHubConfig(presetBundle.hybrid_fast),
           cloud_lite: normalizeServiceHubConfig(presetBundle.cloud_lite),
         })
-        const resolved = resolveProvidersWithCustomGateways(providerList, normalized.service_hub.custom_cloud_gateways)
+        const resolved = resolveProvidersWithCustomGateways(providerList, configRef.current.custom_cloud_gateways)
         providersRef.current = resolved; setProviders(resolved); setModels(catalog); setMemoryReport(budget)
-        onOfflineLockSync?.(normalized.service_hub.offline_lock)
-        const keyIds = Array.from(new Set([...resolved.map((p) => p.secret_key_id).filter((id): id is string => Boolean(id)), PROXY_PASSWORD_SECRET_ID]))
+        const keyIds = Array.from(new Set([...resolved.map((p) => p.secret_key_id).filter((id): id is string => Boolean(id)), PROXY_PASSWORD_SECRET_ID, TEXTIN_APP_ID_SECRET_ID]))
         const [statusesRes, healthRes] = await Promise.allSettled([keyIds.length ? ipc.getSecretStatus(keyIds) : Promise.resolve([]), ipc.checkMineruHealth()])
         if (cancelled) return
         if (statusesRes.status === 'fulfilled' && statusesRes.value.length) setKeyStatusMap(Object.fromEntries(statusesRes.value.map((st) => [st.key_id, st.configured])))
@@ -316,11 +322,11 @@ export function ServiceHub({
     return () => { cancelled = true; window.clearInterval(timer) }
   }, [desktopConnected, activeTab])
 
-  const enqueuePersist = (task: () => Promise<void>) => {
-    const next = persistQueueRef.current.then(task, task)
-    persistQueueRef.current = next.catch(() => {})
-    return next
-  }
+  const persistSettings: SaveSettings = onSaveSettings ?? ((update, write = ipc.saveSettings) => {
+    const saved = persistQueueRef.current.then(async () => applyNormalizedSettings(await write(update(appSettingsRef.current ?? await ipc.getSettings())), 'change'))
+    persistQueueRef.current = saved.then(() => {}, () => {})
+    return saved
+  })
 
   function syncResolvedProviders(baseList: ReadonlyArray<ProviderProfile>, gateways?: ReadonlyArray<CustomCloudGateway>) {
     const merged = resolveProvidersWithCustomGateways(baseList, gateways)
@@ -328,76 +334,68 @@ export function ServiceHub({
     onProvidersChanged?.(merged, mergeCustomCloudOcrDescriptors(baseOcrDescriptors, gateways))
   }
 
-  // Invoke strictly ONE parent callback per load/save path so App never runs refresh side-effects twice.
-  function applyNormalizedSettings(saved: AppSettings, reason: 'load' | 'change' = 'change') {
+  function applyNormalizedSettings(saved: AppSettings, reason?: 'load' | 'change') {
     const normalized: AppSettings = { ...saved, service_hub: normalizeServiceHubConfig(saved.service_hub), proxy: normalizeProxyConfig(saved.proxy) }
     appSettingsRef.current = normalized; configRef.current = normalized.service_hub; proxyConfigRef.current = normalized.proxy!
-    setAppSettings(normalized); setConfig(normalized.service_hub); setProxyConfig(normalized.proxy!)
+    if (reason) setLocalSettings(normalized)
+    setConfig(normalized.service_hub); setProxyConfig(normalized.proxy!)
     if (reason === 'load') (onSettingsLoaded ?? onSettingsChange)?.(normalized)
-    else (onSettingsChange ?? onSettingsLoaded)?.(normalized)
+    else if (reason === 'change') (onSettingsChange ?? onSettingsLoaded)?.(normalized)
     return normalized
   }
 
-  function commitSettings(
-    patch: { service_hub?: ServiceHubConfig; typography?: ReaderTypography; proxy?: ProxyConfig; updates?: UpdatePreferences },
-    opts?: { successNotice?: string; errorFallback?: string; syncOfflineLock?: boolean; refreshBudget?: boolean; syncProviders?: boolean; onRollback?: () => void },
-  ): Promise<void> {
+  async function commitSettings(change: (current: AppSettings) => Partial<AppSettings>, opts?: SettingsCommitOptions) {
+    const patch = change({ ...(appSettingsRef.current ?? createDefaultAppSettings('hybrid_fast')), service_hub: configRef.current, typography, proxy: proxyConfigRef.current })
     if (patch.service_hub) {
       configRef.current = patch.service_hub; setConfig(patch.service_hub)
       if (opts?.syncProviders) syncResolvedProviders(providersRef.current, patch.service_hub.custom_cloud_gateways)
     }
     if (patch.typography) { setLocalTypography(patch.typography); onTypographyChange?.(patch.typography) }
     if (patch.proxy) { proxyConfigRef.current = patch.proxy; setProxyConfig(patch.proxy) }
-    if (!desktopConnected) {
+    if (!desktopConnected && !onSaveSettings) {
       if (patch.updates && appSettingsRef.current) {
         const next = { ...appSettingsRef.current, updates: patch.updates }
-        appSettingsRef.current = next; setAppSettings(next); onSettingsChange?.(next)
+        appSettingsRef.current = next; setLocalSettings(next); onSettingsChange?.(next)
       }
       if (opts?.syncOfflineLock && patch.service_hub) void onOfflineLockChange(patch.service_hub.offline_lock)
       flashSavedBadge()
       if (opts?.successNotice) notify(opts.successNotice, 'ok')
-      return Promise.resolve()
+      return
     }
     setSaveBadge('saving')
-    return enqueuePersist(async () => {
-      const latest = appSettingsRef.current
-      if (!latest) { setSaveBadge('idle'); if (opts?.syncOfflineLock && patch.service_hub) await onOfflineLockChange(patch.service_hub.offline_lock); return }
-      try {
-        const saved = await ipc.saveSettings({
-          ...latest, typography: patch.typography ?? typographyProp ?? latest.typography,
-          service_hub: patch.service_hub ?? configRef.current, proxy: patch.proxy ?? proxyConfigRef.current,
-          ...(patch.updates ? { updates: patch.updates } : {}),
-        })
-        const normalized = applyNormalizedSettings(saved, 'change')
-        if (opts?.syncProviders) {
-          try {
-            const [freshProviders, freshDescriptors] = await Promise.all([ipc.listProviders(), ipc.listOcrEngineDescriptors()])
-            providersRef.current = freshProviders; setProviders(freshProviders)
-            onProvidersChanged?.(freshProviders, freshDescriptors)
-          } catch { syncResolvedProviders(providersRef.current, normalized.service_hub.custom_cloud_gateways) }
-        }
-        if (opts?.syncOfflineLock) {
-          if (onOfflineLockSync) onOfflineLockSync(saved.service_hub.offline_lock)
-          else await onOfflineLockChange(saved.service_hub.offline_lock)
-        }
-        if (opts?.refreshBudget !== false && patch.service_hub) setMemoryReport(await ipc.getMemoryBudget())
-        flashSavedBadge()
-        if (opts?.successNotice) notify(opts.successNotice, 'ok')
-      } catch (err: unknown) {
-        if (patch.service_hub && appSettingsRef.current?.service_hub) {
-          const rollback = appSettingsRef.current.service_hub
-          configRef.current = rollback; setConfig(rollback)
-          if (opts?.syncProviders) syncResolvedProviders(providersRef.current, rollback.custom_cloud_gateways)
-        }
-        opts?.onRollback?.()
-        setSaveBadge('idle')
-        notify(ipcErrorMessage(err, opts?.errorFallback ?? '保存配置失败。'), 'error')
+    try {
+      const saved = await persistSettings((current) => ({ ...current, ...change(current) }))
+      if (opts?.syncProviders && desktopConnected) {
+        try {
+          const [freshProviders, freshDescriptors] = await Promise.all([ipc.listProviders(), ipc.listOcrEngineDescriptors()])
+          providersRef.current = freshProviders; setProviders(freshProviders)
+          onProvidersChanged?.(freshProviders, freshDescriptors)
+        } catch { syncResolvedProviders(providersRef.current, configRef.current.custom_cloud_gateways) }
       }
-    })
+      if (opts?.syncOfflineLock && !onSaveSettings) {
+        if (onOfflineLockSync) onOfflineLockSync(saved.service_hub.offline_lock)
+        else await onOfflineLockChange(saved.service_hub.offline_lock)
+      }
+      if (desktopConnected && opts?.refreshBudget !== false && patch.service_hub) setMemoryReport(await ipc.getMemoryBudget())
+      flashSavedBadge()
+      if (opts?.successNotice) notify(opts.successNotice, 'ok')
+    } catch (err: unknown) {
+      if (patch.service_hub && appSettingsRef.current?.service_hub) {
+        const rollback = appSettingsRef.current.service_hub
+        configRef.current = rollback; setConfig(rollback)
+        if (opts?.syncProviders) syncResolvedProviders(providersRef.current, rollback.custom_cloud_gateways)
+      }
+      opts?.onRollback?.()
+      setSaveBadge('idle')
+      notify(ipcErrorMessage(err, opts?.errorFallback ?? '保存配置失败。'), 'error')
+    }
   }
 
+  const commitHub = (update: (config: ServiceHubConfig) => ServiceHubConfig, opts?: SettingsCommitOptions) =>
+    commitSettings((current) => ({ service_hub: update(current.service_hub) }), opts)
+
   const handleTypographyPatch = (patch: Partial<ReaderTypography>) =>
-    void commitSettings({ typography: { ...typography, ...patch } }, { refreshBudget: false, errorFallback: '保存排版设置失败。' })
+    void commitSettings((current) => ({ typography: { ...current.typography, ...patch } }), { refreshBudget: false, errorFallback: '保存排版设置失败。' })
 
   async function handleSaveProxy(nextProxy: ProxyConfig) {
     const normalized = normalizeProxyConfig(nextProxy), prev = proxyConfigRef.current, suffix = desktopConnected ? '' : '（预览模式）'
@@ -405,20 +403,20 @@ export function ServiceHub({
       : normalized.mode === 'system' ? `已切换为系统代理${suffix}。`
         : `已${desktopConnected ? '应用' : '保存'}自定义 ${normalized.protocol.toUpperCase()} 代理：${normalized.host}:${normalized.port}${suffix}。`
     setProxySaving(true)
-    try { await commitSettings({ proxy: normalized }, { successNotice, errorFallback: '保存代理设置失败。', refreshBudget: false, onRollback: () => { proxyConfigRef.current = prev; setProxyConfig(prev) } }) }
+    try { await commitSettings(() => ({ proxy: normalized }), { successNotice, errorFallback: '保存代理设置失败。', refreshBudget: false, onRollback: () => { proxyConfigRef.current = prev; setProxyConfig(prev) } }) }
     finally { setProxySaving(false) }
   }
 
   const handleUpdatePrefsChange = (patch: Partial<UpdatePreferences>) =>
-    commitSettings({ updates: { ...(appSettingsRef.current?.updates ?? { auto_check: true, auto_update: false }), ...patch } }, { refreshBudget: false, errorFallback: '保存更新偏好失败。' })
+    commitSettings((current) => ({ updates: { ...(current.updates ?? { auto_check: true, auto_update: false }), ...patch } }), { refreshBudget: false, errorFallback: '保存更新偏好失败。' })
 
   const handleSelectPreset = (presetId: PresetId) =>
     presetId === 'custom'
-      ? commitSettings({ service_hub: { ...configRef.current, preset: 'custom' } })
-      : commitSettings({ service_hub: applyPresetToConfig(configRef.current, presets[presetId], presetId) }, { syncOfflineLock: true, successNotice: `已切换预设：${PRESET_META.find((p) => p.id === presetId)?.label ?? presetId}` })
+      ? commitHub((current) => ({ ...current, preset: 'custom' }))
+      : commitHub((current) => applyPresetToConfig(current, presets[presetId], presetId), { syncOfflineLock: true, successNotice: `已切换预设：${PRESET_META.find((p) => p.id === presetId)?.label ?? presetId}` })
 
   const handleUpdateRoute = (capability: CapabilityId, patch: Partial<CapabilityRoute>) =>
-    void commitSettings({ service_hub: mergeRouteUpdate(configRef.current, capability, patch, ocrDescriptors) })
+    void commitHub((current) => mergeRouteUpdate(current, capability, patch, ocrDescriptors))
 
   const handleTargetChange = (capability: CapabilityId, target: RouteTargetKind) =>
     handleUpdateRoute(capability, buildRouteTargetPatch(providers, capability, target, configRef.current))
@@ -431,20 +429,16 @@ export function ServiceHub({
     configRef.current = { ...configRef.current, ...patch }; setConfig(configRef.current)
     if (!desktopConnected) { flashSavedBadge(); return }
     setSaveBadge('saving')
-    await enqueuePersist(async () => {
-      try {
-        const updated = await persistRemote()
-        configRef.current = updated; setConfig(updated)
-        if (appSettingsRef.current) applyNormalizedSettings({ ...appSettingsRef.current, service_hub: updated }, 'change')
-        if (opts.refreshCatalog) setModels(await ipc.listModelCatalog())
-        flashSavedBadge()
-        notify(opts.successMsg, 'ok')
-      } catch (err: unknown) {
-        if (appSettingsRef.current?.service_hub) { configRef.current = appSettingsRef.current.service_hub; setConfig(configRef.current) }
-        setSaveBadge('idle')
-        notify(ipcErrorMessage(err, opts.errorMsg), 'error')
-      }
-    })
+    try {
+      await persistSettings((current) => current, async (current) => ({ ...current, service_hub: await persistRemote() }))
+      if (opts.refreshCatalog) setModels(await ipc.listModelCatalog())
+      flashSavedBadge()
+      notify(opts.successMsg, 'ok')
+    } catch (err: unknown) {
+      if (appSettingsRef.current?.service_hub) { configRef.current = appSettingsRef.current.service_hub; setConfig(configRef.current) }
+      setSaveBadge('idle')
+      notify(ipcErrorMessage(err, opts.errorMsg), 'error')
+    }
   }
 
   const handleModelSourceChange = (source: ModelSource) =>
@@ -543,7 +537,7 @@ export function ServiceHub({
   }
 
   async function handleSaveProviderConfig(providerId: string, baseUrl: string, flags: SaveProviderConfigPayload) {
-    const current = configRef.current, profile = providers.find((p) => p.id === providerId)
+    const profile = providers.find((p) => p.id === providerId)
     const isCustomLocal = providerId === 'custom_local', isCustomCloud = isCustomCloudGatewayId(providerId), isCustom = isCustomLocal || isCustomCloud
     const trimmedPin = flags.providerPin.trim(), trimmedDefaultModel = flags.defaultModel?.trim() || undefined
     const nextOverride: ProviderOverride = {
@@ -557,18 +551,19 @@ export function ServiceHub({
       } : {}),
       ...(isCustomLocal && flags.reasoningLevel ? { reasoning_level: flags.reasoningLevel } : {}),
     }
-    const existingGws = current.custom_cloud_gateways ?? []
-    const nextGws = isCustomCloud && flags.customCloudGateway
-      ? existingGws.some((g) => g.id === providerId) ? existingGws.map((g) => (g.id === providerId ? flags.customCloudGateway! : g)) : [...existingGws, flags.customCloudGateway]
-      : current.custom_cloud_gateways
-    const updatedCaps = isCustomCloud && flags.customCloudGateway ? new Set<CapabilityId>(flags.customCloudGateway.capabilities) : null
-    const nextRoutes = current.routes.map((r) => {
-      if (r.provider_id !== providerId) return r
-      if (updatedCaps && !updatedCaps.has(r.capability)) return disableRoute(r)
-      return isCustom && trimmedDefaultModel && !r.model_id?.trim() ? { ...r, model_id: trimmedDefaultModel } : r
-    })
-    await commitSettings(
-      { service_hub: { ...current, routes: nextRoutes, provider_overrides: { ...(current.provider_overrides ?? {}), [providerId]: nextOverride }, custom_cloud_gateways: nextGws } },
+    await commitHub((current) => {
+      const existingGws = current.custom_cloud_gateways ?? []
+      const nextGws = isCustomCloud && flags.customCloudGateway
+        ? existingGws.some((g) => g.id === providerId) ? existingGws.map((g) => (g.id === providerId ? flags.customCloudGateway! : g)) : [...existingGws, flags.customCloudGateway]
+        : current.custom_cloud_gateways
+      const updatedCaps = isCustomCloud && flags.customCloudGateway ? new Set<CapabilityId>(flags.customCloudGateway.capabilities) : null
+      const nextRoutes = current.routes.map((r) => {
+        if (r.provider_id !== providerId) return r
+        if (updatedCaps && !updatedCaps.has(r.capability)) return disableRoute(r)
+        return isCustom && trimmedDefaultModel && !r.model_id?.trim() ? { ...r, model_id: trimmedDefaultModel } : r
+      })
+      return { ...current, routes: nextRoutes, provider_overrides: { ...(current.provider_overrides ?? {}), [providerId]: nextOverride }, custom_cloud_gateways: nextGws }
+    },
       { successNotice: `已保存配置：${flags.customCloudGateway?.name ?? profile?.name ?? providerId}。`, syncProviders: isCustomCloud },
     )
   }
@@ -584,16 +579,17 @@ export function ServiceHub({
     const current = configRef.current
     const id = generateCustomCloudId(name, new Set([...providers.map((p) => p.id), ...(current.custom_cloud_gateways ?? []).map((g) => g.id)]))
     const gw: CustomCloudGateway = { id, name, protocol: newGw.protocol as ProviderProtocol, base_url: newGw.baseUrl.trim(), capabilities: [...newGw.caps], default_models: newGw.models.split(/[\n,，]/).map((s) => s.trim()).filter(Boolean), notes: newGw.notes.trim() || '用户自定义云端网关。' }
-    await commitSettings({ service_hub: { ...current, custom_cloud_gateways: [...(current.custom_cloud_gateways ?? []), gw] } }, { successNotice: `已添加自定义云端网关：${gw.name}。`, syncProviders: true })
+    await commitHub((latest) => ({ ...latest, custom_cloud_gateways: [...(latest.custom_cloud_gateways ?? []), gw] }), { successNotice: `已添加自定义云端网关：${gw.name}。`, syncProviders: true })
     setAddingCloudGateway(false); setNewGw(DEFAULT_NEW_GW); setPurposeFilter('all'); setSelectedProviderId(id)
   }
 
   async function handleDeleteCustomCloudGateway(gatewayId: string) {
     const current = configRef.current, existing = (current.custom_cloud_gateways ?? []).find((g) => g.id === gatewayId)
     const secretId = existing ? effectiveCustomCloudSecretKeyId(existing) : `${gatewayId}_api_key`
-    const nextOverrides = { ...(current.provider_overrides ?? {}) }; delete nextOverrides[gatewayId]
-    await commitSettings(
-      { service_hub: { ...current, routes: current.routes.map((r) => (r.provider_id === gatewayId ? disableRoute(r) : r)), provider_overrides: nextOverrides, custom_cloud_gateways: (current.custom_cloud_gateways ?? []).filter((g) => g.id !== gatewayId) } },
+    await commitHub((latest) => {
+      const provider_overrides = { ...(latest.provider_overrides ?? {}) }; delete provider_overrides[gatewayId]
+      return { ...latest, routes: latest.routes.map((r) => r.provider_id === gatewayId ? disableRoute(r) : r), provider_overrides, custom_cloud_gateways: (latest.custom_cloud_gateways ?? []).filter((g) => g.id !== gatewayId) }
+    },
       { successNotice: `已删除自定义云端网关：${existing?.name ?? gatewayId}。`, syncProviders: true },
     )
     if (keyStatusMap[secretId]) await handleDeleteKey(secretId)
@@ -686,7 +682,7 @@ export function ServiceHub({
   }
 
   const updateBudgetField = <K extends keyof ServiceHubConfig['memory_budget']>(key: K, val: ServiceHubConfig['memory_budget'][K]) =>
-    void commitSettings({ service_hub: { ...configRef.current, memory_budget: { ...configRef.current.memory_budget, [key]: val } } })
+    void commitHub((current) => ({ ...current, memory_budget: { ...current.memory_budget, [key]: val } }))
   const handleBudgetDraftChange = (key: BudgetNumericKey, raw: string | undefined) =>
     setBudgetDrafts((prev) => { const next = { ...prev }; if (raw === undefined) delete next[key]; else next[key] = raw; return next })
 
@@ -718,7 +714,7 @@ export function ServiceHub({
               <div className="flex items-center gap-2 rounded-md border border-hairline bg-surface-elevated px-2.5 py-1">
                 {offlineLock ? <Lock className="h-3.5 w-3.5 text-status-ok" aria-hidden="true" /> : <LockOpen className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />}
                 <span className="text-xs font-medium text-ink">{offlineLock ? STATUS_COPY.offlineLockOn : STATUS_COPY.offlineLockOff}</span>
-                <Switch aria-label={SERVICE_HUB_COPY.enableOfflineLock} checked={offlineLock} data-testid="hub-offline-lock" onCheckedChange={(checked) => void commitSettings({ service_hub: { ...configRef.current, offline_lock: checked } }, { syncOfflineLock: true })} />
+                <Switch aria-label={SERVICE_HUB_COPY.enableOfflineLock} checked={offlineLock} data-testid="hub-offline-lock" onCheckedChange={(checked) => void commitHub((current) => ({ ...current, offline_lock: checked }), { syncOfflineLock: true })} />
               </div>
             </div>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
@@ -855,7 +851,7 @@ export function ServiceHub({
                           : p.protocol === 'google_translate_free' ? true
                             : p.id === 'mdx_local' ? isRouted || isRunningLocal
                               : p.kind === 'local' ? Boolean(localProviderInstalled.get(p.id)) || isRunningLocal
-                                : Boolean(p.secret_key_id && keyStatusMap[p.secret_key_id])
+                                : Boolean(p.secret_key_id && keyStatusMap[p.secret_key_id] && (p.id !== 'textin' || keyStatusMap[TEXTIN_APP_ID_SECRET_ID]))
                         const providerState: ProviderState = isRunningLocal || (isRouted && isReady) ? 'active' : isReady ? 'ready' : 'unconfigured'
                         const stateLabel = isRunningLocal ? '进程运行中' : providerState === 'active' ? '当前路由使用中' : providerState === 'ready' ? (p.kind === 'local' ? '模型已下载，可按需加载' : '已配密钥，待路由使用') : (p.kind === 'local' ? '未下载模型或未启动' : '未配置密钥')
                         return (
@@ -888,6 +884,7 @@ export function ServiceHub({
               <ProviderEditor
                 key={selectedProvider.id} provider={selectedProvider} override={config.provider_overrides?.[selectedProvider.id]}
                 customCloudGateway={selectedCustomGateway} keyConfigured={Boolean(selectedProvider.secret_key_id && keyStatusMap[selectedProvider.secret_key_id])}
+                textInAppIdConfigured={Boolean(keyStatusMap[TEXTIN_APP_ID_SECRET_ID])}
                 modelDir={config.model_dir} modelSource={config.model_source} models={scopedModels} offlineLock={offlineLock}
                 activeDownloads={downloader.activeDownloads} downloadProgress={downloader.downloadProgress}
                 downloadingAllModels={downloader.batchDownloading} batchDownloadProgress={downloader.batchProgress}
@@ -1024,19 +1021,19 @@ export function ServiceHub({
                 <div className="grid items-start gap-4 sm:grid-cols-2 lg:grid-cols-3">
                   {activeOcrDescriptor.supports_parse_tier && activeOcrDescriptor.parse_profiles.length > 0 && (
                     <LabeledSelect label="默认解析档位" testId="default-parse-tier-select" value={normalizedActiveParseTier} options={activeOcrDescriptor.parse_profiles.map((p) => ({ value: p.tier, label: p.label }))}
-                      onValueChange={(nextTier) => void commitSettings({ service_hub: isMineruOcrActive ? withSyncedParseTier(configRef.current, nextTier) : { ...configRef.current, default_parse_tier: nextTier } })}
+                      onValueChange={(nextTier) => void commitHub((current) => isMineruOcrActive ? withSyncedParseTier(current, nextTier) : { ...current, default_parse_tier: nextTier })}
                       note={activeOcrDescriptor.parse_profiles.find((p) => p.tier === normalizedActiveParseTier)?.description ?? ''} />
                   )}
                   {activeOcrDescriptor.supports_parse_mode && activeOcrDescriptor.supported_parse_modes.length > 0 && (() => {
                     const effectiveMode = activeOcrDescriptor.supported_parse_modes.includes(config.default_parse_mode) ? config.default_parse_mode : activeOcrDescriptor.supported_parse_modes[0]
-                    return <LabeledSelect label="默认解析模式" testId="default-parse-mode-select" value={effectiveMode} options={activeOcrDescriptor.supported_parse_modes.map((m: ParseMode) => ({ value: m, label: MODE_META[m].label }))} onValueChange={(default_parse_mode) => void commitSettings({ service_hub: { ...configRef.current, default_parse_mode } })} note={MODE_META[effectiveMode].note} />
+                    return <LabeledSelect label="默认解析模式" testId="default-parse-mode-select" value={effectiveMode} options={activeOcrDescriptor.supported_parse_modes.map((m: ParseMode) => ({ value: m, label: MODE_META[m].label }))} onValueChange={(default_parse_mode) => void commitHub((current) => ({ ...current, default_parse_mode }))} note={MODE_META[effectiveMode].note} />
                   })()}
                   {activeOcrDescriptor.allowed_dpi_values.length > 0 && (
                     <LabeledSelect label="渲染 DPI" ariaLabel="解析引擎渲染 DPI" testId="engine-dpi-select" value={String(normalizedActiveDpi)} options={activeOcrDescriptor.allowed_dpi_values.map((dpi) => ({ value: String(dpi), label: `${dpi} DPI` }))} onValueChange={(nextDpi) => { const n = Number.parseInt(nextDpi, 10); if (Number.isFinite(n)) updateBudgetField('pdf_render_dpi', n) }} note={`当前引擎仅支持 ${activeOcrDescriptor.allowed_dpi_values.join(' / ')} DPI。`} />
                   )}
                 </div>
                 {activeOcrDescriptor.supports_image_analysis && (
-                  <SettingSwitchRow className="border-t border-hairline pt-3" label="图表语义分析" note="仅 MinerU 本地生效：解析时提取图表标题与描述，增加少量 VLM 耗时。" checked={config.image_analysis_enabled} onCheckedChange={(image_analysis_enabled) => void commitSettings({ service_hub: { ...configRef.current, image_analysis_enabled } })} />
+                  <SettingSwitchRow className="border-t border-hairline pt-3" label="图表语义分析" note="仅 MinerU 本地生效：解析时提取图表标题与描述，增加少量 VLM 耗时。" checked={config.image_analysis_enabled} onCheckedChange={(image_analysis_enabled) => void commitHub((current) => ({ ...current, image_analysis_enabled }))} />
                 )}
               </>
             ) : <p data-testid="active-ocr-engine-no-knobs" className="rounded-md border border-hairline bg-canvas/50 px-3 py-2.5 text-xs text-ink-secondary">当前引擎由能力路由中的供应商与模型 ID 直接控制，无需额外设置解析档位或解析模式。</p>}
@@ -1045,12 +1042,12 @@ export function ServiceHub({
           <SectionCard variant="lg" testId="global-guardrails-config" className="space-y-3">
             <h2 className="text-sm font-semibold text-ink">翻译与全局护栏</h2>
             <div className="grid items-start gap-4 sm:grid-cols-2">
-              <LabeledSelect label={SERVICE_HUB_COPY.translationTargetLangLabel} testId="translation-target-lang-select" value={config.translation_target_lang ?? 'auto'} options={TRANSLATION_TARGET_LANGS.map((l) => ({ value: l.code, label: l.label }))} onValueChange={(translation_target_lang) => void commitSettings({ service_hub: { ...configRef.current, translation_target_lang } })} />
-              <LabeledSelect label="失败回退策略" value={config.fallback_policy} options={[{ value: 'never_escalate_to_cloud' as FallbackPolicy, label: '永不自动上云' }, { value: 'ask_before_cloud' as FallbackPolicy, label: '上云前先询问' }]} onValueChange={(fallback_policy) => void commitSettings({ service_hub: { ...configRef.current, fallback_policy } })} />
+              <LabeledSelect label={SERVICE_HUB_COPY.translationTargetLangLabel} testId="translation-target-lang-select" value={config.translation_target_lang ?? 'auto'} options={TRANSLATION_TARGET_LANGS.map((l) => ({ value: l.code, label: l.label }))} onValueChange={(translation_target_lang) => void commitHub((current) => ({ ...current, translation_target_lang }))} />
+              <LabeledSelect label="失败回退策略" value={config.fallback_policy} options={[{ value: 'never_escalate_to_cloud' as FallbackPolicy, label: '永不自动上云' }, { value: 'ask_before_cloud' as FallbackPolicy, label: '上云前先询问' }]} onValueChange={(fallback_policy) => void commitHub((current) => ({ ...current, fallback_policy }))} />
             </div>
             <div className="divide-y divide-hairline border-t border-hairline">
               {([['引用编号硬校验', '过滤不存在的 [n] 引用编号。', 'citation_validation_enabled'], ['翻译 LaTeX 公式保护', '公式占位保护，损坏时回退原文。', 'latex_shield_enabled']] as const).map(([label, note, key]) => (
-                <SettingSwitchRow key={key} className="py-3" label={label} note={note} checked={config[key]} onCheckedChange={(v) => void commitSettings({ service_hub: { ...configRef.current, [key]: v } })} />
+                <SettingSwitchRow key={key} className="py-3" label={label} note={note} checked={config[key]} onCheckedChange={(v) => void commitHub((current) => ({ ...current, [key]: v }))} />
               ))}
             </div>
           </SectionCard>

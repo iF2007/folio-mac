@@ -4,10 +4,12 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
@@ -66,28 +68,23 @@ fn load_epub_index(
     }
 
     let container = read_zip_string(archive, "META-INF/container.xml")?;
-    let mut opf_path = None;
-    for_each_tag(&container, "rootfile", |tag| {
-        if opf_path.is_none() {
-            opf_path = attr_in_tag(tag, "full-path").map(Cow::into_owned);
-        }
-    });
-    let opf_path =
-        opf_path.ok_or_else(|| EpubError::Invalid("EPUB 缺少 container.xml 根文件。".into()))?;
+    let opf_path = tags_named(&container, "rootfile")
+        .find_map(|tag| attr_in_tag(tag, "full-path"))
+        .ok_or_else(|| EpubError::Invalid("EPUB 缺少 container.xml 根文件。".into()))?;
     let opf = read_zip_string(archive, &opf_path)?;
-    let opf_dir = Path::new(&opf_path).parent().unwrap_or(Path::new(""));
+    let opf_dir = Path::new(opf_path.as_ref())
+        .parent()
+        .unwrap_or(Path::new(""));
 
-    let (mut manifest, mut nav_path, mut ncx_path, mut toc_id) = (HashMap::new(), None, None, None);
-    for_each_tag(&opf, "spine", |t| {
-        if toc_id.is_none() {
-            toc_id = attr_in_tag(t, "toc").map(Cow::into_owned);
-        }
-    });
-    for_each_tag(&opf, "item", |t| {
+    let (mut manifest, mut nav_path, mut ncx_path) = (HashMap::new(), None, None);
+    let toc_id = tags_named(&opf, "spine").find_map(|tag| attr_in_tag(tag, "toc"));
+    for t in tags_named(&opf, "item") {
         let (Some(id), Some(href)) = (attr_in_tag(t, "id"), attr_in_tag(t, "href")) else {
-            return;
+            continue;
         };
-        let zp = join_opf_href(opf_dir, &href);
+        let Some(zp) = resolve_archive_href(opf_dir, &href) else {
+            continue;
+        };
         if nav_path.is_none()
             && attr_in_tag(t, "properties")
                 .is_some_and(|p| p.split_whitespace().any(|w| w == "nav"))
@@ -98,16 +95,14 @@ fn load_epub_index(
             && (attr_in_tag(t, "media-type").as_deref() == Some("application/x-dtbncx+xml")
                 || toc_id.as_deref() == Some(id.as_ref()))
         {
-            ncx_path = Some(zp);
+            ncx_path = Some(zp.clone());
         }
-        manifest.insert(id.into_owned(), href.into_owned());
-    });
-    let mut spine = Vec::new();
-    for_each_tag(&opf, "itemref", |t| {
-        if let Some(href) = attr_in_tag(t, "idref").and_then(|r| manifest.get(r.as_ref())) {
-            spine.push((join_opf_href(opf_dir, href), href.clone()));
-        }
-    });
+        manifest.insert(id.into_owned(), (zp, href.into_owned()));
+    }
+    let spine: Vec<_> = tags_named(&opf, "itemref")
+        .filter_map(|tag| attr_in_tag(tag, "idref"))
+        .filter_map(|id| manifest.get(id.as_ref()).cloned())
+        .collect();
     if spine.is_empty() {
         return Err(EpubError::Invalid("EPUB 目录为空，无法阅读。".into()));
     }
@@ -143,11 +138,7 @@ pub fn extract_epub_toc_fast(path: &Path) -> Result<Vec<PdfTocEntry>, EpubError>
         if let Some(zp) = cand {
             if let Ok(xml) = read_zip_string(&mut archive, zp) {
                 let dir = Path::new(zp).parent().unwrap_or(Path::new(""));
-                let entries = if is_nav {
-                    parse_nav_toc(&xml, dir, &page_map)
-                } else {
-                    parse_ncx_toc(&xml, dir, &page_map)
-                };
+                let entries = parse_toc(&xml, dir, &page_map, is_nav);
                 if !entries.is_empty() {
                     return Ok(entries);
                 }
@@ -171,89 +162,61 @@ pub fn extract_epub_toc_fast(path: &Path) -> Result<Vec<PdfTocEntry>, EpubError>
         .collect())
 }
 
-fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
-    haystack.to_ascii_lowercase().find(needle)
-}
-
-fn parse_nav_toc(xml: &str, dir: &Path, pages: &HashMap<&str, u32>) -> Vec<PdfTocEntry> {
-    let mut stack: Vec<Vec<PdfTocEntry>> = vec![Vec::new()];
-    let (bytes, mut pos) = (xml.as_bytes(), 0);
-    while let Some(rel) = bytes[pos..].iter().position(|&b| b == b'<') {
-        let i = pos + rel;
-        let Some(gt) = find_tag_end(bytes, i + 1) else {
-            break;
-        };
-        let (tag, low) = (&xml[i..=gt], xml[i..=gt].to_ascii_lowercase());
-        pos = gt + 1;
-        if low.starts_with("<li") && !low.starts_with("<link") {
-            stack.push(Vec::new());
-        } else if (low.starts_with("<a ") || low.starts_with("<a>"))
-            && find_ci(&xml[pos..], "</a>").is_some()
-        {
-            let close = find_ci(&xml[pos..], "</a>").unwrap();
-            let title = html_to_text(&xml[pos..pos + close]);
-            let page_idx = attr_in_tag(tag, "href")
-                .and_then(|h| pages.get(join_opf_href(dir, &h).as_str()).copied());
-            if !title.is_empty() {
-                let level = stack.len().saturating_sub(2) as u8;
-                if let Some(cur) = stack.last_mut() {
-                    cur.push(PdfTocEntry {
-                        title,
-                        page_idx,
-                        level,
-                        children: Vec::new(),
-                    });
-                }
-            }
-            pos += close + 4;
-        } else if low.starts_with("</li") && stack.len() > 1 {
-            let mut items = stack.pop().unwrap_or_default();
-            if let Some(parent) = stack.last_mut() {
-                if !items.is_empty() {
-                    let mut head = items.remove(0);
-                    head.children = items;
-                    parent.push(head);
-                }
-            }
-        }
+fn parse_toc(xml: &str, dir: &Path, pages: &HashMap<&str, u32>, is_nav: bool) -> Vec<PdfTocEntry> {
+    let mut pos = 0;
+    if is_nav
+        && !std::iter::from_fn(|| next_tag(xml, &mut pos)).any(|tag| {
+            tag_name(tag).eq_ignore_ascii_case("nav")
+                && !tag.ends_with("/>")
+                && attr_in_tag(tag, "epub:type")
+                    .is_some_and(|t| t.split_ascii_whitespace().any(|v| v == "toc"))
+        })
+    {
+        return Vec::new();
     }
-    stack.into_iter().next().unwrap_or_default()
-}
-
-fn parse_ncx_toc(xml: &str, dir: &Path, pages: &HashMap<&str, u32>) -> Vec<PdfTocEntry> {
-    let (mut stack, mut roots, bytes, mut pos) =
-        (Vec::<PdfTocEntry>::new(), Vec::new(), xml.as_bytes(), 0);
-    while let Some(rel) = bytes[pos..].iter().position(|&b| b == b'<') {
-        let i = pos + rel;
-        let Some(gt) = find_tag_end(bytes, i + 1) else {
+    let (entry_tag, close_tag, link_tag, link_attr) = if is_nav {
+        ("li", "/li", "a", "href")
+    } else {
+        ("navpoint", "/navpoint", "content", "src")
+    };
+    let (mut roots, mut stack) = (Vec::new(), Vec::<PdfTocEntry>::new());
+    while let Some(tag) = next_tag(xml, &mut pos) {
+        let name = tag_name(tag);
+        if is_nav && name.eq_ignore_ascii_case("/nav") {
             break;
-        };
-        let (tag, low) = (&xml[i..=gt], xml[i..=gt].to_ascii_lowercase());
-        pos = gt + 1;
-        if low.starts_with("<navpoint") {
+        }
+        if name.eq_ignore_ascii_case(entry_tag) && !tag.ends_with("/>") {
             stack.push(PdfTocEntry {
                 title: String::new(),
                 page_idx: None,
-                level: stack.len() as u8,
+                level: stack.len().min(u8::MAX as usize) as u8,
                 children: Vec::new(),
             });
-        } else if low.starts_with("<text") {
-            if let Some(close) = find_ci(&xml[pos..], "</text>") {
-                if let Some(top) = stack.last_mut().filter(|t| t.title.is_empty()) {
-                    top.title = html_to_text(&xml[pos..pos + close]);
+        } else if name.eq_ignore_ascii_case(close_tag) {
+            if let Some(done) = stack.pop() {
+                let siblings = stack
+                    .last_mut()
+                    .map_or(&mut roots, |parent| &mut parent.children);
+                if done.title.is_empty() {
+                    siblings.extend(done.children);
+                } else {
+                    siblings.push(done);
                 }
-                pos += close + 7;
             }
-        } else if low.starts_with("<content") {
-            if let (Some(top), Some(src)) = (stack.last_mut(), attr_in_tag(tag, "src")) {
-                top.page_idx = pages.get(join_opf_href(dir, &src).as_str()).copied();
+        } else if let Some(item) = stack.last_mut() {
+            let is_link = name.eq_ignore_ascii_case(link_tag);
+            if is_link && (!is_nav || item.title.is_empty()) {
+                item.page_idx = attr_in_tag(tag, link_attr)
+                    .and_then(|href| resolve_archive_href(dir, &href))
+                    .and_then(|path| pages.get(path.as_str()).copied());
             }
-        } else if low.starts_with("</navpoint") {
-            if let Some(done) = stack.pop().filter(|d| !d.title.is_empty()) {
-                match stack.last_mut() {
-                    Some(p) => p.children.push(done),
-                    None => roots.push(done),
-                }
+            let is_label = if is_nav {
+                is_link || name.eq_ignore_ascii_case("span")
+            } else {
+                name.eq_ignore_ascii_case("text")
+            };
+            if is_label && item.title.is_empty() && !tag.ends_with("/>") {
+                item.title = element_text(xml, &mut pos, name).unwrap_or_default();
             }
         }
     }
@@ -304,37 +267,120 @@ pub fn extract_epub_chapter_at(path: &Path, chapter_idx: u32) -> Result<EpubChap
         .spine
         .get(chapter_idx as usize)
         .ok_or_else(|| EpubError::Invalid(format!("未找到第 {} 章。", chapter_idx + 1)))?;
-    read_chapter(&mut archive, chapter_idx, zip_path, href)
+    let mut chapter = read_chapter(&mut archive, chapter_idx, zip_path, href)?;
+    if let Some(html) = inline_chapter_images(&mut archive, zip_path, &chapter.html) {
+        chapter.html = html;
+    }
+    Ok(chapter)
+}
+
+fn inline_chapter_images(
+    archive: &mut ZipArchive<File>,
+    chapter: &str,
+    html: &str,
+) -> Option<String> {
+    let dir = Path::new(chapter).parent()?;
+    let (mut pos, mut written, mut output) = (0, 0, None::<String>);
+    let mut remaining = MAX_EPUB_CHAPTER_BYTES.saturating_sub(html.len());
+    while let Some(tag) = next_tag(html, &mut pos) {
+        let name = tag_name(tag).rsplit(':').next().unwrap();
+        let attr = if name.eq_ignore_ascii_case("img") {
+            attr_value_range(tag, "src")
+        } else if name.eq_ignore_ascii_case("image") {
+            attr_value_range(tag, "href").or_else(|| attr_value_range(tag, "xlink:href"))
+        } else {
+            None
+        };
+        let Some(attr) = attr else {
+            continue;
+        };
+        let href = decode_html_entities(&tag[attr.clone()]);
+        let Some(path) = resolve_archive_href(dir, &href) else {
+            continue;
+        };
+        let mime = match path
+            .rsplit_once('.')
+            .map(|(_, ext)| ext.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("jpg" | "jpeg") => "data:image/jpeg;base64,",
+            Some("png") => "data:image/png;base64,",
+            Some("gif") => "data:image/gif;base64,",
+            Some("webp") => "data:image/webp;base64,",
+            Some("svg") => "data:image/svg+xml;base64,",
+            _ => continue,
+        };
+        let cap = remaining.saturating_sub(mime.len()) / 4 * 3;
+        let Ok(data) = read_zip_bytes(archive, &path, cap) else {
+            continue;
+        };
+        if data.is_empty() {
+            continue;
+        }
+        let tag_start = pos - tag.len();
+        let out = output.get_or_insert_with(|| String::with_capacity(html.len()));
+        out.push_str(&html[written..tag_start + attr.start]);
+        let start = out.len();
+        out.push_str(mime);
+        BASE64.encode_string(&data, out);
+        remaining -= out.len() - start;
+        written = tag_start + attr.end;
+    }
+    output.map(|mut out| {
+        out.push_str(&html[written..]);
+        out
+    })
 }
 
 fn read_zip_string<R: Read + std::io::Seek>(
     archive: &mut ZipArchive<R>,
     name: &str,
 ) -> Result<String, EpubError> {
-    let file = archive.by_name(name)?;
-    let mut buf = Vec::with_capacity((file.size() as usize).min(MAX_EPUB_CHAPTER_BYTES));
-    file.take((MAX_EPUB_CHAPTER_BYTES + 1) as u64)
-        .read_to_end(&mut buf)?;
-    if buf.len() > MAX_EPUB_CHAPTER_BYTES {
-        return Err(EpubError::Invalid(format!(
-            "EPUB 条目 {name} 解压超过 {} MiB 上限。",
-            MAX_EPUB_CHAPTER_BYTES / (1024 * 1024)
-        )));
-    }
+    let buf = read_zip_bytes(archive, name, MAX_EPUB_CHAPTER_BYTES)?;
     Ok(String::from_utf8(buf)
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
-fn join_opf_href(opf_dir: &Path, href: &str) -> String {
-    let decoded = percent_decode(href.split(['#', '?']).next().unwrap_or(href));
+fn read_zip_bytes<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+    cap: usize,
+) -> Result<Vec<u8>, EpubError> {
+    let file = archive.by_name(name)?;
+    let too_large = || EpubError::Invalid(format!("EPUB 条目 {name} 解压超过 {cap} 字节上限。"));
+    if file.is_symlink() {
+        return Err(EpubError::Invalid(format!("EPUB 条目 {name} 是符号链接。")));
+    }
+    if file.size() > cap as u64 {
+        return Err(too_large());
+    }
+    let mut buf = Vec::with_capacity(file.size() as usize);
+    if file.take(cap as u64 + 1).read_to_end(&mut buf)? > cap {
+        return Err(too_large());
+    }
+    Ok(buf)
+}
+
+fn resolve_archive_href(dir: &Path, href: &str) -> Option<String> {
+    let decoded = percent_decode(href.trim().split(['#', '?']).next()?);
     let norm: Cow<'_, str> = if decoded.contains('\\') {
         Cow::Owned(decoded.replace('\\', "/"))
     } else {
         decoded
     };
+    if norm.is_empty()
+        || norm.starts_with("//")
+        || norm.contains('\0')
+        || norm
+            .split('/')
+            .next()
+            .is_some_and(|head| head.contains(':'))
+    {
+        return None;
+    }
     let mut segs: Vec<Cow<'_, str>> = Vec::new();
     if !norm.starts_with('/') {
-        for c in opf_dir.components() {
+        for c in dir.components() {
             if let std::path::Component::Normal(s) = c {
                 segs.push(s.to_string_lossy());
             }
@@ -344,37 +390,68 @@ fn join_opf_href(opf_dir: &Path, href: &str) -> String {
         match s {
             "" | "." => {}
             ".." => {
-                segs.pop();
+                segs.pop()?;
             }
             n => segs.push(Cow::Borrowed(n)),
         }
     }
-    segs.join("/")
+    Some(segs.join("/"))
 }
 
-fn for_each_tag<'a>(xml: &'a str, name: &str, mut f: impl FnMut(&'a str)) {
-    let (bytes, nb, mut i) = (xml.as_bytes(), name.as_bytes(), 0);
-    while let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') {
-        i += rel;
-        let after = i + 1 + nb.len();
-        if after <= bytes.len()
-            && bytes[i + 1..after].eq_ignore_ascii_case(nb)
-            && bytes
-                .get(after)
-                .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
-        {
-            let Some(end) = find_tag_end(bytes, after) else {
-                break;
-            };
-            f(&xml[i..=end]);
-            i = end + 1;
-            continue;
+fn next_tag<'a>(xml: &'a str, pos: &mut usize) -> Option<&'a str> {
+    let bytes = xml.as_bytes();
+    loop {
+        let i = *pos + bytes[*pos..].iter().position(|&b| b == b'<')?;
+        if bytes[i..].starts_with(b"<!--") {
+            *pos = i + 7 + xml[i + 4..].find("-->")?;
+        } else if bytes[i..].starts_with(b"<![CDATA[") {
+            *pos = i + 12 + xml[i + 9..].find("]]>")?;
+        } else {
+            *pos = find_tag_end(bytes, i + 1)? + 1;
+            return Some(&xml[i..*pos]);
         }
-        i += 1;
     }
 }
 
+fn tag_name(tag: &str) -> &str {
+    tag[1..]
+        .split_ascii_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(['>', '/'])
+}
+
+fn element_text(xml: &str, pos: &mut usize, name: &str) -> Option<String> {
+    let start = *pos;
+    let mut depth = 1usize;
+    while let Some(tag) = next_tag(xml, pos) {
+        let kind = tag_name(tag);
+        if kind.eq_ignore_ascii_case(name) && !tag.ends_with("/>") {
+            depth += 1;
+        } else if kind
+            .strip_prefix('/')
+            .is_some_and(|s| s.eq_ignore_ascii_case(name))
+        {
+            depth -= 1;
+            if depth == 0 {
+                return Some(html_to_text(&xml[start..*pos - tag.len()]));
+            }
+        }
+    }
+    None
+}
+
+fn tags_named<'a>(xml: &'a str, name: &'static str) -> impl Iterator<Item = &'a str> {
+    let mut pos = 0;
+    std::iter::from_fn(move || next_tag(xml, &mut pos))
+        .filter(move |tag| tag_name(tag).eq_ignore_ascii_case(name))
+}
+
 fn attr_in_tag<'a>(tag: &'a str, attr: &str) -> Option<Cow<'a, str>> {
+    attr_value_range(tag, attr).map(|range| decode_html_entities(&tag[range]))
+}
+
+fn attr_value_range(tag: &str, attr: &str) -> Option<Range<usize>> {
     let (bytes, ab, mut i) = (tag.as_bytes(), attr.as_bytes(), 1);
     while i + ab.len() < bytes.len() {
         if matches!(bytes[i], b'"' | b'\'') {
@@ -398,7 +475,7 @@ fn attr_in_tag<'a>(tag: &'a str, attr: &str) -> Option<Cow<'a, str>> {
                 if let Some(&q @ (b'"' | b'\'')) = bytes.get(p) {
                     let s = p + 1;
                     let e = s + bytes[s..].iter().position(|&b| b == q)?;
-                    return Some(decode_html_entities(&tag[s..e]));
+                    return Some(s..e);
                 }
             }
         }
@@ -408,37 +485,15 @@ fn attr_in_tag<'a>(tag: &'a str, attr: &str) -> Option<Cow<'a, str>> {
 }
 
 fn chapter_title(html: &str) -> Option<String> {
-    let bytes = html.as_bytes();
-    for tag in ["h1", "h2", "title"] {
-        let (tb, mut i) = (tag.as_bytes(), 0);
-        while let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') {
-            i += rel;
-            let after = i + 1 + tb.len();
-            if after < bytes.len()
-                && bytes[i + 1..after].eq_ignore_ascii_case(tb)
-                && (bytes[after].is_ascii_whitespace() || bytes[after] == b'>')
-            {
-                let start = find_tag_end(bytes, after)? + 1;
-                let mut j = start;
-                while let Some(er) = bytes[j..].iter().position(|&b| b == b'<') {
-                    j += er;
-                    let ea = j + 2 + tb.len();
-                    if ea < bytes.len()
-                        && bytes[j + 1] == b'/'
-                        && bytes[j + 2..ea].eq_ignore_ascii_case(tb)
-                        && (bytes[ea].is_ascii_whitespace() || bytes[ea] == b'>')
-                    {
-                        let text = html_to_text(&html[start..j]);
-                        if !text.is_empty() {
-                            return Some(text);
-                        }
-                        break;
-                    }
-                    j += 1;
+    for name in ["h1", "h2", "title"] {
+        let mut pos = 0;
+        while let Some(tag) = next_tag(html, &mut pos) {
+            if tag_name(tag).eq_ignore_ascii_case(name) && !tag.ends_with("/>") {
+                if let Some(title) = element_text(html, &mut pos, name).filter(|s| !s.is_empty()) {
+                    return Some(title);
                 }
                 break;
             }
-            i += 1;
         }
     }
     None
@@ -614,14 +669,39 @@ mod tests {
             br#"<?xml version="1.0"?><package><manifest>
               <item id="c1" href="chap1.xhtml" media-type="application/xhtml+xml"/>
               <item id="c2" href="chap2.xhtml" media-type="application/xhtml+xml"/>
+              <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
             </manifest><spine><itemref idref="c1"/><itemref idref="c2"/></spine></package>"#,
+        )
+        .unwrap();
+        zip.start_file("OEBPS/nav.xhtml", deflated).unwrap();
+        zip.write_all(
+            br#"<html xmlns:epub="http://www.idpf.org/2007/ops"><body>
+            <!-- <nav epub:type="toc"><ol><li><a href="chap2.xhtml">Comment</a></li></ol></nav> -->
+            <nav epub:type="landmarks"><ol><li><a href="chap2.xhtml">Landmark</a></li></ol></nav>
+            <nav epub:type="toc"><ol><li><span><span>Part</span> One</span><ol>
+              <li><a href="chap1.xhtml#anchor">Chapter One</a></li>
+              <li><a href="chap2.xhtml">Chapter Two</a></li>
+            </ol></li></ol></nav>
+            <nav epub:type="page-list"><ol><li><a href="chap1.xhtml">Page 1</a></li></ol></nav>
+            </body></html>"#,
         )
         .unwrap();
         zip.start_file("OEBPS/chap1.xhtml", deflated).unwrap();
         zip.write_all(
-            "<html><head><title>Chapter</title></head><body><h1>Chapter One</h1><p>EPUB-MARKER-CH1</p></body></html>".as_bytes(),
+            br#"<html><head><title>Chapter</title></head><body><h1>Chapter One</h1><p>EPUB-MARKER-CH1</p>
+              <img data-src="../Images/cover%20image.png" src='../Images/cover%20image.png' alt="cover"/>
+              <svg xmlns:xlink="http://www.w3.org/1999/xlink"><image xlink:href="../Images/cover%20image.png"/></svg>
+              <img src="../../outside.png"/><img src="https://example.invalid/cover.png"/>
+              <img src="../Images/link.png"/>
+            </body></html>"#,
         )
         .unwrap();
+        for name in ["Images/cover image.png", "outside.png"] {
+            zip.start_file(name, stored).unwrap();
+            zip.write_all(&base64::Engine::decode(&base64::engine::general_purpose::STANDARD, "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1UAAAAASUVORK5CYII=").unwrap()).unwrap();
+        }
+        zip.add_symlink("Images/link.png", "cover image.png", stored)
+            .unwrap();
         zip.start_file("OEBPS/chap2.xhtml", deflated).unwrap();
         zip.write_all(
             "<html><head><title>Chapter</title></head><body><h1>Chapter Two</h1><p>EPUB-MARKER-CH2</p></body></html>".as_bytes(),
@@ -645,6 +725,29 @@ mod tests {
         assert!(chapters[1].text.contains("EPUB-MARKER-CH2"));
         let ch2 = extract_epub_chapter_at(&path, 1).unwrap();
         assert_eq!(ch2, chapters[1]);
+        let ch1 = extract_epub_chapter_at(&path, 0).unwrap();
+        assert_eq!(ch1.text, chapters[0].text);
+        assert!(!chapters[0].html.contains("data:image/"));
+        assert_eq!(ch1.html.matches("data:image/png;base64,").count(), 2);
+        assert!(ch1
+            .html
+            .contains(r#"data-src="../Images/cover%20image.png""#));
+        assert!(ch1.html.contains("src='data:image/png;base64,iVBORw0KGgo"));
+        assert!(ch1
+            .html
+            .contains(r#"xlink:href="data:image/png;base64,iVBORw0KGgo"#));
+        assert!(ch1.html.contains(r#"src="../../outside.png""#));
+        assert!(ch1
+            .html
+            .contains(r#"src="https://example.invalid/cover.png""#));
+        assert!(ch1.html.contains(r#"src="../Images/link.png""#));
+        let toc = extract_epub_toc_fast(&path).unwrap();
+        assert_eq!(toc.len(), 1);
+        assert_eq!(toc[0].title, "Part One");
+        assert_eq!(toc[0].page_idx, None);
+        assert_eq!(toc[0].children.len(), 2);
+        assert_eq!(toc[0].children[0].page_idx, Some(0));
+        assert_eq!(toc[0].children[1].page_idx, Some(1));
         assert!(extract_epub_chapter_at(&path, 99).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -652,12 +755,13 @@ mod tests {
     #[test]
     fn epub_handles_parent_traversal_percent_encoding_style_tags_and_attr_boundaries() {
         assert_eq!(
-            join_opf_href(Path::new("OEBPS/meta"), "../Text/ch%201%2Bintro.xhtml#sec1"),
-            "OEBPS/Text/ch 1+intro.xhtml"
+            resolve_archive_href(Path::new("OEBPS/meta"), "../Text/ch%201%2Bintro.xhtml#sec1")
+                .as_deref(),
+            Some("OEBPS/Text/ch 1+intro.xhtml")
         );
         assert_eq!(
-            join_opf_href(Path::new("OEBPS"), "../root.xhtml"),
-            "root.xhtml"
+            resolve_archive_href(Path::new("OEBPS"), "../root.xhtml").as_deref(),
+            Some("root.xhtml")
         );
 
         let tag = "<item data-id=\"wrong\" title=\"中文İ\" id=\"real-id\" href=\"ch1.xhtml\"/>";
@@ -666,6 +770,46 @@ mod tests {
 
         let html = "<html><head><title>T</title><style>body { color: red; }</style></head><body><style>.x{display:none}</style><script>var a=1;</script><p>正文内容</p></body></html>";
         assert_eq!(html_to_text(html), "正文内容");
+    }
+
+    #[test]
+    fn epub_ncx_preserves_hierarchy_and_fragments() {
+        let ncx = r#"<ncx><navMap><navPoint><navLabel><text>Part</text ></navLabel>
+           <content src="ch1.xhtml#start"/><navPoint><navLabel><text>Section</text></navLabel>
+           <content src="ch2.xhtml"/></navPoint></navPoint></navMap></ncx>"#;
+        let path = std::env::temp_dir().join(format!("folio_ncx_{}.epub", crate::new_uuid()));
+        let mut zip = ZipWriter::new(File::create(&path).unwrap());
+        for (name, contents) in [
+            (
+                "META-INF/container.xml",
+                r#"<container><rootfile full-path="OPS/book.opf"/></container>"#,
+            ),
+            (
+                "OPS/book.opf",
+                r#"<package><manifest><item id="nav" href="nav.xhtml" properties="nav"/>
+             <item id="c1" href="ch1.xhtml"/><item id="c2" href="ch2.xhtml"/><item id="ncx" href="toc.ncx"/>
+             </manifest><spine toc="ncx"><itemref idref="c1"/><itemref idref="c2"/></spine></package>"#,
+            ),
+            (
+                "OPS/nav.xhtml",
+                r#"<nav epub:type="landmarks"><ol><li><a href="ch1.xhtml">Ignored</a></li></ol></nav>"#,
+            ),
+            ("OPS/ch1.xhtml", "<h1>Part</h1>"),
+            ("OPS/ch2.xhtml", "<h1>Section</h1>"),
+            ("OPS/toc.ncx", ncx),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(contents.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let toc = extract_epub_toc_fast(&path).unwrap();
+        assert_eq!((&*toc[0].title, toc[0].page_idx), ("Part", Some(0)));
+        assert_eq!(
+            (&*toc[0].children[0].title, toc[0].children[0].page_idx),
+            ("Section", Some(1))
+        );
+        assert_eq!(extract_epub_chapter_at(&path, 1).unwrap().title, "Section");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -727,6 +871,8 @@ mod tests {
             }
             zip.finish().unwrap();
         }
+        let toc = extract_epub_toc_fast(&path).unwrap();
+        assert_eq!((&*toc[0].title, toc[0].page_idx), ("big", Some(0)));
         assert!(matches!(
             extract_epub_chapter_at(&path, 0),
             Err(EpubError::Invalid(_))

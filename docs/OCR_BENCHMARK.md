@@ -4,23 +4,25 @@ Measured accuracy, latency, memory, and installer size on **Apple M5 `Mac17,3`**
 
 ## 1. Host hardware and per-engine model performance matrix
 
-### Active `v0.1.1-alpha.5` runtime matrix (this Mac: M5 16 GB, macOS `27.3.1`)
+### Engine measurements referenced by `v0.1.1-alpha.5`
 
-- **Host environment**: Bundled `~/mineru-venv` (`Python 3.12.12`, `mineru==4.5.6`, `onnxruntime==1.32.0`, `torch==2.16.0` MPS, `mineru-llama-cpp` Metal `llama-server`); no standalone `mlx`/`mlx-vlm` wheels in `~/mineru-venv`; macOS 26+ Vision `RecognizeDocumentsRequest` on ANE.
-- **Installed local weights**: `OvisOCR3-GGUF` (`703 MB`, `Q4_K_M` + `mmproj-bf16`) and `MinerU-4.5_models_onnx` (`413 MB`).
+- **Runtime** used Python 3.12.12, `mineru==4.5.6`, `onnxruntime==1.32.0`, `torch==2.16.0` (MPS), `mineru-llama-cpp` Metal, and macOS 26+ Vision. The MinerU environment ran without standalone MLX wheels.
+- **Weights** were `OvisOCR3-GGUF` (`703 MB`, `Q4_K_M` + `mmproj-bf16`) and `MinerU-4.5_models_onnx` (`413 MB`).
 
-| Model & Tier / State | Compute Engine | Latency | Throughput | Speed vs VLM Seq | Peak RSS | Accuracy & Notes |
-| :--- | :--- | :--- | ---: | :---: | ---: | :--- |
-| Native PDFKit + Vector-Grid (`flash` / Layer 1A+) | CPU (`PDFKit` + `CGPDFScanner`) | `1.3 to 34.8 ms/p` (`04`: `4.0 ms`/3p) | `1,724+ p/m` | **`80x to 2,140x`** | Base app | Deterministic text + HTML tables (`TableF1 1.000`) |
-| **Apple Vision ANE** (`RecognizeDocumentsRequest`, warm) | **ANE** (Layer 2 zero-copy) | `82 to 263 ms/p` (scan+tbl `351 to 582 ms`) | **`249 to 413 p/m`** | **`10.6x to 34x`** | Base app | `MeanSim 0.995+`, extracts `doc.tables` (`07` in `140 to 217 ms`) |
-| **OvisOCR 3.0 `Q4_K_M`** (`standard`, 6-slot batch) | **Metal GPU** (`llama-server`, `q8_0` KV) | `984 ms/p` (`11.81 s`/12p, cold `480 ms`) | `61.0 p/m` | `2.84x` | `1,203 MB` | `MeanSim 0.9951`, `TableF1 1.000`, `EqSim 0.972` |
-| **OvisOCR 3.0 `Q4_K_M`** (`standard`, sequential) | **Metal GPU** (`llama-server`, `q8_0` KV) | `2,795 ms/p` warm (`36.44 s`/12p) | `21.5 p/m` | `1.00x` (ref) | `1,203 MB` | Single-stream Metal reference baseline |
-| **OvisOCR 3.0 `Q8_0`** (`structured`, 2-slot, historical) | **Metal GPU** (`llama-server`) | `7,270 ms/p` warm (`97.5 s`/12p) | `8.2 p/m` | `0.38x` (`2.6x` slower) | `1,536 MB` | `MeanSim 0.9899`, `EqSim 0.980`; higher RAM vs `Q4_K_M` |
-| **OvisOCR 3.0 BF16** (150 DPI, historical ref) | **MLX** (`mlx-vlm` GPU) | `10,421 ms/p` warm (`143.0 s`/12p) | `5.0 p/m` | `0.27x` (`3.7x` slower) | `2,771 MB` | Native accuracy ref (`MeanSim 0.9896`) |
-| **OvisOCR 3.0 4-bit** (150 DPI, historical ref) | **MLX** (`mlx-vlm` GPU) | `5,825 ms/p` warm (`77.5 s`/12p) | `9.3 p/m` | `0.48x` (`2.1x` slower) | `1,859 MB` | Avoided ~400 MB extra Python dependencies |
-| **MinerU 4.5.6** `flash` | **CPU** (`DocVortex`) | `1,426 ms/p` warm | `42.1 p/m` | `1.96x` | `1,039 MB` | `MeanSim 0.901`, `TableF1 0.500` (no HTML on scans) |
-| **MinerU 4.5.6** `basic_auto` / `basic_ocr` | **CPU** (`onnxruntime` 4 threads) | `1,073 / 1,622 ms/p` warm | `55.9 / 37.0 p/m` | `2.6x / 1.7x` | `1,937 / 2,159 MB` | `MeanSim 0.985 / 0.982`, `TableF1 1.000`, `EqSim 0.804` |
-| **MinerU 4.5.6** `standard` (1.2B Q8_0, simple) | **Metal GPU** (`mineru-llama-cpp`) | `3,826 ms/p` warm (`28.68 s` cold) | `15.7 p/m` | `0.73x` (`1.4x` slower) | `1,914 MB` | Tested on `05`/`08` only to stay inside 16 GB budget |
+| Model and run | Compute | Latency | Throughput | Peak RSS | Quality and measurement scope |
+| :--- | :--- | :--- | ---: | ---: | :--- |
+| Native PDFKit + Vector-Grid (`flash` / Layer 1A+) | CPU | `1.3 to 34.8 ms/p` (`04`: `4.0 ms`/3p) | `1,724+ p/m` | Base app | Deterministic text and HTML tables (`TableF1 1.000`) |
+| Apple Vision (`RecognizeDocumentsRequest`, warm) | ANE | `82 to 263 ms/p` (scan with table `351 to 582 ms`) | `249 to 413 p/m` reported for warm samples | Base app | `MeanSim 0.995+`, structured table from `07` in `140 to 217 ms` |
+| OvisOCR 3.0 `Q4_K_M` (6-slot batch) | Metal (`llama-server`, `q8_0` KV) | `11.81 s`/12p (`984 ms/p`) | `61.0 p/m` | — | Requests timed after rendering. All 12 responses were nonempty |
+| OvisOCR 3.0 `Q4_K_M` (sequential) | Metal (`llama-server`, `q8_0` KV) | `36.44 s`/12p (`3,037 ms/p` overall, `2,795 ms/p` warm) | `19.76 p/m` overall, `21.47 p/m` warm | `1,203 MB` | `MeanSim 0.9951`, `TableF1 1.000`, `EqSim 0.972` |
+| OvisOCR 3.0 `Q8_0` (`structured`, 2-slot reference) | Metal (`llama-server`) | `97.5 s`/12p, `7,270 ms/p` warm | `8.2 p/m` warm | `1,536 MB` | `MeanSim 0.9899`, `EqSim 0.980` |
+| OvisOCR 3.0 BF16 (150 DPI reference) | MLX (`mlx-vlm`) | `143.0 s`/12p, `10,421 ms/p` warm | `5.0 p/m` overall | `2,771 MB` | `MeanSim 0.9896` |
+| OvisOCR 3.0 4-bit (150 DPI reference) | MLX (`mlx-vlm`) | `77.5 s`/12p, `5,825 ms/p` warm | `9.3 p/m` overall | `1,859 MB` | About 400 MB of additional Python wheels |
+| MinerU 4.5.6 `flash` | CPU (`DocVortex`) | `1,426 ms/p` warm | `42.1 p/m` warm | `1,039 MB` | `MeanSim 0.901`, `TableF1 0.500` |
+| MinerU 4.5.6 `basic_auto` / `basic_ocr` | CPU (`onnxruntime`, 4 threads) | `1,073 / 1,622 ms/p` warm | `55.9 / 37.0 p/m` warm | `1,937 / 2,159 MB` | `MeanSim 0.985 / 0.982`, `TableF1 1.000`, `EqSim 0.804` |
+| MinerU 4.5.6 `standard` (1.2B Q8_0) | Metal (`mineru-llama-cpp`) | `3,826 ms/p` warm (`28.68 s` cold sample) | `15.7 p/m` warm | `1,914 MB` | Samples `05` and `08` |
+
+The 6-slot Ovis run used a pre-rendered batch after sequential evaluation. It records request wall time and nonempty responses. The sequential run supplies the quality scores and peak RSS. The server took `480 ms` to start, timed separately. The sequential warm average excludes the first call.
 
 ### Why MinerU ONNX skips `CoreMLExecutionProvider`
 
@@ -37,12 +39,16 @@ Measured accuracy, latency, memory, and installer size on **Apple M5 `Mac17,3`**
 
 ## 2. `v0.1.1-alpha.5` end-to-end OCR, non-OCR, size, and LOC
 
-### End-to-end 4-layer OCR results (`--release`, idle M5 `uptime` load `3.56`, 0 errors)
+### Manual 4-layer OCR results (`--release`, idle M5 load `3.56`)
 
-| Workload (12 pages) | `d144a9e` (`alpha.2`) | `v0.1.1-alpha.3` (seq) | `v0.1.1-alpha.4` | `v0.1.1-alpha.5` | Speedup vs `alpha.4` / `alpha.3` / `d144a9e` | Quality & Invariants |
-| :--- | ---: | ---: | ---: | ---: | :---: | :--- |
-| **4-Layer `Auto`** (`live_single_pdf_4layer_e2e_benchmark`) | `167.95 s` | `82.96 s` | `12.35 s` | **`5.03 s`** (`419.4 ms/p`, `143.0 p/m`) | **`2.45x`** / **`16.5x`** / **`33.4x`** | `MeanSim 0.9968`, `KeyTerms 70/70`, `TableF1 1.000`, `EqSim 0.972`, `Inv 0`, `BBoxErr 0` |
-| **4-Layer Strict `Ocr`** (`live_single_pdf_4layer_e2e_benchmark`) | `167.95 s` | `82.96 s` | `18.31 s` | **`12.20 s`** (`1,016.8 ms/p`, `59.0 p/m`) | **`1.50x`** / **`6.80x`** / **`13.77x`** | `MeanSim 0.9933`, `KeyTerms 70/70`, `TableF1 1.000`, `EqSim 0.972`, `Inv 0`, `BBoxErr 0` |
+`live_single_pdf_4layer_e2e_benchmark` runs the manual Standard reflow path after Vision warmup and book import. Pages within a case run concurrently. The totals sum case wall time after import. Background queue and resume performance require separate measurements.
+
+| Workload (12 pages) | `v0.1.1-alpha.4` | `v0.1.1-alpha.5` | Quality and invariants in `alpha.5` |
+| :--- | ---: | ---: | :--- |
+| 4-layer `Auto` | `12.35 s` | `5.03 s` (`419.4 ms/p`, `143.0 p/m`) | `MeanSim 0.9968`, `KeyTerms 70/70`, `TableF1 1.000`, `EqSim 0.972`, `Inv 0`, `BBoxErr 0` |
+| 4-layer `Ocr` | `18.31 s` | `12.20 s` (`1,016.8 ms/p`, `59.0 p/m`) | `MeanSim 0.9933`, `KeyTerms 70/70`, `TableF1 1.000`, `EqSim 0.972`, `Inv 0`, `BBoxErr 0` |
+
+`BBoxErr` checks finite normalized coordinates and positive area in the scored output. The historical run substituted a rectangle when bbox decoding failed. Position accuracy requires fixtures with known coordinates.
 
 - **`Auto` breakdown**: Layer 1 + 1A+ handles `02` (`34.8 ms`) and `04` 3p (`4.0 ms`); Layer 1 + VLM crop handles `01` (`1,515.8 ms`); Layer 2 ANE handles `03`, `05`, `07` to `10` (`83.4 to 582.4 ms`, `241.1 ms/p` mean); Layer 3 Metal VLM handles `06` (`2,032.3 ms`).
 - **Primary limiter**: Residual wall time is bounded by Metal VLM decoding on dense or formula pages escalating to Layer 3 and fanless thermal headroom.
@@ -60,23 +66,23 @@ Measured accuracy, latency, memory, and installer size on **Apple M5 `Mac17,3`**
 
 | Metric | Measurement (`--release`, Apple M5) | Notes |
 | :--- | :--- | :--- |
-| `hybrid_retrieve` | **`p50 0.45 ms` / `p95 1.05 ms` (`1,714 q/s`)** | SQLite v4 rowid-aligned FTS5 + `CFStringTokenizer` + vectors |
+| `hybrid_retrieve` | **`p50 0.45 ms` / `p95 1.05 ms` (`1,714 q/s`)** | Single-book in-memory SQLite v4 (500 blocks), FTS5 and trigram retrieval, with no query vector |
 | `search_vectors_two_stage` | **`p50 0.33 ms` / `p95 0.63 ms` (`2,664 q/s`)** | `10,000 x 768-dim` two-stage binary + exact cosine |
 | `epub_extract_chapter_at` | **`5,992 ch/s` (`0.17 ms/ch`)** | Cached EPUB container/OPF manifest |
 | `mdx_lookup` | **`656,437 lookups/s`** (`3.85 ms` open) | `memmap2` + shared `ByteLruCache` |
 | `parse_docvortex_middle_json` | **`34,049 docs/s`** (`88.1 ms` / 3,000 docs) | `serde_json` (`sonic-rs` removed) |
 | Production LOC (`.rs/.ts/.tsx/.swift`) | `47,389` (`alpha.3`) -> `41,818` (`alpha.4`) -> **`34,381`** (`alpha.5`) | **`-17.8%` vs `alpha.4`**, **`-27.4%` vs `alpha.3`** |
-| Documentation | `8` files / `1,061` lines -> **`5` files / `510` lines** | **`-51.9%`** lines, zero duplicated tables |
+| Documentation | `8` files / `1,061` lines -> **`5` files / `510` lines** | **`-51.9%`** lines in the historical snapshot |
 
-## 3. Historical progression (`alpha.1` -> `alpha.4`)
+## 3. Historical benchmarks (`alpha.1` through `alpha.4`)
 
-| Workload | `d144a9e` (`alpha.2`: `structured`, `p=2`) | `v0.1.1-alpha.3` (`markdown`, `p=3`, `q8_0`, crop) | `v0.1.1-alpha.4` (`p=6`, `text-first`, `cache-prompt`) | Quality & Peak RSS |
+| Workload | `d144a9e` (`alpha.2`: `structured`, `p=2`) | `v0.1.1-alpha.3` (`markdown`, `p=3`, `q8_0`, crop) | `v0.1.1-alpha.4` (`p=6`, `text-first`, `cache-prompt`) | Scope |
 | :--- | ---: | ---: | ---: | :--- |
-| **Pure Metal VLM Batch (12p)** (`eval_ocr.py`) | `101.45 s` (`8,454 ms/p`) | `31.91 s` (`2,659 ms/p`) | `11.81 s` (`984 ms/p`, `61.0 p/m`, cold `480 ms`) | `MeanSim 0.9951`, `KeyTerms 68/70`, `TableF1 1.000`, `EqSim 0.972`, srvRSS `1,203 MB` |
-| **Sequential 12p** (`eval_ocr.py`) | `167.95 s` (`7,414` tok) | `82.96 s` (`2,547` tok) | `36.44 s` (`2,523` tok) | `2.91x` fewer decode tokens in `markdown` vs `structured` |
+| **Pure Metal VLM Batch (12p)** (`eval_ocr.py`) | `101.45 s` (`8,454 ms/p`) | `31.91 s` (`2,659 ms/p`) | `11.81 s` (`984 ms/p`, `61.0 p/m`) | Pre-rendered batch request wall time |
+| **Sequential 12p** (`eval_ocr.py`) | `167.95 s` (`7,414` tok) | `82.96 s` (`2,547` tok) | `36.44 s` (`2,523` tok) | Per-case reported wall times including the first call. In `alpha.4`, `MeanSim 0.9951`, `KeyTerms 68/70`, `TableF1 1.000`, `EqSim 0.972`, server RSS `1,203 MB` |
 | **Live Rust Image E2E** (`6` images + FTS5) | `53.66 s` | `21.83 s` | `9.68 s` (cold `1,040 ms`) | `6/6` pass, RSS `1,282 MiB` |
 | **Live Rust Desktop PDF E2E** (`4` PDFs / `6p`) | `147.46 s` | `50.62 s` | `17.29 s` | `4/4` pass, RSS `1,212 MiB` |
-| **Real local PDF** (`1p`, single sample) | `14.64 to 15.71 s` | `4.91 to 5.24 s` | `277.9 ms` (`Auto`) / `232.0 ms` (`Ocr`) | `13` blocks, `535` chars, `0` errors |
+| **One-page supplemental sample** (historical) | `14.64 to 15.71 s` | `4.91 to 5.24 s` | `277.9 ms` (`Auto`) / `232.0 ms` (`Ocr`) | `13` blocks, `535` chars, `0` errors |
 
 - Raw JSON files: [`ovisocr3_v0.1.1_alpha4_m5.json`](../tests/ocr_cases/results/ovisocr3_v0.1.1_alpha4_m5.json), [`ovisocr3_v0.1.1_alpha3_m5.json`](../tests/ocr_cases/results/ovisocr3_v0.1.1_alpha3_m5.json), [`ovisocr3_q4km_apple_silicon.json`](../tests/ocr_cases/results/ovisocr3_q4km_apple_silicon.json), [`mineru_4_5_6_apple_silicon_onnx.json`](../tests/ocr_cases/results/mineru_4_5_6_apple_silicon_onnx.json), [`mineru_4_5_6_apple_silicon_standard_simple.json`](../tests/ocr_cases/results/mineru_4_5_6_apple_silicon_standard_simple.json).
 - OvisOCR 3.0 stack: `prithivMLmods/ATH-MaaS-OvisOCR3-GGUF` (Apache-2.0, `Qwen3.5-0.8B`), byte-identical SHA-256 across Hugging Face, HF-Mirror, and ModelScope. Dropping below `--image-max-tokens 1024` (`768` at `108 DPI`) regressed formula similarity (`0.972 -> 0.951`), confirming `120 DPI` + `1024` as the Pareto knee.
@@ -108,11 +114,10 @@ Measured accuracy, latency, memory, and installer size on **Apple M5 `Mac17,3`**
 
 ## 4. Reproduce commands
 
-```bash
-# 1. Regenerate the 10 CC0-1.0 inputs and ground truth
-python3 scripts/generate_ocr_cases.py
+The commands use the committed inputs and ground truth. The four-layer benchmark runs all 10 fixtures (12 pages) in both Auto and Ocr modes. It writes `folio_4layer_eval.json` to the system temporary directory by default. Set `FOLIO_BENCH_OUT` to choose a different output file. Fixture generation is a separate step described in the [dataset README](../tests/ocr_cases/README.md).
 
-# 2. OvisOCR 3.0 Metal batch benchmark
+```bash
+# 1. OvisOCR 3.0 Metal sequential and batch evaluation
 ~/mineru-venv/bin/python scripts/eval_ocr.py \
   --engine ovis_ocr3 \
   --model-dir "$HOME/Library/Application Support/com.folio-mac.app/models" \
@@ -121,13 +126,13 @@ python3 scripts/generate_ocr_cases.py
   --text-first --cache-prompt \
   --output-json /tmp/ovisocr3_m5.json
 
-# 3. Live Rust 4-layer, image, desktop PDF E2E, and core micro-benchmarks
+# 2. Live Rust four-layer benchmark, image and desktop PDF checks, and core micro-benchmarks
 /usr/bin/time -l cargo test --release -p folio-mac --lib live_single_pdf_4layer_e2e_benchmark -- --ignored --nocapture
 /usr/bin/time -l cargo test --release -p folio-core --test live_ovisocr3_e2e -- --ignored --nocapture
 /usr/bin/time -l cargo test --release -p folio-mac --lib live_ovisocr3_desktop_pdf_jpeg_e2e -- --ignored --nocapture
 cargo test --release -p folio-core --test perf_bench -- --ignored --nocapture
 
-# 4. MinerU 4.5.6 ONNX CPU evaluation
+# 3. MinerU 4.5.6 ONNX CPU evaluation
 ~/mineru-venv/bin/python scripts/eval_ocr.py \
   --model-dir "$HOME/Library/Application Support/com.folio-mac.app/models" \
   --modes flash,basic_auto,basic_ocr \

@@ -13,18 +13,20 @@ import {
 } from '@/features/settings/defaults'
 import { ServiceHub } from '@/features/settings/ServiceHub'
 import { SetupDialog } from '@/features/setup/SetupDialog'
-import { SERVICE_HUB_COPY, SETUP_COPY } from '@/lib/copy'
+import { SERVICE_HUB_COPY, SETUP_COPY, STATUS_COPY } from '@/lib/copy'
 import { BANNED_COPY_WORDS, EXCLUDED_SCOPE_TERMS } from '@/test/copyPolicies'
 import {
   ipc,
   type AppSettings,
   type BookRecord,
+  type CompanionReply,
   type ExcerptRecord,
   type MinerUPackChoice,
   type ParsedBlockRow,
   type ReaderTypography,
   type SetupDownloadItem,
   type SetupStatus,
+  type TranslateBlockResult,
 } from '@/lib/ipc'
 
 const REPO_ROOT = path.resolve(process.cwd())
@@ -224,7 +226,7 @@ function makeSetupStatus(opts: {
       downloads,
       runtime_ready: runtimeReady,
       install_hint:
-        'uv venv --clear --python /opt/homebrew/bin/python3.12 --no-python-downloads ~/mineru-venv && uv pip install --python ~/mineru-venv/bin/python -i https://mirrors.aliyun.com/pypi/simple -U mineru==4.5.6',
+        'uv venv --python /opt/homebrew/bin/python3.12 --no-python-downloads ~/mineru-venv\nuv pip install --python ~/mineru-venv/bin/python -i https://mirrors.aliyun.com/pypi/simple -U mineru==4.5.6',
     },
     setup: {
       completed: false,
@@ -275,6 +277,374 @@ function makeBlock(
     ...extra,
   }
 }
+
+function mockDesktopApp(books: BookRecord[], hub = structuredClone(FALLBACK_PRESETS.hybrid_fast)) {
+  const runtime = installMockTauriRuntime()
+  const restoreLayout = mockVirtualizerLayout()
+  let settings = makeSettings({
+    service_hub: hub, updates: { auto_check: false, auto_update: false },
+    setup: { completed: true, deferred: false, auto_start_mineru: true, mineru_choice: 'local', pack_choice: 'recommended' },
+  })
+  const getBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue(books)
+  vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
+  const nativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
+  vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({ name: 'Folio', version: '0.1.1-alpha.6', platform: 'macos', arch: 'aarch64', target_baseline: 'M1 Pro 16GB', active_cloud_count: 0, offline_lock: false })
+  vi.spyOn(ipc, 'getSettings').mockImplementation(async () => structuredClone(settings))
+  const saveSettings = vi.spyOn(ipc, 'saveSettings').mockImplementation(async (next) => { settings = structuredClone(next); return structuredClone(next) })
+  vi.spyOn(ipc, 'getPresets').mockResolvedValue(FALLBACK_PRESETS)
+  vi.spyOn(ipc, 'listProviders').mockResolvedValue(FALLBACK_PROVIDERS)
+  vi.spyOn(ipc, 'listModelCatalog').mockResolvedValue([])
+  const budget = vi.spyOn(ipc, 'getMemoryBudget').mockResolvedValue({ device_profile: 'M1 Pro 16GB', total_unified_memory_mb: 16384, app_safe_limit_mb: 8704, naive_sum_mb: 24, peak_active_mb: 24, resident_mb: 0, active_local_providers: [], mutual_exclusion_groups: [], over_safe_limit: false, pressure_level: 'normal', vlm_idle_unload_secs: 90, translator_idle_unload_secs: 180, summary: 'ok' })
+  vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+  vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({ reachable: false, status: 'stopped', endpoint: 'http://127.0.0.1:8000/v1' })
+  vi.spyOn(ipc, 'checkChatReadiness').mockResolvedValue({ configured: true, provider_id: 'omlx', model_id: 'chat-test', has_cloud_key: false })
+  vi.spyOn(ipc, 'getSetupStatus').mockResolvedValue(makeSetupStatus({ packChoice: 'recommended', mineruFound: true, onnxInstalled: true, ggufInstalled: true, showSetup: false }))
+  vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
+  vi.spyOn(ipc, 'listDictionaries').mockResolvedValue([])
+  const getBlocks = vi.spyOn(ipc, 'getBookBlocks').mockResolvedValue([])
+  const getNative = vi.spyOn(ipc, 'getBookNativeBlocks').mockResolvedValue([])
+  vi.spyOn(ipc, 'getBookToc').mockResolvedValue([])
+  const snapshots = vi.spyOn(ipc, 'listPageSnapshots').mockResolvedValue([])
+  vi.spyOn(ipc, 'listConversations').mockResolvedValue([])
+  const priority = vi.spyOn(ipc, 'updateViewportPriority').mockResolvedValue()
+  const progress = vi.spyOn(ipc, 'updateBookProgress').mockResolvedValue()
+  return {
+    runtime, nativePdf, getBooks, getBlocks, getNative, budget, progress, priority, snapshots, saveSettings,
+    readSettings: () => settings,
+    async openBook(book: BookRecord) {
+      fireEvent.click(within(await screen.findByTestId('book-card-' + book.id)).getByRole('button', { name: '打开阅读' }))
+      await screen.findByLabelText('当前页码')
+    },
+    cleanup() { cleanup(); restoreLayout(); vi.restoreAllMocks(); vi.unstubAllGlobals(); runtime.cleanup() },
+  }
+}
+
+describe('Reader and settings async boundaries', () => {
+  it('clears a loaded book immediately when switching and invalidates pending reads when deleting the current book', async () => {
+    const a = makeBook({ id: 'alpha', title: 'Loaded Alpha' })
+    const b = makeBook({ id: 'beta', title: 'Pending Beta' })
+    const app = mockDesktopApp([a, b])
+    const beta = deferred<ParsedBlockRow[]>()
+    app.getBlocks.mockImplementation((id) => id === a.id ? Promise.resolve([makeBlock(id, 'old', 'Alpha-only source')]) : beta.promise)
+    vi.spyOn(ipc, 'deleteBook').mockResolvedValue(true)
+    try {
+      render(<App />)
+      await app.openBook(a)
+      expect(await screen.findByText('Alpha-only source')).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: '资源库' }))
+      await app.openBook(b)
+      expect(screen.queryByText('Alpha-only source')).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: '资源库' }))
+      fireEvent.click(within(screen.getByTestId('book-card-beta')).getByRole('button', { name: '移除 Pending Beta' }))
+      fireEvent.click(await screen.findByRole('button', { name: '移除文档' }))
+      await waitFor(() => expect(screen.queryByTestId('book-card-beta')).not.toBeInTheDocument())
+      await act(async () => beta.resolve([makeBlock(b.id, 'beta', 'Beta after delete')]))
+      fireEvent.click(screen.getByRole('button', { name: '阅读' }))
+      expect(await screen.findByText('当前无打开文档')).toBeInTheDocument()
+      expect(screen.queryByText('Beta after delete')).not.toBeInTheDocument()
+    } finally { app.cleanup() }
+  })
+
+  it('loads the current PDF page first and searches a later native page with OCR disabled', async () => {
+    const book = makeBook({ id: 'native', title: 'Native PDF', page_count: 3 })
+    const hub = structuredClone(FALLBACK_PRESETS.hybrid_fast)
+    hub.routes = hub.routes.map((r) => r.capability === 'ocr' ? { ...r, enabled: false, target: 'disabled' } : r)
+    const app = mockDesktopApp([book], hub)
+    const first = makeBlock(book.id, 'first', 'Native first page')
+    const second = makeBlock(book.id, 'second', 'Native second page', 1)
+    const third = makeBlock(book.id, 'third', 'Unique third page', 2)
+    app.nativePdf.mockResolvedValue(true)
+    app.getNative.mockImplementation(async (_id, page) => page === undefined ? [first, second, third] : [[first], [second], [third]][page])
+    try {
+      render(<App />)
+      await app.openBook(book)
+      expect(await screen.findByText(first.text)).toBeInTheDocument()
+      expect(app.getBlocks.mock.calls).toEqual([[book.id, 0]])
+      await act(async () => app.runtime.emit('parse-job-updated', { book_id: book.id, page_idx: 0, status: 'failed', error: '模拟解析失败' }))
+      expect(await screen.findByText('模拟解析失败')).toBeInTheDocument()
+      expect(screen.getByText(first.text)).toBeInTheDocument()
+      expect(app.getBlocks.mock.calls).toEqual([[book.id, 0]])
+      fireEvent.click(screen.getByRole('button', { name: '下一页' }))
+      expect(await screen.findByText(second.text)).toBeInTheDocument()
+      await act(async () => app.runtime.emit('parse-job-updated', { book_id: book.id, page_idx: 2, status: 'canceled' }))
+      expect(app.getBlocks.mock.calls).toEqual([[book.id, 0], [book.id, 1]])
+      fireEvent.click(screen.getByRole('button', { name: '上一页' }))
+      expect(await screen.findByText(first.text)).toBeInTheDocument()
+      fireEvent.keyDown(window, { key: 'f', metaKey: true })
+      const query = await screen.findByRole('searchbox', { name: '文档内搜索' })
+      fireEvent.change(query, { target: { value: 'Unique THIRD' } })
+      expect(await screen.findByText('1 / 1')).toBeInTheDocument()
+      app.progress.mockClear(); app.priority.mockClear(); app.snapshots.mockClear()
+      fireEvent.keyDown(query, { key: 'Enter' })
+      expect(await screen.findByText(third.text)).toBeInTheDocument()
+      expect(app.progress.mock.calls).toEqual([[book.id, 2]])
+      expect(app.priority.mock.calls).toEqual([[book.id, [2]]])
+      expect(app.snapshots.mock.calls).toEqual([[book.id, 2]])
+    } finally { app.cleanup() }
+  })
+
+  it('preserves newer offscreen blocks and empty pages when whole-book search returns later', async () => {
+    const book = makeBook({ id: 'batch', title: 'OCR batch', page_count: 5 })
+    const app = mockDesktopApp([book])
+    const whole = deferred<ParsedBlockRow[]>()
+    const slowPage = deferred<ParsedBlockRow[]>()
+    const first = makeBlock(book.id, 'p0', 'Ready page zero')
+    const fast = makeBlock(book.id, 'p2', 'Fresh OCR hit', 2, { latex: 'formula-token', content_html: '<span>html-token</span>' })
+    app.getBlocks.mockImplementation((_id, page) => page == null ? whole.promise : page === 0 ? Promise.resolve([first]) : page === 2 ? Promise.resolve([fast]) : slowPage.promise)
+    try {
+      render(<App />)
+      await app.openBook(book)
+      expect(await screen.findByText(first.text)).toBeInTheDocument()
+      fireEvent.keyDown(window, { key: 'f', metaKey: true })
+      fireEvent.change(await screen.findByRole('searchbox', { name: '文档内搜索' }), { target: { value: 'OCR hit' } })
+      await waitFor(() => expect(app.getBlocks).toHaveBeenCalledWith(book.id, null))
+      act(() => {
+        for (const page_idx of [2, 3, 3]) app.runtime.emit('parse-job-updated', { book_id: book.id, page_idx, status: 'completed' })
+      })
+      await waitFor(() => expect(app.getBlocks.mock.calls.filter(([, page]) => page === 2 || page === 3)).toEqual([[book.id, 2], [book.id, 3]]))
+      expect(screen.getByText('0 处匹配')).toBeInTheDocument()
+      await act(async () => slowPage.resolve([]))
+      await act(async () => whole.resolve([first, makeBlock(book.id, 'p2', 'Old OCR hit', 2), makeBlock(book.id, 'p3', 'Removed OCR hit', 3)]))
+      expect(await screen.findByText('1 / 1')).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: '下一处匹配' }))
+      expect(await screen.findByText('Fresh OCR hit')).toBeInTheDocument()
+      const query = screen.getByRole('searchbox', { name: '文档内搜索' })
+      for (const value of ['FORMULA-token', '<span>html-token']) {
+        fireEvent.change(query, { target: { value } })
+        expect(screen.getByText('1 / 1')).toBeInTheDocument()
+      }
+      expect(app.getBlocks.mock.calls.filter(([, page]) => page == null)).toEqual([[book.id, null]])
+    } finally { app.cleanup() }
+  })
+
+  it('keeps EPUB chapter and snapshot results on their requested page even during the first load', async () => {
+    const book = makeBook({ id: 'epub-open', title: 'Pending EPUB', file_format: 'epub', page_count: 2 })
+    const app = mockDesktopApp([book])
+    const firstChapter = deferred<Awaited<ReturnType<typeof ipc.getEpubChapter>>>()
+    const firstSnapshots = deferred<Awaited<ReturnType<typeof ipc.listPageSnapshots>>>()
+    const chapter = (index: number, text: string) => ({ index, page_count: 2, title: text, html: '<p>' + text + '</p>', text })
+    const snapshot = (page_idx: number, engine_id: string) => ({ book_id: book.id, page_idx, tier: 'basic', engine_id, schema_version: '1', updated_at: page_idx })
+    vi.spyOn(ipc, 'getEpubChapter').mockImplementation((_id, page) => page ? Promise.resolve(chapter(1, 'Second chapter')) : firstChapter.promise)
+    app.snapshots.mockImplementation((_id, page) => page ? Promise.resolve([snapshot(1, 'second-page-engine')]) : firstSnapshots.promise)
+    try {
+      render(<App />)
+      await app.openBook(book)
+      fireEvent.click(screen.getByRole('button', { name: '下一页' }))
+      expect(await screen.findByText(/second-page-engine/)).toBeInTheDocument()
+      await act(async () => { firstChapter.resolve(chapter(0, 'Late first chapter')); firstSnapshots.resolve([snapshot(0, 'old-page-engine')]) })
+      expect(screen.getByTestId('epub-sandbox-iframe').getAttribute('srcdoc')).toContain('Second chapter')
+      expect(screen.queryByText(/old-page-engine/)).not.toBeInTheDocument()
+    } finally { app.cleanup() }
+  })
+
+  it('scopes reply, reasoning, done and error events to the current companion request', async () => {
+    const book = makeBook({ id: 'stream', title: 'Companion streams' })
+    const app = mockDesktopApp([book])
+    const old = deferred<CompanionReply>(), fresh = deferred<CompanionReply>()
+    const ask = vi.spyOn(ipc, 'askCompanion').mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise)
+    try {
+      render(<App />)
+      await app.openBook(book)
+      fireEvent.click(screen.getByRole('button', { name: '开关伴读面板' }))
+      const composer = await screen.findByLabelText('伴读提问输入', undefined, { timeout: 5000 })
+      fireEvent.change(composer, { target: { value: 'Old question' } })
+      fireEvent.click(screen.getByRole('button', { name: '发送问题' }))
+      fireEvent.click(screen.getByRole('button', { name: '新对话' }))
+      fireEvent.change(composer, { target: { value: 'New question' } })
+      fireEvent.click(screen.getByRole('button', { name: '发送问题' }))
+      const oldId = ask.mock.calls[0][0].request_id ?? 'old', newId = ask.mock.calls[1][0].request_id ?? 'new'
+      act(() => {
+        const emit = (request_id: string, kind: string, text?: string) => app.runtime.emit('companion-stream', { request_id, conversation_id: 'stream', kind, text })
+        emit(oldId, 'delta', 'Old content'); emit(oldId, 'reasoning_delta', 'Old reasoning'); emit(oldId, 'done'); emit(oldId, 'error', 'Old error')
+        emit(newId, 'reasoning_delta', 'Fresh reasoning'); emit(newId, 'delta', 'Fresh streamed content'); emit(newId, 'done')
+      })
+      expect(await screen.findByText('Fresh streamed content')).toBeInTheDocument()
+      expect(screen.getByText('Fresh reasoning')).toBeInTheDocument()
+      for (const text of ['Old content', 'Old reasoning', 'Old error']) expect(screen.queryByText(text)).not.toBeInTheDocument()
+      await act(async () => old.reject('late old request'))
+      await act(async () => fresh.resolve({ conversation_id: 'fresh', message_id: 'm', content: 'Fresh final answer', citations: [], valid_refs: [], invalid_refs: [], model: 'test' }))
+      expect(await screen.findByText('Fresh final answer')).toBeInTheDocument()
+    } finally { app.cleanup() }
+  })
+
+  it.each(['image/jpeg', 'image/png'])('uses the native crop media type %s and discards an attachment from a previous page', async (mediaType) => {
+    const book = makeBook({ id: 'crop', title: 'Native crops', page_count: 3 })
+    const other = makeBook({ id: 'other-crop', title: 'Other crops', last_page_idx: 1 })
+    const app = mockDesktopApp([book, other])
+    app.nativePdf.mockResolvedValue(true)
+    const late = deferred<{ ok: boolean; blob: () => Promise<Blob> }>()
+    const lateBook = deferred<{ ok: boolean; blob: () => Promise<Blob> }>()
+    const decoded = [deferred<void>(), deferred<void>(), deferred<void>()]
+    const original = FileReader.prototype.readAsDataURL
+    let reads = 0, replies = 0
+    vi.spyOn(FileReader.prototype, 'readAsDataURL').mockImplementation(function (this: FileReader, blob) {
+      const next = decoded[reads++]
+      if (next) this.addEventListener('loadend', () => next.resolve(), { once: true })
+      original.call(this, blob)
+    })
+    const image = { ok: true, blob: async () => new Blob(['image'], { type: mediaType }) }
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(image).mockReturnValueOnce(late.promise).mockReturnValueOnce(lateBook.promise))
+    const ask = vi.spyOn(ipc, 'askCompanion').mockImplementation(async () => ({ conversation_id: 'crop', message_id: 'crop-reply-' + ++replies, content: 'Crop response ' + replies, citations: [], valid_refs: [], invalid_refs: [], model: 'test' }))
+    const crop = () => {
+      fireEvent.mouseDown(screen.getByTestId('original-pdf-surface'), { button: 0, altKey: true, clientX: 30, clientY: 30 })
+      fireEvent.mouseMove(window, { clientX: 200, clientY: 220 })
+      fireEvent.mouseUp(window)
+    }
+    try {
+      render(<App />)
+      await app.openBook(book)
+      crop()
+      const composer = await screen.findByLabelText('伴读提问输入')
+      fireEvent.change(composer, { target: { value: 'Question with crop' } })
+      fireEvent.click(screen.getByRole('button', { name: '发送问题' }))
+      await screen.findByText('Crop response 1')
+      expect(ask).toHaveBeenLastCalledWith(expect.objectContaining({ image_media_type: mediaType, image_base64: 'aW1hZ2U=' }))
+      crop()
+      fireEvent.click(screen.getByRole('button', { name: '下一页' }))
+      await act(async () => { late.resolve(image); await decoded[1].promise })
+      await waitFor(() => expect(screen.getByLabelText('当前页码')).toHaveValue('2'))
+      fireEvent.change(composer, { target: { value: 'Question on the next page' } })
+      fireEvent.click(screen.getByRole('button', { name: '发送问题' }))
+      expect(ask).toHaveBeenLastCalledWith(expect.objectContaining({ image_base64: null, image_media_type: null }))
+      await screen.findByText('Crop response 2')
+      crop()
+      fireEvent.click(screen.getByRole('button', { name: '资源库' }))
+      await app.openBook(other)
+      await act(async () => { lateBook.resolve(image); await decoded[2].promise })
+      fireEvent.change(await screen.findByLabelText('伴读提问输入'), { target: { value: 'Question in the other book' } })
+      fireEvent.click(screen.getByRole('button', { name: '发送问题' }))
+      expect(ask).toHaveBeenLastCalledWith(expect.objectContaining({ book_id: other.id, image_base64: null, image_media_type: null }))
+      await screen.findByText('Crop response 3')
+    } finally { app.cleanup() }
+  })
+
+  it('rejects an old translation when a background reparse reuses the block ID', async () => {
+    const book = makeBook({ id: 'tr', title: 'Changed translation source' })
+    const app = mockDesktopApp([book])
+    let block = makeBlock(book.id, 'same', 'Original source')
+    app.getBlocks.mockImplementation(async () => [block])
+    const old = deferred<TranslateBlockResult[]>(), fresh = deferred<TranslateBlockResult[]>()
+    const translate = vi.spyOn(ipc, 'translateBlocks').mockReturnValueOnce(old.promise).mockReturnValueOnce(fresh.promise)
+    const result = (source_text: string, translated_text: string) => [{ block_id: 'same', source_text, translated_text, from_cache: false, shield_fallback: false }]
+    try {
+      render(<App />)
+      await app.openBook(book)
+      expect(await screen.findByText(block.text)).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: '切换双语对照' }))
+      await waitFor(() => expect(translate).toHaveBeenCalledTimes(1))
+      block = { ...block, text: 'Corrected source' }
+      act(() => app.runtime.emit('parse-job-updated', { book_id: book.id, page_idx: 0, status: 'completed' }))
+      expect(await screen.findByText('Corrected source')).toBeInTheDocument()
+      await waitFor(() => expect(translate).toHaveBeenCalledTimes(2))
+      await act(async () => fresh.resolve(result('Corrected source', 'Corrected translation')))
+      expect(await screen.findByText('Corrected translation')).toBeInTheDocument()
+      await act(async () => old.resolve(result('Original source', 'Obsolete translation')))
+      expect(screen.getByText('Corrected translation')).toBeInTheDocument()
+      expect(screen.queryByText('Obsolete translation')).not.toBeInTheDocument()
+    } finally { app.cleanup() }
+  })
+
+  it('keeps quick routing when settings subsequently saves the proxy', async () => {
+    const app = mockDesktopApp([])
+    try {
+      render(<App />)
+      fireEvent.click(screen.getByRole('button', { name: '设置' }))
+      expect(await screen.findByTestId('proxy-settings-card')).toBeInTheDocument()
+      fireEvent.click(screen.getByTestId('quick-routing-trigger'))
+      fireEvent.click(screen.getByTestId('quick-route-target-chat'))
+      const cloud = await screen.findByRole('option', { name: '云端' })
+      fireEvent.pointerDown(cloud); fireEvent.mouseDown(cloud); fireEvent.pointerUp(cloud); fireEvent.mouseUp(cloud); fireEvent.click(cloud)
+      await waitFor(() => expect(app.readSettings().service_hub.routes.find((r) => r.capability === 'chat')?.target).toBe('cloud'))
+      fireEvent.keyDown(screen.getByTestId('quick-route-target-chat'), { key: 'Escape' })
+      const proxyWrite = deferred<void>()
+      const save = app.saveSettings.getMockImplementation()!
+      app.saveSettings.mockImplementationOnce(async (next) => { await proxyWrite.promise; return save(next) })
+      const lock = vi.spyOn(ipc, 'setOfflineLock').mockResolvedValue(true)
+      fireEvent.click(screen.getByTestId('proxy-mode-direct'))
+      fireEvent.click(screen.getByRole('switch', { name: STATUS_COPY.offlineLockToggle }))
+      await act(async () => {})
+      expect(lock).not.toHaveBeenCalled()
+      expect(screen.getByRole('switch', { name: STATUS_COPY.offlineLockToggle })).toHaveAttribute('aria-checked', 'false')
+      await act(async () => proxyWrite.resolve())
+      await waitFor(() => expect(app.readSettings().proxy?.mode).toBe('direct'))
+      expect(app.readSettings().service_hub.routes.find((r) => r.capability === 'chat')?.target).toBe('cloud')
+      expect(lock).toHaveBeenCalledExactlyOnceWith(true)
+      expect(screen.getByRole('switch', { name: STATUS_COPY.offlineLockToggle })).toHaveAttribute('aria-checked', 'true')
+    } finally { app.cleanup() }
+  })
+
+  it('allows retry after the update command fails without a terminal progress event', async () => {
+    const app = mockDesktopApp([])
+    vi.spyOn(ipc, 'checkAppUpdate').mockResolvedValue({ current_version: '0.1.1-alpha.6', latest_version: '0.1.2-alpha.1', latest_tag: 'v0.1.2-alpha.1', release_url: 'https://example.com/release', is_prerelease: true, has_update: true })
+    const download = deferred<string>()
+    const install = vi.spyOn(ipc, 'installAppUpdate').mockReturnValue(download.promise)
+    try {
+      render(<App />)
+      fireEvent.click(screen.getByRole('button', { name: '设置' }))
+      fireEvent.click(await screen.findByTestId('settings-tab-advanced'))
+      fireEvent.click(await screen.findByTestId('check-app-update-btn'))
+      fireEvent.click(await screen.findByTestId('install-app-update-btn'))
+      act(() => app.runtime.emit('app-update-progress', { stage: 'downloading', downloaded_bytes: 100, total_bytes: 200 }))
+      await act(async () => download.reject('解包出错'))
+      expect(await screen.findAllByText('解包出错')).not.toHaveLength(0)
+      expect(screen.queryByTestId('app-update-progress')).not.toBeInTheDocument()
+      expect(screen.getByTestId('check-app-update-btn')).toBeEnabled()
+      expect(screen.getByTestId('install-app-update-btn')).toBeEnabled()
+      fireEvent.click(screen.getByTestId('install-app-update-btn'))
+      expect(install).toHaveBeenCalledTimes(2)
+    } finally { app.cleanup() }
+  })
+
+  it('stores the two TextIn credentials independently through the existing Vault commands', async () => {
+    const app = mockDesktopApp([])
+    const statuses = vi.mocked(ipc.getSecretStatus)
+    const setSecret = vi.spyOn(ipc, 'setSecret').mockImplementation(async (key_id) => ({ key_id, configured: true }))
+    try {
+      render(<App />)
+      fireEvent.click(screen.getByRole('button', { name: '设置' }))
+      fireEvent.click(await screen.findByTestId('settings-tab-providers'))
+      fireEvent.click(await screen.findByTestId('provider-tab-textin'))
+      const appId = screen.getByLabelText('App ID')
+      const code = screen.getByLabelText('Secret Code')
+      fireEvent.change(appId, { target: { value: 'mock-app-id' } })
+      fireEvent.keyDown(appId, { key: 'Enter' })
+      fireEvent.change(code, { target: { value: 'mock-secret-code' } })
+      fireEvent.keyDown(code, { key: 'Enter' })
+      await waitFor(() => expect(setSecret.mock.calls).toEqual([['textin_app_id', 'mock-app-id'], ['textin_secret', 'mock-secret-code']]))
+      expect(statuses).toHaveBeenCalledWith(expect.arrayContaining(['textin_app_id', 'textin_secret']))
+      expect(app.saveSettings).not.toHaveBeenCalled()
+    } finally { app.cleanup() }
+  })
+
+  it('finds recovery tasks that appear after the library first queried an empty queue', async () => {
+    vi.useFakeTimers()
+    const app = mockDesktopApp([])
+    vi.mocked(ipc.listParseJobs).mockResolvedValueOnce([]).mockResolvedValue([{
+      id: 'recovery', book_id: 'pending', page_idx: 2, priority: 'p3_background_index', kind: 'parse', tier: 'standard',
+      engine_id: 'ovis_ocr3', label: '复排第 3 页', status: 'queued', created_at_ms: 1, updated_at_ms: 1, seq: 1,
+    }])
+    try {
+      await act(async () => { render(<App />) })
+      expect(screen.queryByTestId('parse-jobs-banner')).not.toBeInTheDocument()
+      await act(async () => { await vi.advanceTimersByTimeAsync(8000) })
+      expect(screen.getByRole('button', { name: '取消任务 复排第 3 页' })).toBeInTheDocument()
+    } finally { app.cleanup(); vi.useRealTimers() }
+  })
+
+  it('adds the force key to the translation IPC payload only for an explicit retranslation', async () => {
+    const runtime = installMockTauriRuntime()
+    const tauri = (window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> } }).__TAURI_INTERNALS__
+    const invoke = vi.spyOn(tauri, 'invoke')
+    try {
+      await ipc.translateBlocks(null, [], 'auto', 'en')
+      await ipc.translateBlocks(null, [], 'auto', 'en', null, true)
+      const args = { bookId: null, blocks: [], sourceLang: 'auto', targetLang: 'en', glossaryHash: null }
+      expect(invoke.mock.calls.map(([cmd, payload]) => [cmd, payload])).toEqual([
+        ['translate_blocks', args], ['translate_blocks', { ...args, force: true }],
+      ])
+    } finally { invoke.mockRestore(); runtime.cleanup() }
+  })
+})
 
 function walkFiles(dir: string, filterFn: (fullPath: string) => boolean = () => true): string[] {
   const out: string[] = []
@@ -759,7 +1129,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.5',
+      version: '0.1.1-alpha.6',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -875,7 +1245,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(true)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.5',
+      version: '0.1.1-alpha.6',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1082,7 +1452,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.5',
+      version: '0.1.1-alpha.6',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1216,7 +1586,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.5',
+      version: '0.1.1-alpha.6',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1362,13 +1732,14 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const bookA = makeBook({ id: 'bk_evt_a', title: 'Book Event A' })
     const bookB = makeBook({ id: 'bk_evt_b', title: 'Book Event B' })
     const staleEventBlocksDef = deferred<ParsedBlockRow[]>()
+    let hasUpdate = false
 
     const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([bookA, bookB])
     const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.5',
+      version: '0.1.1-alpha.6',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1403,7 +1774,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     )
     const spyJobs = vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
     const spyGetBlocks = vi.spyOn(ipc, 'getBookBlocks').mockImplementation((bookId, pageIdx) => {
-      if (bookId === 'bk_evt_a' && pageIdx === 0) {
+      if (bookId === 'bk_evt_a' && pageIdx === 0 && hasUpdate) {
         return staleEventBlocksDef.promise
       }
       if (bookId === 'bk_evt_a') {
@@ -1425,6 +1796,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
 
       // Backend emits parse-job-updated for Book A page 0 -> kicks off delayed getBookBlocks('bk_evt_a', 0)
       act(() => {
+        hasUpdate = true
         runtime.emit('parse-job-updated', {
           book_id: 'bk_evt_a',
           page_idx: 0,
@@ -1491,7 +1863,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.5',
+      version: '0.1.1-alpha.6',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -1901,7 +2273,7 @@ describe('Challenger Suite 3: ExcerptsView, ReaderView & CommandPalette boundary
     const spyNativePdf = vi.spyOn(ipc, 'getNativePdfAvailable').mockResolvedValue(false)
     const spyAppInfo = vi.spyOn(ipc, 'getAppInfo').mockResolvedValue({
       name: 'Folio',
-      version: '0.1.1-alpha.5',
+      version: '0.1.1-alpha.6',
       platform: 'macos',
       arch: 'aarch64',
       target_baseline: 'M1 Pro 16GB',
@@ -2187,7 +2559,7 @@ describe('Challenger Suite 4: Build artifacts, IPC contract & copy hygiene regre
       f.endsWith('.rs'),
     )) {
       const content = fs.readFileSync(rsFile, 'utf8')
-      const cmdRe = /#\[tauri::command\]\s*pub\s+(?:async\s+)?fn\s+(\w+)\s*\(([\s\S]*?)\)\s*(?:->|\{)/g
+      const cmdRe = /#\[tauri::command\]\s*(?:#\[[^\]\n]+\]\s*)*pub\s+(?:async\s+)?fn\s+(\w+)\s*\(([\s\S]*?)\)\s*(?:->|\{)/g
       let m: RegExpExecArray | null
       while ((m = cmdRe.exec(content)) !== null) {
         const params: Array<{ camel: string; optional: boolean }> = []

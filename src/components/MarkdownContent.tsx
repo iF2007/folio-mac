@@ -16,7 +16,7 @@ const REHYPE_PLUGINS: [typeof rehypeKatex, Record<string, unknown>][] = [
 const urlTransform = (url: string) => (SAFE_HREF_RE.test(url) ? url : '')
 
 /** Split markdown into top-level blocks separated by blank lines outside fenced code and `$$` display math. */
-export function splitMarkdownBlocks(markdown: string): string[] {
+function splitMarkdownBlocks(markdown: string): string[] {
   if (!markdown) return []
   const lines = markdown.split('\n')
   const blocks: string[] = []
@@ -59,9 +59,13 @@ export function splitMarkdownBlocks(markdown: string): string[] {
 const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
   source,
   components,
+  citations,
+  stripInvalidCitations,
 }: {
   source: string
   components: Components
+  citations?: ReadonlySet<number>
+  stripInvalidCitations: boolean
 }) {
   return (
     <ReactMarkdown
@@ -70,7 +74,7 @@ const MemoMarkdownBlock = memo(function MemoMarkdownBlock({
       urlTransform={urlTransform}
       components={components}
     >
-      {source}
+      {citations ? prepareMarkdownWithCitations(source, citations, stripInvalidCitations) : source}
     </ReactMarkdown>
   )
 })
@@ -81,6 +85,7 @@ export interface MarkdownContentProps {
   onJumpToCitation?: (citation: CitationCandidate) => void
   className?: string
   stripInvalidCitations?: boolean
+  streaming?: boolean
 }
 
 export function MarkdownContent({
@@ -89,6 +94,7 @@ export function MarkdownContent({
   onJumpToCitation,
   className,
   stripInvalidCitations = true,
+  streaming = false,
 }: MarkdownContentProps) {
   const onJumpRef = useRef(onJumpToCitation)
   onJumpRef.current = onJumpToCitation
@@ -138,32 +144,12 @@ export function MarkdownContent({
     [],
   )
 
-  const rawBlocks = useMemo(() => splitMarkdownBlocks(content), [content])
-  const hasCitations = citations !== undefined
-  const blockCacheRef = useRef<{ allowed: Set<number>; strip: boolean; map: Map<string, string> }>({
-    allowed,
-    strip: stripInvalidCitations,
-    map: new Map(),
-  })
-  if (blockCacheRef.current.allowed !== allowed || blockCacheRef.current.strip !== stripInvalidCitations) {
-    blockCacheRef.current = { allowed, strip: stripInvalidCitations, map: new Map() }
-  }
+  const rawBlocks = useMemo(() => streaming ? splitMarkdownBlocks(content) : [content], [content, streaming])
 
   return (
     <div className={cn('folio-prose', className)}>
-      {rawBlocks.map((block, idx) => {
-        let prepared = block
-        if (hasCitations) {
-          const cached = blockCacheRef.current.map.get(block)
-          if (cached !== undefined) prepared = cached
-          else {
-            prepared = prepareMarkdownWithCitations(block, allowed, stripInvalidCitations)
-            if (blockCacheRef.current.map.size > 256) blockCacheRef.current.map.clear()
-            blockCacheRef.current.map.set(block, prepared)
-          }
-        }
-        return <MemoMarkdownBlock key={idx} source={prepared} components={components} />
-      })}
+      {rawBlocks.map((block, idx) => <MemoMarkdownBlock key={idx} source={block} components={components}
+        citations={citations ? allowed : undefined} stripInvalidCitations={stripInvalidCitations} />)}
     </div>
   )
 }

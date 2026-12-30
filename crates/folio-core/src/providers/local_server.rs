@@ -96,7 +96,7 @@ impl ManagedLocalServer {
         env: &BTreeMap<String, String>,
         proxy_env: &SubprocessProxyEnv,
         offline_lock: bool,
-        reclaim_port: Option<(u16, &str)>,
+        required_port: Option<(u16, &str)>,
     ) -> Result<(), LocalServerError> {
         if self.is_running() {
             return Ok(());
@@ -105,8 +105,8 @@ impl ManagedLocalServer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        if let Some((port, substr)) = reclaim_port {
-            reclaim_listener(port, substr)?;
+        if let Some((port, service)) = required_port {
+            reclaim_listener(port, service)?;
         }
         let mut cmd = Command::new(binary);
         for var in proxy_env.remove_vars.iter().chain(if offline_lock {
@@ -152,7 +152,7 @@ impl ManagedLocalServer {
         Ok(())
     }
 
-    pub async fn stop(&mut self, reclaim_port: Option<(u16, String)>) {
+    pub async fn stop(&mut self, _legacy_port: Option<(u16, String)>) {
         if let Some(mut child) = self.child.take() {
             #[cfg(unix)]
             {
@@ -178,9 +178,6 @@ impl ManagedLocalServer {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
             }
-        }
-        if let Some((port, substr)) = reclaim_port {
-            let _ = tokio::task::spawn_blocking(move || reclaim_listener(port, &substr)).await;
         }
     }
 }
@@ -266,63 +263,25 @@ pub fn signal_process_group(pgid: u32, signal: &str) {
     }
 }
 
-fn ps_field(pid: u32, field: &str) -> String {
+#[cfg(all(test, unix))]
+pub(crate) fn process_command_line(pid: u32) -> String {
     std::process::Command::new(first_bin("/bin/ps", "ps"))
-        .args(["-p", &pid.to_string(), "-o", field])
+        .args(["-p", &pid.to_string(), "-o", "command="])
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().into())
         .unwrap_or_default()
 }
 
-pub(crate) fn process_command_line(pid: u32) -> String {
-    ps_field(pid, "command=")
-}
-
-fn listener_pids(port: u16, substr: &str) -> Vec<u32> {
-    let Ok(out) = std::process::Command::new(first_bin("/usr/sbin/lsof", "lsof"))
-        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
-        .output()
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.trim().parse::<u32>().ok())
-        .filter(|&pid| process_command_line(pid).contains(substr))
-        .collect()
-}
-
-fn signal_listener(pid: u32, signal: &str) {
-    #[cfg(unix)]
-    if ps_field(pid, "pgid=").parse::<u32>().ok() == Some(pid) && pid != std::process::id() {
-        signal_process_group(pid, signal);
-        return;
-    }
-    kill_target(&pid.to_string(), signal);
-}
-
-pub fn reclaim_listener(port: u16, substr: &str) -> Result<(), LocalServerError> {
-    let pids = listener_pids(port, substr);
-    if pids.is_empty() {
-        return Ok(());
-    }
-    pids.into_iter().for_each(|p| signal_listener(p, "-TERM"));
-    let deadline = Instant::now() + GRACEFUL_STOP_TIMEOUT;
-    while Instant::now() < deadline {
-        if listener_pids(port, substr).is_empty() {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    listener_pids(port, substr)
-        .into_iter()
-        .for_each(|p| signal_listener(p, "-KILL"));
-    std::thread::sleep(Duration::from_millis(100));
-    listener_pids(port, substr)
-        .is_empty()
-        .then_some(())
-        .ok_or_else(|| LocalServerError::Spawn(format!("端口 {port} 上仍有未退出的 {substr}")))
+/// Verify the loopback port is available. Only the owner may stop a running server.
+pub fn reclaim_listener(port: u16, service: &str) -> Result<(), LocalServerError> {
+    TcpListener::bind(("127.0.0.1", port))
+        .map(drop)
+        .map_err(|e| {
+            LocalServerError::Spawn(format!(
+                "{service} 无法使用本机端口 {port}（可能已被占用）: {e}"
+            ))
+        })
 }
 
 pub(crate) fn is_executable_file(path: &Path) -> bool {
@@ -898,11 +857,8 @@ impl LocalVlmRuntimeManager {
     }
 
     pub async fn stop(&mut self) {
-        let port = self.active_signature.take().map(|s| s.port);
         self.clear_active();
-        self.server
-            .stop(port.map(|p| (p, "llama-server".into())))
-            .await;
+        self.server.stop(None).await;
     }
 
     pub async fn stop_if_idle(&mut self, idle_secs: u64) -> bool {
@@ -1013,8 +969,7 @@ pub async fn ensure_local_vlm_ready(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    // Lock-free fast path within FAST_READY_TTL avoids FS scans, lifecycle lock, and /health round-trips.
-    if let Ok(mut g) = manager.try_lock() {
+    let ready = |g: &mut LocalVlmRuntimeManager| {
         let want_par = g.effective_parallel(profile);
         let cached = g
             .fast_ready
@@ -1031,9 +986,23 @@ pub async fn ensure_local_vlm_ready(
             .map(|c| (c.base_url.clone(), c.weights.clone()));
         if let Some((url, weights)) = cached {
             if g.is_running() {
-                return Ok((url, weights, g.acquire_in_flight()));
+                return Some((url, weights, g.acquire_in_flight()));
             }
         }
+        None
+    };
+    if let Ok(mut g) = manager.try_lock() {
+        if let Some(cached) = ready(&mut g) {
+            return Ok(cached);
+        }
+    }
+    let (lifecycle, in_flight_counter) = {
+        let g = manager.lock().await;
+        (Arc::clone(&g.lifecycle), Arc::clone(&g.in_flight))
+    };
+    let _life = tokio::select! { biased; _ = cancel.cancelled() => return Err(LocalServerError::Canceled), guard = lifecycle.lock() => guard };
+    if let Some(cached) = ready(&mut *manager.lock().await) {
+        return Ok(cached);
     }
     let (prof_copy, req_owned, model_dir_owned) =
         (*profile, req_norm.clone(), model_dir.to_path_buf());
@@ -1051,11 +1020,6 @@ pub async fn ensure_local_vlm_ready(
     .await
     .map_err(|e| LocalServerError::Spawn(format!("准备本地视觉引擎失败: {e}")))??;
 
-    let (lifecycle, in_flight_counter) = {
-        let g = manager.lock().await;
-        (Arc::clone(&g.lifecycle), Arc::clone(&g.in_flight))
-    };
-    let _life = tokio::select! { _ = cancel.cancelled() => return Err(LocalServerError::Canceled), guard = lifecycle.lock() => guard };
     let running_match = {
         let mut g = manager.lock().await;
         let want_par = g.effective_parallel(profile);
@@ -1107,9 +1071,6 @@ pub async fn ensure_local_vlm_ready(
     }
     let default_port = profile.default_port;
     let port = tokio::task::spawn_blocking(move || -> Result<u16, LocalServerError> {
-        if let Err(err) = reclaim_listener(default_port, "llama-server") {
-            eprintln!("[local_vlm] reclaim port {default_port} warning: {err}");
-        }
         Ok(match TcpListener::bind(("127.0.0.1", default_port)) {
             Ok(_) => default_port,
             Err(_) => TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port(),
@@ -1584,11 +1545,13 @@ with S(("127.0.0.1", port), H) as httpd:
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn port_scoped_reclaim_listener_ignores_unrelated_process() {
+    async fn occupied_port_is_reported_and_not_reclaimed() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        reclaim_listener(port, "llama-server-nonexistent-xyz").unwrap();
-        drop(listener);
+        assert!(reclaim_listener(port, "llama-server").is_err());
+        tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
     }
 
     #[test]

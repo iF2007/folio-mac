@@ -287,6 +287,21 @@ impl DbHandle {
         .map_err(|e| DbError::ActorPanic(e.to_string()))?
     }
 
+    /// Keep related queries on one WAL snapshot while the writer can still commit.
+    pub(crate) async fn call_read_snapshot<F, T>(&self, f: F) -> Result<T, DbError>
+    where
+        F: FnOnce(&Connection) -> Result<T, DbError> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.call_read(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let result = f(&tx)?;
+            tx.commit()?;
+            Ok(result)
+        })
+        .await
+    }
+
     /// Execute a closure on the dedicated SQLite actor thread (panic-isolated).
     pub async fn call<F, T>(&self, f: F) -> Result<T, DbError>
     where
@@ -684,7 +699,7 @@ impl DbHandle {
     ) -> Result<Option<TranslationCacheRecord>, DbError> {
         self.query_opt("SELECT cache_key, book_id, page_idx, block_id, model_id, source_lang, target_lang, glossary_hash, source_text, translated_text, shield_fallback, updated_at FROM translations WHERE cache_key = ?1", [cache_key], |r| Ok(TranslationCacheRecord { cache_key: r.get(0)?, book_id: r.get(1)?, page_idx: r.get(2)?, block_id: r.get(3)?, model_id: r.get(4)?, source_lang: r.get(5)?, target_lang: r.get(6)?, glossary_hash: r.get(7)?, source_text: r.get(8)?, translated_text: r.get(9)?, shield_fallback: r.get::<_, i64>(10)? != 0, updated_at: r.get(11)? })).await
     }
-    exec_fn!(put_translation(r: TranslationCacheRecord), "INSERT INTO translations (cache_key, book_id, page_idx, block_id, model_id, source_lang, target_lang, glossary_hash, source_text, translated_text, shield_fallback, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) ON CONFLICT(cache_key) DO UPDATE SET translated_text = excluded.translated_text, shield_fallback = excluded.shield_fallback, updated_at = excluded.updated_at", |r| (r.cache_key, r.book_id, r.page_idx, r.block_id, r.model_id, r.source_lang, r.target_lang, r.glossary_hash, r.source_text, r.translated_text, i64::from(r.shield_fallback), r.updated_at));
+    exec_fn!(put_translation(r: TranslationCacheRecord), "INSERT INTO translations (cache_key, book_id, page_idx, block_id, model_id, source_lang, target_lang, glossary_hash, source_text, translated_text, shield_fallback, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) ON CONFLICT(cache_key) DO UPDATE SET source_lang = excluded.source_lang, target_lang = excluded.target_lang, translated_text = excluded.translated_text, shield_fallback = excluded.shield_fallback, updated_at = excluded.updated_at", |r| (r.cache_key, r.book_id, r.page_idx, r.block_id, r.model_id, r.source_lang, r.target_lang, r.glossary_hash, r.source_text, r.translated_text, i64::from(r.shield_fallback), r.updated_at));
     exec_fn!(upsert_excerpt(e: ExcerptRecord), "INSERT INTO excerpts (id, book_id, page_idx, block_id, bbox_json, quote_text, note_text, color, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(id) DO UPDATE SET quote_text = excluded.quote_text, note_text = excluded.note_text, color = excluded.color, updated_at = excluded.updated_at", |e| (e.id, e.book_id, e.page_idx, e.block_id, e.bbox_json, e.quote_text, e.note_text, e.color, e.created_at, e.updated_at));
     pub async fn list_excerpts(
         &self,
@@ -696,11 +711,40 @@ impl DbHandle {
         }
     }
     del_fn!(delete_excerpt, "DELETE FROM excerpts WHERE id = ?1");
-    exec_fn!(upsert_dictionary(d: DictionaryRecord), "INSERT INTO dictionaries (id, name, file_path, format_version, entry_count, enabled, priority, added_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(file_path) DO UPDATE SET name = excluded.name, format_version = excluded.format_version, entry_count = excluded.entry_count, enabled = excluded.enabled, priority = excluded.priority", |d| (d.id, d.name, d.file_path, d.format_version, d.entry_count as i64, i64::from(d.enabled), d.priority, d.added_at));
+    pub async fn upsert_dictionary(
+        &self,
+        d: DictionaryRecord,
+    ) -> Result<DictionaryRecord, DbError> {
+        self.call(move |conn| {
+            conn.prepare_cached(
+                "INSERT INTO dictionaries (id, name, file_path, format_version, entry_count, enabled, priority, added_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(file_path) DO UPDATE SET
+                 name = excluded.name, format_version = excluded.format_version, entry_count = excluded.entry_count,
+                 enabled = excluded.enabled, priority = excluded.priority
+                 RETURNING id, name, file_path, format_version, entry_count, enabled, priority, added_at",
+            )?.query_row(
+                params![d.id, d.name, d.file_path, d.format_version, d.entry_count as i64, d.enabled, d.priority, d.added_at],
+                map_dictionary_row,
+            ).map_err(DbError::from)
+        }).await
+    }
     pub async fn list_dictionaries(&self) -> Result<Vec<DictionaryRecord>, DbError> {
-        self.query_by_param("SELECT id, name, file_path, format_version, entry_count, enabled, priority, added_at FROM dictionaries ORDER BY priority DESC, added_at ASC", [], |r| Ok(DictionaryRecord { id: r.get(0)?, name: r.get(1)?, file_path: r.get(2)?, format_version: r.get(3)?, entry_count: r.get::<_, i64>(4)?.max(0) as u64, enabled: r.get::<_, i64>(5)? != 0, priority: r.get(6)?, added_at: r.get(7)? })).await
+        self.query_by_param("SELECT id, name, file_path, format_version, entry_count, enabled, priority, added_at FROM dictionaries ORDER BY priority DESC, added_at ASC", [], map_dictionary_row).await
     }
     del_fn!(delete_dictionary, "DELETE FROM dictionaries WHERE id = ?1");
+}
+
+fn map_dictionary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DictionaryRecord> {
+    Ok(DictionaryRecord {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        file_path: r.get(2)?,
+        format_version: r.get(3)?,
+        entry_count: r.get::<_, i64>(4)?.max(0) as u64,
+        enabled: r.get(5)?,
+        priority: r.get(6)?,
+        added_at: r.get(7)?,
+    })
 }
 
 /// Shared transactional helper replacing `blocks`, `blocks_fts`, and `blocks_trigram`
@@ -791,7 +835,7 @@ fn map_block_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ParsedBlockRow> {
     })
 }
 
-fn query_in_chunks<T>(
+pub(crate) fn query_in_chunks<T>(
     conn: &Connection,
     prefix: &str,
     ids: &[&str],
@@ -851,7 +895,7 @@ pub(crate) fn query_fts_conn(
     rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
 }
 
-pub(crate) fn get_blocks_by_ids_conn(
+fn get_blocks_by_ids_conn(
     conn: &Connection,
     block_ids: &[String],
 ) -> Result<Vec<ParsedBlockRow>, DbError> {
@@ -1080,6 +1124,82 @@ CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, priority DESC, crea
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn dictionary_upsert_returns_persisted_identity_and_updated_fields() {
+        let db = DbHandle::open_in_memory().unwrap();
+        let original = DictionaryRecord {
+            id: "original".into(),
+            name: "Original".into(),
+            file_path: "dictionary.mdx".into(),
+            format_version: "2.0".into(),
+            entry_count: 32,
+            enabled: true,
+            priority: 0,
+            added_at: 100,
+        };
+        assert_eq!(
+            db.upsert_dictionary(original.clone()).await.unwrap(),
+            original
+        );
+        let updated = db
+            .upsert_dictionary(DictionaryRecord {
+                id: "replacement".into(),
+                name: "Renamed".into(),
+                priority: 10,
+                added_at: 200,
+                ..original
+            })
+            .await
+            .unwrap();
+        assert_eq!((updated.id.as_str(), updated.added_at), ("original", 100));
+        assert_eq!((updated.name.as_str(), updated.priority), ("Renamed", 10));
+        assert_eq!(db.list_dictionaries().await.unwrap(), vec![updated.clone()]);
+        assert!(db.delete_dictionary(updated.id).await.unwrap());
+        assert!(db.list_dictionaries().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_snapshot_pins_values_across_writer_commit() {
+        let path = std::env::temp_dir().join(format!("folio_read_{}.db", uuid::Uuid::new_v4()));
+        let db = DbHandle::open(&path).unwrap();
+        let (seen, first_read) = oneshot::channel();
+        let (committed, updated) = std::sync::mpsc::channel();
+        db.set_setting("sample".into(), "1".into()).await.unwrap();
+        let reader = tokio::spawn({
+            let db = db.clone();
+            async move {
+                db.call_read_snapshot(move |conn| {
+                    let read = || {
+                        conn.query_row(
+                            "SELECT value_json FROM settings WHERE key = 'sample'",
+                            [],
+                            |r| r.get::<_, String>(0),
+                        )
+                    };
+                    let before = read()?;
+                    seen.send(()).unwrap();
+                    updated
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    Ok((before, read()?))
+                })
+                .await
+                .unwrap()
+            }
+        });
+        first_read.await.unwrap();
+        db.set_setting("sample".into(), "2".into()).await.unwrap();
+        committed.send(()).unwrap();
+        let pair = reader.await.unwrap();
+        assert_eq!((pair.0.as_str(), pair.1.as_str()), ("1", "1"));
+        assert_eq!(
+            db.get_setting("sample".into()).await.unwrap().as_deref(),
+            Some("2")
+        );
+        db.close().await;
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[tokio::test]
     async fn db_pragmas_and_migrations_configured_properly() {

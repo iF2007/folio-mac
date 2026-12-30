@@ -16,7 +16,7 @@ import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsList, TabsPanel, TabsTab } from '@/components/ui/tabs'
 import { Tooltip } from '@/components/ui/tooltip'
-import { extractBlockLatex, formatBlockCopy, formatPageBlocks, type PageCopyFormat } from '@/lib/blockCopy'
+import { extractBlockLatex, formatBlockCopy, formatPageBlocks, getBlockTranslation, type PageCopyFormat } from '@/lib/blockCopy'
 import { FONT_LABELS, getTierMeta, SECTION_EMPTY_STATES, TRANSLATION_TARGET_LANGS, VIEW_MODE_LABELS } from '@/lib/copy'
 import { writeClipboardText } from '@/lib/format'
 import {
@@ -29,7 +29,7 @@ import { getOcrEngineDescriptor, getParseProfileOption, normalizeTierForEngine }
 import { cn } from '@/lib/utils'
 import { DictPopover, type DictLookupResult } from './DictPopover'
 import { EpubSandbox } from './EpubSandbox'
-import { OriginalPdfPane } from './OriginalPdfPane'
+import { OriginalPdfPane, type PdfCrop } from './OriginalPdfPane'
 import { ReflowPane, type SelectionAnchor } from './ReflowPane'
 
 interface ReaderViewProps {
@@ -41,6 +41,7 @@ interface ReaderViewProps {
   reparsing?: boolean; activeBlockId: string | null; searchTrigger?: number
   dictState: { open: boolean; query: string; loading: boolean; result: DictLookupResult | null; error: string | null }
   onChangePage: (pageIdx: number) => void; onSelectBlock: (block: ParsedBlockRow) => void
+  onPrepareSearch?: () => void
   onToggleBilingual: () => void; onTranslationTargetLangChange?: (lang: string) => void
   onTypographyChange: (patch: Partial<ReaderTypography>) => void; onToggleCompanion: () => void
   onReparsePage: (tier: ParseTier) => void
@@ -48,7 +49,7 @@ interface ReaderViewProps {
   onAskSelection: (text: string, block?: ParsedBlockRow) => void
   onSaveExcerptSelection: (text: string, block: ParsedBlockRow) => void
   onLookupWord: (word: string) => void; onCloseDict: () => void; onExplainWordWithCompanion: (word: string) => void
-  onRegionSelect?: (rect: NormalizedRect, pageIdx: number, cropBase64?: string) => void
+  onRegionSelect?: (rect: NormalizedRect, pageIdx: number, crop?: PdfCrop) => void
   onJumpToExcerpt: (exc: ExcerptRecord) => void; onBackToLibrary: () => void; companionSlot?: React.ReactNode
 }
 
@@ -173,7 +174,7 @@ export function ReaderView({
   effectiveTheme = 'dark', packChoice = 'recommended', ocrDescriptor, defaultParseTier,
   translations, bilingualEnabled, translationTargetLang = 'auto', translationRouteKey = '',
   typography, companionOpen, reparsing = false, activeBlockId, searchTrigger = 0, dictState,
-  onChangePage, onSelectBlock, onToggleBilingual, onTranslationTargetLangChange, onTypographyChange,
+  onChangePage, onSelectBlock, onPrepareSearch, onToggleBilingual, onTranslationTargetLangChange, onTypographyChange,
   onToggleCompanion, onReparsePage, onRequestTranslateVisible, onAskSelection, onSaveExcerptSelection,
   onLookupWord, onCloseDict, onExplainWordWithCompanion, onRegionSelect, onJumpToExcerpt,
   onBackToLibrary, companionSlot,
@@ -207,6 +208,7 @@ export function ReaderView({
   const drawerOpenRef = useRef(drawerOpen)
   drawerOpenRef.current = drawerOpen
   const dragCleanupRef = useRef<(() => void) | null>(null)
+  const snapshotReadRef = useRef(0)
   const { view_mode: viewMode, font_family: fontFamily, original_dark_invert: darkInvert } = typography
 
   const measureWorkspaceWidth = useCallback((): number => {
@@ -282,11 +284,15 @@ export function ReaderView({
     e.preventDefault(); applyCompanionWidth(targets[e.key]())
   }, [applyCompanionWidth, measureWorkspaceWidth])
 
-  useEffect(() => { setPageInput(String(pageIdx + 1)) }, [pageIdx])
+  useEffect(() => {
+    setPageInput(String(pageIdx + 1)); setSelectionBar(null); setSnapshotPreview(null); setRegionSelectMode(false); setPageCopyOpen(false)
+    return () => { snapshotReadRef.current += 1 }
+  }, [book?.id, pageIdx])
   useEffect(() => {
     setSelectedTier(normalizeTierForEngine(activeOcrDescriptor.provider_id, book ? book.parse_tier : (defaultParseTier ?? activeOcrDescriptor.default_tier), [activeOcrDescriptor]))
   }, [book?.id, book?.parse_tier, defaultParseTier, activeOcrDescriptor])
-  useEffect(() => { if (searchTrigger > 0 && book) setSearchOpen(true) }, [searchTrigger, book])
+  useEffect(() => { if (searchTrigger > 0 && book?.id) setSearchOpen(true) }, [searchTrigger, book?.id])
+  useEffect(() => { if (searchOpen && searchQuery.trim()) onPrepareSearch?.() }, [searchOpen, searchQuery, onPrepareSearch])
 
   useEffect(() => {
     if (!book) return
@@ -326,12 +332,13 @@ export function ReaderView({
 
   const inferredPages = useMemo(() => blocks.reduce((m, b) => Math.max(m, b.page_idx + 1), 0), [blocks])
   const pageBlocks = useMemo(() => blocks.filter((b) => b.page_idx === pageIdx), [blocks, pageIdx])
-  const pageHasTranslations = useMemo(() => pageBlocks.some((b) => Boolean(translations[b.id]?.translated_text?.trim())), [pageBlocks, translations])
+  const pageHasTranslations = useMemo(() => pageBlocks.some((b) => Boolean(getBlockTranslation(b, translations)?.translated_text.trim())), [pageBlocks, translations])
   const pageHasLatex = useMemo(() => pageBlocks.some((b) => Boolean(extractBlockLatex(b))), [pageBlocks])
   const searchHits = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
     return q ? blocks.filter((b) => b.text.toLowerCase().includes(q) || (b.latex?.toLowerCase().includes(q) ?? false) || (b.content_html?.toLowerCase().includes(q) ?? false)) : []
   }, [blocks, searchQuery])
+  useEffect(() => { setSearchHitIdx((idx) => idx < searchHits.length ? idx : 0) }, [searchHits.length])
   useEffect(() => { setSearchHitIdx(0) }, [searchQuery])
 
   if (!book) {
@@ -361,7 +368,6 @@ export function ReaderView({
     if (!searchHits.length) return
     const next = (searchHitIdx + delta + searchHits.length) % searchHits.length
     setSearchHitIdx(next)
-    onChangePage(searchHits[next].page_idx)
     onSelectBlock(searchHits[next])
   }
 
@@ -375,8 +381,10 @@ export function ReaderView({
 
   async function handleInspectSnapshot(meta: SnapshotMeta) {
     if (!isTauriRuntime()) { setSnapshotPreview({ meta, payload: JSON.stringify(meta, null, 2) }); return }
+    const read = ++snapshotReadRef.current
     try {
       const payload = await ipc.getSnapshotPayload(meta.book_id, meta.page_idx, meta.tier, meta.engine_id)
+      if (read !== snapshotReadRef.current) return
       let formatted = payload ?? '该快照暂无载荷数据。'
       if (payload) { try { formatted = JSON.stringify(JSON.parse(payload), null, 2) } catch { /* raw */ } }
       setSnapshotPreview({ meta, payload: formatted })
@@ -423,7 +431,7 @@ export function ReaderView({
     ) : (
       <OriginalPdfPane
         bookId={book.id} pageIdx={pageIdx} totalPages={totalPages} scale={scale} darkInvert={darkInvert}
-        nativePdfAvailable={nativePdfAvailable} fileUrl={fileUrl} blocks={pageBlocks} activeBlockId={activeBlockId}
+        nativePdfAvailable={nativePdfAvailable} blocks={pageBlocks} activeBlockId={activeBlockId}
         regionSelectMode={regionSelectMode} onExitRegionSelect={() => setRegionSelectMode(false)}
         onSelectBlock={onSelectBlock} onRegionSelect={onRegionSelect}
       />
@@ -559,7 +567,7 @@ export function ReaderView({
               if (e.key === 'Escape') { setSearchOpen(false); setSearchQuery('') }
               else if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); jumpToSearchHit(e.shiftKey ? -1 : 1) }
             }}
-            placeholder="在已解析块中搜索（Enter 下一处 / Shift+Enter 上一处）…" aria-label="文档内搜索"
+            placeholder="搜索文档（Enter 下一处 / Shift+Enter 上一处）…" aria-label="文档内搜索"
             className="h-7 flex-1 rounded border border-hairline bg-canvas px-2.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none"
           />
           {searchQuery.trim() && (
@@ -632,7 +640,7 @@ export function ReaderView({
 
           {selectionBar && (() => {
             const blk = selectionBar.block
-            const tr = blk ? translations[blk.id] : undefined
+            const tr = blk ? getBlockTranslation(blk, translations) : undefined
             const isHeading = blk ? ['doc_title', 'paragraph_title', 'heading'].includes(blk.block_type) : false
             const primaryActions: Array<{ key: string; label: string; testId?: string; icon?: React.ReactNode; onClick: () => void }> = [
               { key: 'ask', label: '问伴读', icon: <MessageSquareText className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />, onClick: () => onAskSelection(selectionBar.text, blk) },

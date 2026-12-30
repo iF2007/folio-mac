@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::core::db::DbHandle;
 use crate::engine::rag::hybrid_retrieve;
@@ -192,6 +193,7 @@ pub async fn handle_mcp_jsonrpc(db: &DbHandle, config: &McpServerConfig, request
 pub struct McpServerHandle {
     local_addr: SocketAddr,
     shutdown: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
 }
 
 impl McpServerHandle {
@@ -199,10 +201,11 @@ impl McpServerHandle {
         self.local_addr
     }
 
-    pub fn stop(mut self) {
+    pub async fn stop(mut self) {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
+        let _ = (&mut self.task).await;
     }
 }
 
@@ -242,15 +245,18 @@ pub async fn start_mcp_http_server(
     }
 
     let (tx, mut rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
+        let mut clients = JoinSet::new();
         loop {
             tokio::select! {
+                biased;
                 _ = &mut rx => break,
+                _ = clients.join_next(), if !clients.is_empty() => {},
                 accepted = listener.accept() => {
                     let Ok((mut sock, _)) = accepted else { break };
                     let db = db.clone();
                     let cfg = config.clone();
-                    tokio::spawn(async move {
+                    clients.spawn(async move {
                         let _ = serve_single_mcp_http_with_timeout(
                             &mut sock,
                             &db,
@@ -262,11 +268,14 @@ pub async fn start_mcp_http_server(
                 }
             }
         }
+        drop(listener);
+        clients.shutdown().await;
     });
 
     Ok(McpServerHandle {
         local_addr,
         shutdown: Some(tx),
+        task,
     })
 }
 
@@ -507,6 +516,8 @@ mod tests {
         let addr = handle.local_addr();
         assert!(addr.ip().is_loopback());
 
+        let mut stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stalled.write_all(b"POST / HTTP/1.1\r\n").await.unwrap();
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let body = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"list_books","arguments":{}}}"#;
         let req = format!(
@@ -520,7 +531,12 @@ mod tests {
         assert!(resp.contains("MCP Test"));
         assert!(!resp.contains("/Users/secret/private.pdf"));
         assert!(!resp.contains("file_path"));
-        handle.stop();
+        handle.stop().await;
+        let closed = tokio::time::timeout(Duration::from_secs(1), stalled.read(&mut [0]))
+            .await
+            .expect("MCP shutdown left an accepted connection running");
+        assert_eq!(closed.unwrap(), 0);
+        TcpListener::bind(addr).await.unwrap();
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const RUNTIME_PROBE_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -17,15 +17,19 @@ type RuntimeProbeCacheKey = (
     PypiMirror,
     bool,
 );
-static RUNTIME_PROBE_CACHE: OnceLock<
-    Mutex<Option<(RuntimeProbeCacheKey, Instant, LocalRuntimeStatus)>>,
-> = OnceLock::new();
+type RuntimeProbeCache = (
+    u64,
+    Option<(RuntimeProbeCacheKey, Instant, LocalRuntimeStatus)>,
+);
+static RUNTIME_PROBE_CACHE: Mutex<RuntimeProbeCache> = Mutex::new((0, None));
 
 /// Clear the cached local runtime probe result so the next inspection re-runs subprocess checks.
 pub fn invalidate_runtime_probe_cache() {
-    if let Some(cell) = RUNTIME_PROBE_CACHE.get() {
-        *cell.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
+    let mut cache = RUNTIME_PROBE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.0 = cache.0.wrapping_add(1);
+    cache.1 = None;
 }
 
 use serde::{Deserialize, Serialize};
@@ -202,12 +206,17 @@ pub fn inspect_local_runtime_for_mirror(
         pypi_mirror,
         sync_packs,
     );
-    let cell = RUNTIME_PROBE_CACHE.get_or_init(|| Mutex::new(None));
-    if let Some((k, at, cached)) = cell.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        if *k == key && at.elapsed() < RUNTIME_PROBE_CACHE_TTL {
-            return cached.clone();
+    let generation = {
+        let cache = RUNTIME_PROBE_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((k, at, cached)) = &cache.1 {
+            if *k == key && at.elapsed() < RUNTIME_PROBE_CACHE_TTL {
+                return cached.clone();
+            }
         }
-    }
+        cache.0
+    };
     let status = inspect_local_runtime_uncached(
         model_dir,
         engine,
@@ -216,7 +225,12 @@ pub fn inspect_local_runtime_for_mirror(
         pypi_mirror,
         sync_packs,
     );
-    *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, Instant::now(), status.clone()));
+    let mut cache = RUNTIME_PROBE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.0 == generation {
+        cache.1 = Some((key, Instant::now(), status.clone()));
+    }
     status
 }
 
@@ -531,11 +545,42 @@ fn format_install_shell_command(
         PypiMirror::Official => String::new(),
         _ => format!(" -i {}", pypi_mirror.index_url()),
     };
-    if uv_found {
-        format!("uv venv --clear --python {py} --no-python-downloads {MINERU_VENV} && uv pip install --python {MINERU_VENV}/bin/python{mirror} -U mineru=={MINERU_VERSION}")
+    let install = if uv_found {
+        format!(
+            r#"uv venv --python {py} --no-python-downloads "$venv" && uv pip install --python "$venv/bin/python"{mirror} -U mineru=={MINERU_VERSION}"#
+        )
     } else {
-        format!("{py} -m venv --clear {MINERU_VENV} && {MINERU_VENV}/bin/pip install{mirror} -U mineru=={MINERU_VERSION}")
-    }
+        format!(
+            r#"{py} -m venv "$venv" && "$venv/bin/pip" install{mirror} -U mineru=={MINERU_VERSION}"#
+        )
+    };
+    format!(
+        r#"(
+venv={MINERU_VENV}
+backup=$(mktemp -d "$venv.folio-prev.XXXXXXXX") || exit 1
+installing=0
+rollback() {{
+  if [ "$installing" = 1 ] && ! rm -rf "$venv"; then
+    printf '无法清理安装残留，原环境暂存目录为 %s\n' "$backup" >&2
+    return 1
+  fi
+  if [ -e "$backup/previous" ] || [ -L "$backup/previous" ]; then
+    mv "$backup/previous" "$venv" || printf '原虚拟环境保存在 %s\n' "$backup/previous" >&2
+  fi
+  rmdir "$backup" 2>/dev/null || :
+}}
+trap rollback EXIT
+trap 'exit 130' INT
+trap 'exit 1' HUP TERM
+if [ -e "$venv" ] || [ -L "$venv" ]; then
+  [ -f "$venv/pyvenv.cfg" ] && mv "$venv" "$backup/previous" || exit 1
+fi
+installing=1
+{install} && "$venv/bin/mineru-api" --help >/dev/null || exit 1
+trap - EXIT
+rm -rf "$backup"
+)"#
+    )
 }
 
 #[cfg(test)]
@@ -578,10 +623,13 @@ mod tests {
     }
 
     #[test]
-    fn install_command_formatting_uses_mirror_clear_no_python_downloads_and_posix_quotes() {
+    fn install_command_formatting_uses_mirror_rollback_no_python_downloads_and_posix_quotes() {
         let py = Path::new("/Users/Alice O'Connor/miniforge3/bin/python3.12");
         let uv_aliyun = format_install_shell_command(true, Some(py), PypiMirror::Aliyun);
-        assert!(uv_aliyun.contains("--clear") && uv_aliyun.contains("--no-python-downloads"));
+        assert!(
+            uv_aliyun.contains("trap rollback EXIT") && uv_aliyun.contains("--no-python-downloads")
+        );
+        assert!(!uv_aliyun.contains("--clear"));
         assert!(!uv_aliyun.contains("UV_PYTHON_INSTALL_MIRROR"));
         assert!(uv_aliyun.contains("'/Users/Alice O'\\''Connor/miniforge3/bin/python3.12'"));
         assert!(uv_aliyun.contains("-i https://mirrors.aliyun.com/pypi/simple"));
@@ -595,11 +643,11 @@ mod tests {
         );
         assert!(
             format_install_shell_command(false, Some(py), PypiMirror::Official)
-                .contains("-m venv --clear ~/mineru-venv")
+                .contains(r#"-m venv "$venv""#)
         );
         let pip_aliyun = format_install_shell_command(false, None, PypiMirror::Aliyun);
         assert!(
-            pip_aliyun.contains("python3.12 -m venv --clear ~/mineru-venv")
+            pip_aliyun.contains(r#"python3.12 -m venv "$venv""#)
                 && pip_aliyun.contains("-i https://mirrors.aliyun.com/pypi/simple")
         );
     }
@@ -721,7 +769,7 @@ mod tests {
             status
                 .install_hint
                 .contains("https://pypi.tuna.tsinghua.edu.cn/simple")
-                && status.install_hint.contains("--clear")
+                && status.install_hint.contains("trap rollback EXIT")
         );
         assert!(
             status

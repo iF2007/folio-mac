@@ -177,14 +177,9 @@ cargo clippy -p folio-core --all-targets -- -D warnings
 section "Rust Core Unit & Golden OCR Integration Tests"
 cargo test -p folio-core
 
-section "Tauri Shell Clippy & Unit Tests"
-cargo clippy -p folio-mac --all-targets -- -D warnings
-cargo test -p folio-mac --lib
-
-section "Frontend Typecheck, Tests & Production Build"
+section "Frontend Typecheck & Tests"
 npm run typecheck
 npm run test
-npm run build
 
 if [[ "$BUILD_APP" -eq 1 ]]; then
   section "Tauri App Bundle Build & Codesign Verification"
@@ -216,9 +211,16 @@ if [[ "$BUILD_APP" -eq 1 ]]; then
   echo "Bundle ready: $APP_PATH"
   echo "If downloaded without notarization, run before launching:"
   echo "  xattr -dr com.apple.quarantine /Applications/Folio.app"
-  echo "  # If Gatekeeper still reports damaged or unidentified developer:"
+  echo "  # If Gatekeeper still blocks the app:"
   echo "  xattr -cr /Applications/Folio.app"
+else
+  section "Frontend Production Build"
+  npm run build
 fi
+
+section "Tauri Shell Clippy & Unit Tests"
+cargo clippy -p folio-mac --all-targets -- -D warnings
+cargo test -p folio-mac --lib
 
 if [[ "$BENCH_MINERU" -eq 1 ]]; then
   section "MinerU OCR Benchmark (MINERU_PROFILE_STAGES=1)"

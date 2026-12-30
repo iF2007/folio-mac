@@ -14,6 +14,8 @@ fn compile_swift_bridge() {
 
     let bridge_src = PathBuf::from("swift-bridge/FolioPdfBridge.swift");
     println!("cargo:rerun-if-changed={}", bridge_src.display());
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+    println!("cargo:rerun-if-env-changed=SDKROOT");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR missing"));
     let lib_path = out_dir.join("libFolioPdfBridge.a");

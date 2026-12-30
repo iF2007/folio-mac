@@ -1,8 +1,10 @@
 use std::fs::File;
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zip::write::SimpleFileOptions;
@@ -10,7 +12,7 @@ use zip::{ZipArchive, ZipWriter};
 
 use crate::core::db::unix_now_ms;
 
-/// Hard upper bound for a single restored file (256 MiB) and total backup (1 GiB).
+/// Hard upper bound for a single backup file (256 MiB) and total backup (1 GiB).
 pub const MAX_BACKUP_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_BACKUP_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_BACKUP_ENTRIES: usize = 10_000;
@@ -33,9 +35,15 @@ pub enum BackupError {
     MissingDatabase,
 }
 
+impl From<zip::result::ZipError> for BackupError {
+    fn from(error: zip::result::ZipError) -> Self {
+        Self::Zip(error.to_string())
+    }
+}
+
 fn is_excluded_backup_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower == "master.dek" || lower.ends_with(".dek") || lower.ends_with(".part")
+    lower.ends_with(".dek") || lower.ends_with(".part")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,44 +159,67 @@ fn scrub_exported_settings_table(conn: &Connection) -> Result<(), BackupError> {
     Ok(())
 }
 
+fn copy_backup_entry(
+    src: impl Read,
+    dest: &mut impl Write,
+    total_bytes: &mut u64,
+) -> Result<(), BackupError> {
+    let allowance = MAX_BACKUP_ENTRY_BYTES.min(MAX_BACKUP_TOTAL_BYTES - *total_bytes);
+    let written = std::io::copy(&mut src.take(allowance + 1), dest)?;
+    if written > allowance {
+        return Err(BackupError::SizeLimitExceeded);
+    }
+    *total_bytes += written;
+    Ok(())
+}
+
 /// Export a clean SQLite backup snapshot + library assets into a `.zip` archive.
 ///
-/// Explicitly strips ALL rows from `secrets`, scrubs sensitive `custom_headers`
-/// and any legacy `proxy.password` in `settings`, and never includes `master.dek`
-/// or plaintext/encrypted API keys.
+/// Strips the secret table, recognized credential headers, legacy proxy passwords,
+/// and key files before writing to the destination directory.
 pub fn export_library_backup(
     db_path: &Path,
     asset_root: &Path,
     output_zip: &Path,
 ) -> Result<BackupManifest, BackupError> {
-    if let Some(parent) = output_zip.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let tmp_db = output_zip
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .join(format!(".folio_backup_{}.db", uuid::Uuid::new_v4()));
-    let _tmp_guard = TempFileGuard(tmp_db.clone());
-    let src_conn = Connection::open(db_path)?;
+    let id = uuid::Uuid::new_v4();
+    let snapshot_dir = db_path.with_file_name(format!(".folio_backup_{id}"));
+    #[cfg(unix)]
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&snapshot_dir)?;
+    #[cfg(not(unix))]
+    std::fs::create_dir(&snapshot_dir)?;
+    let _snapshot_guard = TempDirGuard(snapshot_dir.clone());
+    let tmp_db = snapshot_dir.join("folio.db");
+    let src_conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     src_conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    let escaped = tmp_db.to_string_lossy().replace('\'', "''");
-    src_conn.execute_batch(&format!("VACUUM INTO '{escaped}';"))?;
+    src_conn.execute("VACUUM INTO ?1", [tmp_db.to_string_lossy().as_ref()])?;
     drop(src_conn);
     strip_secrets_and_scrub(&tmp_db)?;
 
-    let mut zip = ZipWriter::new(File::create(output_zip)?);
+    if let Some(dir) = output_zip.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp_zip = output_zip.with_file_name(format!(".folio_backup_{id}.part"));
+    let zip_file = File::create_new(&tmp_zip)?;
+    let _output_guard = TempFileGuard(tmp_zip.clone());
+    let mut zip = ZipWriter::new(zip_file);
     let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let (mut total_bytes, mut file_count) = (0, 0);
     let mut add_file = |zip_name: String, src: &Path| -> Result<(), BackupError> {
-        zip.start_file(zip_name, opts)
-            .map_err(|e| BackupError::Zip(e.to_string()))?;
-        std::io::copy(&mut File::open(src)?, &mut zip)?;
+        let file = File::open(src)?;
+        let allowance = MAX_BACKUP_ENTRY_BYTES.min(MAX_BACKUP_TOTAL_BYTES - total_bytes);
+        if file_count >= MAX_BACKUP_ENTRIES - 1 || file.metadata()?.len() > allowance {
+            return Err(BackupError::SizeLimitExceeded);
+        }
+        validate_relative_backup_path(&zip_name)?;
+        zip.start_file(zip_name, opts)?;
+        copy_backup_entry(file, &mut zip, &mut total_bytes)?;
+        file_count += 1;
         Ok(())
     };
     add_file("folio.db".into(), &tmp_db)?;
-    let mut file_count = 1usize;
 
     if asset_root.is_dir() {
         let mut stack = vec![asset_root.to_path_buf()];
@@ -196,25 +227,26 @@ pub fn export_library_backup(
             for entry in std::fs::read_dir(&dir)? {
                 let entry = entry?;
                 let path = entry.path();
-                let meta = std::fs::symlink_metadata(&path)?;
-                if meta.file_type().is_symlink() {
-                    continue;
-                }
-                if meta.is_dir() {
+                let kind = entry.file_type()?;
+                if kind.is_dir() && path != snapshot_dir {
                     stack.push(path);
                     continue;
                 }
-                if is_excluded_backup_filename(&entry.file_name().to_string_lossy()) {
+                if !kind.is_file()
+                    || path == output_zip
+                    || is_excluded_backup_filename(&entry.file_name().to_string_lossy())
+                {
                     continue;
                 }
                 let rel = path
                     .strip_prefix(asset_root)
-                    .map_err(|_| BackupError::PathTraversal(path.display().to_string()))?;
-                add_file(
-                    format!("library/{}", rel.to_string_lossy().replace('\\', "/")),
-                    &path,
-                )?;
-                file_count += 1;
+                    .ok()
+                    .and_then(Path::to_str)
+                    .ok_or_else(|| BackupError::PathTraversal(path.display().to_string()))?;
+                let name = format!("library/{rel}");
+                #[cfg(windows)]
+                let name = name.replace('\\', "/");
+                add_file(name, &path)?;
             }
         }
     }
@@ -228,10 +260,10 @@ pub fn export_library_backup(
     };
     let manifest_json =
         serde_json::to_vec_pretty(&manifest).map_err(|e| BackupError::Zip(e.to_string()))?;
-    zip.start_file("manifest.json", opts)
-        .map_err(|e| BackupError::Zip(e.to_string()))?;
+    zip.start_file("manifest.json", opts)?;
     zip.write_all(&manifest_json)?;
-    zip.finish().map_err(|e| BackupError::Zip(e.to_string()))?;
+    zip.finish()?.sync_all()?;
+    std::fs::rename(tmp_zip, output_zip)?;
     Ok(manifest)
 }
 
@@ -241,8 +273,7 @@ pub fn restore_library_backup_staged(
     zip_path: &Path,
     stage_dir: &Path,
 ) -> Result<BackupManifest, BackupError> {
-    let file = File::open(zip_path)?;
-    let mut archive = ZipArchive::new(file).map_err(|e| BackupError::Zip(e.to_string()))?;
+    let mut archive = ZipArchive::new(File::open(zip_path)?)?;
     if archive.len() > MAX_BACKUP_ENTRIES {
         return Err(BackupError::SizeLimitExceeded);
     }
@@ -265,13 +296,8 @@ pub fn restore_library_backup_staged(
     let mut total_bytes = 0_u64;
 
     for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| BackupError::Zip(e.to_string()))?;
-        let name = entry
-            .name()
-            .map_err(|e| BackupError::Zip(e.to_string()))?
-            .into_owned();
+        let mut entry = archive.by_index(i)?;
+        let name = entry.name()?.into_owned();
         if entry.is_symlink()
             || entry
                 .unix_mode()
@@ -297,19 +323,11 @@ pub fn restore_library_backup_staged(
             std::fs::create_dir_all(parent)?;
         }
         let mut out_file = File::create(&out_path)?;
-        let mut limited = (&mut entry).take(MAX_BACKUP_ENTRY_BYTES + 1);
-        let written = std::io::copy(&mut limited, &mut out_file)?;
-        if written > MAX_BACKUP_ENTRY_BYTES {
+        let copied = copy_backup_entry(&mut entry, &mut out_file, &mut total_bytes);
+        if matches!(copied, Err(BackupError::SizeLimitExceeded)) {
             let _ = std::fs::remove_file(&out_path);
-            return Err(BackupError::SizeLimitExceeded);
         }
-        total_bytes = total_bytes
-            .checked_add(written)
-            .ok_or(BackupError::SizeLimitExceeded)?;
-        if total_bytes > MAX_BACKUP_TOTAL_BYTES {
-            let _ = std::fs::remove_file(&out_path);
-            return Err(BackupError::SizeLimitExceeded);
-        }
+        copied?;
     }
 
     let restored_db = stage_dir.join("folio.db");
@@ -451,6 +469,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[tokio::test]
+    async fn review_regression_oversize_export_preserves_existing_archive() {
+        let root = std::env::temp_dir().join(format!("folio_backup_{}", uuid::Uuid::new_v4()));
+        let _guard = TempDirGuard(root.clone());
+        let db_path = root.join("app/folio.db");
+        let assets = root.join("app/library");
+        std::fs::create_dir_all(&assets).unwrap();
+        DbHandle::open(&db_path).unwrap().close().await;
+        let zip_path = root.join("exports/backup.zip");
+        export_library_backup(&db_path, &assets, &zip_path).unwrap();
+        let previous = std::fs::read(&zip_path).unwrap();
+        File::create(assets.join("too-large.dat"))
+            .unwrap()
+            .set_len(MAX_BACKUP_ENTRY_BYTES + 1)
+            .unwrap();
+
+        assert!(matches!(
+            export_library_backup(&db_path, &assets, &zip_path),
+            Err(BackupError::SizeLimitExceeded)
+        ));
+        assert_eq!(std::fs::read(&zip_path).unwrap(), previous);
+        assert_eq!(
+            std::fs::read_dir(zip_path.parent().unwrap())
+                .unwrap()
+                .count(),
+            1
+        );
+        restore_library_backup_staged(&zip_path, &root.join("restored")).unwrap();
+    }
+
+    #[test]
+    fn backup_entry_copy_enforces_the_remaining_total_limit() {
+        let mut total = MAX_BACKUP_TOTAL_BYTES - 1;
+        copy_backup_entry(&b"x"[..], &mut std::io::sink(), &mut total).unwrap();
+        assert_eq!(total, MAX_BACKUP_TOTAL_BYTES);
+        assert!(matches!(
+            copy_backup_entry(&b"y"[..], &mut std::io::sink(), &mut total),
+            Err(BackupError::SizeLimitExceeded)
+        ));
+    }
+
+    #[tokio::test]
+    async fn backup_entry_count_includes_the_database_and_manifest() {
+        let root = std::env::temp_dir().join(format!("folio_backup_{}", uuid::Uuid::new_v4()));
+        let _guard = TempDirGuard(root.clone());
+        let db_path = root.join("folio.db");
+        let assets = root.join("library");
+        std::fs::create_dir_all(&assets).unwrap();
+        DbHandle::open(&db_path).unwrap().close().await;
+        for i in 0..MAX_BACKUP_ENTRIES - 1 {
+            File::create(assets.join(i.to_string())).unwrap();
+        }
+        let out = root.join("backup.zip");
+        assert!(matches!(
+            export_library_backup(&db_path, &assets, &out),
+            Err(BackupError::SizeLimitExceeded)
+        ));
+        assert!(!out.exists());
+    }
+
     #[test]
     fn restore_rejects_zip_slip_path() {
         assert!(matches!(
@@ -500,10 +578,11 @@ mod tests {
             let conn = Connection::open(&bad_db).unwrap();
             conn.execute("CREATE TABLE other (id INTEGER)", []).unwrap();
         }
+        let destination = root.join("export-output/bad.zip");
         let export_err =
-            export_library_backup(&bad_db, &root.join("assets"), &root.join("bad.zip"))
-                .unwrap_err();
+            export_library_backup(&bad_db, &root.join("assets"), &destination).unwrap_err();
         assert!(matches!(export_err, BackupError::Sqlite(_)));
+        assert!(!destination.parent().unwrap().exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

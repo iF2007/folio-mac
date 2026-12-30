@@ -335,10 +335,7 @@ impl HttpRequest {
         Ok(self.header(name, val))
     }
     pub async fn send(self) -> Result<Response, HttpError> {
-        let req = self
-            .inner
-            .build()
-            .map_err(|e| HttpError::Request(redact_proxy_credentials(&e.to_string())))?;
+        let req = self.inner.build().map_err(map_reqwest_error)?;
         self.gateway.send(req).await
     }
 }
@@ -431,15 +428,17 @@ fn strip_cross_origin_headers(hdrs: &mut HeaderMap) {
         .keys()
         .filter(|k| {
             let s = k.as_str();
-            matches!(
-                s,
-                "x-api-key"
-                    | "api-key"
-                    | "ocp-apim-subscription-key"
-                    | "x-ti-app-id"
-                    | "x-ti-secret-code"
-                    | "x-goog-api-key"
-            ) || s.contains("token")
+            hdrs.get_all(*k).iter().any(HeaderValue::is_sensitive)
+                || matches!(
+                    s,
+                    "x-api-key"
+                        | "api-key"
+                        | "ocp-apim-subscription-key"
+                        | "x-ti-app-id"
+                        | "x-ti-secret-code"
+                        | "x-goog-api-key"
+                )
+                || s.contains("token")
                 || s.contains("secret")
                 || s.contains("api-key")
         })
@@ -641,7 +640,15 @@ fn map_reqwest_error(err: reqwest::Error) -> HttpError {
         }
         src = s.source();
     }
-    HttpError::Request(redact_proxy_credentials(&err.to_string()))
+    HttpError::Request(redact_reqwest_error(err))
+}
+
+pub(crate) fn redact_reqwest_error(mut err: reqwest::Error) -> String {
+    if let Some(url) = err.url_mut() {
+        url.set_query(None);
+        url.set_fragment(None);
+    }
+    redact_proxy_credentials(&err.to_string())
 }
 
 fn is_redirect_status(s: StatusCode) -> bool {

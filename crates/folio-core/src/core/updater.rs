@@ -11,6 +11,9 @@ use crate::core::http::{HttpClient, HttpError, HttpRequest};
 
 pub const DEFAULT_GITHUB_REPO: &str = "iF2007/folio-mac";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(12);
+const ASSET_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const MAX_CHECKSUM_BYTES: usize = 64 * 1024;
+const MAX_UNKNOWN_ASSET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const RELEASES_PER_PAGE: u8 = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -127,6 +130,7 @@ pub struct UpdateProgressEvent {
 #[derive(Deserialize)]
 struct GhAsset {
     name: String,
+    url: Option<String>,
     browser_download_url: String,
     size: Option<u64>,
 }
@@ -240,12 +244,15 @@ fn github_get(
     if let Some(t) = timeout {
         req = req.timeout(t);
     }
-    if let Some(tok) = std::env::var("FOLIO_GITHUB_TOKEN")
-        .or_else(|_| std::env::var("GITHUB_TOKEN"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+    if Url::parse(url).is_ok_and(|u| matches!(u.host_str(), Some("api.github.com" | "github.com")))
     {
-        req = req.bearer_auth(tok.trim());
+        if let Some(tok) = std::env::var("FOLIO_GITHUB_TOKEN")
+            .or_else(|_| std::env::var("GITHUB_TOKEN"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            req = req.bearer_auth(tok.trim());
+        }
     }
     Ok(req)
 }
@@ -283,7 +290,7 @@ pub async fn check_latest_github_release(
     let body = resp
         .text()
         .await
-        .map_err(|e| format!("读取更新信息失败: {e}"))?;
+        .map_err(|e| format!("读取更新信息失败: {}", e.without_url()))?;
     let releases: Vec<GhRelease> =
         serde_json::from_str(&body).map_err(|_| "GitHub Release 响应格式无效。".to_string())?;
     select_latest_release(&releases, current_version, &repo)
@@ -317,6 +324,26 @@ fn select_latest_release(
         pick_asset(&rel.assets, repo, ".dmg", true),
         pick_asset(&rel.assets, repo, "sha256sums.txt", false),
     );
+    let asset_url = |asset: &GhAsset| {
+        let prefix = format!("/repos/{}/releases/assets/", repo.to_ascii_lowercase());
+        asset
+            .url
+            .as_ref()
+            .filter(|url| {
+                validate_github_release_url(url, repo).is_ok()
+                    && Url::parse(url).is_ok_and(|parsed| {
+                        parsed.host_str() == Some("api.github.com")
+                            && parsed
+                                .path()
+                                .to_ascii_lowercase()
+                                .strip_prefix(&prefix)
+                                .and_then(parse_ascii_u64)
+                                .is_some()
+                    })
+            })
+            .unwrap_or(&asset.browser_download_url)
+            .clone()
+    };
     Ok(UpdateCheckResult {
         current_version: current_clean.into(),
         is_prerelease: rel.prerelease || parsed.as_ref().is_some_and(SemVer::is_prerelease),
@@ -329,11 +356,11 @@ fn select_latest_release(
         release_notes: rel.body.clone().unwrap_or_default(),
         release_url: rel.html_url.clone().unwrap_or_default(),
         published_at: rel.published_at.clone(),
-        tarball_url: tb.map(|a| a.browser_download_url.clone()),
+        tarball_url: tb.map(asset_url),
         tarball_name: tb.map(|a| a.name.clone()),
         tarball_size: tb.and_then(|a| a.size),
         dmg_url: dmg.map(|a| a.browser_download_url.clone()),
-        checksums_url: cs.map(|a| a.browser_download_url.clone()),
+        checksums_url: cs.map(asset_url),
         latest_version,
         latest_tag,
         has_update,
@@ -367,6 +394,7 @@ async fn send_validated_github_get(
     let repo = infer_github_repo(url);
     validate_github_release_url(url, &repo)?;
     let resp = github_get(http, url, ua_header(user_agent)?, timeout)?
+        .header(ACCEPT, HeaderValue::from_static("application/octet-stream"))
         .send()
         .await
         .map_err(map_http_err)?;
@@ -380,14 +408,23 @@ pub async fn fetch_github_release_text(
     url: &str,
     user_agent: &str,
 ) -> Result<String, String> {
-    let resp =
+    let mut resp =
         send_validated_github_get(http, url, user_agent, Some(Duration::from_secs(20))).await?;
     if !resp.status().is_success() {
         return Err(format!("下载校验文件失败（HTTP {}）。", resp.status()));
     }
-    resp.text()
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| format!("读取校验文件失败：{e}"))
+        .map_err(|e| format!("读取校验文件失败：{}", e.without_url()))?
+    {
+        if chunk.len() > MAX_CHECKSUM_BYTES - body.len() {
+            return Err("更新校验文件超过大小限制。".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|_| "更新校验文件不是 UTF-8 文本。".into())
 }
 
 /// Stream a validated GitHub release asset to `dest`, reporting `(downloaded, total)` progress.
@@ -399,11 +436,15 @@ pub async fn download_github_release_asset<F: FnMut(u64, Option<u64>)>(
     expected_size: Option<u64>,
     mut on_progress: F,
 ) -> Result<u64, String> {
-    let mut resp = send_validated_github_get(http, url, user_agent, None).await?;
+    let mut resp = send_validated_github_get(http, url, user_agent, Some(ASSET_TIMEOUT)).await?;
     if !resp.status().is_success() {
         return Err(format!("下载更新包失败（HTTP {}）。", resp.status()));
     }
     let total = resp.content_length().or(expected_size);
+    let max = expected_size.unwrap_or(MAX_UNKNOWN_ASSET_BYTES);
+    if total.is_some_and(|size| size > max) {
+        return Err("更新包响应长度超过发布的大小。".into());
+    }
     let mut file = tokio::fs::File::create(dest)
         .await
         .map_err(|e| format!("创建更新包缓存文件失败：{e}"))?;
@@ -411,12 +452,15 @@ pub async fn download_github_release_asset<F: FnMut(u64, Option<u64>)>(
     while let Some(chunk) = resp
         .chunk()
         .await
-        .map_err(|e| format!("读取更新包数据流失败：{e}"))?
+        .map_err(|e| format!("读取更新包数据流失败：{}", e.without_url()))?
     {
+        downloaded += chunk.len() as u64;
+        if downloaded > max {
+            return Err("更新包数据超过发布的大小。".into());
+        }
         file.write_all(&chunk)
             .await
             .map_err(|e| format!("写入更新包失败：{e}"))?;
-        downloaded += chunk.len() as u64;
         if downloaded - last_bytes >= 128 * 1024
             || last_emit.elapsed() >= Duration::from_millis(150)
         {
@@ -424,6 +468,9 @@ pub async fn download_github_release_asset<F: FnMut(u64, Option<u64>)>(
             last_bytes = downloaded;
             last_emit = Instant::now();
         }
+    }
+    if expected_size.is_some_and(|size| downloaded != size) {
+        return Err("更新包未完整下载。".into());
     }
     file.flush()
         .await
@@ -500,6 +547,7 @@ mod tests {
                     },
                     {
                         "name": "Folio_aarch64.app.tar.gz",
+                        "url": "https://api.github.com/repos/iF2007/folio-mac/releases/assets/2",
                         "browser_download_url": "https://github.com/iF2007/folio-mac/releases/download/v0.1.1-alpha.10/Folio_aarch64.app.tar.gz",
                         "size": 200
                     },
@@ -510,6 +558,7 @@ mod tests {
                     },
                     {
                         "name": "SHA256SUMS.txt",
+                        "url": "https://api.github.com/repos/iF2007/folio-mac/releases/assets/4",
                         "browser_download_url": "https://github.com/iF2007/folio-mac/releases/download/v0.1.1-alpha.10/SHA256SUMS.txt",
                         "size": 64
                     }
@@ -539,11 +588,14 @@ mod tests {
             .as_deref()
             .unwrap()
             .ends_with("Folio_aarch64.dmg"));
-        assert!(res
-            .checksums_url
-            .as_deref()
-            .unwrap()
-            .ends_with("SHA256SUMS.txt"));
+        assert_eq!(
+            res.tarball_url.as_deref(),
+            Some("https://api.github.com/repos/iF2007/folio-mac/releases/assets/2")
+        );
+        assert_eq!(
+            res.checksums_url.as_deref(),
+            Some("https://api.github.com/repos/iF2007/folio-mac/releases/assets/4")
+        );
 
         let same = select_latest_release(&releases, "0.1.1-alpha.10", DEFAULT_GITHUB_REPO).unwrap();
         assert!(!same.has_update);

@@ -1,6 +1,6 @@
 # OCR test dataset (`tests/ocr_cases`)
 
-Self-authored, deterministic, `CC0-1.0` synthetic PDF and image fixtures for validating **OvisOCR 3.0**, **Apple Vision ANE**, native PDFKit extraction, and **MinerU 4.5.6** accuracy, reading order, bounding-box normalization, and Apple Silicon performance. No copyrighted third-party documents or network downloads are used.
+Self-authored, versioned, `CC0-1.0` synthetic PDF and image fixtures for validating **OvisOCR 3.0**, **Apple Vision ANE**, native PDFKit extraction, and **MinerU 4.5.6** accuracy, reading order, bounding-box normalization, and Apple Silicon performance. No copyrighted third-party documents or network downloads are used.
 
 ## Dataset inventory
 
@@ -27,7 +27,7 @@ No binary WebP crops are committed.
 - `manifest.json`: Byte counts, text-layer char counts, and SHA-256 digests (`3,013 B`).
 - `golden/`: 30 compact golden `middle_json.json` files under `mineru_4_5_3_{flash,basic_auto,basic_ocr}/` plus `sample_profile_stages.log` (`31` files, `168,363 B`), retained for offline Rust `ocr_cases_integration` and `perf_bench` tests.
 - `results/`: Committed Apple Silicon M5 benchmark outputs:
-  - `ovisocr3_v0.1.1_alpha4_m5.json`: OvisOCR 3.0 `markdown`, 6-slot Metal, `--text-first --cache-prompt`, `q8_0` KV, `-ub 512`, `--auto-crop` (`11.81 s` 12p batch).
+  - `ovisocr3_v0.1.1_alpha4_m5.json`: OvisOCR 3.0 `markdown`, 6-slot Metal, `--text-first --cache-prompt`, `q8_0` KV, `-ub 512`, `--auto-crop`. The batch took `11.81 s` for 12 pre-rendered pages. Quality scores come from the sequential run.
   - `ovisocr3_v0.1.1_alpha3_m5.json`: OvisOCR 3.0 `markdown`, 3-slot Metal, `q8_0` KV, `-ub 512`, `--auto-crop` (`31.91 s` 12p batch).
   - `ovisocr3_q4km_apple_silicon.json`: OvisOCR 3.0 `v0.1.1-alpha.1` `structured` + `markdown`, 2-slot Metal.
   - `mineru_4_5_6_apple_silicon_onnx.json`: MinerU 4.5.6 ONNX CPU (`flash`, `basic_auto`, `basic_ocr` + `--pages 2`).
@@ -37,10 +37,9 @@ Root `.gitignore` ignores `*.log`, so commit any regenerated `golden/sample_prof
 
 ## Reproduce
 
-```bash
-# Regenerate inputs and ground truth (requires Chrome/Chromium, npm ci, pypdfium2, pillow, numpy, reportlab)
-python3 scripts/generate_ocr_cases.py
+Run the benchmarks against the committed fixtures. To change the dataset, run `python3 scripts/generate_ocr_cases.py` in a separate checkout with Chrome or Chromium, npm dependencies, pypdfium2, pillow, numpy, and reportlab. The generator rewrites inputs and ground truth. Generated PDFs contain timestamps, so their hashes can differ between runs.
 
+```bash
 # OvisOCR 3.0 Metal evaluation
 ~/mineru-venv/bin/python scripts/eval_ocr.py \
   --engine ovis_ocr3 \

@@ -249,8 +249,9 @@ fn probe_setup_finder_path_spaces_quotes_broken_symlinks_and_mirrors() {
         assert!(plan.python_ok);
         assert_eq!(plan.python_bin.as_deref(), Some(tricky_py.as_path()));
         assert!(
-            plan.shell_command.contains("--clear"),
-            "missing --clear: {}",
+            plan.shell_command.contains("trap rollback EXIT")
+                && !plan.shell_command.contains("--clear"),
+            "installation must restore the previous environment on failure: {}",
             plan.shell_command
         );
         assert!(
@@ -351,7 +352,7 @@ fn probe_setup_target_venv_symlink_alias_exclusion_bug() {
             !picked_parent_canon.starts_with(&canon_venv),
             "BUG: resolve_install_command_spec selected interpreter inside target mineru-venv \
              ({picked:?}, canonical parent {picked_parent_canon:?} inside {canon_venv:?}); \
-             `--clear` will delete this interpreter before recreating the venv!"
+             the backup move would make this interpreter unavailable until rollback!"
         );
     }
 }

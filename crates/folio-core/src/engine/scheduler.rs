@@ -126,6 +126,15 @@ struct SchedulerInner {
 }
 
 impl SchedulerInner {
+    fn page_running(&self, book: &str, page: Option<u32>) -> bool {
+        page.is_some()
+            && self
+                .in_flight
+                .iter()
+                .filter_map(|id| self.jobs.get(id))
+                .any(|entry| entry.snapshot.book_id == book && entry.snapshot.page_idx == page)
+    }
+
     fn is_terminal(s: JobStatus) -> bool {
         matches!(
             s,
@@ -204,7 +213,7 @@ impl PriorityScheduler {
     pub fn submit(&self, spec: JobSpec) -> JobHandle {
         let (mut inner, now) = (self.lock_inner(), unix_now_ms());
         if let Some(ex) = inner.jobs.values_mut().find(|e| {
-            e.snapshot.status == JobStatus::Queued
+            matches!(e.snapshot.status, JobStatus::Queued | JobStatus::Running)
                 && !e.cancel_token.is_cancelled()
                 && e.snapshot.book_id == spec.book_id
                 && e.snapshot.page_idx == spec.page_idx
@@ -212,7 +221,8 @@ impl PriorityScheduler {
                 && e.snapshot.engine_id == spec.engine_id
                 && (spec.page_idx.is_some() || e.snapshot.kind == spec.kind)
         }) {
-            let upgraded = spec.priority < ex.snapshot.priority;
+            let upgraded =
+                ex.snapshot.status == JobStatus::Queued && spec.priority < ex.snapshot.priority;
             if upgraded {
                 ex.snapshot.priority = spec.priority;
                 ex.snapshot.updated_at_ms = now;
@@ -298,7 +308,11 @@ impl PriorityScheduler {
         let best_id = inner
             .jobs
             .values()
-            .filter(|e| e.snapshot.status == JobStatus::Queued && !e.cancel_token.is_cancelled())
+            .filter(|e| {
+                e.snapshot.status == JobStatus::Queued
+                    && !e.cancel_token.is_cancelled()
+                    && !inner.page_running(&e.snapshot.book_id, e.snapshot.page_idx)
+            })
             .min_by_key(|e| (e.snapshot.priority, e.snapshot.kind as u8, e.snapshot.seq))
             .map(|e| e.snapshot.id.clone())?;
         inner.claim_entry(&best_id, unix_now_ms())
@@ -337,6 +351,8 @@ impl PriorityScheduler {
                     && s.book_id == book_id
                     && s.engine_id == engine_id
                     && s.tier == Some(tier)
+                    && s.priority > JobPriority::P1VisiblePage
+                    && !inner.page_running(book_id, s.page_idx)
                     && p >= start_page)
                     .then(|| (p, s.priority, s.seq, s.id.clone()))
             })
@@ -378,12 +394,14 @@ impl PriorityScheduler {
     pub fn release_slot(&self, job_id: &str) -> bool {
         let mut inner = self.lock_inner();
         let removed = inner.in_flight.remove(job_id);
-        if removed
-            && inner
-                .jobs
-                .get(job_id)
-                .is_some_and(|e| SchedulerInner::is_terminal(e.snapshot.status))
-        {
+        if removed {
+            if let Some(entry) = inner.jobs.get_mut(job_id) {
+                if entry.snapshot.status == JobStatus::Running {
+                    entry.snapshot.status = JobStatus::Canceled;
+                    entry.snapshot.updated_at_ms = unix_now_ms();
+                    entry.cancel_token.cancel();
+                }
+            }
             inner.record_finished(job_id.into());
         }
         drop(inner);
@@ -467,6 +485,14 @@ impl PriorityScheduler {
     pub fn cancel_page_jobs(&self, book_id: &str, page_idx: u32) -> usize {
         self.cancel_matching(|s| s.book_id == book_id && s.page_idx == Some(page_idx))
     }
+    pub fn cancel_ocr_jobs(&self) -> usize {
+        self.cancel_matching(|s| {
+            matches!(
+                s.kind,
+                JobKind::FlashPreIndex | JobKind::StandardRefine | JobKind::AdvancedRefine
+            )
+        })
+    }
     pub fn get_job(&self, job_id: &str) -> Option<JobSnapshot> {
         self.lock_inner()
             .jobs
@@ -522,7 +548,7 @@ fn page_priority(page: u32, vis: &HashSet<u32>, empty: bool, radius: u32) -> Job
 fn submit_page_pass(
     scheduler: &PriorityScheduler,
     book_id: &str,
-    page_count: u32,
+    pages: impl Iterator<Item = u32>,
     visible_pages: &[u32],
     tier: ParseTier,
     engine_id: &str,
@@ -537,7 +563,7 @@ fn submit_page_pass(
         ParseTier::Advanced => JobKind::AdvancedRefine,
         _ => JobKind::StandardRefine,
     };
-    (0..page_count)
+    pages
         .map(|page| {
             let label = if tier == ParseTier::Flash {
                 format!("第 {} 页预索引（预览·待精排）", page + 1)
@@ -570,7 +596,7 @@ pub fn enqueue_flash_then_refine(
     let mut handles = submit_page_pass(
         scheduler,
         book_id,
-        page_count,
+        0..page_count,
         visible_pages,
         ParseTier::Flash,
         engine_id,
@@ -580,7 +606,7 @@ pub fn enqueue_flash_then_refine(
         handles.extend(submit_page_pass(
             scheduler,
             book_id,
-            page_count,
+            0..page_count,
             visible_pages,
             refine_tier,
             engine_id,
@@ -599,25 +625,51 @@ pub fn enqueue_pages_smart(
     engine_id: &str,
     is_pdf: bool,
 ) -> Vec<JobHandle> {
-    if is_pdf && engine_id == "mineru_local" && target_tier != ParseTier::Flash {
-        return enqueue_flash_then_refine(
-            scheduler,
-            book_id,
-            page_count,
-            visible_pages,
-            target_tier,
-            engine_id,
-        );
-    }
-    submit_page_pass(
+    enqueue_missing_pages(
         scheduler,
         book_id,
         page_count,
         visible_pages,
         target_tier,
         engine_id,
-        false,
+        is_pdf,
+        |_, _| true,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_missing_pages(
+    scheduler: &PriorityScheduler,
+    book_id: &str,
+    page_count: u32,
+    visible_pages: &[u32],
+    target_tier: ParseTier,
+    engine_id: &str,
+    is_pdf: bool,
+    missing: impl Fn(ParseTier, u32) -> bool,
+) -> Vec<JobHandle> {
+    let refine = is_pdf && engine_id == "mineru_local" && target_tier != ParseTier::Flash;
+    [ParseTier::Flash, target_tier][usize::from(!refine)..]
+        .iter()
+        .flat_map(|&tier| {
+            submit_page_pass(
+                scheduler,
+                book_id,
+                (0..page_count).filter(|&page| missing(tier, page)),
+                visible_pages,
+                tier,
+                engine_id,
+                refine,
+            )
+        })
+        .collect()
+}
+
+pub struct ParseCommit {
+    pub cancel: CancellationToken,
+    pub settings_key: String,
+    pub requested_tier: ParseTier,
+    pub manual: bool,
 }
 
 pub async fn persist_parsed_document(
@@ -625,8 +677,19 @@ pub async fn persist_parsed_document(
     doc: &ParsedDocument,
     raw_middle_json: &[u8],
 ) -> Result<usize, DbError> {
+    Ok(persist_parse_result(db, doc, raw_middle_json, None)
+        .await?
+        .unwrap_or_default())
+}
+
+pub async fn persist_parse_result(
+    db: &DbHandle,
+    doc: &ParsedDocument,
+    raw_middle_json: &[u8],
+    check: Option<ParseCommit>,
+) -> Result<Option<usize>, DbError> {
     if doc.pages.is_empty() && raw_middle_json.is_empty() {
-        return Ok(0);
+        return Ok(Some(0));
     }
     let (now, book_id, tier, engine_id, schema_version, pages, raw) = (
         unix_now_ms(),
@@ -684,17 +747,36 @@ pub async fn persist_parsed_document(
         .map_err(|e| DbError::ActorPanic(e.to_string()))??;
     let book_id = doc.doc_id.clone();
     db.call(move |conn| {
+        let canceled = || check.as_ref().is_some_and(|c| c.cancel.is_cancelled());
+        if canceled() {
+            return Ok(None);
+        }
         let tx = conn.transaction()?;
+        if let Some(c) = check.as_ref() {
+            let mut latest = tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM tasks WHERE book_id = ?1 AND page_idx = ?2 AND kind = 'ocr_completion' AND status = 'manual' AND payload_json = ?3)")?;
+            let meta = serde_json::to_string(&c.settings_key).map_err(|e| DbError::Json(e.to_string()))?;
+            for (page, _) in &prepared_pages {
+                if !c.manual && latest.query_row(params![book_id, page, meta], |r| r.get::<_, bool>(0))? {
+                    return Ok(None);
+                }
+                let request = c.requested_tier.as_str();
+                let id = format!("ocr-{book_id}-p{page}-{request}");
+                tx.prepare_cached("INSERT INTO tasks (id, kind, book_id, page_idx, status, payload_json, created_at, updated_at) VALUES (?1, 'ocr_completion', ?2, ?3, ?4, ?5, ?6, ?6) ON CONFLICT(id) DO UPDATE SET status = excluded.status, payload_json = excluded.payload_json, updated_at = excluded.updated_at")?
+                    .execute(params![id, book_id, page, if c.manual { "manual" } else { request }, meta, now])?;
+            }
+        }
         if let Some((pidx, tier, engine_id, schema_version, compressed)) = compressed_snapshot {
             tx.prepare_cached(
                 "INSERT INTO parse_snapshots (book_id, page_idx, tier, engine_id, schema_version, payload_zstd, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(book_id, page_idx, tier, engine_id) DO UPDATE SET schema_version = excluded.schema_version, payload_zstd = excluded.payload_zstd, updated_at = excluded.updated_at",
             )?.execute(params![book_id, pidx, tier, engine_id, schema_version, compressed, now])?;
         }
         replace_book_blocks_tx(&tx, &book_id, &prepared_pages)?;
+        if canceled() {
+            return Ok(None);
+        }
         tx.commit()?;
-        Ok(())
-    }).await?;
-    Ok(total_blocks)
+        Ok(Some(total_blocks))
+    }).await
 }
 
 #[cfg(test)]
@@ -1290,7 +1372,7 @@ mod tests {
             s_batch.submit(JobSpec {
                 book_id: "bm".into(),
                 page_idx: Some(p),
-                priority: JobPriority::P1VisiblePage,
+                priority: JobPriority::P3BackgroundIndex,
                 kind: JobKind::StandardRefine,
                 tier: Some(ParseTier::Standard),
                 engine_id: "mineru_local".into(),

@@ -15,9 +15,11 @@ use crate::core::http::HttpClient;
 use crate::core::types::{
     BlockType, DocumentBlock, NormalizedRect, ParseMode, ParseTier, ParsedDocument, ParsedPage,
 };
-use crate::providers::llm::{ChatMessage, ChatRequest, LlmGateway, SseLineReader, SseReadError};
+use crate::providers::llm::{
+    strip_sse_data_prefix, ChatMessage, ChatRequest, LlmGateway, SseLineReader, SseReadError,
+};
 use crate::providers::ocr::{
-    apply_source_transform_bbox, auto_crop_image_margins, ensure_ok_or_err,
+    apply_source_transform_bbox, auto_crop_image_margins, ensure_ok_or_err, is_placeholder_rect,
     localize_markdown_blocks_from_image_bytes, make_block, parse_block_type, read_bounded_body,
     send_cancellable_until, DocumentParser, OcrError, OcrRequest, MAX_HTTP_JSON_BYTES,
 };
@@ -330,11 +332,7 @@ impl VlmOcrDriver {
                 if bytes.starts_with(b"data:") {
                     let mut accum = String::new();
                     for line in String::from_utf8_lossy(&bytes).lines() {
-                        if let Some(p) = SseLineReader::<
-                            futures_util::stream::Empty<Result<Vec<u8>, String>>,
-                        >::strip_data_prefix(
-                            line.trim_end()
-                        ) {
+                        if let Some(p) = strip_sse_data_prefix(line.trim_end()) {
                             if consume_sse_data(p, &mut accum)? {
                                 break;
                             }
@@ -418,12 +416,7 @@ impl VlmOcrDriver {
             (VlmOutputFormat::OvisStructuredJson, true) | (VlmOutputFormat::OvisMarkdown, _) => {
                 let mut blks = parse_ovis_markdown_blocks(&req.doc_id, 0, &raw);
                 if let Some(tf) = crop_tf {
-                    for b in blks
-                        .iter_mut()
-                        .filter(|b| matches!(b.block_type, BlockType::Image | BlockType::Chart))
-                    {
-                        b.bbox = tf.map_rect_to_full_page(b.bbox);
-                    }
+                    tf.map_blocks_to_full_page(&mut blks);
                 }
                 if !skip_visual_bbox {
                     localize_markdown_blocks_from_image_bytes(&mut blks, req.file_bytes.as_slice());
@@ -443,7 +436,7 @@ impl VlmOcrDriver {
             }
         };
         if let Some(m) = pre_cropped.and_then(crop_rect_matrix) {
-            for b in &mut blocks {
+            for b in blocks.iter_mut().filter(|b| !is_placeholder_rect(b.bbox)) {
                 b.bbox = apply_source_transform_bbox(b.bbox, &m).unwrap_or(b.bbox);
             }
         }
@@ -1005,7 +998,7 @@ mod tests {
                 let resp_content = if idx == 0 {
                     r##"[{"bbox":[100,100,900,200],"category":"doc_title","content":"# Ovis Title"},{"bbox":[100,250,900,350],"category":"display_formula","content":"$$x^2 + y^2 = z^2$$"}]"##
                 } else {
-                    "# Fast Heading\n\nBody paragraph.\n\n<table><tr><td>C1</td><td>C2</td></tr></table>"
+                    "# Fast Heading\n\nBody paragraph.\n\n<table><tr><td>C1</td><td>C2</td></tr></table>\n\n<img src=\"images/bbox_200_500_600_750.jpg\" />"
                 };
                 let body =
                     json!({ "choices": [{ "message": { "content": resp_content } }] }).to_string();
@@ -1047,12 +1040,27 @@ mod tests {
         );
 
         let doc_std = drv
-            .parse(mk_req(ParseTier::Standard), &http, CancellationToken::new())
+            .parse_page_image(
+                mk_req(ParseTier::Standard),
+                &http,
+                CancellationToken::new(),
+                Some([0.2, 0.1, 0.8, 0.9]),
+                true,
+            )
             .await
             .unwrap();
-        assert_eq!(doc_std.pages[0].blocks.len(), 3);
-        assert_eq!(doc_std.pages[0].blocks[2].block_type, BlockType::Table);
-        assert_eq!(doc_std.pages[0].blocks[2].text, "C1 C2");
+        let blocks = &doc_std.pages[0].blocks;
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[2].block_type, BlockType::Table);
+        assert_eq!(blocks[2].text, "C1 C2");
+        let placeholder = NormalizedRect::new(0.05, 0.05, 0.95, 0.95).unwrap();
+        assert!(blocks[..3].iter().all(|block| block.bbox == placeholder));
+        let image = &blocks[3];
+        assert_eq!(image.block_type, BlockType::Image);
+        assert!((image.bbox.x0 - 0.32).abs() < 1e-6);
+        assert!((image.bbox.y0 - 0.50).abs() < 1e-6);
+        assert!((image.bbox.x1 - 0.56).abs() < 1e-6);
+        assert!((image.bbox.y1 - 0.70).abs() < 1e-6);
 
         srv.await.unwrap();
         let reqs = captured.lock().unwrap();

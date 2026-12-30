@@ -205,13 +205,17 @@ fn push_b<'a>(
     l.push(make_block(id, pi, i, s.0, s.1, s.2.into(), s.3));
     l.last_mut().unwrap()
 }
-fn finish(k: StructuredOcrKind, id: &str, g: Groups, d: &Dims, one: bool) -> ParsedDocument {
+fn finish(k: StructuredOcrKind, id: &str, mut g: Groups, d: &Dims, one: bool) -> ParsedDocument {
     let (eng, ver, mode) = k.meta();
+    let offset = u32::from(one);
+    for &page in d.keys() {
+        g.entry(page.saturating_sub(offset)).or_default();
+    }
     let pages = g
         .into_iter()
         .map(|(pi, blocks)| {
             let (width_pt, height_pt) = d
-                .get(&(pi + u32::from(one)))
+                .get(&(pi + offset))
                 .map_or((None, None), |&(w, h)| (Some(w as f32), Some(h as f32)));
             ParsedPage {
                 page_idx: pi,
@@ -400,10 +404,14 @@ fn norm(kind: StructuredOcrKind, id: &str, bytes: &[u8]) -> Result<ParsedDocumen
                     .get("bbox")
                     .ok_or_else(|| OcrError::Bbox("Reducto block 缺少 bbox".into()))?;
                 let [l, t, bw, bh] = ["left", "top", "width", "height"].map(|k| fv(bb, k, 0.0));
+                let page = bb["original_page"]
+                    .as_u64()
+                    .filter(|&page| page > 0)
+                    .unwrap_or_else(|| uv(bb, "page", 1));
                 push_b(
                     &mut g,
                     id,
-                    (uv(bb, "page", 1) as u32).saturating_sub(1),
+                    page.saturating_sub(1) as u32,
                     (
                         parse_block_type(sv(b, "type", "Text")),
                         rc([l, t, l + bw, t + bh])?,
@@ -759,6 +767,47 @@ mod tests {
             .iter()
             .any(|b| b.block_type != BlockType::Table && (b.text == "CellA" || b.text == "CellB")));
         assert!((azure.pages[0].blocks[0].bbox.x0 - 0.1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cloud_ocr_keeps_reported_empty_pages_and_uses_original_page_indices() {
+        let textin = json!({"result": {
+            "pages": [{"page_id":1}, {"page_id":2}, {"page_id":3}],
+            "detail": [{"page_id":3,"text":"third","position":[0.1,0.1,0.9,0.9]}]
+        }});
+        let azure = json!({"analyzeResult": {
+            "pages": [{"pageNumber":1}, {"pageNumber":2}, {"pageNumber":3}],
+            "paragraphs": [{"content":"third","boundingRegions":[
+                {"pageNumber":3,"polygon":[0.1,0.1,0.9,0.1,0.9,0.9,0.1,0.9]}
+            ]}]
+        }});
+        for doc in [
+            normalize_textin_xparse("t", textin.to_string().as_bytes()).unwrap(),
+            normalize_azure_v4("a", azure.to_string().as_bytes()).unwrap(),
+        ] {
+            let pages: Vec<_> = doc
+                .pages
+                .iter()
+                .map(|p| (p.page_idx, p.blocks.len()))
+                .collect();
+            assert_eq!(pages, [(0, 0), (1, 0), (2, 1)]);
+            assert_eq!(doc.pages[2].blocks[0].page_idx, 2);
+            assert_eq!(doc.pages[2].blocks[0].text, "third");
+        }
+    }
+
+    #[test]
+    fn reducto_uses_page_numbers_from_the_original_document() {
+        let doc = normalize_reducto_parse("r", br#"{"result":{"chunks":[{"blocks":[
+            {"type":"Text","content":"fourth","bbox":{"left":0.1,"top":0.1,"width":0.5,"height":0.1,"page":1,"original_page":4}},
+            {"type":"Text","content":"fifth","bbox":{"left":0.1,"top":0.1,"width":0.5,"height":0.1,"page":5}}
+        ]}]}}"#).unwrap();
+        let indices: Vec<_> = doc
+            .pages
+            .iter()
+            .map(|p| (p.page_idx, p.blocks[0].page_idx))
+            .collect();
+        assert_eq!(indices, [(3, 3), (4, 4)]);
     }
 
     #[test]

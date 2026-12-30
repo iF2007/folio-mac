@@ -45,6 +45,11 @@ pub struct KeyStatus {
 /// Storage backend for the single 256-bit Data Encryption Key (DEK).
 pub trait DekStore: Send + Sync {
     fn load_or_create_dek(&self) -> Result<[u8; DEK_LEN], SecretError>;
+
+    /// Read the current key without creating or replacing one.
+    fn load_dek(&self) -> Result<Option<[u8; DEK_LEN]>, SecretError> {
+        Ok(None)
+    }
 }
 
 /// Generate a cryptographically secure random 256-bit DEK.
@@ -128,6 +133,13 @@ impl InMemoryDekStore {
 }
 
 impl DekStore for InMemoryDekStore {
+    fn load_dek(&self) -> Result<Option<[u8; DEK_LEN]>, SecretError> {
+        self.inner
+            .lock()
+            .map(|guard| *guard)
+            .map_err(|_| SecretError::DekStore("锁已损坏".into()))
+    }
+
     fn load_or_create_dek(&self) -> Result<[u8; DEK_LEN], SecretError> {
         let mut guard = self
             .inner
@@ -206,9 +218,17 @@ fn ensure_parent_dir_private(parent: &Path) -> Result<(), std::io::Error> {
 }
 
 impl DekStore for FileDekStore {
+    fn load_dek(&self) -> Result<Option<[u8; DEK_LEN]>, SecretError> {
+        match read_existing_dek(&self.path) {
+            Ok(dek) => Ok(Some(dek)),
+            Err(SecretError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     fn load_or_create_dek(&self) -> Result<[u8; DEK_LEN], SecretError> {
-        if self.path.exists() {
-            return read_existing_dek(&self.path);
+        if let Some(dek) = self.load_dek()? {
+            return Ok(dek);
         }
 
         if let Some(parent) = self.path.parent() {
@@ -292,11 +312,7 @@ impl KeychainDekStore {
             account: account.into(),
         }
     }
-}
-
-#[cfg(target_os = "macos")]
-impl DekStore for KeychainDekStore {
-    fn load_or_create_dek(&self) -> Result<[u8; DEK_LEN], SecretError> {
+    fn read_dek(&self, create: bool) -> Result<Option<[u8; DEK_LEN]>, SecretError> {
         use keyring_core::Entry;
 
         let raw_store = apple_native_keyring_store::keychain::Store::new()
@@ -312,17 +328,29 @@ impl DekStore for KeychainDekStore {
                 }
                 let mut dek = [0u8; DEK_LEN];
                 dek.copy_from_slice(&bytes);
-                Ok(dek)
+                Ok(Some(dek))
             }
-            Err(keyring_core::Error::NoEntry) => {
+            Err(keyring_core::Error::NoEntry) if create => {
                 let dek = generate_dek();
                 entry
                     .set_secret(&dek)
                     .map_err(|e| SecretError::DekStore(e.to_string()))?;
-                Ok(dek)
+                Ok(Some(dek))
             }
+            Err(keyring_core::Error::NoEntry) => Ok(None),
             Err(e) => Err(SecretError::DekStore(e.to_string())),
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl DekStore for KeychainDekStore {
+    fn load_or_create_dek(&self) -> Result<[u8; DEK_LEN], SecretError> {
+        self.read_dek(true)?.ok_or(SecretError::DecryptFailed)
+    }
+
+    fn load_dek(&self) -> Result<Option<[u8; DEK_LEN]>, SecretError> {
+        self.read_dek(false)
     }
 }
 
@@ -349,6 +377,26 @@ impl SecretVault {
             db: tokio::sync::RwLock::new(db),
             dek,
         })
+    }
+
+    pub async fn open_existing(
+        db: DbHandle,
+        dek_store: &dyn DekStore,
+        ids: &[String],
+    ) -> Result<Self, SecretError> {
+        let dek = dek_store.load_dek()?.ok_or(SecretError::DecryptFailed)?;
+        let vault = Self {
+            db: tokio::sync::RwLock::new(db),
+            dek,
+        };
+        for id in ids {
+            match vault.get_key(id).await {
+                Ok(Some(_)) => return Ok(vault),
+                Err(e @ SecretError::Db(_)) => return Err(e),
+                _ => {}
+            }
+        }
+        Err(SecretError::DecryptFailed)
     }
 
     pub async fn replace_db(&self, new_db: DbHandle) {

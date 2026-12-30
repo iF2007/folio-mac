@@ -57,8 +57,8 @@ export function LibraryView({
         const active = (await ipc.listParseJobs()).filter((j) => j.status === 'queued' || j.status === 'running')
         if (cancelled) return
         setJobs(active)
-        if (active.length > 0) timer = setTimeout(() => void poll(), 2000)
-      } catch { /* non-fatal job queue probe */ }
+        timer = setTimeout(() => void poll(), active.length ? 2000 : 8000)
+      } catch { if (!cancelled) timer = setTimeout(() => void poll(), 8000) }
     }
     void poll()
     return () => { cancelled = true; if (timer) clearTimeout(timer) }
@@ -100,7 +100,7 @@ export function LibraryView({
       if (formatFilter === 'flash' && (tier !== 'flash' || fmt === 'epub')) return false
       return !q || b.title.toLowerCase().includes(q) || fmt.includes(q) || tier.includes(q)
     })
-    return [...list].sort((a, b) => sortOrder === 'title' ? a.title.localeCompare(b.title, 'zh-CN') : b.updated_at - a.updated_at)
+    return list.sort((a, b) => sortOrder === 'title' ? a.title.localeCompare(b.title, 'zh-CN') : b.updated_at - a.updated_at)
   }, [books, query, formatFilter, sortOrder])
 
   const handleCancelJob = async (jobId: string) => {
