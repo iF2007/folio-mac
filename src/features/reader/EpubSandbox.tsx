@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react'
+import { useI18n } from '@/lib/i18n'
 import { sanitizeHtml } from '@/lib/markdown'
 import type { SelectionAnchor } from './ReflowPane'
 
@@ -29,6 +30,7 @@ export function EpubSandbox({
   measureCh = 68,
   onSelectText,
 }: EpubSandboxProps) {
+  const { locale, t } = useI18n()
   const iframeRef = useRef<HTMLIFrameElement | null>(null)
 
   const srcDoc = useMemo(() => {
@@ -43,7 +45,7 @@ export function EpubSandbox({
         : '"SF Pro Text", "PingFang SC", -apple-system, sans-serif'
 
     return `<!doctype html>
-<html lang="zh-CN">
+<html lang="${locale}">
 <head>
 <meta charset="utf-8" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
@@ -85,7 +87,7 @@ ${safeBody}
 </script>
 </body>
 </html>`
-  }, [title, chapterHtml, theme, fontFamily, fontSizePx, lineHeight, measureCh])
+  }, [title, chapterHtml, theme, fontFamily, fontSizePx, lineHeight, measureCh, locale])
 
   useEffect(() => {
     function handleMessage(evt: MessageEvent) {
@@ -124,7 +126,7 @@ ${safeBody}
   return (
     <iframe
       ref={iframeRef}
-      title={`EPUB 沙箱预览：${title}`}
+      title={t.reader.epubIframeTitle(title)}
       sandbox="allow-scripts"
       referrerPolicy="no-referrer"
       srcDoc={srcDoc}

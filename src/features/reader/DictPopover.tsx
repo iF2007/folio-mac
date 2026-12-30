@@ -2,6 +2,7 @@ import { BookText, Sparkles, X } from 'lucide-react'
 import { useEffect, useRef } from 'react'
 import { Badge, StatusBadge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { useI18n } from '@/lib/i18n'
 import { sanitizeHtml } from '@/lib/markdown'
 
 export interface DictLookupResult {
@@ -32,6 +33,7 @@ export function DictPopover({
   onClose,
   onExplainWithCompanion,
 }: DictPopoverProps) {
+  const { t } = useI18n()
   const rootRef = useRef<HTMLDivElement | null>(null)
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
@@ -60,7 +62,7 @@ export function DictPopover({
     <div
       ref={rootRef}
       role="dialog"
-      aria-label="快速查词"
+      aria-label={t.dict.ariaLabel}
       data-testid="dict-popover"
       className="w-80 max-w-[calc(100vw-2rem)] rounded-lg border border-hairline bg-surface-elevated p-3 shadow-xl"
     >
@@ -75,7 +77,7 @@ export function DictPopover({
         <Button
           type="button" size="icon" variant="ghost"
           onClick={onClose}
-          aria-label="关闭词典"
+          aria-label={t.dict.closeAria}
           className="size-7 shrink-0"
         >
           <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -84,7 +86,7 @@ export function DictPopover({
 
       <div className="folio-scroll mt-2.5 max-h-56 overflow-y-auto text-xs leading-relaxed text-ink-secondary">
         {loading ? (
-          <StatusBadge state="working" label="正在查词…" role="status" />
+          <StatusBadge state="working" label={t.dict.loading} role="status" />
         ) : error ? (
           <p role="alert" className="text-danger wrap-anywhere">
             <StatusBadge state="error" iconOnly aria-hidden="true" className="mr-1.5 align-text-bottom" />{error}
@@ -96,7 +98,7 @@ export function DictPopover({
           />
         ) : (
           <div className="space-y-2.5">
-            <p className="text-ink-muted">本地词典未找到释义。</p>
+            <p className="text-ink-muted">{t.dict.notFound}</p>
             <Button
               size="sm"
               variant="secondary"
@@ -104,7 +106,7 @@ export function DictPopover({
               className="w-full"
             >
               <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-              用伴读解释
+              {t.dict.explainWithCompanion}
             </Button>
           </div>
         )}

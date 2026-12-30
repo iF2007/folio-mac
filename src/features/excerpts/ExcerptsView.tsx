@@ -8,7 +8,7 @@ import { EmptyState } from '@/components/ui/empty-state'
 import { Input, Textarea } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
 import { Tooltip } from '@/components/ui/tooltip'
-import { SECTION_EMPTY_STATES } from '@/lib/copy'
+import { useI18n } from '@/lib/i18n'
 import type { BookRecord, ExcerptRecord } from '@/lib/ipc'
 
 interface ExcerptsViewProps {
@@ -21,6 +21,8 @@ interface ExcerptsViewProps {
 }
 
 export function ExcerptsView({ excerpts, books, onJumpToExcerpt, onSaveNote, onDeleteExcerpt, onExportMarkdown, onOpenReader }: ExcerptsViewProps) {
+  const { t } = useI18n()
+  const ex = t.excerpts
   const [bookFilter, setBookFilter] = useState('all')
   const [query, setQuery] = useState('')
   const [editingId, setEditingId] = useState<string | null>(null)
@@ -28,13 +30,13 @@ export function ExcerptsView({ excerpts, books, onJumpToExcerpt, onSaveNote, onD
   const [pendingDelete, setPendingDelete] = useState<ExcerptRecord | null>(null)
 
   const booksById = useMemo(() => new Map(books.map((b) => [b.id, b])), [books])
-  const location = (exc: ExcerptRecord) => `第 ${exc.page_idx + 1} ${booksById.get(exc.book_id)?.file_format.toLowerCase() === 'epub' ? '章' : '页'}`
+  const location = (exc: ExcerptRecord) => ex.location(exc.page_idx + 1, booksById.get(exc.book_id)?.file_format.toLowerCase() === 'epub')
   const targetBookId = bookFilter === 'all' ? null : bookFilter
   const bookScopedCount = useMemo(
     () => (targetBookId ? excerpts.filter((e) => e.book_id === targetBookId).length : excerpts.length),
     [excerpts, targetBookId],
   )
-  const selectedBookTitle = targetBookId ? booksById.get(targetBookId)?.title ?? '所选文档' : null
+  const selectedBookTitle = targetBookId ? booksById.get(targetBookId)?.title ?? ex.selectedDoc : null
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     return excerpts.filter((e) => (bookFilter === 'all' || e.book_id === bookFilter) && (!q
@@ -44,31 +46,31 @@ export function ExcerptsView({ excerpts, books, onJumpToExcerpt, onSaveNote, onD
   }, [excerpts, bookFilter, query, booksById])
 
   const handleCopyQuote = async (text: string) => {
-    try { await navigator.clipboard.writeText(text); toast.success('已复制摘录') } catch { toast.error('无法访问剪贴板') }
+    try { await navigator.clipboard.writeText(text); toast.success(ex.copiedQuote) } catch { toast.error(ex.copyFailed) }
   }
-  const emptyMeta = SECTION_EMPTY_STATES.excerpts
+  const emptyMeta = t.emptyStates.excerpts
   const exportTip = bookScopedCount === 0
-    ? '当前范围暂无可导出的摘录'
-    : selectedBookTitle ? `导出《${selectedBookTitle}》的 ${bookScopedCount} 条摘录` : `导出全部文档的 ${bookScopedCount} 条摘录`
+    ? ex.exportEmptyTip
+    : selectedBookTitle ? ex.exportBookTip(selectedBookTitle, bookScopedCount) : ex.exportAllTip(bookScopedCount)
 
   return (
     <section className="mx-auto flex w-full max-w-4xl flex-1 flex-col gap-3.5 pb-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="space-y-1">
-          <h1 className="text-lg font-semibold tracking-tight text-ink">摘录</h1>
-          {excerpts.length > 0 && <p className="text-xs text-ink-secondary tabular-nums">共 {excerpts.length} 条</p>}
+          <h1 className="text-lg font-semibold tracking-tight text-ink">{ex.heading}</h1>
+          {excerpts.length > 0 && <p className="text-xs text-ink-secondary tabular-nums">{ex.count(excerpts.length)}</p>}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" aria-hidden="true" />
-            <Input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索摘录或备注" aria-label="搜索摘录"
+            <Input type="search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder={ex.searchPlaceholder} aria-label={ex.searchAria}
               className="w-44 bg-surface pl-8" />
           </div>
-          <Select ariaLabel="按文档筛选摘录" className="max-w-[200px]" value={bookFilter}
-            options={[{ value: 'all', label: '全部文档' }, ...books.map((b) => ({ value: b.id, label: b.title }))]} onValueChange={setBookFilter} />
+          <Select ariaLabel={ex.filterAria} className="max-w-[200px]" value={bookFilter}
+            options={[{ value: 'all', label: ex.allBooks }, ...books.map((b) => ({ value: b.id, label: b.title }))]} onValueChange={setBookFilter} />
           <Tooltip content={exportTip} side="bottom">
             <Button variant="secondary" data-testid="export-excerpts-btn" onClick={() => onExportMarkdown(targetBookId)} disabled={bookScopedCount === 0}>
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />{targetBookId ? '导出当前文档 Markdown' : '导出全部 Markdown'}
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />{targetBookId ? ex.exportCurrent : ex.exportAll}
             </Button>
           </Tooltip>
         </div>
@@ -76,8 +78,8 @@ export function ExcerptsView({ excerpts, books, onJumpToExcerpt, onSaveNote, onD
 
       {filtered.length === 0 ? (
         <EmptyState icon={<Highlighter className="h-5 w-5" aria-hidden="true" />}
-          heading={excerpts.length === 0 ? '尚无摘录记录' : '无匹配摘录'}
-          description={excerpts.length === 0 ? emptyMeta.description : query.trim() ? '清除搜索或更换文档。' : '当前文档暂无摘录。'}
+          heading={excerpts.length === 0 ? ex.emptyHeading : ex.noMatchHeading}
+          description={excerpts.length === 0 ? emptyMeta.description : query.trim() ? ex.noMatchSearch : ex.noMatchBook}
           actions={excerpts.length === 0 ? <Button variant="secondary" onClick={onOpenReader}>{emptyMeta.actionLabel}</Button> : undefined} />
       ) : (
         <div className="space-y-2.5">
@@ -86,27 +88,27 @@ export function ExcerptsView({ excerpts, books, onJumpToExcerpt, onSaveNote, onD
               <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5">
                 <div className="flex min-w-0 items-center gap-2">
                   <Badge tone="amber">{location(exc)}</Badge>
-                  <span className="truncate text-xs font-medium text-ink-secondary">{booksById.get(exc.book_id)?.title ?? '文档'}</span>
+                  <span className="truncate text-xs font-medium text-ink-secondary">{booksById.get(exc.book_id)?.title ?? ex.docFallback}</span>
                 </div>
                 <div className="flex items-center gap-1">
-                  <Button size="sm" variant="ghost" onClick={() => onJumpToExcerpt(exc)}><ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />定位原文</Button>
-                  <Button size="sm" variant="ghost" aria-label="复制摘录" onClick={() => void handleCopyQuote(exc.quote_text)}><Copy className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" /></Button>
+                  <Button size="sm" variant="ghost" onClick={() => onJumpToExcerpt(exc)}><ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />{ex.jumpToSource}</Button>
+                  <Button size="sm" variant="ghost" aria-label={ex.copyQuoteAria} onClick={() => void handleCopyQuote(exc.quote_text)}><Copy className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" /></Button>
                   {onSaveNote && (
-                    <Button size="sm" variant="ghost" aria-label="编辑备注" onClick={() => { setEditingId(exc.id); setNoteDraft(exc.note_text) }}>
+                    <Button size="sm" variant="ghost" aria-label={ex.editNoteAria} onClick={() => { setEditingId(exc.id); setNoteDraft(exc.note_text) }}>
                       <Pencil className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
                     </Button>
                   )}
-                  <Button size="sm" variant="ghost" aria-label="删除摘录" onClick={() => setPendingDelete(exc)}><Trash2 className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" /></Button>
+                  <Button size="sm" variant="ghost" aria-label={ex.deleteAria} onClick={() => setPendingDelete(exc)}><Trash2 className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" /></Button>
                 </div>
               </div>
               <blockquote className="break-words border-l-2 border-amber-highlight pl-3 text-sm leading-relaxed text-ink">{exc.quote_text}</blockquote>
               {editingId === exc.id ? (
                 <div className="mt-3 space-y-2">
-                  <Textarea rows={2} autoFocus value={noteDraft} onChange={(e) => setNoteDraft(e.target.value)} placeholder="填写阅读备注…" aria-label="摘录备注输入"
+                  <Textarea rows={2} autoFocus value={noteDraft} onChange={(e) => setNoteDraft(e.target.value)} placeholder={ex.notePlaceholder} aria-label={ex.noteAria}
                     className="bg-canvas" />
                   <div className="flex justify-end gap-1.5">
-                    <Button size="sm" variant="ghost" onClick={() => setEditingId(null)}>取消</Button>
-                    <Button size="sm" variant="default" onClick={() => { void onSaveNote?.(exc, noteDraft.trim()); setEditingId(null) }}>保存备注</Button>
+                    <Button size="sm" variant="ghost" onClick={() => setEditingId(null)}>{t.common.cancel}</Button>
+                    <Button size="sm" variant="default" onClick={() => { void onSaveNote?.(exc, noteDraft.trim()); setEditingId(null) }}>{ex.saveNote}</Button>
                   </div>
                 </div>
               ) : exc.note_text.trim() ? (
@@ -118,8 +120,8 @@ export function ExcerptsView({ excerpts, books, onJumpToExcerpt, onSaveNote, onD
       )}
 
       <ConfirmDialog open={Boolean(pendingDelete)} onOpenChange={(open) => { if (!open) setPendingDelete(null) }}
-        title="确认删除摘录？" description={pendingDelete ? `将永久删除${location(pendingDelete)}的这条摘录及备注。` : ''}
-        confirmLabel="删除摘录" cancelLabel="保留" onConfirm={() => { if (pendingDelete) onDeleteExcerpt(pendingDelete.id) }} />
+        title={ex.deleteTitle} description={pendingDelete ? ex.deleteDesc(location(pendingDelete)) : ''}
+        confirmLabel={ex.deleteConfirm} cancelLabel={t.common.keep} onConfirm={() => { if (pendingDelete) onDeleteExcerpt(pendingDelete.id) }} />
     </section>
   )
 }

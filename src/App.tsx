@@ -1,6 +1,7 @@
 import { BookOpen, Highlighter, Library, Monitor, Moon, Settings, Sun } from 'lucide-react'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Toaster, toast } from 'sonner'
+import { LanguageSwitcher } from '@/components/LanguageSwitcher'
 import { QuickRoutingPopover } from '@/components/QuickRoutingPopover'
 import { Button } from '@/components/ui/button'
 import { StatusBadge } from '@/components/ui/badge'
@@ -13,7 +14,8 @@ import type { DictLookupResult } from '@/features/reader/DictPopover'
 import type { PdfCrop } from '@/features/reader/OriginalPdfPane'
 import { createDefaultAppSettings, FALLBACK_PRESETS, FALLBACK_PROVIDERS, mergeRouteUpdate } from '@/features/settings/defaults'
 import { formatRegionLabel } from '@/lib/bbox'
-import { APP_TITLE, NAV_ITEMS, PREVIEW_MODE_NOTICE, SECTION_EMPTY_STATES, STATUS_COPY, THEME_LABELS, type NavSection, type ServiceHubTab } from '@/lib/copy'
+import { type NavSection, type ServiceHubTab } from '@/lib/copy'
+import { I18nProvider, loadStoredLocale, normalizeLocale, useI18n, type Locale } from '@/lib/i18n'
 import {
   applyPresetToConfig, bindTauriEvent, cleanLookupPhrase, DEFAULT_TYPOGRAPHY,
   hasLocalMineruOcrRoute, hasLocalOvisOcrRoute, ipc, ipcErrorMessage, isCustomCloudGatewayId,
@@ -39,6 +41,7 @@ const SetupDialog = lazy(() => import('@/features/setup/SetupDialog').then((m) =
 const NAV_ICONS: Record<NavSection, typeof Library> = { library: Library, reader: BookOpen, excerpts: Highlighter, settings: Settings }
 const THEME_CYCLE: ThemeMode[] = ['dark', 'light', 'system']
 const THEME_ICONS: Record<ThemeMode, typeof Moon> = { dark: Moon, light: Sun, system: Monitor }
+const NAV_ORDER: ReadonlyArray<NavSection> = ['library', 'reader', 'excerpts', 'settings']
 const CLOUD_REQUEST_CANCELLED = '已取消本次请求'
 const isEpubBook = (book: Pick<BookRecord, 'file_format'> | null | undefined) => book?.file_format.toLowerCase() === 'epub'
 const isPdfBook = (book: Pick<BookRecord, 'file_format'> | null | undefined) => book?.file_format.toLowerCase() === 'pdf'
@@ -68,15 +71,6 @@ const DISABLED_OCR_DESCRIPTOR: OcrEngineDescriptor = {
   allowed_dpi_values: [], supports_mineru_window_tuning: false, manages_local_process: false, runtime_summary: 'OCR 解析路由已关闭',
 }
 
-function formatChatRouteLabel(settings: AppSettings): string {
-  const chatRoute = settings.service_hub.routes.find((r) => r.capability === 'chat')
-  if (!chatRoute?.enabled) return '未启用'
-  const effectiveModel =
-    chatRoute.model_id?.trim() ||
-    (chatRoute.provider_id ? settings.service_hub.provider_overrides?.[chatRoute.provider_id]?.default_model?.trim() : null)
-  return `${chatRoute.provider_id ?? '未指定'} · ${effectiveModel || '默认'}`
-}
-
 function computeTranslationRouteKey(settings: AppSettings | null): string {
   if (!settings) return ''
   const hub = settings.service_hub
@@ -91,6 +85,20 @@ function computeTranslationRouteKey(settings: AppSettings | null): string {
 const setupSyncKey = (s: AppSettings) => `${hasLocalMineruOcrRoute(s.service_hub) ? '1' : '0'}::${s.service_hub.model_dir}::${s.setup?.pack_choice ?? ''}`
 
 export function App() {
+  const [locale, setLocale] = useState<Locale>(() => loadStoredLocale())
+  return (
+    <I18nProvider locale={locale} onLocaleChange={setLocale}>
+      <AppShell onLocaleStateSync={setLocale} />
+    </I18nProvider>
+  )
+}
+
+function AppShell({ onLocaleStateSync }: { onLocaleStateSync: (next: Locale) => void }) {
+  const { locale, t } = useI18n()
+  const a = t.app
+  const tRef = useRef(t); tRef.current = t
+  const localeRef = useRef(locale); localeRef.current = locale
+  const userChangedLocaleRef = useRef(false)
   const desktopConnected = isTauriRuntime()
   const [activeNav, setActiveNav] = useState<NavSection>('library')
   const [settingsTab, setSettingsTab] = useState<ServiceHubTab>('overview')
@@ -184,8 +192,16 @@ export function App() {
   const setAppSettingsState = useCallback((next: AppSettings) => { appSettingsRef.current = next; setAppSettings(next) }, [])
   const applySetupStatus = useCallback((next: SetupStatus) => { setSetupStatus(next); setMineruReachable(next.mineru_reachable) }, [])
   const showError = useCallback((msg: string) => { toast.error(msg) }, [])
+  const formatChatRouteLabel = useCallback((settings: AppSettings): string => {
+    const chatRoute = settings.service_hub.routes.find((r) => r.capability === 'chat')
+    if (!chatRoute?.enabled) return tRef.current.app.chatNotEnabled
+    const effectiveModel =
+      chatRoute.model_id?.trim() ||
+      (chatRoute.provider_id ? settings.service_hub.provider_overrides?.[chatRoute.provider_id]?.default_model?.trim() : null)
+    return `${chatRoute.provider_id ?? tRef.current.app.chatUnspecified} · ${effectiveModel || tRef.current.app.chatDefaultModel}`
+  }, [])
   const runDesktopAction = useCallback(
-    (fn: () => Promise<void>, errMsg: string, previewNotice: string | null = PREVIEW_MODE_NOTICE) =>
+    (fn: () => Promise<void>, errMsg: string, previewNotice: string | null = tRef.current.common.previewModeNotice) =>
       runWithErrorToast(fn, errMsg, showError, { requireDesktop: true, onPreview: () => { if (previewNotice) toast.info(previewNotice) } }),
     [showError],
   )
@@ -262,13 +278,13 @@ export function App() {
     const customCloudModels = isCustomCloudGatewayId(chatPid) ? (settings.service_hub.custom_cloud_gateways?.find((gw) => gw.id === chatPid)?.default_models ?? []) : []
     const needsModel = Boolean((chatPid === 'custom_local' || (isCustomCloudGatewayId(chatPid) && customCloudModels.length === 0)) && !chatRoute?.model_id?.trim() && !overrideDefault)
     setChatModelConfigured(Boolean(chatRoute?.enabled && chatRoute.target !== 'disabled' && chatPid && !needsModel))
-  }, [setAppSettingsState])
+  }, [setAppSettingsState, formatChatRouteLabel])
 
   const applyChatReadiness = useCallback((readiness: ChatReadinessStatus, settings?: AppSettings | null) => {
     setChatModelConfigured(readiness.configured)
     if (readiness.configured && readiness.provider_id && readiness.model_id) setChatModelLabel(`${readiness.provider_id} · ${readiness.model_id}`)
     else if (settings) setChatModelLabel(formatChatRouteLabel(settings))
-  }, [])
+  }, [formatChatRouteLabel])
 
   const refreshChatModelConfigured = useCallback(async (settings?: AppSettings) => {
     if (!desktopConnected) return
@@ -326,17 +342,17 @@ export function App() {
     if (!desktopConnected || updateInstalling) return
     automaticUpdateRef.current = automatic
     setUpdateInstalling(true); setUpdateFailure(null); setUpdateProgress(null)
-    if (automatic) toast.info(`发现新版本 ${tag ?? ''}，正在后台下载并准备更新…`, { id: 'app-update-progress' })
+    if (automatic) toast.info(tRef.current.app.autoUpdateToast(tag ?? ''), { id: 'app-update-progress' })
     try { await ipc.installAppUpdate(tag) }
     catch (err: unknown) {
-      const msg = ipcErrorMessage(err, '下载或安装更新失败。')
+      const msg = ipcErrorMessage(err, tRef.current.app.installUpdateError)
       setUpdateProgress(null); setUpdateFailure({ stage: 'install', message: msg })
       if (automatic) toast.error(msg, { id: 'app-update-progress' })
     } finally { setUpdateInstalling(false) }
   }, [desktopConnected, updateInstalling])
 
   const handleCheckUpdate = useCallback(async (automatic = false) => {
-    if (!desktopConnected) { if (!automatic) toast.info(PREVIEW_MODE_NOTICE); return }
+    if (!desktopConnected) { if (!automatic) toast.info(tRef.current.common.previewModeNotice); return }
     if (updateChecking) return
     setUpdateChecking(true); setUpdateFailure(null); setUpdateProgress(null)
     try {
@@ -346,7 +362,7 @@ export function App() {
         void handleInstallUpdate(res.latest_tag, true)
       }
     } catch (err: unknown) {
-      if (!automatic) setUpdateFailure({ stage: 'check', message: ipcErrorMessage(err, '检查更新失败。') })
+      if (!automatic) setUpdateFailure({ stage: 'check', message: ipcErrorMessage(err, tRef.current.app.checkUpdateError) })
     } finally { setUpdateChecking(false) }
   }, [desktopConnected, updateChecking, handleInstallUpdate])
   const handleCheckUpdateRef = useRef(handleCheckUpdate); handleCheckUpdateRef.current = handleCheckUpdate
@@ -380,7 +396,7 @@ export function App() {
     clearAttachments(); resetCompanionConversation()
   }, [clearAttachments, resetCompanionConversation])
 
-  const handleOpenReleasePage = useCallback((url: string) => runDesktopAction(() => ipc.openReleasePage(url), '打开说明页失败。'), [runDesktopAction])
+  const handleOpenReleasePage = useCallback((url: string) => runDesktopAction(() => ipc.openReleasePage(url), tRef.current.app.openReleaseError), [runDesktopAction])
 
   useEffect(() => {
     if (!desktopConnected) return
@@ -421,23 +437,24 @@ export function App() {
       if (cancelled) return null
       let notice: string | null = null
       if (bRes.status === 'fulfilled') setBooks(bRes.value)
-      else notice = ipcErrorMessage(bRes.reason, '读取资源库失败。')
+      else notice = ipcErrorMessage(bRes.reason, tRef.current.app.readLibraryError)
       if (eRes.status === 'fulfilled') setExcerpts(eRes.value)
       setNativePdfAvailable(pdfRes.status === 'fulfilled' ? pdfRes.value : false)
       if (iRes.status === 'fulfilled') { setOfflineLock(iRes.value.offline_lock); setAppVersion(iRes.value.version) }
-      else notice = ipcErrorMessage(iRes.reason, '读取应用状态失败。')
+      else notice = ipcErrorMessage(iRes.reason, tRef.current.app.readAppInfoError)
       let settings: AppSettings | null = null
       if (sRes.status === 'fulfilled') {
         settings = appSettingsRef.current ?? sRes.value
         setupSyncKeyRef.current = setupSyncKey(settings)
         syncSettingsSummary(settings)
         setTheme(settings.theme)
+        if (settings.locale && !userChangedLocaleRef.current) onLocaleStateSync(normalizeLocale(settings.locale))
         if (hasLocalOvisOcrRoute(settings.service_hub)) void refreshOvisOcr3Installed()
         if (!startupUpdateCheckedRef.current && !settings.service_hub.offline_lock && settings.updates?.auto_check !== false) {
           startupUpdateCheckedRef.current = true
           void handleCheckUpdateRef.current(true)
         }
-      } else notice = ipcErrorMessage(sRes.reason, '读取设置失败。')
+      } else notice = ipcErrorMessage(sRes.reason, tRef.current.app.readSettingsError)
       if (notice) setIpcNotice(notice)
       return settings
     })
@@ -463,7 +480,7 @@ export function App() {
       })
       .catch(() => { if (!cancelled) setMineruReachable(null) })
     return () => { cancelled = true }
-  }, [desktopConnected, syncSettingsSummary, applyChatReadiness, applySetupStatus, refreshOvisOcr3Installed, saveSettings])
+  }, [desktopConnected, syncSettingsSummary, applyChatReadiness, applySetupStatus, refreshOvisOcr3Installed, saveSettings, onLocaleStateSync])
 
   useEffect(() => {
     if (!desktopConnected) return
@@ -545,7 +562,7 @@ export function App() {
       owner.search = null
       if (owner === bookBlocksRef.current) {
         setBookSearchStatus('failed')
-        toast.error(ipcErrorMessage(err, '读取全文搜索内容失败。'))
+        toast.error(ipcErrorMessage(err, tRef.current.app.readSearchError))
       }
     })
   }, [desktopConnected, nativePdfAvailable, publishBookBlocks, readBookIndex])
@@ -631,7 +648,7 @@ export function App() {
       const [loadedBooks, loadedExcerpts, settings] = await Promise.all([ipc.listBooks(), ipc.listExcerpts(), ipc.getSettings()])
       setBooks(loadedBooks); setExcerpts(loadedExcerpts); syncSettingsSummary(settings)
       resetBookContext(null); setActiveNav('library')
-    }, '恢复后刷新资源库失败。', null),
+    }, tRef.current.app.refreshAfterRestoreError, null),
     [runDesktopAction, syncSettingsSummary, resetBookContext],
   )
 
@@ -640,14 +657,14 @@ export function App() {
     const isCurrentPage = () => owner === bookBlocksRef.current && seq === pageSeqRef.current
     await Promise.allSettled([
       readPageBlocks(book, page, owner).catch((err: unknown) => {
-        if (isCurrentPage()) toast.error(ipcErrorMessage(err, '读取文档内容失败。'))
+        if (isCurrentPage()) toast.error(ipcErrorMessage(err, tRef.current.app.readBlocksError))
       }),
       ipc.listPageSnapshots(book.id, page).then((rows) => { if (isCurrentPage()) setSnapshots(rows) }),
       ...(isEpubBook(book) ? [ipc.getEpubChapter(book.id, page).then((chapter) => {
         if (!isCurrentPage()) return
         setEpubHtml(chapter.html)
         setActiveBook((prev) => prev && prev.page_count !== chapter.page_count ? { ...prev, page_count: chapter.page_count } : prev)
-      }).catch((err: unknown) => { if (isCurrentPage()) toast.error(ipcErrorMessage(err, '读取 EPUB 章节失败。')) })] : []),
+      }).catch((err: unknown) => { if (isCurrentPage()) toast.error(ipcErrorMessage(err, tRef.current.app.readEpubError)) })] : []),
     ])
   }, [readPageBlocks])
 
@@ -666,12 +683,20 @@ export function App() {
 
   const handleTypographyChange = useCallback((patch: Partial<ReaderTypography>) => {
     void saveSettings((current) => ({ ...current, typography: { ...current.typography, ...patch } }))
-      .catch((err: unknown) => toast.error(ipcErrorMessage(err, '保存排版设置失败。')))
+      .catch((err: unknown) => toast.error(ipcErrorMessage(err, tRef.current.app.saveTypographyError)))
   }, [saveSettings])
 
-  const handleSetTheme = useCallback((theme: ThemeMode) => {
-    setTheme(theme); void saveSettings((current) => ({ ...current, theme })).catch(() => {})
+  const handleSetTheme = useCallback((nextTheme: ThemeMode) => {
+    setTheme(nextTheme); void saveSettings((current) => ({ ...current, theme: nextTheme })).catch(() => {})
   }, [saveSettings])
+  const handleSetLocale = useCallback((nextLocale: Locale) => {
+    const normalized = normalizeLocale(nextLocale)
+    userChangedLocaleRef.current = true
+    onLocaleStateSync(normalized)
+    if (!desktopConnected) return
+    void saveSettings((current) => ({ ...current, locale: normalized }))
+      .catch((err: unknown) => toast.error(ipcErrorMessage(err, tRef.current.app.saveLocaleError)))
+  }, [desktopConnected, onLocaleStateSync, saveSettings])
   const handleCycleTheme = useCallback(() => handleSetTheme(THEME_CYCLE[(THEME_CYCLE.indexOf(theme) + 1) % THEME_CYCLE.length]), [theme, handleSetTheme])
   const openBookInReader = useCallback((book: BookRecord) => { void loadBookContext(book, book.last_page_idx); setActiveNav('reader') }, [loadBookContext])
 
@@ -679,24 +704,24 @@ export function App() {
     const created = await ipc.importBook(filePath)
     setBooks((prev) => [created, ...prev.filter((b) => b.id !== created.id)])
     setActiveNav('reader'); await loadBookContext(created, 0)
-  }, '导入文档失败。'), [runDesktopAction, loadBookContext])
+  }, tRef.current.app.importError), [runDesktopAction, loadBookContext])
 
   const handleImportBook = useCallback(() => runDesktopAction(async () => {
     const { open: openDialog } = await import('@tauri-apps/plugin-dialog')
-    const selected = await openDialog({ multiple: false, filters: [{ name: '文档', extensions: ['pdf', 'epub', 'png', 'jpg', 'jpeg', 'webp'] }] })
+    const selected = await openDialog({ multiple: false, filters: [{ name: tRef.current.systemTools.dialogFilters.docs, extensions: ['pdf', 'epub', 'png', 'jpg', 'jpeg', 'webp'] }] })
     if (selected && !Array.isArray(selected)) await handleImportPath(selected)
-  }, '导入文档失败。', '浏览器预览模式：导入本地 PDF / EPUB / 图片需在桌面端执行。'), [runDesktopAction, handleImportPath])
+  }, tRef.current.app.importError, tRef.current.app.importPreview), [runDesktopAction, handleImportPath])
 
   const handleToggleSplitPip = useCallback(() => {
     const current = activeBookRef.current
-    if (isEpubBook(current)) { toast.info('EPUB 文档使用单栏阅读，无需分屏或画中画。'); return }
+    if (isEpubBook(current)) { toast.info(tRef.current.app.epubNoSplitPip); return }
     if (activeNavRef.current !== 'reader') { if (!current) return; setActiveNav('reader') }
     handleTypographyChange({ view_mode: typographyRef.current.view_mode === 'split' ? 'pip' : 'split' })
   }, [handleTypographyChange])
 
   const handleToggleBilingual = useCallback(() => {
-    if (isEpubBook(activeBookRef.current)) { toast.info('EPUB 章节暂不支持交错双语模式。'); return }
-    if (!bilingualEnabled && blocks.length === 0) { toast.info('当前文档还没有可翻译的文本。扫描件需要先完成解析。'); return }
+    if (isEpubBook(activeBookRef.current)) { toast.info(tRef.current.app.epubNoBilingual); return }
+    if (!bilingualEnabled && blocks.length === 0) { toast.info(tRef.current.app.noTranslatableText); return }
     setBilingualEnabled((v) => !v)
   }, [bilingualEnabled, blocks.length])
 
@@ -719,7 +744,7 @@ export function App() {
     try {
       await saveSettings((current) => ({ ...current, service_hub: { ...current.service_hub, offline_lock: checked } }),
         async (next) => ({ ...next, service_hub: { ...next.service_hub, offline_lock: await ipc.setOfflineLock(checked) } }))
-    } catch (err: unknown) { toast.error(ipcErrorMessage(err, '更新离线锁失败。')) }
+    } catch (err: unknown) { toast.error(ipcErrorMessage(err, a.updateOfflineLockError)) }
   }
 
   async function handleApplyPreset(presetId: PresetId) {
@@ -727,13 +752,13 @@ export function App() {
     if (!desktopConnected) {
       const current = appSettingsRef.current ?? createDefaultAppSettings(activePreset)
       syncSettingsSummary({ ...current, service_hub: applyPresetToConfig(current.service_hub, FALLBACK_PRESETS[presetId], presetId) })
-      toast.success('已切换场景预设（预览模式）'); return
+      toast.success(a.presetSwitchedPreview); return
     }
     await runSafe(async () => {
       const bundle = await ipc.getPresets()
       await saveSettings((current) => ({ ...current, service_hub: applyPresetToConfig(current.service_hub, bundle[presetId], presetId) }))
-      toast.success('已切换场景预设')
-    }, '切换预设失败。')
+      toast.success(a.presetSwitched)
+    }, a.switchPresetError)
   }
 
   const handleDeleteBook = (bookId: string) => runSafe(async () => {
@@ -741,7 +766,7 @@ export function App() {
     setBooks((prev) => prev.filter((b) => b.id !== bookId))
     setExcerpts((prev) => prev.filter((e) => e.book_id !== bookId))
     if (activeBookRef.current?.id === bookId) resetBookContext(null)
-  }, '删除文档失败。')
+  }, a.deleteBookError)
 
   async function handleChangePage(nextPage: number) {
     const targetBook = activeBookRef.current
@@ -770,7 +795,7 @@ export function App() {
     try {
       await saveSettings((current) => ({ ...current, service_hub: mergeRouteUpdate(current.service_hub, capability, nextRoute, ocrDescriptors) }))
       return true
-    } catch (err: unknown) { toast.error(ipcErrorMessage(err, '更新能力路由失败。')); return false }
+    } catch (err: unknown) { toast.error(ipcErrorMessage(err, tRef.current.app.updateRouteError)); return false }
     finally { if (desktopConnected) setQuickRoutingSaving(false) }
   }, [desktopConnected, ocrDescriptors, saveSettings])
 
@@ -801,7 +826,7 @@ export function App() {
 
   const handleTranslationTargetLangChange = useCallback(async (nextLang: string) => {
     const normalized = nextLang.trim() || 'auto'
-    await runSafe(async () => { await saveSettings((current) => ({ ...current, service_hub: { ...current.service_hub, translation_target_lang: normalized } })) }, '保存翻译目标语言失败。')
+    await runSafe(async () => { await saveSettings((current) => ({ ...current, service_hub: { ...current.service_hub, translation_target_lang: normalized } })) }, tRef.current.app.saveTargetLangError)
   }, [saveSettings, runSafe])
 
   const handleRequestTranslateVisible = useCallback(async (visibleBlocks: ParsedBlockRow[], force = false): Promise<boolean> => {
@@ -826,7 +851,7 @@ export function App() {
       if (current.length) setTranslations((prev) => { const next = { ...prev }; for (const item of current) next[item.block_id] = item; return next })
       return current.length > 0
     } catch (err: unknown) {
-      const message = ipcErrorMessage(err, '翻译请求失败。')
+      const message = ipcErrorMessage(err, tRef.current.app.translateError)
       // Keep canceled visible blocks marked as requested to avoid prompting again immediately.
       if (message === CLOUD_REQUEST_CANCELLED) return !force
       if (owner === bookBlocksRef.current) toast.error(message)
@@ -852,7 +877,7 @@ export function App() {
     }
     if (!desktopConnected) {
       setCompanionMessages((prev) => [...prev, userMsg])
-      setCompanionError('浏览器预览模式：伴读问答需在桌面端连接模型后使用。')
+      setCompanionError(t.companion.previewError)
       return
     }
     const reqSeq = ++companionSeqRef.current
@@ -887,7 +912,7 @@ export function App() {
       if (reqSeq !== companionSeqRef.current) return
       clearActiveStream()
       setCompanionMessages((prev) => prev.filter((m) => m.id !== streamMsgId))
-      const message = ipcErrorMessage(err, '伴读问答失败。')
+      const message = ipcErrorMessage(err, a.companionError)
       if (message !== CLOUD_REQUEST_CANCELLED) setCompanionError(message)
     } finally {
       if (reqSeq === companionSeqRef.current) setCompanionLoading(false)
@@ -907,7 +932,7 @@ export function App() {
         return { id: r.id, role: r.role === 'user' ? 'user' : 'assistant', content: r.content, selected_text: r.selected_text, reasoning_content: r.reasoning_content, citations }
       }))
     } catch (err: unknown) {
-      if (reqSeq === companionSeqRef.current) setCompanionError(ipcErrorMessage(err, '读取历史对话失败。'))
+      if (reqSeq === companionSeqRef.current) setCompanionError(ipcErrorMessage(err, a.loadHistoryError))
     } finally { if (reqSeq === companionSeqRef.current) setCompanionLoading(false) }
   }
 
@@ -915,7 +940,7 @@ export function App() {
     await ipc.deleteConversation(convId)
     setConversations((prev) => prev.filter((c) => c.id !== convId))
     if (conversationId === convId) resetCompanionConversation()
-  }, '删除对话失败。', null)
+  }, a.deleteConversationError, null)
 
   const handleSaveExcerptSelection = (text: string, block: ParsedBlockRow) => {
     if (!activeBook || block.book_id !== activeBookRef.current?.id || block.page_idx !== pageIdxRef.current) return
@@ -924,19 +949,19 @@ export function App() {
     return runSafe(async () => {
       const saved = desktopConnected ? await ipc.saveExcerpt(draft) : draft
       setExcerpts((prev) => [saved, ...prev])
-    }, '保存摘录失败。')
+    }, a.saveExcerptError)
   }
 
   const handleSaveExcerptNote = (exc: ExcerptRecord, noteText: string) => runSafe(async () => {
     const updated = { ...exc, note_text: noteText, updated_at: Date.now() }
     const saved = desktopConnected ? await ipc.saveExcerpt(updated) : updated
     setExcerpts((prev) => prev.map((e) => (e.id === exc.id ? saved : e)))
-  }, '保存备注失败。')
+  }, a.saveNoteError)
 
   const handleDeleteExcerpt = (excerptId: string) => runSafe(async () => {
     if (desktopConnected) await ipc.deleteExcerpt(excerptId)
     setExcerpts((prev) => prev.filter((e) => e.id !== excerptId))
-  }, '删除摘录失败。')
+  }, a.deleteExcerptError)
 
   const handleExportExcerpts = (bookId: string | null) => runDesktopAction(async () => {
     const { save: saveDialog } = await import('@tauri-apps/plugin-dialog')
@@ -944,8 +969,8 @@ export function App() {
     const safeName = targetBook ? `${targetBook.title.replace(/[/\\:*?"<>|]/g, '_').slice(0, 64)}-excerpts.md` : 'folio-excerpts.md'
     const outputPath = await saveDialog({ defaultPath: safeName, filters: [{ name: 'Markdown', extensions: ['md'] }] })
     if (!outputPath) return
-    toast.success(`已导出 ${await ipc.exportExcerptsToFile(bookId, outputPath)} 条摘录至本地文件`)
-  }, '导出摘录失败。')
+    toast.success(a.exportExcerptsSuccess(await ipc.exportExcerptsToFile(bookId, outputPath)))
+  }, a.exportExcerptsError)
 
   async function handleLookupWord(word: string) {
     const cleaned = cleanLookupPhrase(word)
@@ -957,7 +982,7 @@ export function App() {
       const result = await ipc.lookupWord(cleaned)
       if (owner === bookBlocksRef.current) setDictState({ open: true, query: cleaned, loading: false, result, error: null })
     } catch (err: unknown) {
-      if (owner === bookBlocksRef.current) setDictState({ open: true, query: cleaned, loading: false, result: null, error: ipcErrorMessage(err, '查词失败。') })
+      if (owner === bookBlocksRef.current) setDictState({ open: true, query: cleaned, loading: false, result: null, error: ipcErrorMessage(err, a.lookupWordError) })
     }
   }
 
@@ -973,9 +998,9 @@ export function App() {
 
   async function handleReparsePage(tier: ParseTier, overrideProviderId?: string | null) {
     const book = activeBookRef.current, targetPage = pageIdxRef.current
-    if (!book) { toast.info('请先打开文档'); return }
-    if (isEpubBook(book)) { toast.info('EPUB 文档已直接索引，无需重排。'); return }
-    if (!desktopConnected) { toast.info(`浏览器预览模式：已模拟第 ${targetPage + 1} 页 ${tier} 档重排。`); return }
+    if (!book) { toast.info(a.openDocFirst); return }
+    if (isEpubBook(book)) { toast.info(a.epubNoReparse); return }
+    if (!desktopConnected) { toast.info(a.reparsePreview(targetPage + 1, tier)); return }
     const targetBookId = book.id, owner = bookBlocksRef.current
     setReparsing(true)
     try {
@@ -990,14 +1015,14 @@ export function App() {
       const patch = { parse_tier: res.tier, engine_id: res.engine_id }
       setActiveBook((prev) => (prev && prev.id === targetBookId ? { ...prev, ...patch } : prev))
       setBooks((prev) => prev.map((item) => (item.id === targetBookId ? { ...item, ...patch } : item)))
-    } catch (err: unknown) { toast.error(ipcErrorMessage(err, '重排当前页失败。')) }
+    } catch (err: unknown) { toast.error(ipcErrorMessage(err, a.reparseError)) }
     finally { if (owner === bookBlocksRef.current) setReparsing(false) }
   }
 
   const regionPage = pageSeqRef.current
   function handleRegionSelect(rect: NormalizedRect, pIdx: number, crop?: PdfCrop) {
     if (regionPage !== pageSeqRef.current) return
-    setAttachedRegionLabel(formatRegionLabel(rect, pIdx)); setAttachedRegionImage(crop ?? null); setCompanionOpen(true)
+    setAttachedRegionLabel(formatRegionLabel(rect, pIdx, localeRef.current)); setAttachedRegionImage(crop ?? null); setCompanionOpen(true)
   }
 
   function canRerunQuickCapability(cap: CapabilityId): boolean {
@@ -1019,29 +1044,34 @@ export function App() {
         await handleReparsePage(normalizeTierForEngine(providerId, baseTier, ocrDescriptors), providerId)
       } else if (cap === 'translation') {
         const pageBlocks = blocks.filter((b) => b.page_idx === pageIdxRef.current)
-        if (!pageBlocks.length) { toast.info('当前页暂无可翻译文本块。'); return }
+        if (!pageBlocks.length) { toast.info(a.noTranslatableOnPage); return }
         const owner = bookBlocksRef.current
         if (await handleRequestTranslateVisible(pageBlocks, true) && owner === bookBlocksRef.current) setBilingualEnabled(true)
       } else if (cap === 'dictionary') {
         if (dictState.query.trim()) await handleLookupWord(dictState.query)
       } else if (cap !== 'postprocess') {
         const lastReq = lastCompanionRequestRef.current
-        if (!lastReq) { toast.info('暂无可重新执行的伴读提问。'); return }
+        if (!lastReq) { toast.info(a.noLastCompanionQuestion); return }
         setCompanionOpen(true)
         await handleSendCompanion(lastReq.question, lastReq.thinkingMode, { selectedText: lastReq.selectedText, imageBase64: lastReq.imageBase64, imageMediaType: lastReq.imageMediaType })
       }
     } finally { setRerunningCapabilities((prev) => ({ ...prev, [cap]: false })) }
   }
 
-  const section = SECTION_EMPTY_STATES[activeNav]
+  const section = t.emptyStates[activeNav]
   const ThemeIcon = THEME_ICONS[theme]
+  const disabledOcrDescriptor: OcrEngineDescriptor = useMemo(() => ({
+    ...DISABLED_OCR_DESCRIPTOR,
+    display_name: a.disabledOcrName,
+    runtime_summary: a.disabledOcrSummary,
+  }), [a.disabledOcrName, a.disabledOcrSummary])
   const ocrRoute = appSettings?.service_hub?.routes?.find((r) => r.capability === 'ocr')
   const isOcrDisabled = ocrRoute ? !ocrRoute.enabled || ocrRoute.target === 'disabled' : false
   const activeOcrProviderId = useMemo(
     () => (isOcrDisabled ? null : ocrRoute?.enabled && ocrRoute.provider_id ? ocrRoute.provider_id : setupStatus?.local_ocr === false ? 'paddleocr_vl' : 'ovis_ocr3'),
     [isOcrDisabled, ocrRoute, setupStatus],
   )
-  const activeOcrDescriptor = useMemo(() => (isOcrDisabled ? DISABLED_OCR_DESCRIPTOR : getOcrEngineDescriptor(activeOcrProviderId, ocrDescriptors)), [isOcrDisabled, activeOcrProviderId, ocrDescriptors])
+  const activeOcrDescriptor = useMemo(() => (isOcrDisabled ? disabledOcrDescriptor : getOcrEngineDescriptor(activeOcrProviderId, ocrDescriptors)), [isOcrDisabled, disabledOcrDescriptor, activeOcrProviderId, ocrDescriptors])
   const activeOcrEngine: ActiveOcrEngine = isOcrDisabled ? 'other'
     : appSettings?.service_hub ? (hasLocalMineruOcrRoute(appSettings.service_hub) ? 'mineru_local' : hasLocalOvisOcrRoute(appSettings.service_hub) ? 'ovis_ocr3' : 'other')
       : setupStatus?.local_ocr === false ? 'other' : 'ovis_ocr3'
@@ -1056,7 +1086,7 @@ export function App() {
       <div className="flex h-full w-full flex-col bg-canvas text-ink">
         <header data-tauri-drag-region className="flex h-11 shrink-0 items-center justify-between border-b border-hairline bg-surface pl-[76px] pr-3">
           <div className="flex items-center gap-2.5" data-tauri-drag-region>
-            <span className="text-[13px] font-semibold tracking-tight text-ink">{APP_TITLE}</span>
+            <span className="text-[13px] font-semibold tracking-tight text-ink">{t.common.appTitle}</span>
             <span className="h-3.5 w-px bg-hairline" aria-hidden="true" />
             <span className="text-xs text-ink-secondary">{section.heading}</span>
           </div>
@@ -1074,27 +1104,29 @@ export function App() {
               onOpenDetailedSettings={() => openSettings('routing')}
             />
             <div className="flex items-center gap-1.5">
-              <StatusBadge state={offlineLock ? 'offline' : 'online'} label={offlineLock ? STATUS_COPY.offlineLockOn : STATUS_COPY.offlineLockOff} data-testid="offline-lock-status" />
-              <Switch aria-label={STATUS_COPY.offlineLockToggle} checked={offlineLock} onCheckedChange={handleToggleOfflineLock} />
+              <StatusBadge state={offlineLock ? 'offline' : 'online'} label={offlineLock ? t.status.offlineLockOn : t.status.offlineLockOff} data-testid="offline-lock-status" />
+              <Switch aria-label={t.status.offlineLockToggle} checked={offlineLock} onCheckedChange={handleToggleOfflineLock} />
             </div>
-            <Tooltip content={`切换外观（当前：${THEME_LABELS[theme]}）`} side="bottom">
-              <Button variant="ghost" size="sm" onClick={handleCycleTheme} aria-label={`切换外观（当前：${THEME_LABELS[theme]}）`} data-testid="theme-toggle">
-                <ThemeIcon className="h-3.5 w-3.5" aria-hidden="true" /><span>{THEME_LABELS[theme]}</span>
+            <LanguageSwitcher onSelectLocale={handleSetLocale} />
+            <Tooltip content={t.theme.toggleTooltip(t.theme[theme])} side="bottom">
+              <Button variant="ghost" size="sm" onClick={handleCycleTheme} aria-label={t.theme.toggleTooltip(t.theme[theme])} data-testid="theme-toggle">
+                <ThemeIcon className="h-3.5 w-3.5" aria-hidden="true" /><span>{t.theme[theme]}</span>
               </Button>
             </Tooltip>
           </div>
         </header>
 
         <div className="flex min-h-0 flex-1">
-          <nav aria-label="主导航" className="flex w-12 shrink-0 flex-col items-center justify-between border-r border-hairline bg-surface py-2">
+          <nav aria-label={t.common.mainNavLabel} className="flex w-12 shrink-0 flex-col items-center justify-between border-r border-hairline bg-surface py-2">
             <div className="flex flex-col items-center gap-1">
-              {NAV_ITEMS.map((item) => {
-                const Icon = NAV_ICONS[item.id], isActive = activeNav === item.id
-                const updateLabel = item.id === 'settings' && updateInfo?.has_update ? `发现新版本 ${updateInfo.latest_tag}` : undefined
+              {NAV_ORDER.map((id) => {
+                const Icon = NAV_ICONS[id], isActive = activeNav === id
+                const label = t.nav[id]
+                const updateLabel = id === 'settings' && updateInfo?.has_update ? t.nav.settingsUpdateAvailable(updateInfo.latest_tag) : undefined
                 return (
-                  <Tooltip key={item.id} content={item.label} side="right">
+                  <Tooltip key={id} content={label} side="right">
                     <Button variant={isActive ? 'selected' : 'ghost'} size="icon" aria-describedby={updateLabel ? 'nav-settings-update' : undefined}
-                      type="button" onClick={() => setActiveNav(item.id)} aria-label={item.label} aria-current={isActive ? 'page' : undefined}
+                      type="button" onClick={() => setActiveNav(id)} aria-label={label} aria-current={isActive ? 'page' : undefined}
                       className={cn('relative size-9', !isActive && 'border border-transparent text-ink-muted')}
                     >
                       {isActive && <span aria-hidden="true" className="absolute -left-1.5 bottom-1.5 top-1.5 w-0.5 rounded-full bg-accent-blue" />}
@@ -1113,7 +1145,7 @@ export function App() {
             {ipcNotice && (
               <div role="alert" className={cn('flex items-center justify-between rounded-md border border-amber-highlight/40 bg-amber-soft px-3.5 py-2 text-xs text-ink', activeNav === 'reader' ? 'm-3 mb-0' : 'mb-4')}>
                 <span>{ipcNotice}</span>
-                <Button type="button" size="sm" variant="ghost" onClick={() => setIpcNotice(null)} className="ml-3">关闭</Button>
+                <Button type="button" size="sm" variant="ghost" onClick={() => setIpcNotice(null)} className="ml-3">{t.common.close}</Button>
               </div>
             )}
 
@@ -1162,7 +1194,7 @@ export function App() {
                     onLookupWord={(w) => void handleLookupWord(w)} onCloseDict={() => setDictState((s) => ({ ...s, open: false }))}
                     onExplainWordWithCompanion={(word) => {
                       setDictState((s) => ({ ...s, open: false })); setAttachedSelection(word); setCompanionOpen(true)
-                      void handleSendCompanion(`解释词语「${word}」在当前学术语境中的含义。`, 'default', { selectedText: word })
+                      void handleSendCompanion(t.companion.explainWordPrompt(word), 'default', { selectedText: word })
                     }}
                     onRegionSelect={handleRegionSelect}
                     onJumpToExcerpt={(exc) => jumpToBookLocation(exc.book_id, exc.page_idx, exc.block_id ?? null, true)}
@@ -1209,10 +1241,10 @@ export function App() {
               onOpenBook={openBookInReader} onToggleOfflineLock={() => void handleToggleOfflineLock(!offlineLock)}
               onToggleSplitPip={handleToggleSplitPip} onToggleBilingual={handleToggleBilingual}
               onToggleCompanion={() => { if (activeNav !== 'reader' && activeBook) setActiveNav('reader'); setCompanionOpen((v) => !v) }}
-              onCycleTheme={handleCycleTheme} onSetTheme={handleSetTheme} onApplyPreset={(preset) => void handleApplyPreset(preset)}
+              onCycleTheme={handleCycleTheme} onSetTheme={handleSetTheme} onSetLocale={handleSetLocale} onApplyPreset={(preset) => void handleApplyPreset(preset)}
               onToggleFont={() => handleTypographyChange({ font_family: typographyRef.current.font_family === 'sans' ? 'serif' : 'sans' })}
-              onReparseCurrentPage={() => void handleReparsePage(isOcrDisabled ? DISABLED_OCR_DESCRIPTOR.default_tier : normalizeTierForEngine(activeOcrProviderId, appSettingsRef.current?.service_hub.default_parse_tier ?? 'standard', ocrDescriptors))}
-              onSearchDocument={() => { if (activeBook) { setActiveNav('reader'); setSearchTrigger((n) => n + 1) } else toast.info('请先从资源库打开文档') }}
+              onReparseCurrentPage={() => void handleReparsePage(isOcrDisabled ? disabledOcrDescriptor.default_tier : normalizeTierForEngine(activeOcrProviderId, appSettingsRef.current?.service_hub.default_parse_tier ?? 'standard', ocrDescriptors))}
+              onSearchDocument={() => { if (activeBook) { setActiveNav('reader'); setSearchTrigger((n) => n + 1) } else toast.info(a.openDocFromLibrary) }}
             />
           </Suspense>
         )}

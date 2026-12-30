@@ -1,6 +1,6 @@
 # folio-mac project notes
 
-The workspace version is `0.1.1-alpha.6`. Folio targets Apple Silicon macOS (`aarch64-apple-darwin`, macOS 14.0+) with 16 GB unified memory recommended. The default UI language is Simplified Chinese.
+The workspace version is `0.1.1-alpha.7`. Folio targets Apple Silicon macOS (`aarch64-apple-darwin`, macOS 14.0+) with 16 GB unified memory recommended. The UI supports Simplified Chinese (`zh-CN`, default) and English (`en`) via the header language switcher.
 
 ## Workspace layout
 

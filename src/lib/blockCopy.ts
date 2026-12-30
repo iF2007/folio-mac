@@ -1,3 +1,4 @@
+import { getMessages, type Locale } from './i18n'
 import type { ParsedBlockRow, TranslateBlockResult } from './ipc'
 import { sanitizeHtml, tokenizeInlineMath } from './markdown'
 
@@ -318,43 +319,47 @@ export function formatBlockCopy(
 export function getPrimaryBlockCopyOption(
   block: ParsedBlockRow,
   opts: { bilingualEnabled: boolean; translation?: TranslateBlockResult | null },
+  locale: Locale = 'zh-CN',
 ): BlockCopyOption {
+  const labels = getMessages(locale).reflow.copyLabels
   if (block.block_type === 'equation' && extractBlockLatex(block)) {
-    return { format: 'latex', label: '复制 LaTeX' }
+    return { format: 'latex', label: labels.primaryLatex }
   }
   if (block.block_type === 'table' && hasBlockTableHtml(block)) {
-    return { format: 'table_markdown', label: '复制表格 Markdown' }
+    return { format: 'table_markdown', label: labels.primaryTableMd }
   }
   if (opts.bilingualEnabled && opts.translation?.translated_text?.trim()) {
-    return { format: 'bilingual', label: '复制双语' }
+    return { format: 'bilingual', label: labels.primaryBilingual }
   }
-  return { format: 'plain', label: '复制纯文本' }
+  return { format: 'plain', label: labels.primaryPlain }
 }
 
 /** List all applicable copy formats for a given block. */
 export function getBlockCopyOptions(
   block: ParsedBlockRow,
   translation?: TranslateBlockResult | null,
+  locale: Locale = 'zh-CN',
 ): BlockCopyOption[] {
+  const labels = getMessages(locale).reflow.copyLabels
   const options: BlockCopyOption[] = [
-    { format: 'plain', label: '纯文本' },
-    { format: 'markdown', label: 'Markdown' },
+    { format: 'plain', label: labels.plain },
+    { format: 'markdown', label: labels.markdown },
   ]
 
   if (extractBlockLatex(block)) {
-    options.push({ format: 'latex', label: '公式 LaTeX' })
+    options.push({ format: 'latex', label: labels.latex })
   }
 
   if (hasBlockTableHtml(block)) {
     options.push(
-      { format: 'table_markdown', label: '表格 Markdown' },
-      { format: 'table_tsv', label: '表格 TSV' },
-      { format: 'table_html', label: '表格 HTML' },
+      { format: 'table_markdown', label: labels.table_markdown },
+      { format: 'table_tsv', label: labels.table_tsv },
+      { format: 'table_html', label: labels.table_html },
     )
   }
 
   if (translation?.translated_text?.trim()) {
-    options.push({ format: 'bilingual', label: '双语对照' })
+    options.push({ format: 'bilingual', label: labels.bilingual })
   }
 
   return options

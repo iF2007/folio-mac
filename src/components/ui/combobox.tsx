@@ -1,6 +1,7 @@
 import { Popover as BasePopover } from '@base-ui/react/popover'
 import { Check, ChevronDown } from 'lucide-react'
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { useI18n } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
 
 export interface ComboboxOption {
@@ -46,15 +47,18 @@ export function ModelCombobox({
   onValueChange,
   options,
   ariaLabel,
-  placeholder = '输入或选择模型 ID',
+  placeholder,
   disabled = false,
   allowCustom = true,
   size = 'sm',
   className,
   inputTestId,
   triggerTestId,
-  emptyText = '无预置模型，可直接输入模型 ID',
+  emptyText,
 }: ModelComboboxProps) {
+  const { locale, t } = useI18n()
+  const resolvedPlaceholder = placeholder ?? t.serviceHub.modelIdPlaceholder
+  const resolvedEmptyText = emptyText ?? (locale === 'en' ? 'No preset models; enter a model ID manually' : '无预置模型，可直接输入模型 ID')
   const [open, setOpen] = useState(false)
   const [draft, setDraft] = useState(value)
   const [isFiltering, setIsFiltering] = useState(false)
@@ -173,7 +177,7 @@ export function ModelCombobox({
               }
               disabled={disabled}
               value={draft}
-              placeholder={placeholder}
+              placeholder={resolvedPlaceholder}
               data-testid={inputTestId}
               onFocus={() => {
                 if (!disabled && normalizedOptions.length > 0) {
@@ -250,7 +254,7 @@ export function ModelCombobox({
               type="button"
               tabIndex={-1}
               disabled={disabled}
-              aria-label={`展开${ariaLabel}列表`}
+              aria-label={locale === 'en' ? `Open ${ariaLabel} list` : `展开${ariaLabel}列表`}
               data-testid={triggerTestId}
               onMouseDown={(e) => {
                 // Prevent input blur before toggling popover
@@ -313,7 +317,7 @@ export function ModelCombobox({
                 !selectedOption && !value && 'font-sans text-ink-muted',
               )}
             >
-              {selectedOption?.label ?? (value || placeholder)}
+              {selectedOption?.label ?? (value || resolvedPlaceholder)}
             </span>
             <ChevronDown className="h-3.5 w-3.5 shrink-0 text-ink-muted" aria-hidden="true" />
           </button>
@@ -333,7 +337,7 @@ export function ModelCombobox({
             finalFocus={false}
             className="max-h-64 min-w-[var(--anchor-width)] max-w-[360px] overflow-y-auto rounded-lg border border-hairline bg-surface-elevated p-1 text-xs text-ink shadow-xl folio-scroll focus:outline-none"
           >
-            <div id={listboxId} role="listbox" aria-label={`${ariaLabel}选项`}>
+            <div id={listboxId} role="listbox" aria-label={locale === 'en' ? `${ariaLabel} options` : `${ariaLabel}选项`}>
               {filteredOptions.length > 0 ? (
                 filteredOptions.map((opt, idx) => {
                   const selected = opt.value === value
@@ -371,7 +375,7 @@ export function ModelCombobox({
                   )
                 })
               ) : (
-                <div className="px-2.5 py-2 text-[11px] text-ink-muted">{emptyText}</div>
+                <div className="px-2.5 py-2 text-[11px] text-ink-muted">{resolvedEmptyText}</div>
               )}
             </div>
           </BasePopover.Popup>

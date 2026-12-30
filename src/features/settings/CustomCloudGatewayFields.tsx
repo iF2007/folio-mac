@@ -1,7 +1,7 @@
 import { Badge } from '@/components/ui/badge'
 import { LabeledInput } from '@/components/ui/section'
 import { SegmentedControl } from '@/components/ui/segmented-control'
-import { CAPABILITY_SHORT_LABELS } from '@/lib/copy'
+import { useI18n } from '@/lib/i18n'
 import type { CapabilityId } from '@/lib/ipc'
 import { cn } from '@/lib/utils'
 
@@ -26,28 +26,34 @@ export function CustomCloudGatewayFields({
   idPrefix, testIdPrefix, name, baseUrl = '', protocol, capabilities, modelsText, notes, error, showBaseUrl = false,
   onNameChange, onBaseUrlChange, onProtocolChange, onToggleCapability, onModelsTextChange, onNotesChange,
 }: CustomCloudGatewayFieldsProps) {
+  const { t } = useI18n()
+  const g = t.customGateway
   const isCreate = testIdPrefix === 'new-cloud-gw'
+  const protocols: ReadonlyArray<{ id: CustomCloudWireProtocol; label: string }> = [
+    { id: 'openai_compat', label: g.protocolOpenAI },
+    { id: 'anthropic_messages', label: g.protocolAnthropic },
+  ]
   return (
     <div className="space-y-3">
       <div className={cn('grid items-start gap-2.5 sm:grid-cols-2', showBaseUrl && 'lg:grid-cols-3')}>
         <LabeledInput
-          id={`${idPrefix}-name`} label="网关名称" value={name} onChange={onNameChange} mono={false}
-          placeholder="公司网关"
+          id={`${idPrefix}-name`} label={g.nameLabel} value={name} onChange={onNameChange} mono={false}
+          placeholder={g.namePlaceholder}
           testId={isCreate ? 'new-cloud-gw-name' : 'custom-cloud-name-input'}
         />
         {showBaseUrl && (
           <LabeledInput
-            id={`${idPrefix}-url`} label="接口地址" value={baseUrl} onChange={(v) => onBaseUrlChange?.(v)}
+            id={`${idPrefix}-url`} label={g.urlLabel} value={baseUrl} onChange={(v) => onBaseUrlChange?.(v)}
             placeholder="https://gateway.example.com/v1" testId="new-cloud-gw-url"
           />
         )}
         <div className="space-y-1.5 text-xs">
-          <span className="flex h-5 items-center text-ink-secondary">供应商协议</span>
+          <span className="flex h-5 items-center text-ink-secondary">{g.protocolLabel}</span>
           <div className="flex h-8 items-center">
             <SegmentedControl
               value={protocol} onValueChange={onProtocolChange} size="sm"
-              ariaLabel={isCreate ? '新云端网关协议' : '自定义云端网关协议'}
-              options={CUSTOM_CLOUD_PROTOCOLS.map((p) => ({
+              ariaLabel={isCreate ? g.ariaNewProto : g.ariaEditProto}
+              options={protocols.map((p) => ({
                 value: p.id, label: p.label,
                 testId: isCreate ? (p.id === 'openai_compat' ? 'new-cloud-gw-proto-openai' : 'new-cloud-gw-proto-anthropic') : `custom-cloud-proto-${p.id}`,
               }))}
@@ -57,7 +63,7 @@ export function CustomCloudGatewayFields({
       </div>
 
       <fieldset className="text-xs">
-        <legend className="mb-1.5 text-ink-secondary">支持的功能</legend>
+        <legend className="mb-1.5 text-ink-secondary">{g.capsLegend}</legend>
         <div className="flex flex-wrap gap-1.5">
           {CUSTOM_CLOUD_CAPABILITY_OPTIONS.map((cap) => {
             const checked = capabilities.includes(cap)
@@ -65,7 +71,7 @@ export function CustomCloudGatewayFields({
               <label key={cap} data-testid={`${testIdPrefix}-cap-${cap}`} className="inline-flex cursor-pointer">
                 <Badge tone={checked ? 'cloud' : 'neutral'} className="rounded-md px-2 py-1 transition-colors">
                   <input type="checkbox" checked={checked} onChange={() => onToggleCapability(cap)} className="h-3 w-3 accent-accent-blue" />
-                  {CAPABILITY_SHORT_LABELS[cap]}
+                  {t.capabilityShort[cap]}
                 </Badge>
               </label>
             )
@@ -75,12 +81,12 @@ export function CustomCloudGatewayFields({
 
       <div className="grid items-start gap-2.5 sm:grid-cols-2">
         <LabeledInput
-          id={`${idPrefix}-models`} label="模型列表（可选，用逗号分隔）"
+          id={`${idPrefix}-models`} label={g.modelsLabel}
           value={modelsText} onChange={onModelsTextChange} placeholder="gpt-4.1-mini, text-embedding-3-small"
           testId={isCreate ? 'new-cloud-gw-models' : 'custom-cloud-models-input'}
         />
         <LabeledInput
-          id={`${idPrefix}-notes`} label="备注（可选）" value={notes} onChange={onNotesChange} mono={false}
+          id={`${idPrefix}-notes`} label={g.notesLabel} value={notes} onChange={onNotesChange} mono={false}
           testId={isCreate ? 'new-cloud-gw-notes' : 'custom-cloud-notes-input'}
         />
       </div>

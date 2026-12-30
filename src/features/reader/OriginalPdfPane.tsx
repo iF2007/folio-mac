@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { StatusBadge } from '@/components/ui/badge'
 import { parseBbox } from '@/lib/bbox'
+import { useI18n } from '@/lib/i18n'
 import type { NormalizedRect, ParsedBlockRow } from '@/lib/ipc'
 import { cn } from '@/lib/utils'
 
@@ -51,6 +52,7 @@ export function OriginalPdfPane({
   bookId, pageIdx, totalPages, scale, darkInvert, nativePdfAvailable, blocks,
   activeBlockId, regionSelectMode = false, onExitRegionSelect, onSelectBlock, onRegionSelect,
 }: OriginalPdfPaneProps) {
+  const { t } = useI18n()
   const containerRef = useRef<HTMLDivElement | null>(null)
   const tileRetriesRef = useRef(0)
   const prefetchedRef = useRef<Set<string>>(new Set())
@@ -138,7 +140,7 @@ export function OriginalPdfPane({
   return (
     <div className="folio-scroll relative flex h-full w-full items-start justify-center overflow-auto bg-canvas p-5">
       {crosshairActive && (
-        <StatusBadge state="enabled" label="拖曳框选区域提问，Esc 取消" role="status" className="pointer-events-none fixed bottom-6 left-1/2 z-30 -translate-x-1/2 bg-surface-elevated shadow-lg" />
+        <StatusBadge state="enabled" label={t.reader.regionHint} role="status" className="pointer-events-none fixed bottom-6 left-1/2 z-30 -translate-x-1/2 bg-surface-elevated shadow-lg" />
       )}
       <div
         ref={containerRef} data-testid="original-pdf-surface"
@@ -157,24 +159,24 @@ export function OriginalPdfPane({
             <img
               key={`${bookId}-${pageIdx}-${scale}-${tileNonce}`}
               src={buildTileUrl(bookId, pageIdx, scale, darkInvert, tileNonce)}
-              alt={`第 ${pageIdx + 1} 页原版`} draggable={false} className="block max-w-full"
+              alt={t.reader.originalAlt(pageIdx + 1)} draggable={false} className="block max-w-full"
               onError={() => {
                 if (tileRetriesRef.current < 8) {
                   tileRetriesRef.current += 1
                   window.setTimeout(() => setTileNonce((n) => n + 1), 120 * tileRetriesRef.current)
-                } else setTileError('原版页面加载失败，请稍后重试。')
+                } else setTileError(t.reader.originalTileError)
               }}
             />
           )
         ) : (
-          <div className="flex h-[520px] w-[390px] items-center justify-center p-6 text-xs text-ink-muted" aria-label={`第 ${pageIdx + 1} 页占位`}>
-            <StatusBadge state="warning" label={`第 ${pageIdx + 1} 页原版暂不可用`} />
+          <div className="flex h-[520px] w-[390px] items-center justify-center p-6 text-xs text-ink-muted" aria-label={t.reader.originalPlaceholderAria(pageIdx + 1)}>
+            <StatusBadge state="warning" label={t.reader.originalUnavailable(pageIdx + 1)} />
           </div>
         )}
 
         {!crosshairActive && pageBlockOverlays.map(({ block, rect }) => (
           <button
-            key={block.id} type="button" aria-label={`定位块 ${block.block_index + 1}`} onClick={() => onSelectBlock(block)}
+            key={block.id} type="button" aria-label={t.reader.locateBlockAria(block.block_index + 1)} onClick={() => onSelectBlock(block)}
             style={{ left: `${rect.x0 * 100}%`, top: `${rect.y0 * 100}%`, width: `${(rect.x1 - rect.x0) * 100}%`, height: `${(rect.y1 - rect.y0) * 100}%` }}
             className={cn(
               'absolute rounded-sm border transition-colors cursor-pointer',
