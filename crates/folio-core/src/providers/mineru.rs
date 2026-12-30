@@ -262,12 +262,14 @@ pub fn effective_mineru_tier_ceiling(
     }
 }
 
+pub const DEFAULT_MINERU_PORT: u16 = 47130;
+
 impl MinerULaunchConfig {
     pub fn default_m1_pro_16gb(mineru_home: PathBuf, api_key: String) -> Self {
         Self {
             binary_path: resolve_mineru_api_binary(),
             host: "127.0.0.1".into(),
-            port: 8000,
+            port: DEFAULT_MINERU_PORT,
             tier: ParseTier::Standard,
             concurrency: 1,
             preload_models: true,
@@ -525,14 +527,22 @@ impl MinerUManager {
         if self.is_running() {
             return Ok(());
         }
-        std::net::TcpListener::bind((self.config.host.as_str(), self.config.port))
-            .map(drop)
-            .map_err(|e| {
-                MinerUError::Spawn(format!(
+        if let Err(e) = std::net::TcpListener::bind((self.config.host.as_str(), self.config.port)) {
+            if self.config.port != DEFAULT_MINERU_PORT {
+                return Err(MinerUError::Spawn(format!(
                     "无法使用端口 {}（可能已被占用）: {e}",
                     self.config.port
-                ))
-            })?;
+                )));
+            }
+            let fallback = std::net::TcpListener::bind((self.config.host.as_str(), 0))
+                .map_err(|fe| MinerUError::Spawn(format!("无法分配可用本地端口: {fe}")))?;
+            let port = fallback
+                .local_addr()
+                .map_err(|fe| MinerUError::Spawn(format!("无法读取分配的本地端口: {fe}")))?
+                .port();
+            drop(fallback);
+            self.config.port = port;
+        }
         if should_reresolve_mineru_binary(&self.config.binary_path) {
             self.config.binary_path = resolve_upgraded_binary_in(
                 &self.config.binary_path,
@@ -646,7 +656,7 @@ mod tests {
             "--host",
             "127.0.0.1",
             "--port",
-            "8000",
+            "47130",
             "--tier",
             "standard",
             "--concurrency",

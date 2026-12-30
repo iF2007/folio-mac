@@ -181,8 +181,8 @@ macro_rules! provider_rows {
 /// Apple Silicon local runtime presets, including a user-configured OpenAI-compatible gateway.
 pub fn local_runtime_presets() -> Vec<ProviderProfile> {
     provider_rows! { local
-        "mineru_local" | "MinerU 4.5.6（本地 ONNX）" | MineruLocalV1 | "http://127.0.0.1:8000/v1" | [Ocr] | ["MinerU-4.5-standard", "MinerU-4.5-basic", "MinerU-4.5-flash", "MinerU-4.5-advanced"] | Some("mineru_local_api_key"), 3_900, "Folio 托管本地 ONNX 小模型 + 可选 VLM，专注复杂 PDF 版面、表格与公式 OCR。";
-        "ovis_ocr3" | "OvisOCR 3.0（本地 Metal）" | LocalVlmOcr | "http://127.0.0.1:18090/v1" | [Ocr] | ["OvisOCR3-Q4_K_M", "OvisOCR3-Q8_0"] | None, 1_260, "Folio 托管本地 Metal llama-server 0.8B 视觉 OCR，低内存快速离线解析。";
+        "mineru_local" | "MinerU 4.5.6（本地 ONNX）" | MineruLocalV1 | "http://127.0.0.1:47130/v1" | [Ocr] | ["MinerU-4.5-standard", "MinerU-4.5-basic", "MinerU-4.5-flash", "MinerU-4.5-advanced"] | Some("mineru_local_api_key"), 3_900, "Folio 托管本地 ONNX 小模型 + 可选 VLM，专注复杂 PDF 版面、表格与公式 OCR。";
+        "ovis_ocr3" | "OvisOCR 3.0（本地 Metal）" | LocalVlmOcr | "http://127.0.0.1:47140/v1" | [Ocr] | ["OvisOCR3-Q4_K_M", "OvisOCR3-Q8_0"] | None, 1_260, "Folio 托管本地 Metal llama-server 0.8B 视觉 OCR，低内存快速离线解析。";
         "omlx" | "oMLX（本地连续批处理）" | OpenaiCompat | "http://127.0.0.1:8088/v1" | [Chat, VisionQa, Translation, Embedding, Postprocess] | ["embeddinggemma-2", "Qwen3-Embedding-0.6B"] | None, 256, "Apple Silicon MLX 连续批处理服务（127.0.0.1:8088/v1），支持 SSD KV 缓存，同时承载 MLX 对话/视觉/翻译与 MLX 向量模型（如 embeddinggemma-2、Qwen3-Embedding-0.6B；无原生 /rerank）。";
         "llama_cpp" | "llama.cpp（Metal）" | OpenaiCompat | "http://127.0.0.1:30000/v1" | [Chat, VisionQa, Translation, Embedding, Reranker] | ["Hy-MT3-1.8B-Q8_0", "Qwen3-Embedding-0.6B-Q8_0", "Qwen3-Reranker-0.6B-Q8_0"] | None, 1_900, "通用 GGUF Metal 推理服务（127.0.0.1:30000/v1），适合 GGUF 翻译（Hy-MT3-1.8B-Q8_0）、GGUF 向量（Qwen3-Embedding-0.6B-Q8_0）与重排（Qwen3-Reranker-0.6B-Q8_0）。";
         "mlx_lm" | "mlx-lm" | OpenaiCompat | "http://127.0.0.1:8081/v1" | [Chat, Translation, Postprocess] | ["Hy-MT3-1.8B-8bit"] | None, 1_900, "轻量 MLX 纯文本服务（127.0.0.1:8081/v1），适合纯文本对话与 MLX 8-bit 翻译（Hy-MT3-1.8B-8bit）。";
@@ -505,7 +505,7 @@ mod tests {
         assert_eq!(ovis.kind, ProviderKind::Local);
         assert_eq!(ovis.region, ProviderRegion::Local);
         assert_eq!(ovis.protocol, ProviderProtocol::LocalVlmOcr);
-        assert_eq!(ovis.base_url, "http://127.0.0.1:18090/v1");
+        assert_eq!(ovis.base_url, "http://127.0.0.1:47140/v1");
         assert_eq!(ovis.capabilities, vec![CapabilityId::Ocr]);
         assert_eq!(
             ovis.default_models,

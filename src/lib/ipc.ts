@@ -180,6 +180,7 @@ export interface JobSnapshot {
   status: 'queued' | 'running' | 'completed' | 'failed' | 'canceled'; error?: string | null; created_at_ms: number; updated_at_ms: number; seq: number
 }
 export interface MinerUHealthStatus { reachable: boolean; status: string; version?: string | null; device?: string | null; endpoint: string }
+export interface LocalVlmStatus { provider_id: string; running: boolean; ready: boolean; can_start: boolean; active_model?: string | null; endpoint?: string | null; message: string }
 export type MineruInstallStage = 'creating_venv' | 'installing_packages' | 'verifying' | 'done' | 'canceled' | 'failed'
 export interface MineruInstallProgressEvent { stage: MineruInstallStage; message: string; line?: string | null }
 export interface ModelDownloadProgressEvent { model_id: string; filename: string; downloaded_bytes: number; total_bytes?: number | null }
@@ -295,6 +296,10 @@ export const ipc = {
     providerId, baseUrl: baseUrl ?? null, apiProtocol: options?.apiProtocol ?? null,
     customHeaders: options?.customHeaders ?? null, extraBody: options?.extraBody ?? null,
   }),
+  checkLocalVlmStatus: (providerId: string, modelId?: string | null) =>
+    invokeTauri<LocalVlmStatus>('check_local_vlm_status', { providerId, modelId: modelId ?? null }),
+  startLocalVlm: (providerId: string, modelId?: string | null) =>
+    invokeTauri<LocalVlmStatus>('start_local_vlm', { providerId, modelId: modelId ?? null }),
   checkChatReadiness: () => invokeTauri<ChatReadinessStatus>('check_chat_readiness'),
   listConversations: (bookId?: string | null) => invokeTauri<ConversationRecord[]>('list_conversations', { bookId: bookId ?? null }),
   listMessages: (conversationId: string) => invokeTauri<MessageRecord[]>('list_messages', { conversationId }),

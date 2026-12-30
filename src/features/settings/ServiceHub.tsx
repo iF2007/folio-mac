@@ -44,6 +44,7 @@ import {
   modelFileStatus, pickModelForCapability, providerRouteCapabilities, providerStatus, resolveProviderDotState,
 } from './defaults'
 import { ProviderEditor, ProviderStatusBadges, validateHttpBaseUrl, type ConnectionTestResult, type SaveProviderConfigPayload, type TestConnectionDraftOptions } from './ProviderEditor'
+import { checkRouteReadiness, didRouteSelectionChange, startMineruFromToast } from './routeReadiness'
 import { SystemToolsSection, type SystemToolsSectionProps } from './SystemToolsSection'
 import { useModelBatchDownload } from './useModelBatchDownload'
 
@@ -262,7 +263,9 @@ export function ServiceHub({
   const prevPollTriggerRef = useRef<{ activeTab: ServiceHubTab; budgetRevision: number; manualRefreshTick: number } | null>(null)
   const [mineruHealth, setMineruHealth] = useState<MinerUHealthStatus | null>(null)
   const [mineruBusy, setMineruBusy] = useState(false)
+  const [mineruBusyAction, setMineruBusyAction] = useState<'check' | 'start' | 'stop' | null>(null)
   const mineruOperation = useRef({ pending: false })
+  const routeCheckTokensRef = useRef<Partial<Record<CapabilityId, number>>>({})
   const runtimePoll = useRef<Promise<unknown> | null>(null)
   const [budgetRevision, setBudgetRevision] = useState(0)
   const [selectedProviderId, setSelectedProviderId] = useState(initialProviderId)
@@ -354,10 +357,14 @@ export function ServiceHub({
     onMineruHealthChange?.(health)
   }
 
-  async function observeMineru<T extends MinerUHealthStatus | null>(read: () => Promise<T>): Promise<T> {
+  async function observeMineru<T extends MinerUHealthStatus | null>(
+    read: () => Promise<T>,
+    action: 'check' | 'start' | 'stop' | null = null,
+  ): Promise<T> {
     const operation = { pending: true }
     mineruOperation.current = operation
     setMineruBusy(true)
+    setMineruBusyAction(action)
     try {
       const health = await read()
       if (mineruOperation.current === operation) {
@@ -370,7 +377,10 @@ export function ServiceHub({
       throw err
     } finally {
       operation.pending = false
-      if (mineruOperation.current === operation) setMineruBusy(false)
+      if (mineruOperation.current === operation) {
+        setMineruBusy(false)
+        setMineruBusyAction(null)
+      }
     }
   }
 
@@ -612,8 +622,26 @@ export function ServiceHub({
       ? commitHub((current) => ({ ...current, preset: 'custom' }))
       : commitHub((current) => applyPresetToConfig(current, presets[presetId], presetId), { syncOfflineLock: true })
 
-  const handleUpdateRoute = (capability: CapabilityId, patch: Partial<CapabilityRoute>) =>
-    void commitHub((current) => mergeRouteUpdate(current, capability, patch, ocrDescriptors))
+  const handleUpdateRoute = (capability: CapabilityId, patch: Partial<CapabilityRoute>) => {
+    const prevRoute = configRef.current.routes.find((r) => r.capability === capability)
+    const nextConfig = mergeRouteUpdate(configRef.current, capability, patch, ocrDescriptors)
+    const nextRoute = nextConfig.routes.find((r) => r.capability === capability)
+    void commitHub((current) => mergeRouteUpdate(current, capability, patch, ocrDescriptors)).then(() => {
+      if (!desktopConnected || !nextRoute || !didRouteSelectionChange(prevRoute, nextRoute)) return
+      const token = (routeCheckTokensRef.current[capability] ?? 0) + 1
+      routeCheckTokensRef.current[capability] = token
+      void checkRouteReadiness({
+        route: nextRoute,
+        providers: providersRef.current,
+        providerOverrides: configRef.current.provider_overrides,
+        offlineLock: configRef.current.offline_lock,
+        locale,
+        isCurrent: () => routeCheckTokensRef.current[capability] === token,
+        onMineruHealth: recordHealth,
+        onConfigureProvider: openProvider,
+      })
+    })
+  }
 
   const handleTargetChange = (capability: CapabilityId, target: RouteTargetKind) =>
     handleUpdateRoute(capability, buildRouteTargetPatch(providers, capability, target, configRef.current))
@@ -793,12 +821,30 @@ export function ServiceHub({
   async function handleMineruAction(action: 'check' | 'start' | 'stop') {
     if (!desktopConnected) { notify(t.common.previewModeNotice, 'info'); return }
     try {
-      await observeMineru(async () => {
+      const health = await observeMineru(async () => {
         if (action === 'check') return ipc.checkMineruHealth()
         if (action === 'start') return ipc.startMineru()
         await ipc.stopMineru()
         return { reachable: false, status: 'stopped', endpoint: mineruHealth?.endpoint ?? providers.find((p) => p.id === 'mineru_local')?.base_url ?? '' }
-      })
+      }, action)
+      if (action === 'check') {
+        if (health.reachable) {
+          const detail = [health.version, health.device].filter(Boolean).join(' · ')
+          toast.success(sh.toasts.mineruCheckOk(detail))
+        } else if (health.status === 'stopped') {
+          toast.info(sh.toasts.mineruCheckStopped, {
+            action: { label: sh.start, onClick: () => void startMineruFromToast(locale, recordHealth) },
+            duration: 6000,
+          })
+        } else {
+          toast.warning(sh.toasts.mineruCheckUnreachable(health.status))
+        }
+      } else if (action === 'start') {
+        if (health.reachable) notify(sh.toasts.mineruRunning, 'ok')
+        else toast.warning(sh.toasts.mineruCheckUnreachable(health.status))
+      } else {
+        notify(sh.toasts.mineruStopped, 'info')
+      }
     } catch (err: unknown) { notify(ipcErrorMessage(err, sh.errors.mineruAction), 'error') }
   }
 
@@ -1169,7 +1215,7 @@ export function ServiceHub({
                 activeDownloads={downloader.activeDownloads} downloadProgress={downloader.downloadProgress}
                 downloadingAllModels={downloader.batchDownloading} batchDownloadProgress={downloader.batchProgress}
                 connectionTestResult={testResults[selectedProvider.id] ?? null} testingConnection={testingProviderId === selectedProvider.id}
-                mineruHealth={mineruHealth} mineruBusy={mineruBusy} onMineruAction={handleMineruAction}
+                mineruHealth={mineruHealth} mineruBusy={mineruBusy} mineruBusyAction={mineruBusyAction} onMineruAction={handleMineruAction}
                 onDeleteCustomCloudGateway={handleDeleteCustomCloudGateway}
                 onOpenModelDir={() => runDesktop(async () => { await ipc.openModelDir() }, sh.errors.openModelDir)}
                 onRevealModelInFinder={(modelId) => runDesktop(async () => { await ipc.revealModelInFinder(modelId) }, sh.errors.revealModel)}

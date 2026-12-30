@@ -44,7 +44,7 @@ export interface ProviderEditorProps {
   activeDownloads?: Record<string, boolean>; downloadProgress?: Record<string, FileDownloadProgress>
   downloadingAllModels?: Record<string, boolean>; batchDownloadProgress?: Record<string, ModelBatchProgress>
   connectionTestResult?: ConnectionTestResult | null; testingConnection?: boolean
-  mineruHealth?: MinerUHealthStatus | null; mineruBusy?: boolean
+  mineruHealth?: MinerUHealthStatus | null; mineruBusy?: boolean; mineruBusyAction?: 'check' | 'start' | 'stop' | null
   onMineruAction?: (action: 'check' | 'start' | 'stop') => void | Promise<void>
   onDeleteCustomCloudGateway?: (gatewayId: string) => void | Promise<void>
   onOpenModelDir?: () => void | Promise<void>; onRevealModelInFinder?: (modelId: string) => void | Promise<void>
@@ -211,7 +211,7 @@ function ProviderSecretField({ id, keyId, label, configured, onSaveKey, onDelete
 export function ProviderEditor({
   provider, override, customCloudGateway, keyConfigured, textInAppIdConfigured, modelDir, modelSource, models, offlineLock, status, catalogChecked = true,
   activeDownloads = {}, downloadProgress = {}, downloadingAllModels, batchDownloadProgress,
-  connectionTestResult, testingConnection = false, mineruHealth = null, mineruBusy = false,
+  connectionTestResult, testingConnection = false, mineruHealth = null, mineruBusy = false, mineruBusyAction = null,
   onMineruAction, onDeleteCustomCloudGateway, onOpenModelDir, onRevealModelInFinder, onModelSourceChange,
   onSaveKey, onDeleteKey, onSaveConfig, onDownloadModel, onDownloadAllModels, onRedownloadModel,
   onDeleteModel, deletingModels = {}, onAfterModelBatchDownload, onCancelDownload, onCancelModelBatchDownload,
@@ -387,11 +387,17 @@ export function ProviderEditor({
               {mineruHealth && !mineruHealth.reachable && mineruHealth.status && mineruHealth.status !== 'stopped' && <p data-testid="mineru-status-detail" className="break-words text-[11px] text-ink-secondary">{mineruHealth.status}</p>}
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
-              {([['check', 'secondary', RefreshCw, sh.checkStatus], ['start', 'default', Play, sh.start], ['stop', 'ghost', Square, sh.stop]] as const).map(([action, variant, Icon, label]) => (
-                <Button key={action} type="button" size="sm" variant={variant} disabled={mineruBusy} onClick={() => void onMineruAction(action)}>
-                  <Icon className="h-3.5 w-3.5" aria-hidden="true" /><span>{label}</span>
-                </Button>
-              ))}
+              {([['check', 'secondary', RefreshCw, sh.checkStatus], ['start', 'default', Play, sh.start], ['stop', 'ghost', Square, sh.stop]] as const).map(([action, variant, Icon, label]) => {
+                const isActionBusy = mineruBusy && mineruBusyAction === action
+                return (
+                  <Button key={action} type="button" size="sm" variant={variant} disabled={mineruBusy} aria-busy={isActionBusy || undefined} onClick={() => void onMineruAction(action)}>
+                    {isActionBusy && action !== 'check'
+                      ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      : <Icon className={isActionBusy && action === 'check' ? 'h-3.5 w-3.5 animate-spin' : 'h-3.5 w-3.5'} aria-hidden="true" />}
+                    <span>{label}</span>
+                  </Button>
+                )
+              })}
             </div>
           </div>
         )}

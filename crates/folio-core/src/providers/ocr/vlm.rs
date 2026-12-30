@@ -93,9 +93,9 @@ macro_rules! vlm_profile {
         };
     };
 }
-vlm_profile!(OVIS_OCR3_PROFILE => "ovis_ocr3", "ovisocr-3.0", "OvisOCR3-GGUF", "OvisOCR3-Q4_K_M", OVIS_OCR3_DOCUMENT_STRUCTURED_PROMPT, Some(OVIS_OCR3_DOCUMENT_MARKDOWN_PROMPT), VlmOutputFormat::OvisStructuredJson, 120, 1536, 256, 1024, 6, 12_288, true, 18090, 1_260);
-vlm_profile!(GLM_OCR_PROFILE => "glm_ocr", "glm-ocr-1.0", "ggml-org/GLM-OCR-GGUF", "GLM-OCR-Q8_0", GENERIC_VISION_OCR_PROMPT, None, VlmOutputFormat::GenericVisionJson, 144, 1536, 256, 1024, 2, 8192, true, 18091, 1_800);
-vlm_profile!(GENERIC_VISION_PROFILE => "vision_llm", "vision-llm-ocr-1.0", "", "vision-ocr", GENERIC_VISION_OCR_PROMPT, None, VlmOutputFormat::GenericVisionJson, 144, 1536, 0, 0, 1, 8192, false, 18090, 0);
+vlm_profile!(OVIS_OCR3_PROFILE => "ovis_ocr3", "ovisocr-3.0", "OvisOCR3-GGUF", "OvisOCR3-Q4_K_M", OVIS_OCR3_DOCUMENT_STRUCTURED_PROMPT, Some(OVIS_OCR3_DOCUMENT_MARKDOWN_PROMPT), VlmOutputFormat::OvisStructuredJson, 120, 1536, 256, 1024, 6, 12_288, true, 47140, 1_260);
+vlm_profile!(GLM_OCR_PROFILE => "glm_ocr", "glm-ocr-1.0", "ggml-org/GLM-OCR-GGUF", "GLM-OCR-Q8_0", GENERIC_VISION_OCR_PROMPT, None, VlmOutputFormat::GenericVisionJson, 144, 1536, 256, 1024, 2, 8192, true, 47141, 1_800);
+vlm_profile!(GENERIC_VISION_PROFILE => "vision_llm", "vision-llm-ocr-1.0", "", "vision-ocr", GENERIC_VISION_OCR_PROMPT, None, VlmOutputFormat::GenericVisionJson, 144, 1536, 0, 0, 1, 8192, false, 47140, 0);
 
 pub fn vlm_ocr_profile(id: &str) -> Option<&'static VlmOcrProfile> {
     match id.trim().to_ascii_lowercase().as_str() {
@@ -934,13 +934,13 @@ mod tests {
 
     #[tokio::test]
     async fn vlm_driver_rejects_pdf_and_supports_profile_registry() {
-        assert_eq!(vlm_ocr_profile("ovis_ocr3").unwrap().default_port, 18090);
+        assert_eq!(vlm_ocr_profile("ovis_ocr3").unwrap().default_port, 47140);
         assert_eq!(vlm_ocr_profile("glm_ocr").unwrap().id, "glm_ocr");
         assert!(vlm_ocr_profile("unknown_model").is_none());
         let http = HttpClient::new(Arc::new(AtomicBool::new(true))).unwrap();
         let drv = VlmOcrDriver::local_endpoint(
             OVIS_OCR3_PROFILE,
-            "http://127.0.0.1:18090/v1",
+            "http://127.0.0.1:47140/v1",
             "OvisOCR3-Q4_K_M",
             None,
         );

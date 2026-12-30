@@ -924,7 +924,7 @@ pub async fn apply_runtime_settings(st: &AppState, s: &AppSettings) {
     let dd = st.data_dir.clone();
     let mm = st.mineru_models_root.clone();
     let sc = s.clone();
-    let Ok(cfg) = run_blocking("构建 MinerU 运行配置任务失败", move || {
+    let Ok(mut cfg) = run_blocking("构建 MinerU 运行配置任务失败", move || {
         let mut c = mineru_launch_config_with_context(home, &sc, &dd, vlm_url, &mm);
         c.proxy_env = proxy;
         c
@@ -933,8 +933,12 @@ pub async fn apply_runtime_settings(st: &AppState, s: &AppSettings) {
     .map_err(|e| tracing::warn!(error = %e, "构建 MinerU 运行配置任务失败")) else {
         return;
     };
+    let mut m = st.mineru.lock().await;
+    if m.is_running() {
+        cfg.port = m.config().port;
+    }
     st.set_mineru_endpoint(cfg.base_url(), cfg.port);
-    st.mineru.lock().await.set_config(cfg);
+    m.set_config(cfg);
 }
 pub(crate) async fn restart_running_mineru_if_active(st: &AppState) {
     st.preempt_mineru_lifecycle();
@@ -1909,7 +1913,15 @@ pub(crate) async fn get_setup_status_inner(
 pub async fn check_mineru_health(state: State<'_, AppState>) -> Result<MinerUHealthStatus, String> {
     let mut h = check_mineru_health_endpoint(&state.http, &state.mineru_base_url()).await;
     if !h.reachable {
-        h.status = localize_mineru_status(&h.status);
+        let running = state.mineru.lock().await.is_running();
+        if !running
+            && (h.status.contains("Connection refused")
+                || h.status.contains("error sending request"))
+        {
+            h.status = "stopped".into();
+        } else {
+            h.status = localize_mineru_status(&h.status);
+        }
     }
     Ok(h)
 }

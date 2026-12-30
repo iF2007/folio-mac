@@ -938,6 +938,121 @@ pub(crate) fn is_two_column_prose_band(band: &[&NativeLineRect]) -> bool {
         && (ov >= 0.20 || ov / span >= 0.55)
         && avg(&lw).max(avg(&rw)) >= 0.22
 }
+fn is_cjk_tight_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3000..=0x303F | 0xFF00..=0xFFEF
+    )
+}
+fn ends_with_sentence_punct(s: &str) -> bool {
+    let t = s.trim_end();
+    let Some(last) = t.chars().last() else {
+        return false;
+    };
+    if !matches!(
+        last,
+        '.' | '!' | '?' | '。' | '！' | '？' | '”' | '’' | '」' | '』' | ':' | '：'
+    ) {
+        return false;
+    }
+    if last == '.' {
+        let lower = t
+            .rsplit_once(char::is_whitespace)
+            .map_or(t, |(_, w)| w)
+            .to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "e.g."
+                | "i.e."
+                | "fig."
+                | "eq."
+                | "sec."
+                | "dr."
+                | "mr."
+                | "mrs."
+                | "ms."
+                | "vs."
+                | "et"
+                | "al."
+                | "no."
+                | "ref."
+        ) {
+            return false;
+        }
+    }
+    true
+}
+fn starts_with_list_marker(s: &str) -> bool {
+    let t = s.trim_start();
+    matches!(
+        t.chars().next(),
+        Some('•' | '·' | '▪' | '◦' | '●' | '○' | '–' | '—')
+    ) || t.starts_with("- ")
+        || t.starts_with("* ")
+}
+fn estimate_max_gap_ratio(ordered: &[&NativeLineRect]) -> f32 {
+    let mut ratios = Vec::new();
+    for pair in ordered.windows(2) {
+        let (prev, curr) = (pair[0], pair[1]);
+        if prev.bbox.width() < 0.25 || curr.bbox.width() < 0.20 {
+            continue;
+        }
+        let lh = prev.bbox.height().min(curr.bbox.height()).max(0.008);
+        let h_ratio = prev.bbox.height().max(curr.bbox.height()) / lh;
+        let x_ov = prev.bbox.x1.min(curr.bbox.x1) - prev.bbox.x0.max(curr.bbox.x0);
+        let gap = curr.bbox.y0 - prev.bbox.y1;
+        let ratio = gap / lh;
+        if (prev.bbox.x0 - curr.bbox.x0).abs() <= 0.04
+            && h_ratio <= 1.18
+            && x_ov > 0.05
+            && (-0.25..=1.35).contains(&ratio)
+        {
+            ratios.push(ratio.max(0.0));
+        }
+    }
+    let mut tight: Vec<f32> = ratios.iter().copied().filter(|&r| r <= 0.60).collect();
+    if !tight.is_empty() {
+        tight.sort_by(f32::total_cmp);
+        let base = tight[tight.len() / 2];
+        return (base * 1.35 + 0.12).clamp(0.24, 0.68);
+    }
+    if ratios.len() < 2 {
+        return 0.57;
+    }
+    ratios.sort_by(f32::total_cmp);
+    let base = ratios[ratios.len() / 4];
+    if (0.75..=1.15).contains(&base) {
+        (base + 0.22).min(1.35)
+    } else {
+        0.57
+    }
+}
+fn column_max_right(ordered: &[&NativeLineRect], left_x0: f32, two_col: bool) -> f32 {
+    let right_limit = if two_col {
+        if left_x0 < 0.48 {
+            0.52
+        } else {
+            1.0
+        }
+    } else {
+        1.0
+    };
+    let left_floor = if two_col {
+        left_x0 - 0.06
+    } else {
+        (left_x0 - 0.12).max(0.0)
+    };
+    ordered
+        .iter()
+        .filter(|l| {
+            l.bbox.x0 >= left_floor
+                && l.bbox.x0 <= left_x0 + 0.04
+                && l.bbox.x1 <= right_limit
+                && l.bbox.width() >= 0.25
+        })
+        .map(|l| l.bbox.x1)
+        .fold(0.0_f32, f32::max)
+}
 pub(crate) fn build_native_flash_document(
     bid: &str,
     page_idx: u32,
@@ -947,10 +1062,7 @@ pub(crate) fn build_native_flash_document(
     if !has_n_alnum(lines.iter().flat_map(|l| l.text.chars()), 40) {
         return None;
     }
-    let tight = |c: char| {
-        matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3000..=0x303F | 0xFF00..=0xFFEF)
-            || "_-/.「」（）()".contains(c)
-    };
+    let tight = |c: char| is_cjk_tight_char(c) || "_-/.「」（）()".contains(c);
     let mut raw: Vec<_> = lines
         .iter()
         .filter(|l| !l.text.trim().is_empty())
@@ -1027,32 +1139,70 @@ pub(crate) fn build_native_flash_document(
         Vec::new(),
         Vec::with_capacity(merged.len()),
     );
+    let mut saw_two_col = false;
     for l in &merged {
         if l.bbox.width() >= 0.55 || (l.bbox.x0 < 0.46 && l.bbox.x1 > 0.54) {
+            saw_two_col |= is_two_column_prose_band(&narrow);
             flush(&mut narrow, &mut ordered);
             ordered.push(l);
         } else {
             narrow.push(l);
         }
     }
+    saw_two_col |= is_two_column_prose_band(&narrow);
     flush(&mut narrow, &mut ordered);
-    for l in ordered {
+    let max_gap_ratio = estimate_max_gap_ratio(&ordered);
+    let mut last_state: Option<(NormalizedRect, &str, f32, usize)> = None;
+    for &l in &ordered {
         let txt = l.text.trim();
-        let join = blocks.last_mut().filter(|p| {
-            let lh = p.bbox.height().min(l.bbox.height()).max(0.01);
-            let x_ov = p.bbox.x1.min(l.bbox.x1) - p.bbox.x0.max(l.bbox.x0);
-            (p.bbox.x0 - l.bbox.x0).abs() < 0.14
-                && x_ov > 0.05
-                && (-lh * 0.4..=lh * 1.45).contains(&(l.bbox.y0 - p.bbox.y1))
-        });
-        if let Some(p) = join {
-            if p.text.ends_with('-') {
-                p.text.pop();
-            } else {
-                p.text.push(' ');
+        let should_join = last_state
+            .filter(|&(prev_bbox, prev_txt, para_min_x0, para_lines)| {
+                let lh = prev_bbox.height().min(l.bbox.height()).max(0.008);
+                let h_ok = prev_bbox.height().max(l.bbox.height()) <= lh * 1.20;
+                let x_ov = prev_bbox.x1.min(l.bbox.x1) - prev_bbox.x0.max(l.bbox.x0);
+                let indent_ok = if para_lines >= 2 {
+                    l.bbox.x0 - para_min_x0 <= 0.018 && para_min_x0 - l.bbox.x0 <= 0.04
+                } else {
+                    l.bbox.x0 - prev_bbox.x0 <= 0.018 && prev_bbox.x0 - l.bbox.x0 <= 0.06
+                };
+                let gap = l.bbox.y0 - prev_bbox.y1;
+                let gap_ok = (-lh * 0.4..=lh * max_gap_ratio).contains(&gap);
+                let col_right = column_max_right(&ordered, para_min_x0, saw_two_col);
+                let col_width = (col_right - para_min_x0).max(0.0);
+                let short_sentence_end = col_width >= 0.25
+                    && (col_right - prev_bbox.x1) > col_width * 0.16
+                    && ends_with_sentence_punct(prev_txt);
+                h_ok && x_ov > 0.015
+                    && indent_ok
+                    && gap_ok
+                    && !starts_with_list_marker(txt)
+                    && !short_sentence_end
+            })
+            .is_some();
+        if should_join {
+            if let Some(p) = blocks.last_mut() {
+                let prev_last = p.text.chars().last();
+                let prev_prev = p.text.chars().rev().nth(1);
+                let next_first = txt.chars().next();
+                if prev_last == Some('-')
+                    && prev_prev.is_some_and(|c| c.is_ascii_alphanumeric())
+                    && next_first.is_some_and(|c| c.is_ascii_lowercase())
+                {
+                    p.text.pop();
+                } else if !(prev_last.is_some_and(is_cjk_tight_char)
+                    || next_first.is_some_and(is_cjk_tight_char))
+                {
+                    p.text.push(' ');
+                }
+                p.text.push_str(txt);
+                p.bbox = union_bbox(p.bbox, l.bbox);
             }
-            p.text.push_str(txt);
-            p.bbox = union_bbox(p.bbox, l.bbox);
+            if let Some((prev_bbox, prev_txt, para_min_x0, para_lines)) = last_state.as_mut() {
+                *prev_bbox = l.bbox;
+                *prev_txt = txt;
+                *para_min_x0 = (*para_min_x0).min(l.bbox.x0);
+                *para_lines += 1;
+            }
         } else {
             let index = blocks.len() as u32;
             let (id, block_type, bbox, text, spans) = (
@@ -1076,6 +1226,7 @@ pub(crate) fn build_native_flash_document(
                 rotation_deg: 0.0,
                 spans,
             });
+            last_state = Some((l.bbox, txt, l.bbox.x0, 1));
         }
     }
     let page = ParsedPage {
@@ -2258,6 +2409,186 @@ pub(crate) async fn test_provider_connection_inner(
         .list_models(&st.http)
         .await
         .map_err(to_err)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalVlmStatus {
+    pub provider_id: String,
+    pub running: bool,
+    pub ready: bool,
+    pub can_start: bool,
+    pub active_model: Option<String>,
+    pub endpoint: Option<String>,
+    pub message: String,
+}
+
+fn vlm_signature_matches_model(sig_path: &Path, requested: Option<&str>) -> bool {
+    let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let stem = sig_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    req.split('-')
+        .next_back()
+        .is_some_and(|q| stem.contains(&q.to_ascii_uppercase()))
+}
+
+#[tauri::command]
+pub async fn check_local_vlm_status(
+    state: State<'_, AppState>,
+    provider_id: String,
+    model_id: Option<String>,
+) -> Result<LocalVlmStatus, String> {
+    let s = load_app_settings(&state).await?;
+    let (p, _k, saved) = resolve_provider_and_key(&state, &s, &provider_id).await?;
+    let vp =
+        vlm_ocr_profile(&p.id).ok_or_else(|| format!("未注册本地视觉 OCR 引擎配置：{}", p.id))?;
+    let base_ov = saved.as_ref().and_then(|o| o.base_url.as_deref());
+    if let Some(ext) = LocalVlmRuntimeManager::external_endpoint_override(vp, base_ov) {
+        let (ok, status) = check_llama_server_health(&state.http, &ext).await;
+        return Ok(LocalVlmStatus {
+            provider_id: p.id,
+            running: ok,
+            ready: ok,
+            can_start: false,
+            active_model: model_id.clone(),
+            endpoint: Some(ext),
+            message: if ok {
+                "外部服务已就绪。".into()
+            } else {
+                format!("外部服务未就绪：{status}")
+            },
+        });
+    }
+    let active = {
+        let mut m = state.local_vlm.lock().await;
+        if m.is_running() {
+            m.active_base_url().map(|url| {
+                let sig_match = m.active_signature().is_some_and(|sig| {
+                    sig.profile_id == vp.id
+                        && vlm_signature_matches_model(&sig.model_path, model_id.as_deref())
+                });
+                let active_name = m
+                    .active_signature()
+                    .and_then(|sig| sig.model_path.file_stem())
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string);
+                (url, sig_match, active_name)
+            })
+        } else {
+            None
+        }
+    };
+    if let Some((url, sig_match, active_name)) = active {
+        let (ok, status) = check_llama_server_health(&state.http, &url).await;
+        if ok && sig_match {
+            return Ok(LocalVlmStatus {
+                provider_id: p.id,
+                running: true,
+                ready: true,
+                can_start: true,
+                active_model: active_name.or(model_id),
+                endpoint: Some(url),
+                message: "本地引擎已启动并就绪。".into(),
+            });
+        }
+        return Ok(LocalVlmStatus {
+            provider_id: p.id,
+            running: ok,
+            ready: false,
+            can_start: true,
+            active_model: active_name,
+            endpoint: Some(url),
+            message: if ok {
+                "当前运行中的量化模型与所选不同，可重启切换。".into()
+            } else {
+                format!("本地视觉 OCR 进程健康检查未通过：{status}")
+            },
+        });
+    }
+    let (md, req_model) = (expand_user_path(&s.service_hub.model_dir), model_id.clone());
+    let hub_id = vp.model_hub_id;
+    let probe = run_blocking_res("检查本地视觉 OCR 状态失败", move || {
+        if resolve_llama_server_binary().is_none() {
+            return Err("未检测到本机 llama-server 运行时。请先安装 MinerU 运行环境或执行 brew install llama.cpp。".to_string());
+        }
+        resolve_local_vlm_weights(vp, req_model.as_deref(), &md)
+            .map(|w| w.active_model_id)
+            .map_err(|_| format!("本地尚未下载 {hub_id} 权重（需要主模型与 mmproj-bf16 文件）。"))
+    })
+    .await;
+    match probe {
+        Ok(active_id) => Ok(LocalVlmStatus {
+            provider_id: p.id,
+            running: false,
+            ready: false,
+            can_start: true,
+            active_model: Some(active_id),
+            endpoint: None,
+            message: "本地引擎尚未启动，可直接启动。".into(),
+        }),
+        Err(msg) => Ok(LocalVlmStatus {
+            provider_id: p.id,
+            running: false,
+            ready: false,
+            can_start: false,
+            active_model: None,
+            endpoint: None,
+            message: msg,
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn start_local_vlm(
+    state: State<'_, AppState>,
+    provider_id: String,
+    model_id: Option<String>,
+) -> Result<LocalVlmStatus, String> {
+    let s = load_app_settings(&state).await?;
+    let (p, _k, saved) = resolve_provider_and_key(&state, &s, &provider_id).await?;
+    let vp =
+        vlm_ocr_profile(&p.id).ok_or_else(|| format!("未注册本地视觉 OCR 引擎配置：{}", p.id))?;
+    let base_ov = saved.as_ref().and_then(|o| o.base_url.as_deref());
+    if LocalVlmRuntimeManager::external_endpoint_override(vp, base_ov).is_none() {
+        let running = {
+            let mut mgr = state.local_vlm.lock().await;
+            mgr.set_network_policy(
+                s.service_hub.offline_lock,
+                state.http.subprocess_proxy_env(),
+            );
+            mgr.set_parallel_override(Some(s.service_hub.memory_budget.llama_parallel));
+            mgr.is_running()
+        };
+        if !running {
+            stop_idle_mineru_for_16gb(&state).await;
+        }
+    }
+    let model_dir = expand_user_path(&s.service_hub.model_dir);
+    let (endpoint, weights, _guard) = folio_core::ensure_local_vlm_ready(
+        &state.local_vlm,
+        vp,
+        model_id.as_deref(),
+        base_ov,
+        &model_dir,
+        &state.http,
+        Duration::from_secs(90),
+        CancellationToken::new(),
+    )
+    .await
+    .map_err(to_err)?;
+    Ok(LocalVlmStatus {
+        provider_id: p.id,
+        running: true,
+        ready: true,
+        can_start: true,
+        active_model: Some(weights.active_model_id),
+        endpoint: Some(endpoint),
+        message: "本地引擎已启动并就绪。".into(),
+    })
 }
 
 #[tauri::command]
@@ -4970,6 +5301,198 @@ mod tests {
             left_pos < right_pos,
             "left column must precede right column"
         );
+    }
+
+    #[test]
+    fn native_flash_fast_path_splits_tight_leading_paragraphs_indents_lists_and_cjk() {
+        // Mirrors born-digital tight-leading layout (0.00 intra-para gap, 1.0x inter-para gap).
+        let mk = |text: &str, x0: f32, y0: f32, x1: f32, y1: f32| NativeLineRect {
+            text: text.into(),
+            bbox: NormalizedRect::new(x0, y0, x1, y1).unwrap(),
+        };
+        let tight_pdf = vec![
+            mk("Sample PDF", 0.311, 0.061, 0.690, 0.116),
+            mk("Created for testing PDFObject", 0.293, 0.134, 0.707, 0.161),
+            mk(
+                "This PDF is three pages long. Three long pages. Or optimis-",
+                0.059,
+                0.180,
+                0.941,
+                0.204,
+            ),
+            mk("tic short pages.", 0.059, 0.204, 0.328, 0.228),
+            mk(
+                "I digress. Here is some Latin text filling the first full line.",
+                0.059,
+                0.246,
+                0.941,
+                0.264,
+            ),
+            mk(
+                "Curabitur sodales ligula in libero.",
+                0.059,
+                0.264,
+                0.733,
+                0.282,
+            ),
+            mk(
+                "Sed dignissim lacinia nunc. Curabitur tortor. Pellentesque nibh.",
+                0.059,
+                0.300,
+                0.941,
+                0.319,
+            ),
+            mk("Aenean quam.", 0.059, 0.319, 0.250, 0.337),
+            mk("1", 0.495, 0.937, 0.505, 0.955),
+        ];
+        let doc = build_native_flash_document("bk_tight", 0, "ovis_ocr3", &tight_pdf).unwrap();
+        let texts: Vec<&str> = doc.pages[0]
+            .blocks
+            .iter()
+            .map(|b| b.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Sample PDF",
+                "Created for testing PDFObject",
+                "This PDF is three pages long. Three long pages. Or optimistic short pages.",
+                "I digress. Here is some Latin text filling the first full line. Curabitur sodales ligula in libero.",
+                "Sed dignissim lacinia nunc. Curabitur tortor. Pellentesque nibh. Aenean quam.",
+                "1",
+            ]
+        );
+
+        // First-line indent splits new paragraphs even with tight gap; continuation joins cleanly.
+        let indented = vec![
+            mk(
+                "First indented paragraph opens here cleanly.",
+                0.10,
+                0.10,
+                0.90,
+                0.12,
+            ),
+            mk(
+                "continues flush left on the second line without break.",
+                0.06,
+                0.124,
+                0.90,
+                0.144,
+            ),
+            mk(
+                "finishes the first paragraph on line three.",
+                0.06,
+                0.148,
+                0.55,
+                0.168,
+            ),
+            mk(
+                "Second indented paragraph starts right away.",
+                0.10,
+                0.172,
+                0.90,
+                0.192,
+            ),
+            mk(
+                "wraps flush left on its second line.",
+                0.06,
+                0.196,
+                0.60,
+                0.216,
+            ),
+        ];
+        let ind_doc = build_native_flash_document("bk_indent", 0, "ovis_ocr3", &indented).unwrap();
+        assert_eq!(ind_doc.pages[0].blocks.len(), 2);
+        assert!(ind_doc.pages[0].blocks[0].text.contains("line three."));
+        assert!(ind_doc.pages[0].blocks[1]
+            .text
+            .starts_with("Second indented"));
+
+        // CJK wrapped lines join without spurious ASCII spaces; short sentence-ending list items split.
+        let cjk = vec![
+            mk(
+                "在离线研读场景中，文档解析器需要同时处理中文标点与英文术语以及排版结构。",
+                0.08,
+                0.10,
+                0.92,
+                0.115,
+            ),
+            mk(
+                "版面模型会输出归一化坐标并接入全文索引服务。",
+                0.08,
+                0.122,
+                0.62,
+                0.137,
+            ),
+            mk(
+                "预览档（flash）：快速提取原生文本层与表格框架。",
+                0.11,
+                0.160,
+                0.58,
+                0.175,
+            ),
+            mk(
+                "基础档（basic）：依次执行版面检测、文字识别与公式识别。",
+                0.11,
+                0.181,
+                0.66,
+                0.196,
+            ),
+            mk(
+                "标准档（standard）：在局部不确定区域引入视觉语言模型校验。",
+                0.11,
+                0.202,
+                0.63,
+                0.217,
+            ),
+        ];
+        let cjk_doc = build_native_flash_document("bk_cjk", 0, "ovis_ocr3", &cjk).unwrap();
+        let cjk_texts: Vec<&str> = cjk_doc.pages[0]
+            .blocks
+            .iter()
+            .map(|b| b.text.as_str())
+            .collect();
+        assert_eq!(cjk_texts.len(), 4, "got: {cjk_texts:?}");
+        assert!(cjk_texts[0].contains("排版结构。版面模型"));
+        assert!(cjk_texts[1].starts_with("预览档"));
+        assert!(cjk_texts[2].starts_with("基础档"));
+        assert!(cjk_texts[3].starts_with("标准档"));
+
+        // Double-spaced prose keeps intra-paragraph lines together and splits on short sentence end.
+        let dbl = vec![
+            mk(
+                "First double spaced line continues right across the full width",
+                0.08,
+                0.10,
+                0.90,
+                0.12,
+            ),
+            mk(
+                "second double spaced line also fills the full column width now",
+                0.08,
+                0.14,
+                0.90,
+                0.16,
+            ),
+            mk(
+                "third line ends the paragraph early.",
+                0.08,
+                0.18,
+                0.45,
+                0.20,
+            ),
+            mk(
+                "New paragraph starts cleanly after the short closing sentence.",
+                0.08,
+                0.22,
+                0.90,
+                0.24,
+            ),
+        ];
+        let dbl_doc = build_native_flash_document("bk_dbl", 0, "ovis_ocr3", &dbl).unwrap();
+        assert_eq!(dbl_doc.pages[0].blocks.len(), 2);
+        assert!(dbl_doc.pages[0].blocks[0].text.contains("early."));
+        assert!(dbl_doc.pages[0].blocks[1].text.starts_with("New paragraph"));
     }
 
     #[test]

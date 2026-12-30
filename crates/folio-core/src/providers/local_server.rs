@@ -1125,7 +1125,7 @@ mod tests {
             &OVIS_OCR3_PROFILE,
             Path::new("/m/OvisOCR3.Q4_K_M.gguf"),
             Path::new("/m/OvisOCR3.mmproj-bf16.gguf"),
-            18090,
+            47140,
             &full,
         );
         for flag in [
@@ -1160,7 +1160,7 @@ mod tests {
             &OVIS_OCR3_PROFILE,
             Path::new("/m/OvisOCR3.Q4_K_M.gguf"),
             Path::new("/m/OvisOCR3.mmproj-bf16.gguf"),
-            18090,
+            47140,
             &old,
         );
         for opt in [
@@ -1246,7 +1246,7 @@ mod tests {
     fn external_override_and_idle_guard_behave_correctly() {
         assert!(LocalVlmRuntimeManager::external_endpoint_override(
             &OVIS_OCR3_PROFILE,
-            Some("http://127.0.0.1:18090/v1")
+            Some("http://127.0.0.1:47140/v1")
         )
         .is_none());
         assert_eq!(
@@ -1304,7 +1304,7 @@ mod tests {
             model_path: q4.model_path,
             mmproj_path: q4.mmproj_path,
             parallel: 6,
-            port: 18090,
+            port: 47140,
         });
         assert!(mgr.is_running());
 

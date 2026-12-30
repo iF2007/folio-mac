@@ -44,6 +44,18 @@ Folio combines offline and online OCR engines with offline and online LLMs on Ap
 
 Screenshots show the English UI running Folio v0.2.0.
 
+### Reader: PDF split view and highlight actions
+
+Read PDFs side by side with reflowed text, headings, and preserved paragraph breaks. Selecting a block highlights the matching region on the original page, and highlighting text opens quick actions (**Ask**, **Excerpt**, **Define**, **Copy**, **Copy Markdown**).
+
+![Reader PDF Split View and Highlight Actions](docs/screenshots/reader-pdf-en.jpg)
+
+### Reader: Bilingual image OCR
+
+Open images directly in **Reader** to extract English and Chinese text side by side in **Split** view with offline or online OCR engines.
+
+![Reader Bilingual Image OCR](docs/screenshots/reader-image-en.jpg)
+
 ### Services & Models: Overview
 
 Choose one of four presets (**Local Offline**, **Local First**, **Cloud First**, **Custom**), inspect live native memory usage against the **Safe ceiling**, adjust refresh controls (`1s` to `30s`, pause or play, manual refresh), and configure download mirrors and proxy mode.

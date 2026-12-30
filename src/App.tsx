@@ -14,6 +14,7 @@ import { LibraryView, type ActiveOcrEngine } from '@/features/library/LibraryVie
 import type { DictLookupResult } from '@/features/reader/DictPopover'
 import type { PdfCrop } from '@/features/reader/OriginalPdfPane'
 import { createDefaultAppSettings, FALLBACK_PRESETS, FALLBACK_PROVIDERS, mergeRouteUpdate } from '@/features/settings/defaults'
+import { checkRouteReadiness, didRouteSelectionChange } from '@/features/settings/routeReadiness'
 import { formatRegionLabel } from '@/lib/bbox'
 import { type NavSection, type ServiceHubTab } from '@/lib/copy'
 import { I18nProvider, loadStoredLocale, normalizeLocale, useI18n, type Locale } from '@/lib/i18n'
@@ -129,6 +130,7 @@ function AppShell({ onLocaleStateSync }: { onLocaleStateSync: (next: Locale) => 
 
   const [appSettings, setAppSettings] = useState<AppSettings | null>(() => (desktopConnected ? null : createDefaultAppSettings('hybrid_fast')))
   const appSettingsRef = useRef(appSettings)
+  const routeCheckTokensRef = useRef<Partial<Record<CapabilityId, number>>>({})
   const settingsQueueRef = useRef<Promise<unknown>>(Promise.resolve())
   const activePreset: PresetId = appSettings?.service_hub?.preset ?? 'hybrid_fast'
   const translationTargetLang = appSettings?.service_hub?.translation_target_lang?.trim() || 'auto'
@@ -796,13 +798,28 @@ function AppShell({ onLocaleStateSync }: { onLocaleStateSync: (next: Locale) => 
   }, [desktopConnected])
 
   const handleQuickRouteUpdate = useCallback(async (capability: CapabilityId, nextRoute: CapabilityRoute): Promise<boolean> => {
+    const prevRoute = appSettingsRef.current?.service_hub.routes.find((r) => r.capability === capability)
     if (desktopConnected) setQuickRoutingSaving(true)
     try {
       await saveSettings((current) => ({ ...current, service_hub: mergeRouteUpdate(current.service_hub, capability, nextRoute, ocrDescriptors) }))
+      const mergedRoute = appSettingsRef.current?.service_hub.routes.find((r) => r.capability === capability) ?? nextRoute
+      if (desktopConnected && didRouteSelectionChange(prevRoute, mergedRoute)) {
+        const token = (routeCheckTokensRef.current[capability] ?? 0) + 1
+        routeCheckTokensRef.current[capability] = token
+        void checkRouteReadiness({
+          route: mergedRoute,
+          providers,
+          providerOverrides: appSettingsRef.current?.service_hub.provider_overrides,
+          offlineLock: Boolean(appSettingsRef.current?.service_hub.offline_lock),
+          locale,
+          isCurrent: () => routeCheckTokensRef.current[capability] === token,
+          onConfigureProvider: (pid) => openSettings('providers', pid),
+        })
+      }
       return true
     } catch (err: unknown) { toast.error(ipcErrorMessage(err, tRef.current.app.updateRouteError)); return false }
     finally { if (desktopConnected) setQuickRoutingSaving(false) }
-  }, [desktopConnected, ocrDescriptors, saveSettings])
+  }, [desktopConnected, ocrDescriptors, saveSettings, providers, locale, openSettings])
 
   const handleFetchCompanionModels = useCallback(async (providerId: string): Promise<string[]> => {
     const profile = providers.find((p) => p.id === providerId)
