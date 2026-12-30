@@ -1,11 +1,9 @@
 import type { ReactNode } from 'react'
 import { InfoHint } from '@/components/ui/info-hint'
+import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { cn } from '@/lib/utils'
-
-export const INPUT_CLASS =
-  'h-8 w-full rounded-md border border-hairline bg-surface-elevated px-2.5 text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none'
 
 export function SectionCard({
   variant = 'surface',
@@ -76,14 +74,14 @@ export function LabeledInput({
       <label htmlFor={id} className="flex h-5 items-center text-ink-secondary">
         {label}
       </label>
-      <input
+      <Input
         id={id}
         type="text"
         value={value}
         onChange={(e) => onChange(e.target.value)}
         placeholder={placeholder}
         data-testid={testId}
-        className={cn(INPUT_CLASS, mono && 'font-mono', inputClassName)}
+        className={cn(mono && 'font-mono', inputClassName)}
       />
     </div>
   )

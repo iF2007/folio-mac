@@ -1,17 +1,19 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Check, Download, FolderOpen, Loader2, Play, PlugZap, Plus, RefreshCw, Square, Trash2, X } from 'lucide-react'
 import { ModelSourceSelector } from '@/components/NetworkSourceControls'
-import { Badge } from '@/components/ui/badge'
+import { StatusBadge, type StatusKind } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/dialog'
 import { InfoHint } from '@/components/ui/info-hint'
-import { ActionWithHint, INPUT_CLASS, LabeledInput, SectionCard } from '@/components/ui/section'
+import { Input, Textarea } from '@/components/ui/input'
+import { ProgressBar } from '@/components/ui/progress-bar'
+import { ActionWithHint, LabeledInput, SectionCard } from '@/components/ui/section'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Select } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Tooltip } from '@/components/ui/tooltip'
 import { CAPABILITY_SHORT_LABELS, LOCAL_MODEL_PREP_HINTS, MODEL_VARIANT_HINTS, REASONING_LEVEL_META, SERVICE_HUB_COPY } from '@/lib/copy'
-import { mapPool, SETUP_DOWNLOAD_CONCURRENCY } from '@/lib/downloadPool'
+import { completeDownloadFile, downloadProgressScale, mapPool, SETUP_DOWNLOAD_CONCURRENCY, summarizeDownloadProgress } from '@/lib/downloadPool'
 import { formatModelBytes } from '@/lib/format'
 import {
   isCustomCloudGatewayId, isMineruModelId, OVIS_OCR3_MODEL_HUB_ID, REASONING_LEVELS, TEXTIN_APP_ID_SECRET_ID, restartMineruIfRunning,
@@ -20,10 +22,11 @@ import {
   type ProviderProtocol, type ReasoningLevel,
 } from '@/lib/ipc'
 import { CustomCloudGatewayFields, type CustomCloudWireProtocol } from './CustomCloudGatewayFields'
-import { DEFAULT_MODEL_DIR } from './defaults'
+import { canDownloadModel, DEFAULT_MODEL_DIR, isModelDownloading, MODEL_DOWNLOADING, modelFileStatus, providerRestriction, providerRuntimeStatus, type ProviderStatus } from './defaults'
 import type { FileDownloadProgress, ModelBatchProgress } from './useModelBatchDownload'
 
 export type { FileDownloadProgress, ModelBatchProgress }
+export { canDownloadModel }
 export interface ConnectionTestResult { ok: boolean; text: string; models?: string[] }
 export interface SaveProviderConfigPayload {
   clearThinking: boolean; providerPin: string; apiProtocol?: CustomGatewayProtocol; defaultModel?: string
@@ -34,7 +37,8 @@ export interface TestConnectionDraftOptions { apiProtocol?: CustomGatewayProtoco
 
 export interface ProviderEditorProps {
   provider: ProviderProfile; override?: ProviderOverride; customCloudGateway?: CustomCloudGateway
-  keyConfigured: boolean; modelDir: string; modelSource: ModelSource; models: ModelCatalogStatus[]; offlineLock: boolean
+  keyConfigured?: boolean; modelDir: string; modelSource: ModelSource; models: ModelCatalogStatus[]; offlineLock: boolean
+  status?: ProviderStatus; catalogChecked?: boolean
   textInAppIdConfigured?: boolean
   activeDownloads?: Record<string, boolean>; downloadProgress?: Record<string, FileDownloadProgress>
   downloadingAllModels?: Record<string, boolean>; batchDownloadProgress?: Record<string, ModelBatchProgress>
@@ -135,9 +139,6 @@ const CUSTOM_GATEWAY_PROTOCOLS: ReadonlyArray<{ id: CustomGatewayProtocol; label
   { id: 'responses', label: 'Responses' },
 ]
 
-export const canDownloadModel = (item: ModelCatalogStatus) =>
-  item.downloadable !== false && item.local_inference_support !== 'unsupported' && item.entry.default_files.length > 0
-
 const LOCAL_CAP_MAP: Record<string, ReadonlyArray<{ capability: string; format: string; models: string }>> = {
   omlx: [
     { capability: '问答 / 视觉 / 翻译', format: 'MLX 连续批处理', models: '由 oMLX 服务加载的 MLX Chat / VLM 模型（支持 SSD KV 前缀缓存）' },
@@ -161,11 +162,25 @@ const VARIANT_HINT_BY_ID: Record<string, string> = {
 
 const MaybeTooltip = ({ content, children }: { content?: string | null; children: ReactNode }) =>
   content ? <Tooltip content={content} side="top">{children}</Tooltip> : <>{children}</>
-const BadgeWithHint = ({ tone, label, hint, ariaLabel, testId }: { tone: 'neutral' | 'amber' | 'ok'; label: string; hint: string; ariaLabel: string; testId: string }) =>
-  <ActionWithHint hint={hint} hintAriaLabel={ariaLabel} hintTestId={testId}><Badge tone={tone}>{label}</Badge></ActionWithHint>
+const BadgeWithHint = ({ state, label, hint, ariaLabel, testId }: { state: StatusKind; label: string; hint: string; ariaLabel: string; testId: string }) =>
+  <ActionWithHint hint={hint} hintAriaLabel={ariaLabel} hintTestId={testId}><StatusBadge state={state} label={label} /></ActionWithHint>
+
+export function ProviderStatusBadges({ status, id, compact = false }: { status: ProviderStatus; id?: string; compact?: boolean }) {
+  return (
+    <span id={id} role={compact ? undefined : 'status'} aria-label={compact ? undefined : '供应商状态'} className="flex flex-wrap items-center gap-1">
+      {[status.route, status.preparation, status.download, status.runtime, status.restriction].map((indicator) => indicator && (
+        <Fragment key={indicator.label}>
+          <StatusBadge {...indicator}
+            label={!compact && indicator === status.route && indicator.state === 'enabled' && indicator.title ? `${indicator.label} · ${indicator.title}` : indicator.label}
+            className={compact ? 'gap-1 px-1.5 py-0 text-[10px]' : 'max-w-full'} />{' '}
+        </Fragment>
+      ))}
+    </span>
+  )
+}
 
 function ProviderSecretField({ id, keyId, label, configured, onSaveKey, onDeleteKey }: {
-  id: string; keyId: string; label: string; configured: boolean
+  id: string; keyId: string; label: string; configured?: boolean
 } & Pick<ProviderEditorProps, 'onSaveKey' | 'onDeleteKey'>) {
   const [draft, setDraft] = useState('')
   const [saving, setSaving] = useState(false)
@@ -179,12 +194,12 @@ function ProviderSecretField({ id, keyId, label, configured, onSaveKey, onDelete
     <div className="space-y-1.5 text-xs">
       <div className="flex h-5 items-center gap-1.5 text-ink-secondary">
         <label htmlFor={id}>{label}</label>
-        {configured && <span className="text-[11px] text-status-ok">已保存</span>}
+        <StatusBadge id={`${id}-status`} state={configured === undefined ? 'unknown' : configured ? 'saved' : 'unconfigured'} />
       </div>
       <div className="flex items-center gap-2">
-        <input id={id} type="password" value={draft} onChange={(e) => setDraft(e.target.value)}
+        <Input id={id} type="password" aria-describedby={`${id}-status`} value={draft} onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void submit() } }}
-          placeholder={SERVICE_HUB_COPY.apiKeyPlaceholder} className={INPUT_CLASS + ' min-w-0 flex-1 font-mono'} />
+          placeholder={SERVICE_HUB_COPY.apiKeyPlaceholder} className="min-w-0 flex-1 font-mono" />
         <Button size="md" variant="default" disabled={!draft.trim() || saving} onClick={() => void submit()}><Check className="h-3.5 w-3.5" aria-hidden="true" /><span>{label === 'API Key' ? SERVICE_HUB_COPY.saveKey : '保存 ' + label}</span></Button>
         {configured && <Button size="md" variant="ghost" onClick={() => void onDeleteKey(keyId)}><Trash2 className="h-3.5 w-3.5" aria-hidden="true" /><span>{label === 'API Key' ? SERVICE_HUB_COPY.deleteKey : '删除 ' + label}</span></Button>}
       </div>
@@ -193,7 +208,7 @@ function ProviderSecretField({ id, keyId, label, configured, onSaveKey, onDelete
 }
 
 export function ProviderEditor({
-  provider, override, customCloudGateway, keyConfigured, textInAppIdConfigured = false, modelDir, modelSource, models, offlineLock,
+  provider, override, customCloudGateway, keyConfigured, textInAppIdConfigured, modelDir, modelSource, models, offlineLock, status, catalogChecked = true,
   activeDownloads = {}, downloadProgress = {}, downloadingAllModels, batchDownloadProgress,
   connectionTestResult, testingConnection = false, mineruHealth = null, mineruBusy = false,
   onMineruAction, onDeleteCustomCloudGateway, onOpenModelDir, onRevealModelInFinder, onModelSourceChange,
@@ -208,7 +223,7 @@ export function ProviderEditor({
   const [draft, setDraft] = useState<ProviderDraft>(initialDraft)
   const [pendingDeleteGateway, setPendingDeleteGateway] = useState(false)
   const [pendingDeleteModel, setPendingDeleteModel] = useState<ModelCatalogStatus | null>(null)
-  const [standaloneBatch, setStandaloneBatch] = useState<Record<string, ModelBatchProgress>>({})
+  const [standaloneCompleted, setStandaloneCompleted] = useState<Record<string, Set<string>>>({})
   const standaloneFilesRef = useRef<Record<string, string[]>>({})
   const nextHeaderSeqRef = useRef(1)
   const prevResetKeyRef = useRef(`${provider.id}::${initialSig}`)
@@ -237,6 +252,7 @@ export function ProviderEditor({
   }, [isCustomCloud, draft.gatewayName, draft.baseUrl, draft.gatewayCapabilities])
   const customGatewayError = isCustomGateway ? customCloudMetaError || headerValidation.error || extraBodyValidation.error : null
   const hasErrors = Boolean(customGatewayError)
+  const connectionBlocked = customGatewayError || providerRestriction(provider, offlineLock, draft.baseUrl)?.title
   const fetchedModels = connectionTestResult?.models ?? []
   const isDirty = useMemo(() => draftSig(draft, headerValidation.headers, extraBodyValidation, isCustomGateway, isCustomLocal, isCustomCloud) !== initialSig, [draft, headerValidation.headers, extraBodyValidation, isCustomGateway, isCustomLocal, isCustomCloud, initialSig])
 
@@ -270,17 +286,13 @@ export function ProviderEditor({
   async function runStandaloneBatch(modelId: string, files: ModelCatalogStatus['entry']['default_files'], force: boolean) {
     if (standaloneFilesRef.current[modelId]) return
     standaloneFilesRef.current[modelId] = files.map((f) => f.filename)
-    const totalBytes = files.reduce((s, f) => s + (f.size_bytes ?? 0), 0)
-    setStandaloneBatch((prev) => ({ ...prev, [modelId]: { doneFiles: 0, totalFiles: files.length, downloadedBytes: 0, totalBytes } }))
+    setStandaloneCompleted((prev) => ({ ...prev, [modelId]: new Set() }))
     let ok = false
     try {
       await mapPool(files, SETUP_DOWNLOAD_CONCURRENCY, async (f) => {
         if ((await onDownloadModel(modelId, f.filename, { skipRestart: true, ...(force ? { force: true } : {}) })) !== false) {
           ok = true
-          setStandaloneBatch((prev) => {
-            const cur = prev[modelId]
-            return cur ? { ...prev, [modelId]: { ...cur, doneFiles: cur.doneFiles + 1 } } : prev
-          })
+          setStandaloneCompleted((prev) => ({ ...prev, [modelId]: new Set(prev[modelId]).add(f.filename) }))
         }
       })
     } catch { /* surfaced by caller */ }
@@ -289,7 +301,7 @@ export function ProviderEditor({
         try { await (onAfterModelBatchDownload ? onAfterModelBatchDownload(modelId) : restartMineruIfRunning()) } catch { /* non-fatal */ }
       }
       delete standaloneFilesRef.current[modelId]
-      setStandaloneBatch((prev) => { const next = { ...prev }; delete next[modelId]; return next })
+      setStandaloneCompleted((prev) => { const next = { ...prev }; delete next[modelId]; return next })
     }
   }
 
@@ -303,18 +315,18 @@ export function ProviderEditor({
     for (const filename of standaloneFilesRef.current[modelId] ?? []) void onCancelDownload?.(modelId, filename)
   }
 
-  function resolveProgress(item: ModelCatalogStatus): ModelBatchProgress | null {
+  function resolveProgress(item: ModelCatalogStatus): ModelBatchProgress {
     const modelId = item.entry.id
     if (batchDownloadProgress?.[modelId]) return batchDownloadProgress[modelId]
-    if (standaloneBatch[modelId]) return standaloneBatch[modelId]
-    const files = item.entry.default_files
-    if (!files.some((f) => activeDownloads[`${modelId}::${f.filename}`])) return null
-    let downloadedBytes = 0, totalBytes = 0
-    for (const f of files) { const prog = downloadProgress[`${modelId}::${f.filename}`]; downloadedBytes += prog?.downloaded ?? 0; totalBytes += prog?.total ?? f.size_bytes ?? 0 }
-    return { doneFiles: 0, totalFiles: files.length, downloadedBytes, totalBytes }
+    return summarizeDownloadProgress(item.entry.default_files.map((f) => {
+      const live = downloadProgress[`${modelId}::${f.filename}`]
+      const file = { downloaded: live?.downloaded ?? 0, total: live?.total ?? f.size_bytes }
+      return standaloneCompleted[modelId]?.has(f.filename) || live?.done ? completeDownloadFile(file) : file
+    }))
   }
 
-  const mineruLabel = mineruHealth?.reachable ? '运行中' : !mineruHealth ? '未检测' : mineruHealth.status === 'stopped' ? '已停止' : '不可用'
+  const mineruService = provider.id === 'mineru_local' && onMineruAction
+    ? status?.runtime ?? providerRuntimeStatus(provider, undefined, mineruHealth) : undefined
 
   return (
     <div className="space-y-3 rounded-lg border border-hairline bg-surface-elevated p-3.5" data-testid={`provider-editor-${provider.id}`}>
@@ -322,6 +334,7 @@ export function ProviderEditor({
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0 space-y-1">
             <h3 className="text-sm font-semibold text-ink">{provider.name}</h3>
+            {status && <ProviderStatusBadges status={mineruService ? { ...status, runtime: undefined } : status} />}
             {!isCustomCloud && provider.capabilities.length > 1 && (
               <p className="text-[11px] text-ink-muted">{provider.capabilities.map((cap) => CAPABILITY_SHORT_LABELS[cap]).join(' · ')}</p>
             )}
@@ -332,8 +345,8 @@ export function ProviderEditor({
                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /><span>{SERVICE_HUB_COPY.deleteCustomCloudGateway}</span>
               </Button>
             )}
-            {provider.id !== 'mdx_local' && <MaybeTooltip content={customGatewayError}>
-              <Button size="sm" variant="secondary" disabled={testingConnection || hasErrors} data-testid="test-connection-btn" onClick={() => void onTestConnection(provider.id, draft.baseUrl, testOptions())}>
+            {provider.id !== 'mdx_local' && <MaybeTooltip content={connectionBlocked}>
+              <Button size="sm" variant="secondary" disabled={testingConnection || Boolean(connectionBlocked)} data-testid="test-connection-btn" onClick={() => void onTestConnection(provider.id, draft.baseUrl, testOptions())}>
                 {testingConnection ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <PlugZap className="h-3.5 w-3.5" aria-hidden="true" />}
                 <span>{isLocalVlmOcr ? SERVICE_HUB_COPY.checkLocalVlmReady : SERVICE_HUB_COPY.testConnection}</span>
               </Button>
@@ -342,17 +355,18 @@ export function ProviderEditor({
         </div>
 
         {connectionTestResult && (
-          <div role="status" data-testid="connection-test-result" className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-1.5 text-[11px] ${connectionTestResult.ok ? 'border-status-ok/35 bg-status-ok/10 text-status-ok' : 'border-amber-highlight/40 bg-amber-soft text-amber-text'}`}>
+          <div role="status" data-testid="connection-test-result" className="flex items-start gap-2 rounded-md bg-surface px-2.5 py-2 text-[11px] text-ink-secondary">
+            <StatusBadge state={connectionTestResult.ok ? 'success' : 'warning'} label={connectionTestResult.ok ? '检测成功' : '检测未通过'} iconOnly />
             <span>{connectionTestResult.text}</span>
           </div>
         )}
 
-        {provider.id === 'mineru_local' && onMineruAction && (
+        {mineruService && onMineruAction && (
           <div data-testid="mineru-service-controls" className="flex flex-wrap items-center justify-between gap-2.5 rounded-md border border-hairline bg-surface px-3 py-2">
             <div className="min-w-0 flex-1 space-y-0.5">
               <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-ink">
                 <span>MinerU 服务</span>
-                <Badge tone={mineruHealth?.reachable ? 'ok' : 'neutral'} data-testid="mineru-status-badge">{mineruLabel}</Badge>
+                <StatusBadge {...mineruService} role="status" aria-label="MinerU 服务状态" data-testid="mineru-status-badge" />
               </div>
               {mineruHealth && !mineruHealth.reachable && mineruHealth.status && mineruHealth.status !== 'stopped' && <p data-testid="mineru-status-detail" className="break-words text-[11px] text-ink-secondary">{mineruHealth.status}</p>}
             </div>
@@ -446,8 +460,8 @@ export function ProviderEditor({
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-medium text-ink">默认模型</span>
-                  <MaybeTooltip content={customGatewayError}>
-                    <Button type="button" size="sm" variant="secondary" disabled={testingConnection || hasErrors} data-testid="custom-gateway-fetch-models" onClick={() => void onTestConnection(provider.id, draft.baseUrl, testOptions())}>
+                  <MaybeTooltip content={connectionBlocked}>
+                    <Button type="button" size="sm" variant="secondary" disabled={testingConnection || Boolean(connectionBlocked)} data-testid="custom-gateway-fetch-models" onClick={() => void onTestConnection(provider.id, draft.baseUrl, testOptions())}>
                       {testingConnection ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
                       <span>{SERVICE_HUB_COPY.fetchModels}</span>
                     </Button>
@@ -479,7 +493,7 @@ export function ProviderEditor({
                     {draft.headerRows.map((row, idx) => (
                       <div key={row.id} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)_auto] items-center gap-1.5" data-testid={`custom-header-row-${idx}`}>
                         {([['name', 'Header 名称，如 X-Tenant-Id', `请求头名称 ${idx + 1}`, `custom-header-name-${idx}`], ['value', 'Header 值', `请求头值 ${idx + 1}`, `custom-header-value-${idx}`]] as const).map(([field, ph, aria, tid]) => (
-                          <input key={field} type="text" value={row[field]} onChange={(e) => updateHeaderRow(row.id, { [field]: e.target.value })} placeholder={ph} aria-label={aria} data-testid={tid} className={`${INPUT_CLASS} font-mono`} />
+                          <Input key={field} type="text" value={row[field]} onChange={(e) => updateHeaderRow(row.id, { [field]: e.target.value })} placeholder={ph} aria-label={aria} data-testid={tid} className="font-mono" />
                         ))}
                         <Button type="button" size="icon" variant="ghost" aria-label={`删除请求头 ${idx + 1}`} data-testid={`custom-header-remove-${idx}`} onClick={() => patchDraft('headerRows', draft.headerRows.filter((r) => r.id !== row.id))}><Trash2 className="h-3.5 w-3.5" aria-hidden="true" /></Button>
                       </div>
@@ -494,8 +508,8 @@ export function ProviderEditor({
                   <span className="font-medium text-ink">额外请求体（JSON 对象）</span>
                   <span className="block text-[11px] text-ink-muted">合并到问答、翻译和视觉请求中。</span>
                 </label>
-                <textarea id="custom-extra-body" rows={4} value={draft.extraBodyText} onChange={(e) => patchDraft('extraBodyText', e.target.value)} placeholder={'{\n  "top_p": 0.9,\n  "reasoning": { "effort": "medium" }\n}'} data-testid="custom-extra-body-input" className="w-full rounded-md border border-hairline bg-surface-elevated p-2.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none" />
-                {extraBodyValidation.error && <p role="alert" data-testid="custom-extra-body-error" className="text-[11px] text-danger">{extraBodyValidation.error}</p>}
+                <Textarea id="custom-extra-body" rows={4} value={draft.extraBodyText} onChange={(e) => patchDraft('extraBodyText', e.target.value)} placeholder={'{\n  "top_p": 0.9,\n  "reasoning": { "effort": "medium" }\n}'} data-testid="custom-extra-body-input" aria-invalid={Boolean(extraBodyValidation.error)} aria-describedby={extraBodyValidation.error ? 'custom-extra-body-error' : undefined} className="font-mono" />
+                {extraBodyValidation.error && <p role="alert" id="custom-extra-body-error" data-testid="custom-extra-body-error" className="text-[11px] text-danger">{extraBodyValidation.error}</p>}
               </div>
             </div>
           )}
@@ -527,16 +541,16 @@ export function ProviderEditor({
               {models.map((item) => {
                 const displayBytes = item.installed_size_bytes ?? item.entry.total_size_bytes
                 const sizeText = displayBytes ? formatModelBytes(displayBytes) : null
-                const files = item.entry.default_files
                 const support = item.local_inference_support ?? 'managed_local'
                 const isDownloadable = canDownloadModel(item)
                 const unsupportedReason = item.unsupported_reason?.trim() || SERVICE_HUB_COPY.noPresetPackHint
                 const missingMs = isDownloadable && modelSource === 'modelscope' && !item.entry.modelscope_repo
-                const isDownloading = Boolean(downloadingAllModels?.[item.entry.id]) || Boolean(standaloneBatch[item.entry.id]) || files.some((f) => Boolean(activeDownloads[`${item.entry.id}::${f.filename}`]))
+                const isDownloading = Boolean(standaloneCompleted[item.entry.id]) || isModelDownloading(item, downloadingAllModels, activeDownloads)
+                const fileStatus = modelFileStatus([item], catalogChecked, isDownloading)
                 const isDeleting = Boolean(deletingModels[item.entry.id])
                 const disabledReason = offlineLock ? '已开启严格离线锁，请先关闭离线锁再下载。' : modelSource === 'local' ? SERVICE_HUB_COPY.localModeNoRemote : missingMs ? SERVICE_HUB_COPY.modelscopeMissingRepo : null
                 const agg = isDownloading ? resolveProgress(item) : null
-                const pct = agg && agg.totalBytes > 0 ? Math.min(100, Math.round((agg.downloadedBytes / agg.totalBytes) * 100)) : null
+                const scale = agg && downloadProgressScale(agg)
                 const variantHint = VARIANT_HINT_BY_ID[item.entry.id]
                 return (
                   <div key={item.entry.id} data-testid={`model-card-${item.entry.id}`} className="space-y-2 rounded-md border border-hairline bg-surface-elevated px-3 py-2.5 text-xs">
@@ -545,9 +559,10 @@ export function ProviderEditor({
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-medium text-ink">{item.entry.display_name}</span>
                           {variantHint && <InfoHint content={variantHint} ariaLabel={`查看 ${item.entry.display_name} 版本选择说明`} testId={`model-variant-hint-${item.entry.id}`} />}
-                          {isDownloadable ? <Badge tone={item.installed ? 'ok' : 'neutral'}>{item.installed ? SERVICE_HUB_COPY.installed : SERVICE_HUB_COPY.notInstalled}</Badge>
-                            : <BadgeWithHint tone="neutral" label={SERVICE_HUB_COPY.unsupportedModelDownload} hint={unsupportedReason} ariaLabel={`查看 ${item.entry.display_name} 不支持原因`} testId={`model-unsupported-hint-${item.entry.id}`} />}
-                          {isDownloadable && support === 'external_runtime' && <BadgeWithHint tone="amber" label="需外部服务" hint={item.unsupported_reason?.trim() || SERVICE_HUB_COPY.externalRuntimeHint} ariaLabel={`查看 ${item.entry.display_name} 外部运行说明`} testId={`model-external-hint-${item.entry.id}`} />}
+                          {fileStatus && <StatusBadge {...fileStatus} />}
+                          {isDownloading && <StatusBadge {...MODEL_DOWNLOADING} />}
+                          {!isDownloadable && <BadgeWithHint state="disabled" label={SERVICE_HUB_COPY.unsupportedModelDownload} hint={unsupportedReason} ariaLabel={`查看 ${item.entry.display_name} 不支持原因`} testId={`model-unsupported-hint-${item.entry.id}`} />}
+                          {isDownloadable && support === 'external_runtime' && <BadgeWithHint state="external" label="需外部服务" hint={item.unsupported_reason?.trim() || SERVICE_HUB_COPY.externalRuntimeHint} ariaLabel={`查看 ${item.entry.display_name} 外部运行说明`} testId={`model-external-hint-${item.entry.id}`} />}
                           {sizeText && <span className="text-[11px] text-ink-muted tabular-nums">{sizeText}</span>}
                         </div>
                       </div>
@@ -586,11 +601,10 @@ export function ProviderEditor({
                       <div data-testid={`model-progress-${item.entry.id}`} className="space-y-1.5 rounded-md border border-accent-blue-border/50 bg-accent-blue-soft/60 px-2.5 py-2 text-[11px]">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-accent-blue">
                           <span className="inline-flex items-center gap-1.5 font-medium tabular-nums">
-                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                            <span>已完成 {agg.doneFiles} / {agg.totalFiles}{agg.totalBytes > 0 ? ` · ${formatModelBytes(agg.downloadedBytes)} / ${formatModelBytes(agg.totalBytes)}` : agg.downloadedBytes > 0 ? ` · ${formatModelBytes(agg.downloadedBytes)}` : ''}{pct !== null ? ` (${pct}%)` : ''}</span>
+                            <span>已完成 {agg.doneFiles} / {agg.totalFiles}{agg.totalBytes > 0 ? ` · ${formatModelBytes(agg.downloadedBytes)} / ${formatModelBytes(agg.totalBytes)}` : agg.downloadedBytes > 0 ? ` · ${formatModelBytes(agg.downloadedBytes)}` : ''}{scale?.percent != null ? ` (${scale.valueText})` : ''}</span>
                           </span>
                         </div>
-                        {pct !== null && <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface"><div className="h-full bg-accent-blue transition-all" style={{ width: `${pct}%` }} /></div>}
+                        {scale && <ProgressBar label={`${item.entry.display_name}下载进度`} value={scale.value} max={scale.max} aria-valuetext={scale.valueText} />}
                       </div>
                     )}
                     {missingMs && (
@@ -628,7 +642,7 @@ export function ProviderEditor({
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-3">
         <span className="text-[11px] text-ink-muted tabular-nums">
           {hasErrors && customGatewayError ? <span className="font-medium text-danger" data-testid="custom-gateway-footer-error">{customGatewayError}</span>
-            : isDirty && <span className="font-medium text-amber-text">有未保存的修改</span>}
+            : isDirty && <StatusBadge state="warning" label="有未保存的修改" />}
         </span>
         <MaybeTooltip content={customGatewayError}>
           <Button type="button" size="sm" variant={isDirty ? 'default' : 'secondary'} disabled={hasErrors} onClick={handleSave}>{SERVICE_HUB_COPY.saveConfig}</Button>

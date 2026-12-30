@@ -1,8 +1,8 @@
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { Check, ChevronDown, Copy, Image as ImageIcon, Languages, Sparkles } from 'lucide-react'
+import { ChevronDown, Copy, Image as ImageIcon, Languages, Sparkles } from 'lucide-react'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
-import { Badge } from '@/components/ui/badge'
+import { Badge, StatusBadge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Tooltip } from '@/components/ui/tooltip'
@@ -74,10 +74,9 @@ function FormulaBlock({
   const [showOriginalImage, setShowOriginalImage] = useState(false)
 
   if (!normalizedLatex || !rendered?.ok || showOriginalImage) {
-    const notice = normalizedLatex && !rendered?.ok ? '公式无法显示' : '公式原图'
     return (
       <div data-testid={!normalizedLatex ? 'formula-image-only' : undefined} className="space-y-2 rounded-md border border-amber-highlight/40 bg-amber-soft px-3 py-2.5 text-xs">
-        <p className="text-ink">{notice}</p>
+        {normalizedLatex && !rendered?.ok ? <StatusBadge state="warning" label="公式无法显示" /> : <Badge>公式原图</Badge>}
         {imagePath ? (
           <img src={resolveBlockImageUrl(bookId, imagePath)} alt={`第 ${pageIdx + 1} 页公式原图`} className="max-h-40 max-w-full rounded border border-hairline bg-white object-contain p-1" />
         ) : normalizedLatex ? (
@@ -95,9 +94,9 @@ function FormulaBlock({
     <div className="group/eq relative overflow-x-auto py-2">
       <div dangerouslySetInnerHTML={{ __html: rendered.html }} />
       {imagePath && (
-        <button type="button" onClick={() => setShowOriginalImage(true)} className="absolute bottom-1 right-1 hidden items-center gap-1 rounded border border-hairline bg-surface-elevated px-1.5 py-0.5 text-[10px] text-ink-secondary hover:text-ink group-hover/eq:flex cursor-pointer">
+        <Button type="button" size="sm" variant="secondary" onClick={() => setShowOriginalImage(true)} className="absolute bottom-1 right-1 h-6 px-1.5 opacity-0 group-hover/eq:opacity-100 focus-visible:opacity-100">
           <ImageIcon className="h-3 w-3" aria-hidden="true" />用原图查看
-        </button>
+        </Button>
       )}
     </div>
   )
@@ -138,41 +137,41 @@ function BlockCopyToolbar({ block, bilingualEnabled, translation, isActive }: {
       )}
     >
       <Tooltip content={primary.label} side="top">
-        <button
-          type="button" data-testid={`quick-copy-${block.id}`} aria-label={primary.label}
+        <Button
+          type="button" size="sm" variant="ghost" data-testid={`quick-copy-${block.id}`} aria-label={primary.label}
           onClick={(e) => { e.stopPropagation(); void handleCopy(primary.format, primaryShort) }}
           onMouseUp={stopBlockEvent} onPointerDown={stopBlockEvent}
-          className="inline-flex h-6 items-center gap-1 px-2 text-[11px] font-medium text-ink-secondary transition-colors hover:bg-accent-blue-soft hover:text-accent-blue cursor-pointer"
+          className="h-6 rounded-none px-2 text-[11px] focus-visible:ring-inset"
         >
-          {copiedKey === primary.format ? <Check className="h-3 w-3 text-status-ok" aria-hidden="true" /> : <Copy className="h-3 w-3" aria-hidden="true" />}
+          {copiedKey === primary.format ? <StatusBadge state="success" label="已复制" iconOnly aria-hidden="true" /> : <Copy className="h-3 w-3" aria-hidden="true" />}
           <span className="hidden sm:inline">{primaryShort}</span>
-        </button>
+        </Button>
       </Tooltip>
 
       <Popover open={menuOpen} onOpenChange={setMenuOpen}>
         <Tooltip content="更多复制格式" side="top">
           <PopoverTrigger render={
-            <button
-              type="button" data-testid={`copy-menu-${block.id}`} aria-label="选择复制格式"
+            <Button
+              type="button" size="sm" variant="ghost" data-testid={`copy-menu-${block.id}`} aria-label="选择复制格式"
               onClick={stopBlockEvent} onMouseUp={stopBlockEvent} onPointerDown={stopBlockEvent}
-              className={cn('inline-flex h-6 items-center justify-center border-l border-hairline px-1.5 text-ink-muted transition-colors hover:bg-accent-blue-soft hover:text-accent-blue cursor-pointer', menuOpen && 'bg-accent-blue-soft text-accent-blue')}
+              className="h-6 rounded-none border-l border-hairline px-1.5 focus-visible:ring-inset aria-expanded:bg-accent-blue-soft aria-expanded:text-accent-blue"
             >
               <ChevronDown className="h-3 w-3" aria-hidden="true" />
-            </button>
+            </Button>
           } />
         </Tooltip>
         <PopoverContent align="end" side="bottom" sideOffset={4} onClick={stopBlockEvent} onMouseUp={stopBlockEvent} onPointerDown={stopBlockEvent} data-testid={`copy-menu-popover-${block.id}`} className="w-44 space-y-0.5 p-1.5">
           <p className="px-2 py-1 text-[10px] font-semibold text-ink-muted">复制此块为</p>
           {options.map((opt) => (
-            <button
-              key={opt.format} type="button" data-testid={`copy-option-${block.id}-${opt.format}`}
+            <Button
+              key={opt.format} type="button" size="sm" variant="ghost" data-testid={`copy-option-${block.id}-${opt.format}`}
               onClick={(e) => { e.stopPropagation(); void handleCopy(opt.format, opt.label) }}
               onMouseUp={stopBlockEvent} onPointerDown={stopBlockEvent}
-              className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs text-ink transition-colors hover:bg-accent-blue-soft hover:text-accent-blue cursor-pointer"
+              className="w-full justify-between"
             >
               <span>{opt.label}</span>
-              {copiedKey === opt.format && <Check className="h-3.5 w-3.5 text-status-ok" aria-hidden="true" />}
-            </button>
+              {copiedKey === opt.format && <StatusBadge state="success" label="已复制" iconOnly aria-hidden="true" />}
+            </Button>
           ))}
         </PopoverContent>
       </Popover>
@@ -298,10 +297,9 @@ export function ReflowPane({
 
                 {tr && (
                   <div data-testid={`translation-block-${block.id}`} className={cn('mt-2 rounded border-l-2 py-1 pl-3 text-[0.94em] transition-colors', isActive ? 'border-amber-highlight bg-amber-soft/70 text-ink' : 'border-accent-blue/60 bg-surface/60 text-ink-secondary')}>
-                    <div className="mb-0.5 flex items-center gap-1.5 text-[10px] text-ink-muted">
-                      <Languages className="h-3 w-3" aria-hidden="true" />
-                      <span>译文</span>
-                      {tr.shield_fallback && <Badge tone="amber">公式保留原文</Badge>}
+                    <div className="mb-0.5 flex flex-wrap items-center gap-1.5">
+                      <Badge tone="blue"><Languages className="h-3 w-3" aria-hidden="true" />译文</Badge>
+                      {tr.shield_fallback && <StatusBadge state="warning" label="公式保留原文" />}
                     </div>
                     <p className="whitespace-pre-wrap">{tr.translated_text}</p>
                   </div>

@@ -1,13 +1,13 @@
-import { Tooltip as BaseTooltip } from '@base-ui/react/tooltip'
 import { Info } from 'lucide-react'
 import type { ComponentProps } from 'react'
-import { TOOLTIP_CLOSE_DELAY_MS, TOOLTIP_DELAY_MS } from '@/components/ui/tooltip'
+import { Button } from '@/components/ui/button'
+import { Tooltip } from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 
 export interface InfoHintProps {
   content: string
   ariaLabel?: string
-  side?: ComponentProps<typeof BaseTooltip.Positioner>['side']
+  side?: ComponentProps<typeof Tooltip>['side']
   className?: string
   testId?: string
 }
@@ -20,31 +20,11 @@ export function InfoHint({
   testId,
 }: InfoHintProps) {
   return (
-    <BaseTooltip.Root>
-      <BaseTooltip.Trigger
-        delay={TOOLTIP_DELAY_MS}
-        closeDelay={TOOLTIP_CLOSE_DELAY_MS}
-        render={
-          <button
-            type="button"
-            aria-label={ariaLabel}
-            data-testid={testId}
-            className={cn(
-              'inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-ink-muted transition-colors hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue cursor-help',
-              className,
-            )}
-          />
-        }
-      >
-        <Info className="h-3.5 w-3.5" aria-hidden="true" />
-      </BaseTooltip.Trigger>
-      <BaseTooltip.Portal>
-        <BaseTooltip.Positioner side={side} sideOffset={8} className="z-[60]">
-          <BaseTooltip.Popup className="max-w-xs whitespace-normal break-words rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5 text-[11px] font-medium leading-relaxed text-ink shadow-md">
-            {content}
-          </BaseTooltip.Popup>
-        </BaseTooltip.Positioner>
-      </BaseTooltip.Portal>
-    </BaseTooltip.Root>
+    <Tooltip content={content} side={side} trigger={
+      <Button type="button" variant="ghost" size="icon" aria-label={ariaLabel} data-testid={testId}
+        className={cn('size-4 shrink-0 cursor-help rounded-full text-ink-muted', className)}>
+        <Info className="size-3.5" aria-hidden="true" />
+      </Button>
+    } />
   )
 }

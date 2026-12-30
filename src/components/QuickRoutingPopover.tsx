@@ -1,6 +1,7 @@
 import { ArrowRight, Loader2, RefreshCw, Route } from 'lucide-react'
 import { useMemo, useState } from 'react'
-import { Badge } from '@/components/ui/badge'
+import { RouteTargetBadge, RouteTargetSelect, routeStripe } from '@/components/RouteTargetSelect'
+import { StatusBadge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { InfoHint } from '@/components/ui/info-hint'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
@@ -63,8 +64,8 @@ export function QuickRoutingPopover({
     <Popover open={open} onOpenChange={handleOpenChange}>
       <Tooltip content="快速切换能力路由" side="bottom">
         <PopoverTrigger render={
-          <Button type="button" size="sm" variant="ghost" aria-label="能力路由快捷切换" data-testid="quick-routing-trigger"
-            className={cn('h-7 gap-1.5 border px-2 text-[11px]', open ? 'border-accent-blue-border bg-accent-blue-soft font-semibold text-accent-blue hover:bg-accent-blue-soft hover:text-accent-blue' : 'border-hairline bg-surface-elevated text-ink-secondary hover:border-ink-muted hover:text-ink')}
+          <Button type="button" size="sm" variant={open ? 'selected' : 'secondary'} aria-label="能力路由快捷切换" data-testid="quick-routing-trigger"
+            className="px-2 text-[11px]"
           >
             <Route className="h-3.5 w-3.5 shrink-0" aria-hidden="true" /><span className="whitespace-nowrap">能力路由</span>
           </Button>
@@ -74,15 +75,11 @@ export function QuickRoutingPopover({
       <PopoverContent align="end" sideOffset={8} data-testid="quick-routing-popover" className="w-[580px] max-w-[94vw] space-y-2.5 p-3">
         <div className="flex items-center justify-between gap-2 border-b border-hairline pb-2">
           <span className="inline-flex items-center gap-2 text-[10px]">
-            {([['local', '本地'], ['cloud', '云端']] as const).map(([k, lbl]) => (
-              <span key={k} className={cn('inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 font-medium', k === 'local' ? 'border-local-border bg-local-bg text-local-text' : 'border-cloud-border bg-cloud-bg text-cloud-text')}>
-                <span className={cn('h-1.5 w-1.5 rounded-full', k === 'local' ? 'bg-local-text' : 'bg-cloud-text')} aria-hidden="true" />{lbl}
-              </span>
-            ))}
+            <StatusBadge state="local" /><StatusBadge state="cloud" />
           </span>
           {offlineLock && (
             <div className="flex shrink-0 items-center gap-1">
-              <Badge tone="ok">离线锁</Badge>
+              <StatusBadge state="offline" label="离线锁" />
               <InfoHint content="严格离线锁已开启，禁止切换云端路由" ariaLabel="离线锁路由限制说明" testId="quick-routing-offline-hint" side="bottom" />
             </div>
           )}
@@ -110,19 +107,19 @@ export function QuickRoutingPopover({
                   const showOcrHint = isSwitched && cap === 'ocr' && canRerun
                   return (
                     <div key={cap} data-testid={`quick-route-row-${cap}`} data-route-kind={currentTarget} data-effective-kind={effectiveKind}
-                      className={cn('rounded-md border bg-surface px-2.5 py-1.5 transition-colors', currentTarget === 'local' ? 'border-hairline/75 border-l-2 border-l-local-text' : currentTarget === 'cloud' ? 'border-hairline/75 border-l-2 border-l-cloud-text' : 'border-hairline/70')}
+                      className={cn('rounded-md border border-l-2 border-hairline/75 bg-surface px-2.5 py-1.5 transition-colors', routeStripe(currentTarget))}
                     >
                       <div className="grid grid-cols-[minmax(124px,1.05fr)_112px_minmax(168px,1.35fr)_auto] items-center gap-2">
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
-                            <span aria-hidden="true" className={cn('h-1.5 w-1.5 shrink-0 rounded-full', currentTarget === 'local' ? 'bg-local-text' : currentTarget === 'cloud' ? 'bg-cloud-text' : 'bg-ink-muted/45')} />
+                            <RouteTargetBadge target={currentTarget} iconOnly />
                             <span className="truncate text-[11px] font-medium text-ink">{meta.label}</span>
                           </div>
                           {route.model_id && showProviderSelect && <div className="truncate pl-3 font-mono text-[10px] text-ink-muted" title={route.model_id}>{route.model_id}</div>}
                         </div>
                         <div className="flex items-center gap-1">
-                          <Select ariaLabel={`${meta.label} 路由目标`} testId={`quick-route-target-${cap}`} size="sm" disabled={saving} value={currentTarget}
-                            className={cn('min-w-0 flex-1', currentTarget === 'local' ? 'border-local-border bg-local-bg text-local-text font-medium' : currentTarget === 'cloud' ? 'border-cloud-border bg-cloud-bg text-cloud-text font-medium' : 'text-ink-secondary')}
+                          <RouteTargetSelect ariaLabel={`${meta.label} 路由目标`} testId={`quick-route-target-${cap}`} size="sm" disabled={saving} value={currentTarget}
+                            className="min-w-0 flex-1"
                             options={targetOptions}
                             onValueChange={(nextTarget) => emitPatch(cap, buildRouteTargetPatch(providers, cap, nextTarget, config, route.provider_id))}
                           />
@@ -134,9 +131,7 @@ export function QuickRoutingPopover({
                             onValueChange={(pid) => emitPatch(cap, buildRouteProviderPatch(providers, cap, pid, config))}
                           />
                         ) : currentTarget === 'follow_chat' ? (
-                          <span className="truncate px-1.5 text-[11px] text-ink-muted">
-                            {`跟随主问答${chatKind === 'local' ? '（本地）' : chatKind === 'cloud' ? '（云端）' : ''}`}
-                          </span>
+                          <span><RouteTargetBadge target={chatKind ?? 'disabled'} label={chatKind ? undefined : '主问答未启用'} /></span>
                         ) : null}
                         <div className="col-start-4 flex min-w-[76px] items-center justify-end">
                           {canRerun && (
@@ -159,9 +154,9 @@ export function QuickRoutingPopover({
         </div>
 
         <div className="flex justify-end border-t border-hairline pt-2">
-          <button type="button" data-testid="quick-routing-open-settings" onClick={() => { handleOpenChange(false); onOpenDetailedSettings() }} className="inline-flex items-center gap-1 text-xs font-medium text-accent-blue hover:underline cursor-pointer">
+          <Button type="button" size="sm" variant="ghost" data-testid="quick-routing-open-settings" onClick={() => { handleOpenChange(false); onOpenDetailedSettings() }} className="text-accent-blue">
             <span>详细配置</span><ArrowRight className="h-3 w-3" aria-hidden="true" />
-          </button>
+          </Button>
         </div>
       </PopoverContent>
     </Popover>

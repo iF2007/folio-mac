@@ -1,9 +1,11 @@
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { ArchiveRestore, BarChart3, BookText, Download, ExternalLink, Gauge, Loader2, RefreshCw, Server, Trash2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { Badge } from '@/components/ui/badge'
+import { Badge, StatusBadge, type StatusKind } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/dialog'
+import { Textarea } from '@/components/ui/input'
+import { ProgressBar } from '@/components/ui/progress-bar'
 import { SectionCard, SettingSwitchRow } from '@/components/ui/section'
 import { Switch } from '@/components/ui/switch'
 import { PREVIEW_MODE_NOTICE } from '@/lib/copy'
@@ -64,11 +66,15 @@ export function SystemToolsSection({
     ? Math.min(100, Math.round((updateProgress.downloaded_bytes / updateProgress.total_bytes) * 100)) : null
   const updateFailed = Boolean(updateError || updateProgress?.stage === 'failed')
   const updateCompleted = updateProgress?.stage === 'completed'
-  const updateStatus = updateFailed
-    ? updateErrorStage === 'check' ? '检查更新失败' : updateErrorStage === 'install' || updateProgress?.stage === 'failed' ? UPDATE_STAGE_LABELS.failed : '更新失败'
-    : updateChecking ? '正在检查更新'
-      : updateCompleted ? UPDATE_STAGE_LABELS.completed
-        : updateInfo ? (updateInfo.has_update ? `发现新版本 ${updateInfo.latest_tag}` : '已是最新') : null
+  const failedLabel = updateErrorStage === 'check' ? '检查更新失败'
+    : updateErrorStage === 'install' || updateProgress?.stage === 'failed' ? UPDATE_STAGE_LABELS.failed : '更新失败'
+  const updateStatus: { state: StatusKind; label: string } | null =
+    updateFailed ? { state: 'error', label: failedLabel } :
+    updateChecking ? { state: 'working', label: '正在检查更新' } :
+    updateCompleted ? { state: 'success', label: UPDATE_STAGE_LABELS.completed } :
+    updateInfo?.has_update ? { state: updateBusy ? 'working' : 'update', label: `发现新版本 ${updateInfo.latest_tag}` } :
+    updateBusy ? { state: 'working', label: '正在更新' } :
+    updateInfo ? { state: 'success', label: '已是最新' } : null
   const updateErrorMessage = updateError || (updateProgress?.stage === 'failed' ? updateProgress.message : null)
   const handleToggleUpdatePref = (patch: Partial<UpdatePreferences>) =>
     onUpdatePrefsChange ? void onUpdatePrefsChange(patch) : setLocalUpdates((prev) => ({ ...prev, ...patch }))
@@ -151,9 +157,7 @@ export function SystemToolsSection({
             <h2 className="text-sm font-semibold text-ink">应用更新</h2>
             <Badge tone="neutral" data-testid="app-version-badge">v{appVersion.replace(/^v/, '')}</Badge>
             {updateStatus && (
-              <Badge tone={updateFailed || updateInfo?.has_update ? 'amber' : updateChecking ? 'neutral' : 'ok'} role="status" data-testid="app-update-status-badge">
-                {updateStatus}
-              </Badge>
+              <StatusBadge {...updateStatus} role="status" data-testid="app-update-status-badge" />
             )}
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -174,14 +178,12 @@ export function SystemToolsSection({
             </Button>
           </div>
         </div>
-        {updateErrorMessage && <p role="alert" className="text-[11px] text-status-warn">{updateErrorMessage}</p>}
-        {updateCompleted && <p className="text-[11px] text-ink-secondary">请在访达中手动替换应用。</p>}
-        {updateBusy && (
+        {updateErrorMessage && <p role="alert" className="text-[11px] text-danger">{updateErrorMessage}</p>}
+        {updateCompleted && !updateFailed && <p className="text-[11px] text-ink-secondary">请在访达中手动替换应用。</p>}
+        {updateBusy && !updateFailed && !updateCompleted && (
           <div role="status" data-testid="app-update-progress" className="space-y-1.5 rounded-md border border-accent-blue-border/50 bg-accent-blue-soft/60 px-2.5 py-2 text-[11px]">
-            <span className="inline-flex items-center gap-1.5 font-medium text-accent-blue tabular-nums">
-              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /><span>{formatUpdateProgress(updateProgress, updatePct)}</span>
-            </span>
-            {updatePct !== null && <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface"><div className="h-full bg-accent-blue transition-all" style={{ width: `${updatePct}%` }} /></div>}
+            <span className="font-medium text-accent-blue tabular-nums">{formatUpdateProgress(updateProgress, updatePct)}</span>
+            {updatePct !== null && <ProgressBar value={updatePct} label="更新包下载进度" className="bg-surface" />}
           </div>
         )}
         <div className="divide-y divide-hairline border-t border-hairline">
@@ -250,9 +252,9 @@ export function SystemToolsSection({
           </summary>
           <div className="mt-3 space-y-2">
             <p className="text-[11px] text-ink-muted">粘贴启用 <code>MINERU_PROFILE_STAGES=1</code> 后生成的日志。</p>
-            <textarea rows={3} value={benchRaw} onChange={(e) => setBenchRaw(e.target.value)} aria-label="基准日志输入"
+            <Textarea rows={3} value={benchRaw} onChange={(e) => setBenchRaw(e.target.value)} aria-label="基准日志输入"
               placeholder="MinerU stage: name=layout, elapsed_s=0.420500, pid=12345"
-              className="w-full rounded border border-hairline bg-surface p-2 font-mono text-[11px] text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none" />
+              className="bg-surface font-mono text-[11px]" />
             <Button size="sm" variant="secondary" onClick={() => void handleParseBenchmark()}>解析日志</Button>
             {stages.length > 0 && (
               <div className="grid grid-cols-2 gap-1.5 text-[11px] tabular-nums sm:grid-cols-3">
@@ -272,9 +274,9 @@ export function SystemToolsSection({
             <BarChart3 className="mr-1.5 inline h-3.5 w-3.5 text-accent-blue" aria-hidden="true" /><span>后端吞吐报告对比</span>
           </summary>
           <div className="mt-3 space-y-2.5">
-            <textarea rows={4} value={reportsJson} onChange={(e) => setReportsJson(e.target.value)} aria-label="基准报告 JSON 输入"
+            <Textarea rows={4} value={reportsJson} onChange={(e) => setReportsJson(e.target.value)} aria-label="基准报告 JSON 输入"
               placeholder='粘贴 JSON 数组：[{"backend_id":"mineru_mps","model_label":"MinerU 4.5","quant":"Q8_0","pages_tested":10,"total_ms":12000,"pages_per_minute":50,"ttft_ms":380,"peak_unified_memory_mb":4200,"stages":[]}]'
-              className="w-full rounded border border-hairline bg-surface p-2 font-mono text-[11px] text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none" />
+              className="bg-surface font-mono text-[11px]" />
             <Button size="sm" variant="secondary" onClick={() => void handleCompareReports()}>对比报告</Button>
             {comparison && (
               <div className="space-y-2">
@@ -290,7 +292,7 @@ export function SystemToolsSection({
                       {comparison.reports.map((rep) => (
                         <tr key={rep.backend_id}>
                           <td className="py-1.5 pr-3 font-medium text-ink">
-                            {rep.backend_id}{comparison.recommended_backend_id === rep.backend_id && <Badge tone="ok" className="ml-1.5">推荐</Badge>}
+                            {rep.backend_id}{comparison.recommended_backend_id === rep.backend_id && <Badge tone="blue" className="ml-1.5">推荐</Badge>}
                           </td>
                           <td className="py-1.5 pr-3 text-ink-secondary">{rep.quant}</td>
                           <td className="py-1.5 pr-3 text-ink">{rep.pages_per_minute.toFixed(1)}</td>

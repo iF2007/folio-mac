@@ -1,8 +1,9 @@
-import { BookOpen, Highlighter, Library, Lock, LockOpen, Monitor, Moon, Settings, Sun } from 'lucide-react'
+import { BookOpen, Highlighter, Library, Monitor, Moon, Settings, Sun } from 'lucide-react'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Toaster, toast } from 'sonner'
 import { QuickRoutingPopover } from '@/components/QuickRoutingPopover'
 import { Button } from '@/components/ui/button'
+import { StatusBadge } from '@/components/ui/badge'
 import { Switch } from '@/components/ui/switch'
 import { Tooltip, TooltipProvider } from '@/components/ui/tooltip'
 import type { CompanionMessage } from '@/features/companion/CompanionPanel'
@@ -109,7 +110,7 @@ export function App() {
   const [ovisOcr3Installed, setOvisOcr3Installed] = useState<boolean | null>(null)
   const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null)
   const [setupOpen, setSetupOpen] = useState(false)
-  const [chatModelConfigured, setChatModelConfigured] = useState(true)
+  const [chatModelConfigured, setChatModelConfigured] = useState<boolean | null>(true)
   const [chatModelLabel, setChatModelLabel] = useState<string | null>(null)
   const [ipcNotice, setIpcNotice] = useState<string | null>(null)
 
@@ -172,6 +173,8 @@ export function App() {
   const bookBlocksRef = useRef<BookBlocks>(newBookBlocks())
   const pageSeqRef = useRef(0)
   const setupRefreshSeqRef = useRef(0)
+  const modelCatalogSeqRef = useRef(0)
+  const chatReadinessSeqRef = useRef(0)
   const setupSyncKeyRef = useRef<string | null>(null)
   const lastCompanionRequestRef = useRef<{
     question: string; thinkingMode: 'default' | 'enabled' | 'disabled'
@@ -268,15 +271,21 @@ export function App() {
   }, [])
 
   const refreshChatModelConfigured = useCallback(async (settings?: AppSettings) => {
-    try { applyChatReadiness(await ipc.checkChatReadiness(), settings) } catch { setChatModelConfigured(false) }
-  }, [applyChatReadiness])
+    if (!desktopConnected) return
+    const seq = ++chatReadinessSeqRef.current
+    const readiness = await ipc.checkChatReadiness().catch(() => null)
+    if (seq !== chatReadinessSeqRef.current) return
+    if (readiness) applyChatReadiness(readiness, settings)
+    else setChatModelConfigured(null)
+  }, [desktopConnected, applyChatReadiness])
 
   const refreshOvisOcr3Installed = useCallback(async () => {
     if (!desktopConnected) return
-    try {
-      const catalog = await ipc.listModelCatalog()
-      setOvisOcr3Installed(Boolean(catalog.find((item) => item.entry.id === OVIS_OCR3_MODEL_HUB_ID)?.installed))
-    } catch { /* non-fatal */ }
+    const seq = ++modelCatalogSeqRef.current
+    const installed = await ipc.listModelCatalog()
+      .then((catalog) => catalog.find((item) => item.entry.id === OVIS_OCR3_MODEL_HUB_ID)?.installed ?? null)
+      .catch(() => null)
+    if (seq === modelCatalogSeqRef.current) setOvisOcr3Installed(installed)
   }, [desktopConnected])
 
   const refreshSetupStatus = useCallback(async () => {
@@ -401,7 +410,8 @@ export function App() {
     let cancelled = false
     const booksP = ipc.listBooks(), excerptsP = ipc.listExcerpts(), nativePdfP = ipc.getNativePdfAvailable()
     const infoP = ipc.getAppInfo(), settingsP = ipc.getSettings()
-    const readinessP = ipc.checkChatReadiness(), setupP = ipc.getSetupStatus()
+    const readinessSeq = ++chatReadinessSeqRef.current
+    const readinessP = ipc.checkChatReadiness().catch(() => null), setupP = ipc.getSetupStatus()
 
     void ipc.listOcrEngineDescriptors()
       .then((list) => { if (!cancelled && list.length > 0) setOcrDescriptors(mergeCustomCloudOcrDescriptors(list, appSettingsRef.current?.service_hub.custom_cloud_gateways)) })
@@ -432,9 +442,11 @@ export function App() {
       return settings
     })
 
-    void readinessP
-      .then(async (readiness) => { const s = await settingsResolved; if (!cancelled && s) applyChatReadiness(readiness, s) })
-      .catch(async () => { const s = await settingsResolved; if (!cancelled && s) setChatModelConfigured(false) })
+    void Promise.all([readinessP, settingsResolved]).then(([readiness, settings]) => {
+      if (cancelled || !settings || readinessSeq !== chatReadinessSeqRef.current) return
+      if (readiness) applyChatReadiness(readiness, settings)
+      else setChatModelConfigured(null)
+    })
 
     void setupP
       .then(async (status) => {
@@ -449,16 +461,21 @@ export function App() {
           } catch { /* non-fatal */ }
         }
       })
-      .catch(() => { if (!cancelled) setMineruReachable(false) })
+      .catch(() => { if (!cancelled) setMineruReachable(null) })
     return () => { cancelled = true }
   }, [desktopConnected, syncSettingsSummary, applyChatReadiness, applySetupStatus, refreshOvisOcr3Installed, saveSettings])
 
   useEffect(() => {
     if (!desktopConnected) return
     let cancelled = false
-    const timer = window.setInterval(() => {
-      if ((activeNavRef.current !== 'library' && activeNavRef.current !== 'settings') || (appSettingsRef.current?.service_hub && !hasLocalMineruOcrRoute(appSettingsRef.current.service_hub))) return
-      void ipc.checkMineruHealth().then((h) => { if (!cancelled) setMineruReachable(h.reachable) }).catch(() => { if (!cancelled) setMineruReachable(false) })
+    let checking = false
+    const needsHealth = () => activeNavRef.current === 'library' && !document.hidden && appSettingsRef.current && hasLocalMineruOcrRoute(appSettingsRef.current.service_hub)
+    const timer = window.setInterval(async () => {
+      if (checking || !needsHealth()) return
+      checking = true
+      const health = await ipc.checkMineruHealth().catch(() => null)
+      checking = false
+      if (!cancelled && needsHealth()) setMineruReachable(health?.reachable ?? null)
     }, 15_000)
     return () => { cancelled = true; window.clearInterval(timer) }
   }, [desktopConnected])
@@ -1056,11 +1073,8 @@ export function App() {
               }}
               onOpenDetailedSettings={() => openSettings('routing')}
             />
-            <div className="flex items-center gap-1.5 rounded-full border border-hairline bg-surface-elevated px-2.5 py-0.5">
-              {offlineLock ? <Lock className="h-3 w-3 text-status-ok" aria-hidden="true" /> : <LockOpen className="h-3 w-3 text-ink-muted" aria-hidden="true" />}
-              <span className={cn('whitespace-nowrap text-[11px] font-medium', offlineLock ? 'text-status-ok' : 'text-ink-secondary')} data-testid="offline-lock-status">
-                {offlineLock ? STATUS_COPY.offlineLockOn : STATUS_COPY.offlineLockOff}
-              </span>
+            <div className="flex items-center gap-1.5">
+              <StatusBadge state={offlineLock ? 'offline' : 'online'} label={offlineLock ? STATUS_COPY.offlineLockOn : STATUS_COPY.offlineLockOff} data-testid="offline-lock-status" />
               <Switch aria-label={STATUS_COPY.offlineLockToggle} checked={offlineLock} onCheckedChange={handleToggleOfflineLock} />
             </div>
             <Tooltip content={`切换外观（当前：${THEME_LABELS[theme]}）`} side="bottom">
@@ -1076,18 +1090,19 @@ export function App() {
             <div className="flex flex-col items-center gap-1">
               {NAV_ITEMS.map((item) => {
                 const Icon = NAV_ICONS[item.id], isActive = activeNav === item.id
+                const updateLabel = item.id === 'settings' && updateInfo?.has_update ? `发现新版本 ${updateInfo.latest_tag}` : undefined
                 return (
                   <Tooltip key={item.id} content={item.label} side="right">
-                    <button
+                    <Button variant={isActive ? 'selected' : 'ghost'} size="icon" aria-describedby={updateLabel ? 'nav-settings-update' : undefined}
                       type="button" onClick={() => setActiveNav(item.id)} aria-label={item.label} aria-current={isActive ? 'page' : undefined}
-                      className={cn('relative flex h-9 w-9 cursor-pointer items-center justify-center rounded-md border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue', isActive ? 'border-accent-blue-border bg-accent-blue-soft font-semibold text-accent-blue' : 'border-transparent text-ink-muted hover:bg-surface-elevated hover:text-ink')}
+                      className={cn('relative size-9', !isActive && 'border border-transparent text-ink-muted')}
                     >
                       {isActive && <span aria-hidden="true" className="absolute -left-1.5 bottom-1.5 top-1.5 w-0.5 rounded-full bg-accent-blue" />}
                       <Icon className="h-4 w-4" strokeWidth={isActive ? 2.1 : 1.75} aria-hidden="true" />
-                      {item.id === 'settings' && updateInfo?.has_update && (
-                        <span data-testid="nav-settings-update-dot" aria-label={`发现新版本 ${updateInfo.latest_tag}`} className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-danger" />
+                      {updateLabel && (
+                        <StatusBadge state="update" iconOnly id="nav-settings-update" data-testid="nav-settings-update-dot" label={updateLabel} className="absolute -right-0.5 -top-0.5 p-0" />
                       )}
-                    </button>
+                    </Button>
                   </Tooltip>
                 )
               })}
@@ -1098,7 +1113,7 @@ export function App() {
             {ipcNotice && (
               <div role="alert" className={cn('flex items-center justify-between rounded-md border border-amber-highlight/40 bg-amber-soft px-3.5 py-2 text-xs text-ink', activeNav === 'reader' ? 'm-3 mb-0' : 'mb-4')}>
                 <span>{ipcNotice}</span>
-                <button type="button" onClick={() => setIpcNotice(null)} className="ml-3 cursor-pointer text-[11px] text-ink-secondary hover:text-ink">关闭</button>
+                <Button type="button" size="sm" variant="ghost" onClick={() => setIpcNotice(null)} className="ml-3">关闭</Button>
               </div>
             )}
 
@@ -1123,7 +1138,7 @@ export function App() {
                     onProvidersChanged={(nextProviders, nextDescriptors) => { setProviders(nextProviders); if (nextDescriptors?.length) setOcrDescriptors(nextDescriptors) }}
                     onSecretsChanged={() => void refreshChatModelConfigured(appSettingsRef.current ?? undefined)}
                     onLibraryRestored={() => void refreshWorkspaceAfterRestore()}
-                    onMineruHealthChange={(health) => setMineruReachable(health.reachable)}
+                    onMineruHealthChange={(health) => setMineruReachable(health?.reachable ?? null)}
                     onModelsChanged={() => { void refreshSetupStatus(); void refreshOvisOcr3Installed() }}
                     setupNeeded={setupNeeded} onOpenSetup={() => setSetupOpen(true)}
                   />
@@ -1131,7 +1146,7 @@ export function App() {
                   <ReaderView
                     key={activeBook?.id} book={activeBook} pageIdx={pageIdx} blocks={blocks} toc={toc} excerpts={bookExcerpts} snapshots={snapshots}
                     nativePdfAvailable={nativePdfAvailable} fileUrl={activeBookFileUrl} epubHtml={epubHtml} effectiveTheme={effectiveTheme}
-                    ocrDescriptor={activeOcrDescriptor} defaultParseTier={appSettings?.service_hub?.default_parse_tier}
+                    ocrDescriptor={activeOcrDescriptor} ocrTarget={ocrRoute?.target} defaultParseTier={appSettings?.service_hub?.default_parse_tier}
                     packChoice={activeOcrEngine === 'mineru_local' ? (appSettings?.setup?.pack_choice ?? setupStatus?.setup.pack_choice ?? 'recommended') : undefined}
                     translations={translations} bilingualEnabled={bilingualEnabled} translationTargetLang={translationTargetLang}
                     translationRouteKey={translationRouteKey} typography={typography} companionOpen={companionOpen} reparsing={reparsing}
