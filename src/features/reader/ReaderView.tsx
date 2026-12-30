@@ -30,7 +30,7 @@ import { cn } from '@/lib/utils'
 import { DictPopover, type DictLookupResult } from './DictPopover'
 import { EpubSandbox } from './EpubSandbox'
 import { OriginalPdfPane } from './OriginalPdfPane'
-import { ReflowPane } from './ReflowPane'
+import { ReflowPane, type SelectionAnchor } from './ReflowPane'
 
 interface ReaderViewProps {
   book: BookRecord | null; pageIdx: number; blocks: ParsedBlockRow[]; toc: PdfTocEntry[]; excerpts: ExcerptRecord[]
@@ -127,6 +127,38 @@ const saveStoredCompanionWidth = (widthPx: number) => {
   try { window.localStorage.setItem(COMPANION_WIDTH_STORAGE_KEY, String(Math.round(widthPx))) } catch { /* ignore */ }
 }
 
+interface SelectionMenuState {
+  text: string
+  block?: ParsedBlockRow
+  anchor?: SelectionAnchor
+}
+
+export function computeSelectionPopoverStyle(
+  anchor: SelectionAnchor | undefined,
+  containerRect: Pick<DOMRect, 'left' | 'top' | 'width' | 'height'> | null,
+  barWidth = 340,
+  barHeight = 38,
+): { left: number; top: number } {
+  const pad = 10
+  const cw = containerRect && containerRect.width > 0 ? containerRect.width : 800
+  const ch = containerRect && containerRect.height > 0 ? containerRect.height : 600
+  const cl = containerRect?.left ?? 0
+  const ct = containerRect?.top ?? 0
+  if (!anchor) {
+    return { left: Math.max(pad, Math.round((cw - barWidth) / 2)), top: Math.max(pad, Math.round(ch - barHeight - 20)) }
+  }
+  const relCenterX = (anchor.clientX || (anchor.left + anchor.right) / 2) - cl
+  const relTop = anchor.top - ct
+  const relBottom = anchor.bottom - ct
+  const preferAbove = relTop >= barHeight + pad + 8
+  const rawTop = preferAbove ? relTop - barHeight - 8 : relBottom + 8
+  const maxLeft = Math.max(pad, cw - barWidth - pad)
+  const maxTop = Math.max(pad, ch - barHeight - pad)
+  return {
+    left: Math.round(Math.max(pad, Math.min(maxLeft, relCenterX - barWidth / 2))),
+    top: Math.round(Math.max(pad, Math.min(maxTop, rawTop))),
+  }
+}
 export function resolveFormulaUpgradeTier(currentTier: ParseTier, packChoice: MinerUPackChoice = 'recommended', engineId = 'mineru_local'): ParseTier | null {
   const desc = getOcrEngineDescriptor(engineId)
   if (!desc.supports_parse_tier) return null
@@ -159,7 +191,8 @@ export function ReaderView({
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchQuery, setSearchQuery] = useState('')
   const [searchHitIdx, setSearchHitIdx] = useState(0)
-  const [selectionBar, setSelectionBar] = useState<{ text: string; block: ParsedBlockRow } | null>(null)
+  const [selectionBar, setSelectionBar] = useState<SelectionMenuState | null>(null)
+  const [selectionBarSize, setSelectionBarSize] = useState<{ w: number; h: number }>({ w: 340, h: 38 })
   const [snapshotPreview, setSnapshotPreview] = useState<{ meta: SnapshotMeta; payload: string } | null>(null)
   const [pageCopyOpen, setPageCopyOpen] = useState(false)
   const [companionWidth, setCompanionWidth] = useState<number>(loadStoredCompanionWidth)
@@ -167,6 +200,7 @@ export function ReaderView({
   const [resizingCompanion, setResizingCompanion] = useState(false)
 
   const selectionBarRef = useRef<HTMLDivElement | null>(null)
+  const readerPaneRef = useRef<HTMLDivElement | null>(null)
   const workspaceContainerRef = useRef<HTMLDivElement | null>(null)
   const companionWidthRef = useRef(companionWidth)
   companionWidthRef.current = companionWidth
@@ -263,13 +297,31 @@ export function ReaderView({
 
   useEffect(() => {
     if (!selectionBar) return
+    const measureBar = () => {
+      const rect = selectionBarRef.current?.getBoundingClientRect()
+      if (rect && rect.width > 0 && rect.height > 0) {
+        setSelectionBarSize((prev) =>
+          Math.abs(prev.w - rect.width) > 2 || Math.abs(prev.h - rect.height) > 2
+            ? { w: Math.round(rect.width), h: Math.round(rect.height) }
+            : prev,
+        )
+      }
+    }
+    measureBar()
     const onKeyDown = (e: KeyboardEvent) => { if (e.key === 'Escape') setSelectionBar(null) }
     const onPointerDown = (e: PointerEvent) => { if (selectionBarRef.current && !selectionBarRef.current.contains(e.target as Node)) setSelectionBar(null) }
     const onSelectionChange = () => { if (!String(window.getSelection() ?? '').trim()) setSelectionBar(null) }
+    const onScroll = () => setSelectionBar(null)
     document.addEventListener('keydown', onKeyDown)
     document.addEventListener('pointerdown', onPointerDown)
     document.addEventListener('selectionchange', onSelectionChange)
-    return () => { document.removeEventListener('keydown', onKeyDown); document.removeEventListener('pointerdown', onPointerDown); document.removeEventListener('selectionchange', onSelectionChange) }
+    window.addEventListener('scroll', onScroll, true)
+    return () => {
+      document.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('selectionchange', onSelectionChange)
+      window.removeEventListener('scroll', onScroll, true)
+    }
   }, [selectionBar])
 
   const inferredPages = useMemo(() => blocks.reduce((m, b) => Math.max(m, b.page_idx + 1), 0), [blocks])
@@ -352,13 +404,18 @@ export function ReaderView({
       canUpgradeFormula={formulaUpgradeTier !== null} fontFamily={fontFamily} fontSizePx={typography.font_size_px}
       lineHeight={typography.line_height} measureCh={typography.measure_ch} onSelectBlock={onSelectBlock}
       onUpgradeAdvanced={(p) => { if (formulaUpgradeTier) { onChangePage(p); onReparsePage(formulaUpgradeTier) } }}
-      onTextSelection={(text, block) => setSelectionBar({ text, block })} onRequestTranslateVisible={onRequestTranslateVisible}
+      onTextSelection={(text, block, anchor) => setSelectionBar({ text, block, anchor })} onRequestTranslateVisible={onRequestTranslateVisible}
     />
   )
 
   const renderOriginal = () =>
     isEpub ? (
-      <EpubSandbox title={book.title} chapterHtml={epubHtml ?? '<p>正在载入 EPUB 章节…</p>'} theme={effectiveTheme} fontFamily={fontFamily} fontSizePx={typography.font_size_px} lineHeight={typography.line_height} measureCh={typography.measure_ch} onSelectText={(text) => onAskSelection(text)} />
+      <EpubSandbox
+        title={book.title} chapterHtml={epubHtml ?? '<p>正在载入 EPUB 章节…</p>'}
+        theme={effectiveTheme} fontFamily={fontFamily} fontSizePx={typography.font_size_px}
+        lineHeight={typography.line_height} measureCh={typography.measure_ch}
+        onSelectText={(text, anchor) => setSelectionBar({ text, block: pageBlocks[0], anchor })}
+      />
     ) : isImage ? (
       <div className="folio-scroll flex h-full w-full items-start justify-center overflow-auto bg-canvas p-5">
         {fileUrl ? <img src={fileUrl} alt={book.title} className="max-h-full max-w-full rounded border border-hairline bg-surface shadow-lg" /> : <p className="text-xs text-ink-muted">无法载入图片原文。</p>}
@@ -546,7 +603,7 @@ export function ReaderView({
           </aside>
         )}
 
-        <div className="relative min-w-0 flex-1">
+        <div ref={readerPaneRef} className="relative min-w-0 flex-1">
           {isEpub ? renderOriginal() : viewMode === 'split' ? (
             <Group orientation="horizontal" className="h-full w-full">
               <Panel defaultSize={50} minSize={25}>{renderOriginal()}</Panel>
@@ -574,24 +631,35 @@ export function ReaderView({
           )}
 
           {selectionBar && (() => {
-            const tr = translations[selectionBar.block.id]
-            const isHeading = ['doc_title', 'paragraph_title', 'heading'].includes(selectionBar.block.block_type)
-            const actions: ReadonlyArray<{ key: string; label: string; testId?: string; icon?: React.ReactNode; onClick: () => void }> = [
-              { key: 'ask', label: '问伴读', icon: <MessageSquareText className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />, onClick: () => onAskSelection(selectionBar.text, selectionBar.block) },
-              { key: 'excerpt', label: '摘录', icon: <Highlighter className="h-3.5 w-3.5 text-amber-highlight" aria-hidden="true" />, onClick: () => onSaveExcerptSelection(selectionBar.text, selectionBar.block) },
+            const blk = selectionBar.block
+            const tr = blk ? translations[blk.id] : undefined
+            const isHeading = blk ? ['doc_title', 'paragraph_title', 'heading'].includes(blk.block_type) : false
+            const primaryActions: Array<{ key: string; label: string; testId?: string; icon?: React.ReactNode; onClick: () => void }> = [
+              { key: 'ask', label: '问伴读', icon: <MessageSquareText className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />, onClick: () => onAskSelection(selectionBar.text, blk) },
+              ...(blk ? [{ key: 'excerpt', label: '摘录', icon: <Highlighter className="h-3.5 w-3.5 text-amber-highlight" aria-hidden="true" />, onClick: () => onSaveExcerptSelection(selectionBar.text, blk) }] : []),
               { key: 'dict', label: '查词', onClick: () => onLookupWord(cleanLookupPhrase(selectionBar.text, 3)) },
+            ]
+            const copyActions: Array<{ key: string; label: string; testId?: string; icon?: React.ReactNode; onClick: () => void }> = [
               { key: 'plain', label: '复制', testId: 'selection-copy-plain', icon: <Copy className="h-3.5 w-3.5" aria-hidden="true" />, onClick: () => void copyTextToClipboard(selectionBar.text, '选区纯文本') },
-              {
+              ...(blk ? [{
                 key: 'md', label: '复制 Markdown', testId: 'selection-copy-markdown',
-                onClick: () => void copyTextToClipboard(formatBlockCopy({ ...selectionBar.block, block_type: isHeading ? selectionBar.block.block_type : 'text', text: selectionBar.text, content_html: null, latex: null }, 'markdown', tr) || selectionBar.text, '选区 Markdown'),
-              },
+                onClick: () => void copyTextToClipboard(formatBlockCopy({ ...blk, block_type: isHeading ? blk.block_type : 'text', text: selectionBar.text, content_html: null, latex: null }, 'markdown', tr) || selectionBar.text, '选区 Markdown'),
+              }] : []),
               ...(tr?.translated_text?.trim() ? [{ key: 'bi', label: '复制双语', testId: 'selection-copy-bilingual', onClick: () => void copyTextToClipboard(`${selectionBar.text}\n\n${tr.translated_text.trim()}`, '选区双语') }] : []),
             ]
+            const actions = [...primaryActions, ...copyActions]
+            const dividerIdx = primaryActions.length
+            const containerRect = readerPaneRef.current?.getBoundingClientRect() ?? null
+            const pos = computeSelectionPopoverStyle(selectionBar.anchor, containerRect, selectionBarSize.w, selectionBarSize.h)
             return (
-              <div ref={selectionBarRef} role="toolbar" aria-label="划词操作" data-testid="ask-on-select-bar" className="absolute bottom-5 left-1/2 z-30 flex -translate-x-1/2 flex-wrap items-center gap-1 rounded-full border border-hairline bg-surface-elevated px-2.5 py-1 shadow-xl">
+              <div
+                ref={selectionBarRef} role="toolbar" aria-label="划词操作" data-testid="ask-on-select-bar"
+                style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
+                className="absolute z-30 flex max-w-[calc(100%-20px)] flex-wrap items-center gap-0.5 rounded-lg border border-hairline bg-surface-elevated/95 px-1.5 py-1 shadow-xl backdrop-blur-xs"
+              >
                 {actions.map((a, idx) => (
-                  <span key={a.key} className="inline-flex items-center gap-1">
-                    {idx === 3 && <span className="h-3.5 w-px bg-hairline" aria-hidden="true" />}
+                  <span key={a.key} className="inline-flex items-center gap-0.5">
+                    {idx === dividerIdx && <span className="mx-0.5 h-3.5 w-px bg-hairline" aria-hidden="true" />}
                     <Button size="sm" variant="ghost" data-testid={a.testId} onClick={() => { a.onClick(); setSelectionBar(null) }}>{a.icon}{a.label}</Button>
                   </span>
                 ))}

@@ -185,6 +185,11 @@ fn build_app_state(data_dir: std::path::PathBuf) -> Result<AppState, Box<dyn std
         Arc::from(pdf_bridge::create_platform_pdf_backend());
     let host_mb = detected_host_memory_mb();
     let vlm_par = recommended_vlm_parallel(host_mb).max(2) as usize;
+    let mut mem_guard = memory_guard_for_host_mb(host_mb);
+    mem_guard.set_vlm_idle_unload_secs(u64::from(
+        init.service_hub.memory_budget.vlm_idle_unload_secs,
+    ));
+    vlm_mgr.set_parallel_override(Some(init.service_hub.memory_budget.llama_parallel));
     Ok(AppState {
         db: Arc::new(tokio::sync::RwLock::new(Some(db))),
         http,
@@ -192,7 +197,7 @@ fn build_app_state(data_dir: std::path::PathBuf) -> Result<AppState, Box<dyn std
         data_dir,
         asset_root,
         mineru_models_root: folio_core::mineru_models_dir(),
-        memory_guard: Arc::new(Mutex::new(memory_guard_for_host_mb(host_mb))),
+        memory_guard: Arc::new(Mutex::new(mem_guard)),
         scheduler: PriorityScheduler::new(vlm_par + 2),
         mineru: Arc::new(tokio::sync::Mutex::new(MinerUManager::new(mcfg))),
         local_vlm: Arc::new(tokio::sync::Mutex::new(vlm_mgr)),

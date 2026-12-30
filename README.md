@@ -13,11 +13,11 @@ Local-first desktop reader for Apple Silicon macOS (`aarch64-apple-darwin`, macO
 - **28 built-in providers** plus custom gateways: 9 local, 6 CN LLM, 6 US LLM, 1 keyless Google Translate, 6 dedicated cloud OCR, and user-defined `custom_cloud_*` gateways (`ChatCompletions` and `Responses`, `GET /models`, `custom_headers`, `extra_body`).
 - **4 scene presets**: `local_offline`, `hybrid_fast`, `cloud_lite`, `custom`.
 - **Network and strict offline lock**: Global proxy (`direct`, `system`, `custom` HTTP or SOCKS5; loopback bypass). Offline lock blocks non-loopback requests on send and redirect hops, runs `llama-server` on `127.0.0.1`, and pins `mineru-api` to `MINERU_MODEL_SOURCE=local` and `HF_HUB_OFFLINE=1`.
-- **Reader and in-app updater**: Per-block/selection/page copy (Plain Text, Markdown, raw LaTeX, HTML table to Markdown/TSV/HTML, Bilingual), resizable companion pane (`260px` to `720px`), and GitHub auto-updater (`SHA256SUMS.txt` + `CFBundleIdentifier` + `codesign --verify --deep --strict`).
+- **Reader and in-app updater**: Cursor-anchored floating selection toolbar, companion message quotes with inline model fetch/switch, per-block/selection/page copy (Plain Text, Markdown, raw LaTeX, HTML table to Markdown/TSV/HTML, Bilingual), resizable companion pane (`260px` to `720px`), live 5s RSS memory meter, and GitHub auto-updater (`SHA256SUMS.txt` + `CFBundleIdentifier` + `codesign --verify --deep --strict`).
 
 | Capability | Local runtime | Default |
 | :--- | :--- | :--- |
-| OCR and layout | **OvisOCR 3.0** (`OvisOCR3-GGUF`, Metal `llama-server`, `1,260 MB`), **Apple Vision ANE**, **MinerU 4.5.6** (ONNX CPU) | Local MinerU (`standard`), 1-click switch to `OvisOCR 3.0（本地 Metal）` |
+| OCR and layout | **OvisOCR 3.0** (`OvisOCR3-GGUF`, Metal `llama-server`, `1,260 MB`), **Apple Vision ANE**, **MinerU 4.5.6** (ONNX CPU, optional) | `OvisOCR 3.0（本地 Metal）` (`Q4_K_M`, `standard`), optional switch to MinerU 4.5.6 |
 | Chat | oMLX, llama.cpp, mlx-lm, Ollama, custom local gateway | Unset until a local runtime or API key is configured |
 | Region vision Q&A | oMLX, llama.cpp, mlx-vlm, Ollama, custom local gateway | Follows chat |
 | Translation | Hy-MT3 1.8B or local chat model | Follows chat, or keyless `google_translate` with LaTeX protection |

@@ -733,6 +733,7 @@ pub(crate) async fn try_hybrid_born_digital_parse(
                     settings.service_hub.offline_lock,
                     state.http.subprocess_proxy_env(),
                 );
+                mgr.set_parallel_override(Some(settings.service_hub.memory_budget.llama_parallel));
                 mgr.is_running()
             };
             if !running {

@@ -96,14 +96,11 @@ export function ProxySettingsCard({ proxy, passwordConfigured, saving = false, o
 
   return (
     <SectionCard variant="lg" testId="proxy-settings-card" className="space-y-3 p-4">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="space-y-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <Globe className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />
-            <h2 className="text-xs font-semibold text-ink">应用全局代理</h2>
-            <Badge tone={mode === 'custom' ? 'blue' : 'neutral'} data-testid="proxy-mode-badge">{activeModeMeta?.label}</Badge>
-          </div>
-          <p className="text-[11px] text-ink-muted">{activeModeMeta?.hint ?? ''}</p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <Globe className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />
+          <h2 className="text-xs font-semibold text-ink">应用全局代理</h2>
+          <Badge tone={mode === 'custom' ? 'blue' : 'neutral'} data-testid="proxy-mode-badge">{activeModeMeta?.label}</Badge>
         </div>
         <SegmentedControl value={mode} onValueChange={handleSelectMode} options={PROXY_MODE_OPTIONS.map((o) => ({ value: o.id, label: o.label }))}
           ariaLabel="代理模式" size="sm" disabled={saving} testIdPrefix="proxy-mode" />
@@ -161,16 +158,12 @@ export function ProxySettingsCard({ proxy, passwordConfigured, saving = false, o
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-2.5">
             <span className="text-[11px] text-ink-muted">
-              {isDirty ? <span className="font-medium text-amber-text">有未保存代理修改</span> : '自定义代理地址与端口立即作用于所有外部 HTTP/HTTPS 请求。'}
+              {isDirty ? <span className="font-medium text-amber-text">有未保存代理修改</span> : '本地回环地址（127.0.0.1 / localhost / ::1）始终直连。'}
             </span>
             <Button type="button" size="sm" variant={isDirty ? 'default' : 'secondary'} disabled={saving} data-testid="proxy-save-btn" onClick={handleApplyProxy}>应用代理</Button>
           </div>
         </div>
       )}
-
-      <p className="text-[11px] text-ink-muted">
-        本地回环地址（<code className="font-mono text-ink-secondary">127.0.0.1</code>、<code className="font-mono text-ink-secondary">localhost</code>、<code className="font-mono text-ink-secondary">::1</code>）始终直连，不经过代理。
-      </p>
     </SectionCard>
   )
 }

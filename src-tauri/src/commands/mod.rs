@@ -800,14 +800,17 @@ pub(crate) async fn save_settings_inner(
     Ok(settings)
 }
 pub async fn apply_runtime_settings(st: &AppState, s: &AppSettings) {
+    let mb = &s.service_hub.memory_budget;
+    lock_unpoison(&st.memory_guard).set_vlm_idle_unload_secs(u64::from(mb.vlm_idle_unload_secs));
     st.scheduler
         .set_preload_radius(u32::from(s.typography.preload_pages));
     let vlm_url = st.mineru.lock().await.config().vlm_server_url.clone();
     let proxy = st.http.subprocess_proxy_env();
-    st.local_vlm
-        .lock()
-        .await
-        .set_network_policy(s.service_hub.offline_lock, proxy.clone());
+    {
+        let mut vlm = st.local_vlm.lock().await;
+        vlm.set_network_policy(s.service_hub.offline_lock, proxy.clone());
+        vlm.set_parallel_override(Some(mb.llama_parallel));
+    }
     let home = st.data_dir.join("mineru");
     let dd = st.data_dir.clone();
     let mm = st.mineru_models_root.clone();
@@ -1212,12 +1215,36 @@ pub async fn get_memory_budget(state: State<'_, AppState>) -> Result<MemoryBudge
     let s = load_app_settings_cached(&state).await?;
     let providers = s.service_hub.resolved_providers();
     let host = detected_host_memory_mb();
-    let p = tokio::task::spawn_blocking(move || sample_system_pressure(host))
-        .await
-        .unwrap_or(MemoryPressureLevel::Normal);
+    let mineru_pid = state.mineru.lock().await.pid();
+    let vlm_pid = state.local_vlm.lock().await.pid();
+    let mut running_local_providers = Vec::new();
+    let mut root_pids = vec![std::process::id()];
+    if let Some(pid) = vlm_pid {
+        running_local_providers.push("ovis_ocr3".into());
+        root_pids.push(pid);
+    }
+    if let Some(pid) = mineru_pid {
+        running_local_providers.push("mineru_local".into());
+        root_pids.push(pid);
+    }
+    if !lock_unpoison(&state.dict_cache).is_empty() {
+        running_local_providers.push("mdx_local".into());
+    }
+    let (p, live_rss_mb) = tokio::task::spawn_blocking(move || {
+        (
+            sample_system_pressure(host),
+            sample_process_tree_rss_mb(&root_pids),
+        )
+    })
+    .await
+    .unwrap_or((MemoryPressureLevel::Normal, 0));
     let mut g = lock_unpoison(&state.memory_guard);
+    g.set_vlm_idle_unload_secs(u64::from(s.service_hub.memory_budget.vlm_idle_unload_secs));
     g.set_pressure_level(p);
-    Ok(g.calculate_budget_report(&s.service_hub, &providers))
+    let mut report = g.calculate_budget_report(&s.service_hub, &providers);
+    report.resident_mb = live_rss_mb;
+    report.running_local_providers = running_local_providers;
+    Ok(report)
 }
 #[tauri::command]
 pub async fn list_model_catalog(
@@ -2403,14 +2430,37 @@ mod tests {
         assert_eq!(persisted.service_hub.memory_budget.pdf_render_dpi, 168);
         assert!(!persisted.service_hub.offline_lock);
 
-        // Saving a higher default_parse_tier updates mineru config ceiling.
+        // Saving a higher default_parse_tier on MinerU route updates mineru config ceiling.
         let mut upgraded = baseline;
+        for r in &mut upgraded.service_hub.routes {
+            if r.capability == CapabilityId::Ocr {
+                r.provider_id = Some("mineru_local".into());
+                r.model_id = Some("MinerU-4.5-advanced".into());
+            }
+        }
         upgraded.service_hub.default_parse_tier = ParseTier::Advanced;
+        upgraded.service_hub.memory_budget.vlm_idle_unload_secs = 240;
+        upgraded.service_hub.memory_budget.llama_parallel = 4;
         save_settings_inner(&state, upgraded).await.unwrap();
         assert_eq!(
             state.mineru.lock().await.config().tier_ceiling,
             ParseTier::Advanced
         );
+        assert_eq!(lock_unpoison(&state.memory_guard).vlm_idle_unload_secs, 240);
+        assert_eq!(
+            state
+                .local_vlm
+                .lock()
+                .await
+                .effective_parallel(&OVIS_OCR3_PROFILE),
+            4
+        );
+        let budget = {
+            let s = load_app_settings_cached(&state).await.unwrap();
+            let ps = s.service_hub.resolved_providers();
+            lock_unpoison(&state.memory_guard).calculate_budget_report(&s.service_hub, &ps)
+        };
+        assert_eq!(budget.vlm_idle_unload_secs, 240);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2998,6 +3048,12 @@ mod tests {
         let state = build_isolated_test_state(&dir, Arc::new(folio_core::FallbackPdfBackend));
 
         let mut settings = default_app_settings();
+        for r in &mut settings.service_hub.routes {
+            if r.capability == CapabilityId::Ocr {
+                r.provider_id = Some("mineru_local".into());
+                r.model_id = Some("MinerU-4.5-standard".into());
+            }
+        }
         settings.service_hub.model_dir = dir.join("models").to_string_lossy().into_owned();
         settings.service_hub.default_parse_tier = ParseTier::Basic;
         let saved = save_settings_inner(&state, settings).await.unwrap();
@@ -3030,8 +3086,14 @@ mod tests {
         let model_dir = dir.join("models");
         std::fs::create_dir_all(&model_dir).unwrap();
 
-        // 1) Baseline: mineru_local with standard tier.
+        // 1) Baseline: explicit mineru_local with standard tier.
         let mut settings = default_app_settings();
+        for r in &mut settings.service_hub.routes {
+            if r.capability == CapabilityId::Ocr {
+                r.provider_id = Some("mineru_local".into());
+                r.model_id = Some("MinerU-4.5-standard".into());
+            }
+        }
         settings.service_hub.model_dir = model_dir.to_string_lossy().into_owned();
         settings.service_hub.default_parse_tier = ParseTier::Standard;
         let saved = save_settings_inner(&state, settings).await.unwrap();

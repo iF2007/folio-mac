@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef } from 'react'
 import { sanitizeHtml } from '@/lib/markdown'
+import type { SelectionAnchor } from './ReflowPane'
 
 interface EpubSandboxProps {
   title: string
@@ -9,7 +10,7 @@ interface EpubSandboxProps {
   fontSizePx?: number
   lineHeight?: number
   measureCh?: number
-  onSelectText?: (text: string) => void
+  onSelectText?: (text: string, anchor?: SelectionAnchor) => void
 }
 
 /**
@@ -67,10 +68,18 @@ export function EpubSandbox({
 <body>
 ${safeBody}
 <script>
-  document.addEventListener('mouseup', () => {
-    const sel = String(window.getSelection() || '').trim();
+  document.addEventListener('mouseup', (e) => {
+    const s = window.getSelection();
+    const sel = String(s || '').trim();
     if (sel.length > 0 && window.parent) {
-      window.parent.postMessage({ source: 'folio-epub-sandbox', type: 'selection', text: sel.slice(0, 2000) }, '*');
+      let rect = null;
+      try {
+        if (s && s.rangeCount > 0) {
+          const r = s.getRangeAt(0).getBoundingClientRect();
+          if (r.width > 0 || r.height > 0) rect = { top: r.top, bottom: r.bottom, left: r.left, right: r.right };
+        }
+      } catch (_) {}
+      window.parent.postMessage({ source: 'folio-epub-sandbox', type: 'selection', text: sel.slice(0, 2000), clientX: e.clientX, clientY: e.clientY, rect }, '*');
     }
   });
 </script>
@@ -81,13 +90,31 @@ ${safeBody}
   useEffect(() => {
     function handleMessage(evt: MessageEvent) {
       if (evt.source !== iframeRef.current?.contentWindow || evt.origin !== 'null') return
-      const data = evt.data as { source?: string; type?: string; text?: string } | null
+      const data = evt.data as {
+        source?: string; type?: string; text?: string
+        clientX?: number; clientY?: number
+        rect?: { top: number; bottom: number; left: number; right: number } | null
+      } | null
       if (
         data?.source === 'folio-epub-sandbox' &&
         data.type === 'selection' &&
         typeof data.text === 'string'
       ) {
-        onSelectText?.(data.text)
+        const frame = iframeRef.current?.getBoundingClientRect()
+        let anchor: SelectionAnchor | undefined
+        if (frame && (data.rect || typeof data.clientX === 'number')) {
+          const r = data.rect
+          const cx = frame.left + (typeof data.clientX === 'number' ? data.clientX : r ? (r.left + r.right) / 2 : 0)
+          const cy = frame.top + (typeof data.clientY === 'number' ? data.clientY : r ? r.top : 0)
+          anchor = {
+            clientX: cx, clientY: cy,
+            top: frame.top + (r ? r.top : data.clientY ?? 0),
+            bottom: frame.top + (r ? r.bottom : data.clientY ?? 0),
+            left: frame.left + (r ? r.left : data.clientX ?? 0),
+            right: frame.left + (r ? r.right : data.clientX ?? 0),
+          }
+        }
+        onSelectText?.(data.text, anchor)
       }
     }
     window.addEventListener('message', handleMessage)

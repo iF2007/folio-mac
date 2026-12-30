@@ -73,7 +73,7 @@ export function App() {
   const desktopConnected = isTauriRuntime()
   const [activeNav, setActiveNav] = useState<NavSection>('library')
   const [settingsTab, setSettingsTab] = useState<ServiceHubTab>('overview')
-  const [settingsProviderId, setSettingsProviderId] = useState('mineru_local')
+  const [settingsProviderId, setSettingsProviderId] = useState('ovis_ocr3')
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [theme, setTheme] = useState<ThemeMode>(() => loadStoredTheme())
   const [effectiveTheme, setEffectiveTheme] = useState<'dark' | 'light'>(() => applyTheme(loadStoredTheme()))
@@ -539,6 +539,12 @@ export function App() {
     if (desktopConnected) void ipc.saveSettings(payload).catch((err: unknown) => { if (errorFallback) toast.error(ipcErrorMessage(err, errorFallback)) })
   }, [desktopConnected, setAppSettingsState])
 
+  // Update App's local typography mirror when ServiceHub already persisted via commitSettings (avoids double saveSettings).
+  const handleTypographySync = useCallback((next: ReaderTypography) => {
+    typographyRef.current = next
+    if (appSettingsRef.current) setAppSettingsState({ ...appSettingsRef.current, typography: next })
+  }, [setAppSettingsState])
+
   const handleTypographyChange = useCallback((patch: Partial<ReaderTypography>) => {
     const next = { ...typographyRef.current, ...patch }
     typographyRef.current = next
@@ -658,17 +664,47 @@ export function App() {
     try { const loaded = await ipc.getSettings(); setAppSettingsState(loaded); return loaded } catch { return null }
   }, [activePreset, desktopConnected, setAppSettingsState])
 
-  const handleQuickRouteUpdate = useCallback(async (capability: CapabilityId, nextRoute: CapabilityRoute) => {
+  const handleQuickRouteUpdate = useCallback(async (capability: CapabilityId, nextRoute: CapabilityRoute): Promise<boolean> => {
     if (desktopConnected) setQuickRoutingSaving(true)
     try {
       const current = await resolveLatestSettingsForWrite()
-      if (!current) { toast.error('当前配置尚未加载完成，请稍后重试。'); return }
+      if (!current) { toast.error('当前配置尚未加载完成，请稍后重试。'); return false }
       const nextSettings: AppSettings = { ...current, service_hub: mergeRouteUpdate(current.service_hub, capability, nextRoute, ocrDescriptors) }
-      if (!desktopConnected) { syncSettingsSummary(nextSettings); return }
+      if (!desktopConnected) { syncSettingsSummary(nextSettings); return true }
       syncSettingsAndRefreshSetup(await ipc.saveSettings(nextSettings))
-    } catch (err: unknown) { toast.error(ipcErrorMessage(err, '更新能力路由失败。')) }
+      return true
+    } catch (err: unknown) { toast.error(ipcErrorMessage(err, '更新能力路由失败。')); return false }
     finally { if (desktopConnected) setQuickRoutingSaving(false) }
   }, [desktopConnected, ocrDescriptors, resolveLatestSettingsForWrite, syncSettingsAndRefreshSetup, syncSettingsSummary])
+
+  const handleFetchCompanionModels = useCallback(async (providerId: string): Promise<string[]> => {
+    const profile = providers.find((p) => p.id === providerId)
+    if (!desktopConnected) return profile?.default_models ?? []
+    const ov = appSettingsRef.current?.service_hub.provider_overrides?.[providerId]
+    const options = providerId === 'custom_local' || isCustomCloudGatewayId(providerId)
+      ? { apiProtocol: ov?.api_protocol ?? 'chat_completions', customHeaders: ov?.custom_headers ?? null, extraBody: ov?.extra_body ?? null }
+      : undefined
+    return options
+      ? ipc.testProviderConnection(providerId, ov?.base_url, options)
+      : ipc.testProviderConnection(providerId, ov?.base_url)
+  }, [desktopConnected, providers])
+
+  const handleSwitchCompanionModel = useCallback(async (providerId: string, modelId: string): Promise<boolean> => {
+    const profile = providers.find((p) => p.id === providerId)
+    const target: 'local' | 'cloud' = profile?.kind === 'cloud' ? 'cloud' : 'local'
+    const ok = await handleQuickRouteUpdate('chat', {
+      capability: 'chat',
+      enabled: true,
+      target,
+      provider_id: providerId,
+      model_id: modelId.trim() || null,
+      fallback_policy: appSettingsRef.current?.service_hub.fallback_policy ?? 'never_escalate_to_cloud',
+    })
+    if (ok) {
+      toast.success(`伴读模型已切换并保存：${profile?.name ?? providerId}${modelId.trim() ? ` · ${modelId.trim()}` : ''}`, { id: 'companion-model-switch' })
+    }
+    return ok
+  }, [providers, handleQuickRouteUpdate])
 
   const handleTranslationTargetLangChange = useCallback(async (nextLang: string) => {
     const normalized = nextLang.trim() || 'auto'
@@ -704,10 +740,14 @@ export function App() {
   ) {
     setCompanionError(null)
     const effectiveSelection = opts && 'selectedText' in opts ? opts.selectedText ?? null : attachedSelection
+    const effectiveRegionLabel = opts && 'imageBase64' in opts ? null : attachedRegionLabel
     const effectiveImageBase64 = opts && 'imageBase64' in opts ? opts.imageBase64 ?? null : attachedRegionImage
     const effectiveImageMediaType = opts && 'imageMediaType' in opts ? opts.imageMediaType ?? null : effectiveImageBase64 ? 'image/png' : null
     lastCompanionRequestRef.current = { question, thinkingMode, selectedText: effectiveSelection, imageBase64: effectiveImageBase64, imageMediaType: effectiveImageMediaType, pageIndex: pageIdxRef.current }
-    const userMsg: CompanionMessage = { id: `u_${Date.now()}`, role: 'user', content: question }
+    const userMsg: CompanionMessage = {
+      id: `u_${Date.now()}`, role: 'user', content: question,
+      selected_text: effectiveSelection, region_label: effectiveRegionLabel,
+    }
     if (!desktopConnected) {
       setCompanionMessages((prev) => [...prev, userMsg])
       setCompanionError('浏览器预览模式：伴读问答需在桌面端连接模型后使用。')
@@ -760,7 +800,7 @@ export function App() {
       setCompanionMessages(rows.map((r) => {
         let citations: CitationCandidate[] = []
         try { citations = JSON.parse(r.citations_json) as CitationCandidate[] } catch { citations = [] }
-        return { id: r.id, role: r.role === 'user' ? 'user' : 'assistant', content: r.content, reasoning_content: r.reasoning_content, citations }
+        return { id: r.id, role: r.role === 'user' ? 'user' : 'assistant', content: r.content, selected_text: r.selected_text, reasoning_content: r.reasoning_content, citations }
       }))
     }, '读取历史对话失败。')
   }
@@ -883,8 +923,8 @@ export function App() {
         if (!pageBlocks.length) { toast.info('当前页暂无可翻译文本块。'); return }
         const ids = new Set(pageBlocks.map((b) => b.id))
         setTranslations((prev) => { const next = { ...prev }; for (const id of ids) delete next[id]; return next })
-        if (!bilingualEnabled) setBilingualEnabled(true)
         await handleRequestTranslateVisible(pageBlocks)
+        if (!bilingualEnabled) setBilingualEnabled(true)
       } else if (cap === 'dictionary') {
         if (dictState.query.trim()) await handleLookupWord(dictState.query)
       } else if (cap !== 'postprocess') {
@@ -902,13 +942,13 @@ export function App() {
   const ocrRoute = appSettings?.service_hub?.routes?.find((r) => r.capability === 'ocr')
   const isOcrDisabled = ocrRoute ? !ocrRoute.enabled || ocrRoute.target === 'disabled' : false
   const activeOcrProviderId = useMemo(
-    () => (isOcrDisabled ? null : ocrRoute?.enabled && ocrRoute.provider_id ? ocrRoute.provider_id : setupStatus?.local_ocr === false ? 'paddleocr_vl' : 'mineru_local'),
+    () => (isOcrDisabled ? null : ocrRoute?.enabled && ocrRoute.provider_id ? ocrRoute.provider_id : setupStatus?.local_ocr === false ? 'paddleocr_vl' : 'ovis_ocr3'),
     [isOcrDisabled, ocrRoute, setupStatus],
   )
   const activeOcrDescriptor = useMemo(() => (isOcrDisabled ? DISABLED_OCR_DESCRIPTOR : getOcrEngineDescriptor(activeOcrProviderId, ocrDescriptors)), [isOcrDisabled, activeOcrProviderId, ocrDescriptors])
   const activeOcrEngine: ActiveOcrEngine = isOcrDisabled ? 'other'
     : appSettings?.service_hub ? (hasLocalMineruOcrRoute(appSettings.service_hub) ? 'mineru_local' : hasLocalOvisOcrRoute(appSettings.service_hub) ? 'ovis_ocr3' : 'other')
-      : setupStatus?.local_ocr === false ? 'other' : 'mineru_local'
+      : setupStatus?.local_ocr === false ? 'other' : 'ovis_ocr3'
   const setupNeeded = Boolean(setupStatus && activeOcrEngine === 'mineru_local' && !setupStatus.runtime.runtime_ready)
   const bookExcerpts = useMemo(() => (activeBook ? excerpts.filter((e) => e.book_id === activeBook.id) : []), [activeBook, excerpts])
   const activeBookFileUrl = useMemo(() => (activeBook ? `folio://localhost/${encodeURIComponent(activeBook.id)}/source.${activeBook.file_format}` : null), [activeBook])
@@ -1002,7 +1042,7 @@ export function App() {
                     updateChecking={updateChecking} updateInstalling={updateInstalling} updateError={updateError}
                     onCheckUpdate={() => handleCheckUpdate({ silent: false })} onInstallUpdate={(tag) => handleInstallUpdate(tag)}
                     onOpenReleasePage={handleOpenReleasePage} onOfflineLockChange={handleToggleOfflineLock} onOfflineLockSync={setOfflineLock}
-                    onActiveCloudCountChange={setInfoCloudCount} onTypographyChange={handleTypographyChange}
+                    onActiveCloudCountChange={setInfoCloudCount} onTypographyChange={handleTypographySync}
                     onSettingsLoaded={syncSettingsAndRefreshSetup} onSettingsChange={syncSettingsAndRefreshSetup}
                     onProvidersChanged={(nextProviders, nextDescriptors) => { setProviders(nextProviders); if (nextDescriptors?.length) setOcrDescriptors(nextDescriptors) }}
                     onSecretsChanged={() => void refreshChatModelConfigured(appSettingsRef.current ?? undefined)}
@@ -1042,6 +1082,10 @@ export function App() {
                           error={companionError} attachedSelection={attachedSelection} attachedRegionLabel={attachedRegionLabel}
                           streamStore={streamStore} conversations={conversations} activeConversationId={conversationId}
                           modelConfigured={chatModelConfigured} activeModelLabel={chatModelLabel}
+                          chatRoute={effectiveServiceHubConfig.routes.find((r) => r.capability === 'chat') ?? null}
+                          providers={providers} offlineLock={offlineLock} modelSwitching={quickRoutingSaving}
+                          onFetchProviderModels={handleFetchCompanionModels}
+                          onSwitchChatModel={handleSwitchCompanionModel}
                           onClearSelection={() => { setAttachedSelection(null); setAttachedRegionLabel(null); setAttachedRegionImage(null) }}
                           onSend={(q, mode) => handleSendCompanion(q, mode)}
                           onJumpToCitation={(cite) => jumpToBookLocation(cite.book_id, cite.page_idx, cite.block_id, false)}

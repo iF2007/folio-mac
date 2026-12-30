@@ -84,7 +84,7 @@ export const SECTION_EMPTY_STATES: Record<NavSection, { heading: string; descrip
     actionLabel: '查看预设',
     details: [
       '本地小模型：ONNX（433 MB）+ llama.cpp Metal Q8_0',
-      '内存安全线按本机统一内存计算，VLM 空闲 90 秒卸载',
+      '内存安全线按本机统一内存计算，VLM 与翻译空闲后自动卸载',
       '密钥托管：AES-256-GCM 密文存储，单主密钥（DEK）隔离',
     ],
   },
@@ -113,7 +113,7 @@ export const SERVICE_HUB_COPY = {
   externalOnlyModelHint: '当前模型位于外部 ~/.mineru/models，需在外部目录手动清理。',
   externalRuntimeHint: 'Folio 可下载该权重，但需在外部启动对应本地推理服务后连接。',
   unsupportedModelDownload: '暂不支持应用内下载',
-  downloadOvisOcr3: '一键下载 OvisOCR 3.0（703 MB）',
+  downloadOvisOcr3: '一键下载 OvisOCR 3.0（Q4 · 703 MB）',
   noPresetPackHint: '由对应运行时按需拉取（无独立预置包）',
   cancelDownload: '取消下载',
   testConnection: '测试连接',
@@ -131,8 +131,8 @@ export const SERVICE_HUB_COPY = {
   localRuntime: '本地引擎',
   cloudProvider: '云端服务',
   localVlmOcrSummaryTitle: '本地 Metal 视觉 OCR（自动托管）',
-  localVlmOcrSummaryBody: '离线可用、免 API Key，首次解析时自动按需拉起本机 llama-server Metal，空闲 90 秒自动卸载。',
-  localVlmOcrAdvancedEndpoint: '高级：自定义服务地址（留空或保持默认即由 Folio 自动托管）',
+  localVlmOcrSummaryBody: '默认 Q4_K_M，免 API Key，按需启停。',
+  localVlmOcrAdvancedEndpoint: '自定义服务地址（留空即由 Folio 自动托管）',
   ovisOcr3Ready: 'OvisOCR 3.0：已就绪',
   ovisOcr3NeedDownload: 'OvisOCR 3.0：待下载模型',
   ovisOcr3Checking: 'OvisOCR 3.0：待检测',
@@ -145,14 +145,14 @@ export const SERVICE_HUB_COPY = {
   apiKeyPlaceholder: '输入 API Key（仅加密写入本地安全库）',
   baseUrlLabel: '接口地址',
   protocolLabel: '协议',
-  memoryNote: '安全线按本机统一内存计算；VLM 空闲 90 秒卸载，翻译空闲 180 秒卸载。',
+  memoryNote: '安全线按本机统一内存计算；VLM 与翻译按配置的空闲时长自动卸载。',
   memoryWarning: '当前峰值超过安全线，将触发互斥卸载。',
   localModeNoRemote: '当前为本地离线模式，拒绝发起网络下载。',
   hfMirrorEnvHint: '自动注入 HF_ENDPOINT=https://hf-mirror.com 与 HF_HUB_DISABLE_XET=1。',
   modelscopeMissingRepo: 'ModelScope 暂无此模型镜像仓库，请切换至 hf-mirror 或 Hugging Face。',
   switchToHfMirror: '切换到 hf-mirror',
   translationTargetLangLabel: '默认翻译目标语言',
-  translationTargetLangHint: '自动模式会自动探测源语言并默认执行中英互译；也可显式指定固定目标语言。',
+  translationTargetLangHint: '自动模式默认中英互译。',
   previewModeHint: PREVIEW_MODE_NOTICE,
   addCustomCloudGateway: '添加自定义云端网关',
   deleteCustomCloudGateway: '删除此网关',
@@ -180,10 +180,10 @@ export const REASONING_LEVEL_META: Record<ReasoningLevel, { label: string; note:
   max: { label: 'max · 极限推理', note: '注入 reasoning_effort=max 与 enable_thinking=true' },
 }
 export const PRESET_META: ReadonlyArray<{ id: PresetId; label: string; description: string }> = [
-  { id: 'local_offline', label: '全本地离线', description: '8 项全部本地执行，强制开启严格离线锁。' },
-  { id: 'hybrid_fast', label: '混合极速', description: '本地 MinerU + 向量 + 词典，问答按需接入云端。' },
-  { id: 'cloud_lite', label: '全云端轻装', description: '零本地大模型常驻，仅保留 24 MB 本地词典。' },
-  { id: 'custom', label: '自定义组合', description: '单项能力独立覆写，保持其余路由不变。' },
+  { id: 'local_offline', label: '全本地离线', description: '全本地执行，强制开启离线锁。' },
+  { id: 'hybrid_fast', label: '混合极速', description: '默认本地 OvisOCR 3.0（Q4）+ 向量 + 词典，问答按需接入云端。' },
+  { id: 'cloud_lite', label: '全云端轻装', description: '零本地大模型常驻，仅保留本地词典。' },
+  { id: 'custom', label: '自定义组合', description: '单项能力独立配置。' },
 ]
 export const PRESET_LABELS = Object.fromEntries(PRESET_META.map((p) => [p.id, p.label])) as Record<PresetId, string>
 export const MODEL_SOURCE_META: ReadonlyArray<{ id: ModelSource; label: string; endpoint: string }> = [
@@ -276,7 +276,7 @@ export const SETUP_COPY = {
 } as const
 
 export const LOCAL_MODEL_PREP_HINTS: Record<string, string> = {
-  ovis_ocr3: '下载校验落盘后不会常驻后台。首次解析时会自动拉起本地引擎，完成首次 Metal 着色器编译并载入约 703 MB 权重，首次约 5–10 秒，后续热启约 1–2 秒；空闲 90 秒后自动卸载释放内存。',
+  ovis_ocr3: '下载校验落盘后不会常驻后台。首次解析时会自动拉起本地引擎，完成首次 Metal 着色器编译并载入权重，首次约 5–10 秒，后续热启约 1–2 秒；空闲超时后按配置自动卸载释放内存。',
   mineru_local: '下载校验并写入清单后，首次解析前需启动本地 MinerU 服务并预加载模型到内存。仅小模型约 10–15 秒，含 1.2B 视觉模型约 20–30 秒。',
   llama_cpp: '下载校验落盘后不会自动运行，需自行用外部 llama-server 加载权重文件（载入约 2–5 秒）。',
 }

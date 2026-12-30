@@ -1,12 +1,14 @@
-import { History, Plus, Send, Settings2, Sparkles, Trash2, X } from 'lucide-react'
-import { memo, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { Check, History, Loader2, Plus, RefreshCw, Send, Settings2, Sparkles, Trash2, X } from 'lucide-react'
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { MarkdownContent } from '@/components/MarkdownContent'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { ModelCombobox } from '@/components/ui/combobox'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Select } from '@/components/ui/select'
 import { Tooltip } from '@/components/ui/tooltip'
-import type { CitationCandidate, CompanionReply, ConversationRecord } from '@/lib/ipc'
+import { filterModelsForCapability } from '@/features/settings/defaults'
+import { compareProviderNames, type CapabilityRoute, type CitationCandidate, type CompanionReply, type ConversationRecord, type ProviderProfile } from '@/lib/ipc'
 import type { CompanionStreamStore } from './streamStore'
 
 export { createCompanionStreamStore, type CompanionStreamSnapshot, type CompanionStreamStore } from './streamStore'
@@ -15,6 +17,8 @@ export interface CompanionMessage {
   id: string
   role: 'user' | 'assistant'
   content: string
+  selected_text?: string | null
+  region_label?: string | null
   reasoning_content?: string | null
   citations?: CitationCandidate[]
   invalid_refs?: number[]
@@ -34,6 +38,12 @@ interface CompanionPanelProps {
   activeConversationId?: string | null
   modelConfigured?: boolean
   activeModelLabel?: string | null
+  chatRoute?: CapabilityRoute | null
+  providers?: ReadonlyArray<ProviderProfile>
+  offlineLock?: boolean
+  modelSwitching?: boolean
+  onFetchProviderModels?: (providerId: string) => Promise<string[]>
+  onSwitchChatModel?: (providerId: string, modelId: string) => Promise<boolean | void> | boolean | void
   onClearSelection: () => void
   onSend: (question: string, thinkingMode: 'default' | 'enabled' | 'disabled') => Promise<void> | void
   onJumpToCitation: (citation: CitationCandidate) => void
@@ -111,7 +121,22 @@ const MessageBubble = memo(function MessageBubble({
           </>
         )
       ) : (
-        <div className="whitespace-pre-wrap leading-relaxed">{msg.content}</div>
+        <div className="space-y-1.5">
+          {msg.selected_text && (
+            <blockquote
+              data-testid="companion-message-selection"
+              className="line-clamp-4 rounded border-l-2 border-accent-blue/60 bg-canvas/55 px-2 py-1 text-[11px] leading-snug text-ink-secondary whitespace-pre-wrap"
+            >
+              {msg.selected_text}
+            </blockquote>
+          )}
+          {msg.region_label && (
+            <div data-testid="companion-message-region" className="text-[10px] font-medium text-accent-blue">
+              框选区域：{msg.region_label}
+            </div>
+          )}
+          <div className="whitespace-pre-wrap leading-relaxed">{msg.content}</div>
+        </div>
       )}
       {msg.invalid_refs && msg.invalid_refs.length > 0 && (
         <p className="mt-1.5 text-[10px] text-amber-text">已过滤无效引用编号：{msg.invalid_refs.join(', ')}</p>
@@ -126,15 +151,68 @@ const ICON_BTN_CLS = 'shrink-0 rounded p-1 text-ink-muted hover:bg-surface-eleva
 export function CompanionPanel({
   bookTitle, messages, loading, error, attachedSelection, attachedRegionLabel, streamStore,
   conversations = [], activeConversationId = null, modelConfigured = true, activeModelLabel = null,
+  chatRoute = null, providers = [], offlineLock = false, modelSwitching = false,
+  onFetchProviderModels, onSwitchChatModel,
   onClearSelection, onSend, onJumpToCitation, onNewConversation, onSelectConversation,
   onDeleteConversation, onOpenSettings, onClose,
 }: CompanionPanelProps) {
   const [input, setInput] = useState('')
   const [thinkingMode, setThinkingMode] = useState<'default' | 'enabled' | 'disabled'>('default')
   const [historyOpen, setHistoryOpen] = useState(false)
+  const [modelPopoverOpen, setModelPopoverOpen] = useState(false)
+  const [fetchedModelsByProvider, setFetchedModelsByProvider] = useState<Record<string, string[]>>({})
+  const [fetchingModels, setFetchingModels] = useState(false)
+  const [fetchError, setFetchError] = useState<string | null>(null)
+  const [modelSavedHint, setModelSavedHint] = useState(false)
+  const savedHintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const listRef = useRef<HTMLDivElement | null>(null)
   const stickToBottomRef = useRef(true)
   const rafRef = useRef<number | null>(null)
+
+  useEffect(() => () => { if (savedHintTimerRef.current) clearTimeout(savedHintTimerRef.current) }, [])
+
+  const chatProviders = useMemo(
+    () => providers.filter((p) => p.capabilities.includes('chat') && (!offlineLock || p.kind === 'local')).sort(compareProviderNames),
+    [providers, offlineLock],
+  )
+  const activeProviderId = chatRoute?.provider_id ?? chatProviders[0]?.id ?? ''
+  const [draftProviderId, setDraftProviderId] = useState(activeProviderId)
+  useEffect(() => { setDraftProviderId(activeProviderId) }, [activeProviderId])
+  const selectedProvider = useMemo(
+    () => chatProviders.find((p) => p.id === draftProviderId) ?? providers.find((p) => p.id === draftProviderId) ?? chatProviders[0],
+    [chatProviders, providers, draftProviderId],
+  )
+  const mergedModelOptions = useMemo(() => {
+    const pid = selectedProvider?.id ?? ''
+    const fetched = fetchedModelsByProvider[pid] ?? []
+    const preset = selectedProvider ? filterModelsForCapability(selectedProvider.default_models, 'chat') : []
+    return Array.from(new Set([...fetched, ...preset]))
+  }, [selectedProvider, fetchedModelsByProvider])
+  const currentModelId = selectedProvider?.id === chatRoute?.provider_id ? (chatRoute?.model_id ?? '') : ''
+
+  async function handleRefreshModels(targetPid?: string) {
+    const pid = targetPid ?? selectedProvider?.id
+    if (!pid || !onFetchProviderModels || fetchingModels) return
+    setFetchingModels(true); setFetchError(null)
+    try {
+      const list = await onFetchProviderModels(pid)
+      setFetchedModelsByProvider((prev) => ({ ...prev, [pid]: list }))
+      if (list.length === 0) setFetchError('接口未返回可用模型列表，可手动输入模型 ID。')
+    } catch (err: unknown) {
+      setFetchError(err instanceof Error && err.message.trim() ? err.message : typeof err === 'string' && err.trim() ? err : '拉取模型列表失败。')
+    } finally {
+      setFetchingModels(false)
+    }
+  }
+
+  async function applyModelSwitch(pid: string, modelId: string) {
+    if (!pid || !onSwitchChatModel) return
+    const ok = await onSwitchChatModel(pid, modelId)
+    if (ok === false) return
+    setModelSavedHint(true)
+    if (savedHintTimerRef.current) clearTimeout(savedHintTimerRef.current)
+    savedHintTimerRef.current = setTimeout(() => setModelSavedHint(false), 2400)
+  }
 
   const scheduleScroll = () => {
     if (!stickToBottomRef.current) return
@@ -220,6 +298,80 @@ export function CompanionPanel({
         </div>
       </div>
 
+      {onSwitchChatModel && chatProviders.length > 0 && (
+        <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-hairline bg-surface-elevated/45 px-2.5 py-1 text-[11px]">
+          <Popover open={modelPopoverOpen} onOpenChange={(next) => { setModelPopoverOpen(next); if (!next) setFetchError(null) }}>
+            <Tooltip content="切换或重新拉取伴读模型（同步应用到全局设置）" side="bottom">
+              <PopoverTrigger render={
+                <button
+                  type="button" data-testid="companion-model-trigger" disabled={modelSwitching}
+                  className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded px-1.5 py-0.5 text-left text-[11px] text-ink-secondary transition-colors hover:bg-surface-elevated hover:text-ink"
+                >
+                  <span className="truncate font-mono">{activeModelLabel || '选择对话模型'}</span>
+                </button>
+              } />
+            </Tooltip>
+            <PopoverContent align="start" sideOffset={6} data-testid="companion-model-popover" className="w-72 space-y-2.5 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-ink">伴读对话模型</span>
+                {onFetchProviderModels && (
+                  <Button type="button" size="sm" variant="secondary" disabled={fetchingModels || !selectedProvider} data-testid="companion-fetch-models-btn" onClick={() => void handleRefreshModels()}>
+                    {fetchingModels ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /> : <RefreshCw className="h-3 w-3" aria-hidden="true" />}
+                    <span>拉取模型</span>
+                  </Button>
+                )}
+              </div>
+              <div className="space-y-1.5 text-xs">
+                <span className="block text-[11px] text-ink-secondary">供应商</span>
+                <Select
+                  ariaLabel="伴读供应商" testId="companion-provider-select" size="sm" className="w-full"
+                  disabled={modelSwitching} value={selectedProvider?.id ?? ''}
+                  options={chatProviders.map((p) => ({ value: p.id, label: `${p.name}（${p.kind === 'local' ? '本地' : '云端'}）` }))}
+                  onValueChange={(nextPid) => {
+                    setDraftProviderId(nextPid); setFetchError(null)
+                    const nextProv = chatProviders.find((p) => p.id === nextPid)
+                    const defaultModel = (fetchedModelsByProvider[nextPid]?.[0]) ?? (nextProv ? filterModelsForCapability(nextProv.default_models, 'chat')[0] : '') ?? ''
+                    void applyModelSwitch(nextPid, defaultModel)
+                  }}
+                />
+              </div>
+              <div className="space-y-1.5 text-xs">
+                <span className="block text-[11px] text-ink-secondary">模型</span>
+                <ModelCombobox
+                  ariaLabel="伴读模型" inputTestId="companion-model-input" triggerTestId="companion-model-select-trigger"
+                  size="sm" className="w-full" disabled={modelSwitching || !selectedProvider}
+                  value={currentModelId} options={mergedModelOptions} placeholder="输入或选择模型 ID"
+                  onValueChange={(nextModel) => {
+                    if (selectedProvider) void applyModelSwitch(selectedProvider.id, nextModel.trim())
+                  }}
+                />
+              </div>
+              {fetchError && <p role="alert" data-testid="companion-fetch-models-error" className="text-[11px] text-danger">{fetchError}</p>}
+              <p className="text-[10px] text-ink-muted">切换后将自动保存并同步到全局「能力路由 → 伴读主问答」。</p>
+            </PopoverContent>
+          </Popover>
+          <div className="flex shrink-0 items-center gap-1">
+            {modelSavedHint && (
+              <span data-testid="companion-model-saved-badge" className="inline-flex items-center gap-0.5 text-[10px] font-medium text-status-ok">
+                <Check className="h-3 w-3" aria-hidden="true" />已生效
+              </span>
+            )}
+            {onFetchProviderModels && (
+              <Tooltip content="重新拉取当前供应商可用模型" side="bottom">
+                <button
+                  type="button" aria-label="重新拉取伴读模型" data-testid="companion-refresh-models-btn"
+                  disabled={fetchingModels || !selectedProvider}
+                  onClick={() => { setModelPopoverOpen(true); void handleRefreshModels() }}
+                  className={ICON_BTN_CLS}
+                >
+                  {fetchingModels ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /> : <RefreshCw className="h-3 w-3" aria-hidden="true" />}
+                </button>
+              </Tooltip>
+            )}
+          </div>
+        </div>
+      )}
+
       {!modelConfigured && (
         <div className="mx-3 mt-2.5 flex items-center justify-between gap-2 rounded-md border border-amber-highlight/35 bg-amber-soft px-2.5 py-2 text-[11px] text-ink" data-testid="companion-unconfigured-banner">
           <span>尚未配置对话模型或密钥。</span>
@@ -236,7 +388,9 @@ export function CompanionPanel({
           <div className="space-y-1.5 rounded-md border border-hairline bg-surface-elevated/50 p-2.5 text-ink-secondary">
             <p>围绕当前文档提问，回复中的 [n] 引用编号经硬校验后可点击跳转至原文坐标。</p>
             <p className="text-[11px] text-ink-muted">选中段落可触发「问伴读」；点击工具栏「⋯ → 框选截图」或按住 Option 拖曳可框选图表提问。</p>
-            {activeModelLabel && <p className="text-[10px] font-mono text-ink-muted">当前路由：{activeModelLabel}</p>}
+            {activeModelLabel && !(onSwitchChatModel && chatProviders.length > 0) && (
+              <p className="text-[10px] font-mono text-ink-muted">当前路由：{activeModelLabel}</p>
+            )}
           </div>
         ) : messages.map((msg) => <MessageBubble key={msg.id} msg={msg} streamStore={streamStore} onJumpToCitation={onJumpToCitation} />)}
 
@@ -248,9 +402,12 @@ export function CompanionPanel({
 
       <div className="shrink-0 space-y-2 border-t border-hairline p-2.5">
         {(attachedSelection || attachedRegionLabel) && (
-          <div className="flex items-center justify-between gap-2 rounded bg-surface-elevated px-2 py-1 text-[11px] text-ink-secondary">
-            <span className="truncate">{attachedRegionLabel ? `已附框选：${attachedRegionLabel}` : `已附选区：${attachedSelection}`}</span>
-            <button type="button" onClick={onClearSelection} aria-label="移除引用上下文" className="text-ink-muted hover:text-ink cursor-pointer">
+          <div data-testid="companion-attached-context" className="flex items-start justify-between gap-2 rounded-md border border-accent-blue-border/50 bg-surface-elevated px-2.5 py-1.5 text-[11px] text-ink-secondary">
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="text-[10px] font-medium text-accent-blue">{attachedRegionLabel ? `已附框选 · ${attachedRegionLabel}` : '已附选中原文'}</div>
+              {attachedSelection && <p className="line-clamp-3 whitespace-pre-wrap leading-snug text-ink">{attachedSelection}</p>}
+            </div>
+            <button type="button" onClick={onClearSelection} aria-label="移除引用上下文" className="shrink-0 text-ink-muted hover:text-ink cursor-pointer">
               <X className="h-3 w-3" aria-hidden="true" />
             </button>
           </div>

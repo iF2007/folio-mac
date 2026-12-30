@@ -1,4 +1,4 @@
-import { ArrowRight, Check, Cpu, Lock, LockOpen, Plus, Search, SlidersHorizontal, X } from 'lucide-react'
+import { ArrowRight, Check, Cpu, Loader2, Lock, LockOpen, Plus, Search, SlidersHorizontal, X } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { ModelSourceSelector, PypiMirrorSelector } from '@/components/NetworkSourceControls'
@@ -124,15 +124,33 @@ type SidebarGroupId = 'local_ocr' | 'local_llm' | 'local_dictionary' | 'local_fi
 const localGroupFor = (p: ProviderProfile) => p.capabilities.includes('dictionary') && p.capabilities.length === 1 ? 'local_dictionary' : p.capabilities.includes('ocr') ? 'local_ocr' : 'local_llm'
 const cloudGroupFor = (p: ProviderProfile) => isCustomCloudGatewayId(p.id) || p.region === 'custom' ? 'custom_cloud' : DEDICATED_OCR_IDS.has(p.id) ? 'ocr' : p.region === 'cn' ? 'cn' : 'us'
 
+const PROVIDER_SORT_PRIORITY: Record<string, number> = {
+  ovis_ocr3: 0,
+  mineru_local: 1,
+  mlx_vlm: 2,
+}
+const compareSidebarProviders = (a: ProviderProfile, b: ProviderProfile): number => {
+  const pa = PROVIDER_SORT_PRIORITY[a.id] ?? 100
+  const pb = PROVIDER_SORT_PRIORITY[b.id] ?? 100
+  return pa !== pb ? pa - pb : compareProviderNames(a, b)
+}
+
+type ProviderState = 'active' | 'ready' | 'unconfigured'
+const PROVIDER_STATE_META: Record<ProviderState, { label: string; dotClass: string }> = {
+  active: { label: '运行中 / 使用中', dotClass: 'bg-status-ok ring-2 ring-status-ok/30' },
+  ready: { label: '已就绪（待调用）', dotClass: 'border-[1.5px] border-status-ok bg-transparent' },
+  unconfigured: { label: '未配置 / 未下载', dotClass: 'bg-hairline' },
+}
+
 function buildSidebarGroups(items: ReadonlyArray<ProviderProfile>, purpose: PurposeFilter) {
   const local = items.filter((p) => p.kind === 'local'), cloud = items.filter((p) => p.kind === 'cloud')
   const groups: Array<{ id: SidebarGroupId; label: string; kind: 'local' | 'cloud'; items: ProviderProfile[] }> = []
   if (purpose === 'all') {
     for (const [id, label] of [['local_ocr', '本地 · 文档解析 OCR'], ['local_llm', '本地 · 问答/翻译/向量引擎'], ['local_dictionary', '本地 · 离线词典']] as const) {
-      const bucket = local.filter((p) => localGroupFor(p) === id).sort(compareProviderNames)
+      const bucket = local.filter((p) => localGroupFor(p) === id).sort(compareSidebarProviders)
       if (bucket.length) groups.push({ id, label, kind: 'local', items: bucket })
     }
-  } else if (local.length) groups.push({ id: 'local_filtered', label: '本地引擎', kind: 'local', items: [...local].sort(compareProviderNames) })
+  } else if (local.length) groups.push({ id: 'local_filtered', label: '本地引擎', kind: 'local', items: [...local].sort(compareSidebarProviders) })
   for (const [id, label] of [['cn', '国内云端'], ['us', '海外云端'], ['ocr', '云端专用 OCR'], ['custom_cloud', '自定义云端网关']] as const) {
     const bucket = cloud.filter((p) => cloudGroupFor(p) === id).sort(compareProviderNames)
     if (bucket.length) groups.push({ id, label, kind: 'cloud', items: bucket })
@@ -163,7 +181,7 @@ const TYPOGRAPHY_RANGES = [
 const PANEL_SCROLL = 'folio-scroll min-h-0 flex-1 space-y-3 overflow-y-auto pb-6'
 
 export function ServiceHub({
-  offlineLock, initialTab = 'overview', initialProviderId = 'mineru_local', typography: typographyProp,
+  offlineLock, initialTab = 'overview', initialProviderId = 'ovis_ocr3', typography: typographyProp,
   ocrDescriptors: ocrDescriptorsProp, appVersion, updateInfo, updateProgress, updateChecking, updateInstalling, updateError,
   onCheckUpdate, onInstallUpdate, onOpenReleasePage, onOfflineLockChange, onOfflineLockSync, onActiveCloudCountChange,
   onTypographyChange, onSettingsLoaded, onSettingsChange, onProvidersChanged, onSecretsChanged, onLibraryRestored,
@@ -195,6 +213,15 @@ export function ServiceHub({
   const [testingProviderId, setTestingProviderId] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [budgetDrafts, setBudgetDrafts] = useState<Partial<Record<BudgetNumericKey, string>>>({})
+  const [saveBadge, setSaveBadge] = useState<'idle' | 'saving' | 'saved'>('idle')
+  const saveBadgeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => () => { if (saveBadgeTimerRef.current) clearTimeout(saveBadgeTimerRef.current) }, [])
+
+  const flashSavedBadge = () => {
+    setSaveBadge('saved')
+    if (saveBadgeTimerRef.current) clearTimeout(saveBadgeTimerRef.current)
+    saveBadgeTimerRef.current = setTimeout(() => setSaveBadge('idle'), 2600)
+  }
 
   const ocrDescriptors = useMemo(() => mergeCustomCloudOcrDescriptors(baseOcrDescriptors, config.custom_cloud_gateways), [baseOcrDescriptors, config.custom_cloud_gateways])
   const configRef = useRef(config); configRef.current = config
@@ -280,6 +307,15 @@ export function ServiceHub({
     return () => { cancelled = true }
   }, [desktopConnected])
 
+  useEffect(() => {
+    if (!desktopConnected || (activeTab !== 'overview' && activeTab !== 'providers')) return
+    let cancelled = false
+    const timer = window.setInterval(() => {
+      void ipc.getMemoryBudget().then((budget) => { if (!cancelled) setMemoryReport(budget) }).catch(() => {})
+    }, 5_000)
+    return () => { cancelled = true; window.clearInterval(timer) }
+  }, [desktopConnected, activeTab])
+
   const enqueuePersist = (task: () => Promise<void>) => {
     const next = persistQueueRef.current.then(task, task)
     persistQueueRef.current = next.catch(() => {})
@@ -318,12 +354,14 @@ export function ServiceHub({
         appSettingsRef.current = next; setAppSettings(next); onSettingsChange?.(next)
       }
       if (opts?.syncOfflineLock && patch.service_hub) void onOfflineLockChange(patch.service_hub.offline_lock)
+      flashSavedBadge()
       if (opts?.successNotice) notify(opts.successNotice, 'ok')
       return Promise.resolve()
     }
+    setSaveBadge('saving')
     return enqueuePersist(async () => {
       const latest = appSettingsRef.current
-      if (!latest) { if (opts?.syncOfflineLock && patch.service_hub) await onOfflineLockChange(patch.service_hub.offline_lock); return }
+      if (!latest) { setSaveBadge('idle'); if (opts?.syncOfflineLock && patch.service_hub) await onOfflineLockChange(patch.service_hub.offline_lock); return }
       try {
         const saved = await ipc.saveSettings({
           ...latest, typography: patch.typography ?? typographyProp ?? latest.typography,
@@ -343,6 +381,7 @@ export function ServiceHub({
           else await onOfflineLockChange(saved.service_hub.offline_lock)
         }
         if (opts?.refreshBudget !== false && patch.service_hub) setMemoryReport(await ipc.getMemoryBudget())
+        flashSavedBadge()
         if (opts?.successNotice) notify(opts.successNotice, 'ok')
       } catch (err: unknown) {
         if (patch.service_hub && appSettingsRef.current?.service_hub) {
@@ -351,6 +390,7 @@ export function ServiceHub({
           if (opts?.syncProviders) syncResolvedProviders(providersRef.current, rollback.custom_cloud_gateways)
         }
         opts?.onRollback?.()
+        setSaveBadge('idle')
         notify(ipcErrorMessage(err, opts?.errorFallback ?? '保存配置失败。'), 'error')
       }
     })
@@ -389,16 +429,19 @@ export function ServiceHub({
     opts: { successMsg: string; errorMsg: string; refreshCatalog?: boolean },
   ) {
     configRef.current = { ...configRef.current, ...patch }; setConfig(configRef.current)
-    if (!desktopConnected) return
+    if (!desktopConnected) { flashSavedBadge(); return }
+    setSaveBadge('saving')
     await enqueuePersist(async () => {
       try {
         const updated = await persistRemote()
         configRef.current = updated; setConfig(updated)
         if (appSettingsRef.current) applyNormalizedSettings({ ...appSettingsRef.current, service_hub: updated }, 'change')
         if (opts.refreshCatalog) setModels(await ipc.listModelCatalog())
+        flashSavedBadge()
         notify(opts.successMsg, 'ok')
       } catch (err: unknown) {
         if (appSettingsRef.current?.service_hub) { configRef.current = appSettingsRef.current.service_hub; setConfig(configRef.current) }
+        setSaveBadge('idle')
         notify(ipcErrorMessage(err, opts.errorMsg), 'error')
       }
     })
@@ -555,7 +598,7 @@ export function ServiceHub({
     )
     if (keyStatusMap[secretId]) await handleDeleteKey(secretId)
     else if (desktopConnected) await ipc.deleteSecret(secretId).catch(() => {})
-    if (selectedProviderId === gatewayId) setSelectedProviderId('mineru_local')
+    if (selectedProviderId === gatewayId) setSelectedProviderId(OVIS_OCR3_PROVIDER_ID)
   }
 
   async function handleMineruAction(action: 'check' | 'start' | 'stop') {
@@ -590,17 +633,34 @@ export function ServiceHub({
     const installedPurposes = new Set(models.filter((m) => m.installed).map((m) => m.entry.purpose))
     return new Map(providers.filter((p) => p.kind === 'local').map((p) => [p.id, filterModelsForProvider(p.id, models).some((m) => installedPurposes.has(m.entry.purpose))]))
   }, [providers, models])
+  const routedProviderIds = useMemo(() => {
+    const chat = config.routes.find((r) => r.capability === 'chat')
+    const chatPid = chat?.enabled && (chat.target === 'local' || chat.target === 'cloud') ? chat.provider_id : null
+    const set = new Set<string>()
+    for (const r of config.routes) {
+      if (!r.enabled || r.target === 'disabled') continue
+      const pid = r.target === 'follow_chat' ? chatPid : r.provider_id
+      if (pid) set.add(pid)
+    }
+    return set
+  }, [config.routes])
+  const runningLocalProviderIds = useMemo(() => {
+    const set = new Set<string>(memoryReport?.running_local_providers ?? [])
+    if (mineruHealth?.reachable) set.add('mineru_local')
+    return set
+  }, [memoryReport?.running_local_providers, mineruHealth?.reachable])
 
   const dynamicMem = useMemo(() => computeDynamicMemoryMb(config, providers), [config, providers])
   const totalMb = memoryReport?.total_unified_memory_mb ?? config.memory_budget.total_unified_memory_mb
   const safeMb = memoryReport?.app_safe_limit_mb ?? config.memory_budget.app_safe_limit_mb
   const peakMb = desktopConnected && memoryReport ? memoryReport.peak_active_mb : dynamicMem.peakMb
   const naiveMb = desktopConnected && memoryReport ? memoryReport.naive_sum_mb : dynamicMem.naiveMb
+  const residentMb = desktopConnected && memoryReport ? memoryReport.resident_mb : 0
   const overLimit = peakMb > safeMb, totalGb = (totalMb / 1024).toFixed(1)
   const safePct = Math.min(100, Math.round((safeMb / Math.max(1, totalMb)) * 100))
   const usedPct = Math.min(100, Math.round((peakMb / Math.max(1, totalMb)) * 100))
-  const vlmIdleSecs = memoryReport?.vlm_idle_unload_secs ?? config.memory_budget.vlm_idle_unload_secs
-  const translatorIdleSecs = memoryReport?.translator_idle_unload_secs ?? 180
+  const residentPct = Math.min(100, Math.round((residentMb / Math.max(1, totalMb)) * 100))
+  const vlmIdleSecs = config.memory_budget.vlm_idle_unload_secs ?? memoryReport?.vlm_idle_unload_secs ?? 90
 
   const activeOcrRoute = useMemo(() => config.routes.find((r) => r.capability === 'ocr'), [config.routes])
   const activeOcrProviderId = activeOcrRoute?.enabled && (activeOcrRoute.target === 'local' || activeOcrRoute.target === 'cloud') ? (activeOcrRoute.provider_id ?? null) : null
@@ -632,9 +692,16 @@ export function ServiceHub({
 
   return (
     <div className="mx-auto flex min-h-0 w-full max-w-5xl flex-1 flex-col gap-3.5" data-testid="service-hub">
-      <div className="flex shrink-0 flex-wrap items-baseline gap-2.5">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5">
         <h1 className="text-base font-semibold tracking-tight text-ink">{SERVICE_HUB_COPY.heading}</h1>
-        <p className="text-xs text-ink-muted">{SERVICE_HUB_COPY.subtitle}</p>
+        {saveBadge !== 'idle' && (
+          <Badge tone={saveBadge === 'saved' ? 'ok' : 'neutral'} role="status" aria-live="polite" data-testid="settings-autosave-status">
+            {saveBadge === 'saving'
+              ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+              : <Check className="h-3 w-3" aria-hidden="true" />}
+            <span>{saveBadge === 'saving' ? '正在保存并生效…' : '已自动保存并生效'}</span>
+          </Badge>
+        )}
       </div>
       {loadError && <div role="alert" className="shrink-0 rounded-md border border-amber-highlight/40 bg-amber-soft px-3 py-1.5 text-xs text-ink">{loadError}</div>}
 
@@ -646,17 +713,11 @@ export function ServiceHub({
         {/* Tab 1: Overview (ProxySettingsCard MUST stay last child) */}
         <TabsPanel value="overview" className={PANEL_SCROLL}>
           <SectionCard variant="lg" className="space-y-3">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="space-y-0.5">
-                <h2 className="text-xs font-semibold text-ink">{SERVICE_HUB_COPY.presetsTitle}</h2>
-                <p className="text-[11px] text-ink-muted">一键切换 8 项能力的本地/云端组合，保留已填写的密钥与目录。</p>
-              </div>
-              <div className="flex items-center gap-2.5 rounded-md border border-hairline bg-surface-elevated px-2.5 py-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-xs font-semibold text-ink">{SERVICE_HUB_COPY.presetsTitle}</h2>
+              <div className="flex items-center gap-2 rounded-md border border-hairline bg-surface-elevated px-2.5 py-1">
                 {offlineLock ? <Lock className="h-3.5 w-3.5 text-status-ok" aria-hidden="true" /> : <LockOpen className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />}
-                <div className="text-xs">
-                  <div className="font-medium text-ink">{offlineLock ? STATUS_COPY.offlineLockOn : STATUS_COPY.offlineLockOff}</div>
-                  <div className="text-[10px] text-ink-muted">{SERVICE_HUB_COPY.neverEscalate}</div>
-                </div>
+                <span className="text-xs font-medium text-ink">{offlineLock ? STATUS_COPY.offlineLockOn : STATUS_COPY.offlineLockOff}</span>
                 <Switch aria-label={SERVICE_HUB_COPY.enableOfflineLock} checked={offlineLock} data-testid="hub-offline-lock" onCheckedChange={(checked) => void commitSettings({ service_hub: { ...configRef.current, offline_lock: checked } }, { syncOfflineLock: true })} />
               </div>
             </div>
@@ -687,29 +748,24 @@ export function ServiceHub({
                 <Badge tone="neutral">{memoryReport?.device_profile ?? config.memory_budget.device_profile}</Badge>
               </div>
               <span className={cn('font-mono text-xs tabular-nums', overLimit ? 'font-semibold text-status-warn' : 'text-ink-secondary')} data-testid="memory-budget-value">
-                {(peakMb / 1024).toFixed(1)} / {totalGb} GB{naiveMb !== peakMb && `（常驻合计 ${(naiveMb / 1024).toFixed(1)} GB，已启用互斥调度）`}
+                {residentMb > 0 ? `实占 ${residentMb >= 1024 ? `${(residentMb / 1024).toFixed(2)} GB` : `${residentMb} MB`} · 预估峰值 ` : ''}
+                {(peakMb / 1024).toFixed(1)} / {totalGb} GB{naiveMb !== peakMb && `（已互斥）`}
               </span>
             </div>
             <div className="relative h-2 w-full overflow-hidden rounded-full border border-hairline bg-surface-elevated" role="progressbar" aria-valuenow={peakMb} aria-valuemin={0} aria-valuemax={totalMb} aria-label={SERVICE_HUB_COPY.memoryTitle}>
-              <div className={cn('h-full transition-all', overLimit ? 'bg-amber-highlight' : 'bg-accent-blue')} style={{ width: `${usedPct}%` }} />
+              <div className={cn('h-full transition-all', overLimit ? 'bg-amber-highlight/70' : 'bg-accent-blue/35')} style={{ width: `${usedPct}%` }} />
+              {residentMb > 0 && <div className="absolute bottom-0 left-0 top-0 bg-accent-blue transition-all" style={{ width: `${residentPct}%` }} title={`当前应用实占 ${residentMb} MB`} />}
               <div className="absolute bottom-0 top-0 w-px bg-amber-highlight/80" style={{ left: `${safePct}%` }} title={`${(safeMb / 1024).toFixed(1)} GB 安全线`} />
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-ink-muted">
-              <span>安全线 {(safeMb / 1024).toFixed(1)} GB / {totalGb} GB；VLM 空闲 {vlmIdleSecs} 秒卸载，翻译空闲 {translatorIdleSecs} 秒卸载。</span>
-              {overLimit && <span className="font-medium text-status-warn">当前峰值超过 {(safeMb / 1024).toFixed(1)} GB 安全线，将触发互斥卸载。</span>}
+              <span>安全线 {(safeMb / 1024).toFixed(1)} GB · VLM 空闲 {vlmIdleSecs} 秒卸载 · 每 5 秒刷新</span>
+              {overLimit && <span className="font-medium text-status-warn">峰值超过安全线，将触发互斥卸载</span>}
             </div>
           </SectionCard>
 
           <SectionCard variant="lg" className="space-y-2.5">
-            <div className="flex flex-wrap items-start justify-between gap-2.5">
-              <div className="space-y-0.5">
-                <h2 className="text-xs font-semibold text-ink">{isMineruOcrActive ? '本地解析准备' : isOvisOcrActive ? '本地解析下载源' : '本地下载源与镜像'}</h2>
-                <p className="text-[11px] text-ink-muted">
-                  {isMineruOcrActive ? '首次使用先安装 MinerU 4.5.6，再下载模型。默认优先使用 Hugging Face 与阿里云 PyPI 镜像，可按需切换。'
-                    : isOvisOcrActive ? '当前使用 OvisOCR 3.0（本地 Metal），免安装 Python/MinerU；仅需下载 703 MB 视觉权重即可离线解析。'
-                      : '配置本地模型下载源与 PyPI 镜像（当后续切换本地解析或下载本地权重时生效）。'}
-                </p>
-              </div>
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <h2 className="text-xs font-semibold text-ink">{isMineruOcrActive ? '本地解析准备' : '本地下载源与镜像'}</h2>
               {isMineruOcrActive && setupNeeded && onOpenSetup && <Button size="sm" variant="default" onClick={onOpenSetup} data-testid="open-setup">完成本地解析设置</Button>}
               {isOvisOcrActive && !ovisModelStatus?.installed && (
                 <Button size="sm" variant="default" data-testid="overview-open-ovis-download" onClick={() => { setSelectedProviderId(OVIS_OCR3_PROVIDER_ID); setActiveTab('providers') }}>去下载 OvisOCR 3.0</Button>
@@ -775,6 +831,14 @@ export function ServiceHub({
                 <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted" aria-hidden="true" />
                 <input type="search" value={providerQuery} onChange={(e) => setProviderQuery(e.target.value)} placeholder="筛选引擎、供应商或模型" aria-label="筛选供应商" className="h-8 w-full rounded-md border border-hairline bg-canvas pl-8 pr-2 text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none" />
               </div>
+              <div data-testid="provider-status-legend" className="flex shrink-0 flex-wrap items-center gap-x-2.5 gap-y-1 px-1 text-[10px] text-ink-muted">
+                {(['active', 'ready', 'unconfigured'] as const).map((st) => (
+                  <span key={st} className="inline-flex items-center gap-1">
+                    <span className={cn('h-2 w-2 rounded-full', PROVIDER_STATE_META[st].dotClass)} aria-hidden="true" />
+                    <span>{st === 'active' ? '使用中' : st === 'ready' ? '已就绪' : '未配置'}</span>
+                  </span>
+                ))}
+              </div>
               <div ref={providerListRef} role="tablist" aria-label={SERVICE_HUB_COPY.poolTitle} aria-orientation="vertical" className="folio-scroll max-h-56 min-h-0 flex-1 space-y-3 overflow-y-auto pr-0.5 md:max-h-none">
                 {groupedProviders.map((group) => (
                   <div key={group.id} className="space-y-1" data-testid={`provider-group-${group.id}`}>
@@ -785,19 +849,24 @@ export function ServiceHub({
                     <div className="ml-2.5 space-y-0.5 border-l border-hairline/80 pl-2.5" data-testid={`provider-group-items-${group.id}`}>
                       {group.items.map((p) => {
                         const active = p.id === selectedProvider.id
-                        const configured = p.id === 'custom_local' ? Boolean((config.provider_overrides?.[p.id]?.base_url ?? p.base_url).trim())
+                        const isRouted = routedProviderIds.has(p.id)
+                        const isRunningLocal = runningLocalProviderIds.has(p.id)
+                        const isReady = p.id === 'custom_local' ? Boolean((config.provider_overrides?.[p.id]?.base_url ?? p.base_url).trim())
                           : p.protocol === 'google_translate_free' ? true
-                            : p.kind === 'local' ? Boolean(localProviderInstalled.get(p.id)) || (p.id === 'mineru_local' && Boolean(mineruHealth?.reachable))
-                              : Boolean(p.secret_key_id && keyStatusMap[p.secret_key_id])
+                            : p.id === 'mdx_local' ? isRouted || isRunningLocal
+                              : p.kind === 'local' ? Boolean(localProviderInstalled.get(p.id)) || isRunningLocal
+                                : Boolean(p.secret_key_id && keyStatusMap[p.secret_key_id])
+                        const providerState: ProviderState = isRunningLocal || (isRouted && isReady) ? 'active' : isReady ? 'ready' : 'unconfigured'
+                        const stateLabel = isRunningLocal ? '进程运行中' : providerState === 'active' ? '当前路由使用中' : providerState === 'ready' ? (p.kind === 'local' ? '模型已下载，可按需加载' : '已配密钥，待路由使用') : (p.kind === 'local' ? '未下载模型或未启动' : '未配置密钥')
                         return (
                           <button
                             key={p.id} id={`provider-tab-${p.id}`} type="button" role="tab" aria-selected={active} aria-controls={`provider-panel-${p.id}`} tabIndex={active ? 0 : -1}
-                            onClick={() => setSelectedProviderId(p.id)} onKeyDown={(e) => handleProviderKeyDown(e, flatIdxById.get(p.id) ?? 0)} data-testid={`provider-tab-${p.id}`}
+                            onClick={() => setSelectedProviderId(p.id)} onKeyDown={(e) => handleProviderKeyDown(e, flatIdxById.get(p.id) ?? 0)} data-testid={`provider-tab-${p.id}`} data-provider-state={providerState}
                             className={cn('flex w-full cursor-pointer flex-col gap-1 rounded-md border px-2 py-1.5 text-left text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-blue', active ? 'border-accent-blue-border bg-accent-blue-soft font-semibold text-accent-blue shadow-xs' : 'border-transparent text-ink-secondary hover:bg-surface-elevated hover:text-ink')}
                           >
                             <span className="flex w-full items-center justify-between gap-1.5">
                               <span className="truncate">{p.name}</span>
-                              <span className={cn('h-2 w-2 shrink-0 rounded-full', configured ? 'bg-status-ok' : 'bg-hairline')} aria-hidden="true" />
+                              <span title={stateLabel} aria-label={stateLabel} data-testid={`provider-dot-${p.id}`} className={cn('h-2 w-2 shrink-0 rounded-full', PROVIDER_STATE_META[providerState].dotClass)} />
                             </span>
                             {p.capabilities.length > 1 && (
                               <span className="flex flex-wrap gap-1">
@@ -848,7 +917,6 @@ export function ServiceHub({
                 <h2 className="text-xs font-semibold text-ink">{SERVICE_HUB_COPY.routingTitle}</h2>
                 <KindBadge kind="local" /><KindBadge kind="cloud" />
               </div>
-              <span className="text-[11px] text-ink-muted">修改立即生效并自动切换至自定义组合</span>
             </div>
             <div className="divide-y divide-hairline">
               {PURPOSE_GROUP_META.map((purposeGroup) => {
@@ -860,7 +928,7 @@ export function ServiceHub({
                     <div className="divide-y divide-hairline/70">
                       {groupRoutes.map((r) => {
                         const meta = CAPABILITY_META[r.capability]
-                        const eligible = providers.filter((p) => (r.target === 'local' || r.target === 'cloud') && p.kind === r.target && p.capabilities.includes(r.capability)).sort(compareProviderNames)
+                        const eligible = providers.filter((p) => (r.target === 'local' || r.target === 'cloud') && p.kind === r.target && p.capabilities.includes(r.capability)).sort(compareSidebarProviders)
                         const activeProvider = r.provider_id ? providerById.get(r.provider_id) : undefined
                         const modelOpts = activeProvider ? filterModelsForCapability(activeProvider.default_models, r.capability) : []
                         const allowCustom = activeProvider ? !FIXED_MODEL_PROVIDER_IDS.has(activeProvider.id) : true
@@ -869,12 +937,11 @@ export function ServiceHub({
                           <div key={r.capability} data-testid={`route-row-${r.capability}`}
                             className={cn('grid items-center gap-2 border-l-2 px-3.5 py-2 md:grid-cols-[minmax(156px,1.15fr)_136px_minmax(156px,1.05fr)_minmax(144px,1fr)_76px]', r.target === 'local' ? 'border-l-local-text' : r.target === 'cloud' ? 'border-l-cloud-text' : 'border-l-transparent')}
                           >
-                            <div className="min-w-0 space-y-0.5">
+                            <div className="min-w-0">
                               <div className="flex items-center gap-1.5 text-xs font-medium text-ink">
                                 <span>{meta.label}</span>
                                 {(r.target === 'local' || r.target === 'cloud') && <KindBadge kind={r.target} testId={`route-kind-badge-${r.capability}`} />}
                               </div>
-                              <div className="text-[11px] text-ink-muted">{meta.note}</div>
                             </div>
                             <div className="flex min-w-0 items-center gap-1">
                               <Select ariaLabel={`${meta.label}运行位置`} size="sm" className="min-w-0 flex-1" value={r.target} options={targetOptions} onValueChange={(next) => handleTargetChange(r.capability, next)} />
@@ -937,19 +1004,16 @@ export function ServiceHub({
                 </div>
               ))}
             </div>
-            <SettingSwitchRow className="border-t border-hairline pt-3" label="原版暗色反相" note="仅反相原版 PDF 页面底色，不影响应用外观主题。" checked={typography.original_dark_invert} onCheckedChange={(original_dark_invert) => handleTypographyPatch({ original_dark_invert })} />
+            <SettingSwitchRow className="border-t border-hairline pt-3" label="原版暗色反相" checked={typography.original_dark_invert} onCheckedChange={(original_dark_invert) => handleTypographyPatch({ original_dark_invert })} />
           </SectionCard>
 
           <SectionCard variant="lg" testId="active-ocr-engine-config" className="space-y-3">
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div className="space-y-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="text-sm font-semibold text-ink">当前解析引擎配置</h2>
-                  <Badge tone={isOcrDisabled || !activeOcrDescriptor ? 'neutral' : activeOcrDescriptor.manages_local_process ? 'ok' : 'amber'} data-testid="active-ocr-engine-badge">
-                    {isOcrDisabled || !activeOcrDescriptor ? SERVICE_HUB_COPY.disabled : activeOcrDescriptor.display_name}
-                  </Badge>
-                </div>
-                {!isOcrDisabled && activeOcrDescriptor && <p className="text-[11px] text-ink-muted">{activeOcrDescriptor.runtime_summary}</p>}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold text-ink">当前解析引擎配置</h2>
+                <Badge tone={isOcrDisabled || !activeOcrDescriptor ? 'neutral' : activeOcrDescriptor.manages_local_process ? 'ok' : 'amber'} data-testid="active-ocr-engine-badge">
+                  {isOcrDisabled || !activeOcrDescriptor ? SERVICE_HUB_COPY.disabled : activeOcrDescriptor.display_name}
+                </Badge>
               </div>
               <Button type="button" size="sm" variant="ghost" data-testid="switch-ocr-engine-btn" onClick={() => setActiveTab('routing')}>{isOcrDisabled ? '去能力路由启用' : '切换引擎'}<ArrowRight className="h-3 w-3" aria-hidden="true" /></Button>
             </div>
@@ -979,16 +1043,13 @@ export function ServiceHub({
           </SectionCard>
 
           <SectionCard variant="lg" testId="global-guardrails-config" className="space-y-3">
-            <div className="space-y-1">
-              <h2 className="text-sm font-semibold text-ink">翻译与全局护栏</h2>
-              <p className="text-[11px] text-ink-muted">以下选项与当前所选 OCR / 问答 / 翻译模型无关，对全应用统一生效。</p>
-            </div>
+            <h2 className="text-sm font-semibold text-ink">翻译与全局护栏</h2>
             <div className="grid items-start gap-4 sm:grid-cols-2">
-              <LabeledSelect label={SERVICE_HUB_COPY.translationTargetLangLabel} testId="translation-target-lang-select" value={config.translation_target_lang ?? 'auto'} options={TRANSLATION_TARGET_LANGS.map((l) => ({ value: l.code, label: l.label }))} onValueChange={(translation_target_lang) => void commitSettings({ service_hub: { ...configRef.current, translation_target_lang } })} note={SERVICE_HUB_COPY.translationTargetLangHint} />
-              <LabeledSelect label="失败回退策略" value={config.fallback_policy} options={[{ value: 'never_escalate_to_cloud' as FallbackPolicy, label: '永不自动上云' }, { value: 'ask_before_cloud' as FallbackPolicy, label: '上云前先询问' }]} onValueChange={(fallback_policy) => void commitSettings({ service_hub: { ...configRef.current, fallback_policy } })} note="本地引擎不可用时是否允许询问切换云端，严格离线锁开启时始终拦截云端请求。" />
+              <LabeledSelect label={SERVICE_HUB_COPY.translationTargetLangLabel} testId="translation-target-lang-select" value={config.translation_target_lang ?? 'auto'} options={TRANSLATION_TARGET_LANGS.map((l) => ({ value: l.code, label: l.label }))} onValueChange={(translation_target_lang) => void commitSettings({ service_hub: { ...configRef.current, translation_target_lang } })} />
+              <LabeledSelect label="失败回退策略" value={config.fallback_policy} options={[{ value: 'never_escalate_to_cloud' as FallbackPolicy, label: '永不自动上云' }, { value: 'ask_before_cloud' as FallbackPolicy, label: '上云前先询问' }]} onValueChange={(fallback_policy) => void commitSettings({ service_hub: { ...configRef.current, fallback_policy } })} />
             </div>
             <div className="divide-y divide-hairline border-t border-hairline">
-              {([['引用编号硬校验', '伴读回答中自动过滤不存在的 [n] 编号。', 'citation_validation_enabled'], ['翻译 LaTeX 公式保护', '翻译前将公式替换为占位符，损坏时回退原文。', 'latex_shield_enabled']] as const).map(([label, note, key]) => (
+              {([['引用编号硬校验', '过滤不存在的 [n] 引用编号。', 'citation_validation_enabled'], ['翻译 LaTeX 公式保护', '公式占位保护，损坏时回退原文。', 'latex_shield_enabled']] as const).map(([label, note, key]) => (
                 <SettingSwitchRow key={key} className="py-3" label={label} note={note} checked={config[key]} onCheckedChange={(v) => void commitSettings({ service_hub: { ...configRef.current, [key]: v } })} />
               ))}
             </div>

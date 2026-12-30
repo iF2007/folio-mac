@@ -1536,6 +1536,7 @@ async fn parse_via_provider(
         let running = {
             let mut m = st.local_vlm.lock().await;
             m.set_network_policy(s.service_hub.offline_lock, st.http.subprocess_proxy_env());
+            m.set_parallel_override(Some(s.service_hub.memory_budget.llama_parallel));
             m.is_running()
         };
         if managed && !running {
@@ -2137,16 +2138,26 @@ pub async fn ask_companion(
         updated_at: now,
     };
     db.upsert_conversation(conv).await.map_err(to_err)?;
-    let mk = |role: &str, content, reasoning_content, cites: &str, created_at| MessageRecord {
-        id: format!("msg_{}", new_uuid()),
-        conversation_id: conversation_id.clone(),
-        role: role.into(),
-        content,
-        reasoning_content,
-        citations_json: cites.into(),
-        created_at,
+    let mk = |role: &str, content, selected_text, reasoning_content, cites: &str, created_at| {
+        MessageRecord {
+            id: format!("msg_{}", new_uuid()),
+            conversation_id: conversation_id.clone(),
+            role: role.into(),
+            content,
+            selected_text,
+            reasoning_content,
+            citations_json: cites.into(),
+            created_at,
+        }
     };
-    let um = mk("user", args.question, None, "[]", now);
+    let um = mk(
+        "user",
+        args.question,
+        sel.map(str::to_string),
+        None,
+        "[]",
+        now,
+    );
     db.insert_message(um)
         .await
         .map_err(ec("保存用户消息失败"))?;
@@ -2155,6 +2166,7 @@ pub async fn ask_companion(
     let am = mk(
         "assistant",
         content.clone(),
+        None,
         reasoning_content.clone(),
         &cj,
         now + 1,

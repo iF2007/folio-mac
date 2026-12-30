@@ -131,6 +131,8 @@ pub struct MessageRecord {
     pub conversation_id: String,
     pub role: String,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_text: Option<String>,
     pub reasoning_content: Option<String>,
     pub citations_json: String,
     pub created_at: i64,
@@ -664,8 +666,8 @@ impl DbHandle {
     );
     pub async fn insert_message(&self, m: MessageRecord) -> Result<(), DbError> {
         self.call(move |conn| {
-            conn.prepare_cached("INSERT INTO messages (id, conversation_id, role, content, reasoning_content, citations_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?
-                .execute((&m.id, &m.conversation_id, &m.role, &m.content, &m.reasoning_content, &m.citations_json, m.created_at))?;
+            conn.prepare_cached("INSERT INTO messages (id, conversation_id, role, content, selected_text, reasoning_content, citations_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?
+                .execute((&m.id, &m.conversation_id, &m.role, &m.content, &m.selected_text, &m.reasoning_content, &m.citations_json, m.created_at))?;
             conn.prepare_cached("UPDATE conversations SET updated_at = ?2 WHERE id = ?1")?.execute((&m.conversation_id, m.created_at))?;
             Ok(())
         }).await
@@ -674,7 +676,7 @@ impl DbHandle {
         &self,
         conversation_id: String,
     ) -> Result<Vec<MessageRecord>, DbError> {
-        self.query_by_param("SELECT id, conversation_id, role, content, reasoning_content, citations_json, created_at FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC", [conversation_id], |r| map_row!(r, MessageRecord { 0 => id, 1 => conversation_id, 2 => role, 3 => content, 4 => reasoning_content, 5 => citations_json, 6 => created_at })).await
+        self.query_by_param("SELECT id, conversation_id, role, content, selected_text, reasoning_content, citations_json, created_at FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC", [conversation_id], |r| map_row!(r, MessageRecord { 0 => id, 1 => conversation_id, 2 => role, 3 => content, 4 => selected_text, 5 => reasoning_content, 6 => citations_json, 7 => created_at })).await
     }
     pub async fn get_translation(
         &self,
@@ -1026,20 +1028,26 @@ fn run_migrations(conn: &mut Connection) -> Result<(), DbError> {
          INSERT INTO blocks_trigram (rowid, block_id, book_id, page_idx, content) SELECT rowid, id, book_id, page_idx, text FROM blocks WHERE TRIM(text) != '';
          CREATE INDEX IF NOT EXISTS idx_embeddings_space_block ON embeddings(embedding_model_id, dim, space_version, block_id);",
     )?;
-    ensure_block_column(conn, "level", "INTEGER")?;
-    ensure_block_column(conn, "rotation_deg", "REAL NOT NULL DEFAULT 0.0")
+    ensure_table_column(conn, "blocks", "level", "INTEGER")?;
+    ensure_table_column(conn, "blocks", "rotation_deg", "REAL NOT NULL DEFAULT 0.0")?;
+    ensure_table_column(conn, "messages", "selected_text", "TEXT")
 }
 
-fn ensure_block_column(conn: &Connection, col: &str, sql_type: &str) -> Result<(), DbError> {
+fn ensure_table_column(
+    conn: &Connection,
+    table: &str,
+    col: &str,
+    sql_type: &str,
+) -> Result<(), DbError> {
     let exists = conn
-        .prepare("PRAGMA table_info(blocks)")?
+        .prepare(&format!("PRAGMA table_info({table})"))?
         .query_map([], |r| r.get::<_, String>(1))?
         .collect::<Result<Vec<_>, _>>()?
         .iter()
         .any(|c| c == col);
     if !exists {
         conn.execute(
-            &format!("ALTER TABLE blocks ADD COLUMN {col} {sql_type}"),
+            &format!("ALTER TABLE {table} ADD COLUMN {col} {sql_type}"),
             [],
         )?;
     }
@@ -1056,7 +1064,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS blocks_trigram USING fts5(block_id UNINDEXED,
 CREATE TABLE IF NOT EXISTS embeddings (block_id TEXT NOT NULL, embedding_model_id TEXT NOT NULL, dim INTEGER NOT NULL, space_version INTEGER NOT NULL, f16_blob BLOB NOT NULL, bin_blob BLOB NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (block_id, embedding_model_id, dim, space_version), FOREIGN KEY (block_id) REFERENCES blocks(id) ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS idx_embeddings_space ON embeddings(embedding_model_id, dim, space_version);
 CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, book_id TEXT, title TEXT NOT NULL, provider_id TEXT, model_id TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE SET NULL);
-CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, reasoning_content TEXT, citations_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL, FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, selected_text TEXT, reasoning_content TEXT, citations_json TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL, FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id, created_at);
 CREATE TABLE IF NOT EXISTS translations (cache_key TEXT PRIMARY KEY, book_id TEXT, page_idx INTEGER, block_id TEXT, model_id TEXT NOT NULL, source_lang TEXT NOT NULL, target_lang TEXT NOT NULL, glossary_hash TEXT NOT NULL DEFAULT '', source_text TEXT NOT NULL, translated_text TEXT NOT NULL, shield_fallback INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS excerpts (id TEXT PRIMARY KEY, book_id TEXT NOT NULL, page_idx INTEGER NOT NULL, block_id TEXT, bbox_json TEXT NOT NULL, quote_text TEXT NOT NULL, note_text TEXT NOT NULL DEFAULT '', color TEXT NOT NULL DEFAULT 'amber', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE);

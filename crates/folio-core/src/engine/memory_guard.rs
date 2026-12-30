@@ -124,6 +124,8 @@ pub struct MemoryBudgetReport {
     pub peak_active_mb: u32,
     pub resident_mb: u32,
     pub active_local_providers: Vec<String>,
+    #[serde(default)]
+    pub running_local_providers: Vec<String>,
     pub mutual_exclusion_groups: Vec<Vec<String>>,
     pub over_safe_limit: bool,
     pub pressure_level: MemoryPressureLevel,
@@ -273,6 +275,9 @@ impl MemoryGuard {
     }
     pub fn set_pressure_level(&mut self, level: MemoryPressureLevel) {
         self.pressure = level;
+    }
+    pub fn set_vlm_idle_unload_secs(&mut self, secs: u64) {
+        self.vlm_idle_unload_secs = secs.clamp(15, 600);
     }
     pub fn current_used_mb(&self) -> u32 {
         self.loaded.values().map(|m| m.footprint_mb).sum()
@@ -585,6 +590,7 @@ impl MemoryGuard {
             peak_active_mb,
             resident_mb: self.current_used_mb(),
             active_local_providers,
+            running_local_providers: Vec::new(),
             mutual_exclusion_groups,
             over_safe_limit: peak_active_mb > self.app_safe_limit_mb,
             pressure_level: self.pressure,
@@ -617,6 +623,57 @@ pub fn sample_system_pressure(_total_mb: u32) -> MemoryPressureLevel {
     MemoryPressureLevel::Normal
 }
 
+/// Sample live resident set size (MiB) of the given root PIDs and all of their descendant processes.
+#[cfg(unix)]
+pub fn sample_process_tree_rss_mb(root_pids: &[u32]) -> u32 {
+    if root_pids.is_empty() {
+        return 0;
+    }
+    let Ok(out) = std::process::Command::new("/bin/ps")
+        .args(["-eo", "pid=,ppid=,rss="])
+        .output()
+    else {
+        return 0;
+    };
+    if !out.status.success() {
+        return 0;
+    }
+    let mut rss_by_pid: HashMap<u32, u64> = HashMap::new();
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut it = line.split_whitespace();
+        let (Some(pid), Some(ppid), Some(rss)) = (
+            it.next().and_then(|s| s.parse::<u32>().ok()),
+            it.next().and_then(|s| s.parse::<u32>().ok()),
+            it.next().and_then(|s| s.parse::<u64>().ok()),
+        ) else {
+            continue;
+        };
+        rss_by_pid.insert(pid, rss);
+        children.entry(ppid).or_default().push(pid);
+    }
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut stack: Vec<u32> = root_pids.to_vec();
+    let mut total_kib: u64 = 0;
+    while let Some(pid) = stack.pop() {
+        if !visited.insert(pid) {
+            continue;
+        }
+        if let Some(&kib) = rss_by_pid.get(&pid) {
+            total_kib = total_kib.saturating_add(kib);
+        }
+        if let Some(kids) = children.get(&pid) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    u32::try_from(total_kib / 1024).unwrap_or(u32::MAX)
+}
+
+#[cfg(not(unix))]
+pub fn sample_process_tree_rss_mb(_root_pids: &[u32]) -> u32 {
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,13 +696,13 @@ mod tests {
 
         let local_cfg = scene_preset_config(PresetId::LocalOffline);
         let report = guard.calculate_budget_report(&local_cfg, &providers);
-        // mineru_local (3900) + omlx (256) + llama_cpp (1900) + mdx_local (24) = 6080 MB
-        assert_eq!(report.naive_sum_mb, 6_080);
-        assert_eq!(report.peak_active_mb, 6_080);
+        // ovis_ocr3 (1260) + omlx (256) + llama_cpp (1900) + mdx_local (24) = 3440 MB
+        assert_eq!(report.naive_sum_mb, 3_440);
+        assert_eq!(report.peak_active_mb, 3_440);
         assert!(!report.over_safe_limit);
         assert!(report
             .active_local_providers
-            .contains(&"mineru_local".to_string()));
+            .contains(&"ovis_ocr3".to_string()));
         assert!(report
             .active_local_providers
             .contains(&"llama_cpp".to_string()));
@@ -663,9 +720,12 @@ mod tests {
         let guard = MemoryGuard::new_m1_pro_16gb();
         let providers = provider_presets();
         let mut cfg = scene_preset_config(PresetId::LocalOffline);
-        // Switch Chat to mlx_lm (1,900 MB) alongside mineru_local (3,900 MB) + llama_cpp (1,900 MB)
+        // Explicitly select optional mineru_local (3,900 MB) + mlx_lm (1,900 MB) + llama_cpp (1,900 MB)
         for route in &mut cfg.routes {
-            if route.capability == CapabilityId::Chat {
+            if route.capability == CapabilityId::Ocr {
+                route.provider_id = Some("mineru_local".to_string());
+                route.model_id = Some("MinerU-4.5-standard".to_string());
+            } else if route.capability == CapabilityId::Chat {
                 route.provider_id = Some("mlx_lm".to_string());
             }
         }

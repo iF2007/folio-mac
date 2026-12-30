@@ -33,7 +33,7 @@ interface LibraryViewProps {
 }
 
 export function LibraryView({
-  books, activeBookId, desktopConnected, activePreset = 'hybrid_fast', activeOcrEngine = 'mineru_local',
+  books, activeBookId, desktopConnected, activePreset = 'hybrid_fast', activeOcrEngine = 'ovis_ocr3',
   activeOcrProviderId, ocrDescriptors = FALLBACK_OCR_ENGINE_DESCRIPTORS, mineruReachable = null,
   ovisOcr3Installed = null, setupNeeded = false, hasConfiguredCloudKey = null,
   onImport, onImportPath, onOpenBook, onDeleteBook, onOpenSettings, onOpenSetup, onDragDropNotice,

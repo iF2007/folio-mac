@@ -159,7 +159,12 @@ describe('Quiet Atelier Shell', () => {
         original_dark_invert: false,
         view_mode: 'split',
       },
-      service_hub: structuredClone(FALLBACK_PRESETS.hybrid_fast),
+      service_hub: {
+        ...structuredClone(FALLBACK_PRESETS.hybrid_fast),
+        routes: structuredClone(FALLBACK_PRESETS.hybrid_fast).routes.map((r) =>
+          r.capability === 'ocr' ? { ...r, provider_id: 'mineru_local', model_id: 'MinerU-4.5-standard' } : r,
+        ),
+      },
       setup: {
         completed: true,
         deferred: false,
@@ -397,7 +402,12 @@ describe('Quiet Atelier Shell', () => {
         original_dark_invert: false,
         view_mode: 'split' as const,
       },
-      service_hub: structuredClone(FALLBACK_PRESETS.hybrid_fast),
+      service_hub: {
+        ...structuredClone(FALLBACK_PRESETS.hybrid_fast),
+        routes: structuredClone(FALLBACK_PRESETS.hybrid_fast).routes.map((r) =>
+          r.capability === 'ocr' ? { ...r, provider_id: 'mineru_local', model_id: 'MinerU-4.5-standard' } : r,
+        ),
+      },
       setup: {
         completed: true,
         deferred: false,
@@ -1833,6 +1843,9 @@ describe('Quiet Atelier Shell', () => {
       },
       service_hub: {
         ...structuredClone(FALLBACK_PRESETS.hybrid_fast),
+        routes: structuredClone(FALLBACK_PRESETS.hybrid_fast).routes.map((r) =>
+          r.capability === 'ocr' ? { ...r, provider_id: 'mineru_local', model_id: 'MinerU-4.5-standard' } : r,
+        ),
         default_parse_tier: 'flash',
       },
     }
@@ -1994,6 +2007,9 @@ describe('Quiet Atelier Shell', () => {
       await waitFor(() => {
         expect(spyReparse).toHaveBeenCalledWith('bk_rerun', 0, 'basic', 'auto', 'ovis_ocr3')
       })
+      await waitFor(() => {
+        expect(screen.getByTestId('quick-route-rerun-ocr')).not.toBeDisabled()
+      })
 
       // 3) Click 「重译本页」 -> forces translation execution ONCE (deduped against ReflowPane 120ms effect)
       fireEvent.click(screen.getByTestId('quick-route-rerun-translation'))
@@ -2029,7 +2045,8 @@ describe('Quiet Atelier Shell', () => {
       })
 
       // 5) Dictionary lookup state enables 「重新查词」 -> re-invokes ipc.lookupWord
-      const blockElDict = screen.getByText(/Quantum entanglement/)
+      expect(screen.getAllByTestId('companion-message-selection')).toHaveLength(2)
+      const blockElDict = screen.getByTestId('reflow-block-blk_rerun_0')
       const origSelection = window.getSelection
       window.getSelection = (() =>
         ({
@@ -2142,7 +2159,9 @@ describe('Quiet Atelier Shell', () => {
     customHub.routes = customHub.routes.map((r) =>
       r.capability === 'chat'
         ? { ...r, enabled: true, target: 'cloud', provider_id: 'custom_cloud_empty', model_id: null }
-        : r,
+        : r.capability === 'ocr'
+          ? { ...r, enabled: true, target: 'local', provider_id: 'mineru_local', model_id: 'MinerU-4.5-standard' }
+          : r,
     )
 
     const book = {

@@ -516,7 +516,6 @@ export function ProviderEditor({
               <h4 className="text-xs font-semibold text-ink">本地模型管理</h4>
               {prepHint && <InfoHint content={prepHint} ariaLabel="查看模型下载后准备说明" testId={`local-model-prep-hint-${provider.id}`} />}
             </div>
-            <span className="text-[11px] text-ink-muted">下载失败时严格报错，不自动回退其他下载源</span>
           </div>
           <div className="space-y-1 text-xs">
             <span className="block text-ink-secondary">{SERVICE_HUB_COPY.modelDirLabel}</span>
@@ -638,9 +637,7 @@ export function ProviderEditor({
         <span className="text-[11px] text-ink-muted tabular-nums">
           {hasErrors && customGatewayError ? <span className="font-medium text-danger" data-testid="custom-gateway-footer-error">{customGatewayError}</span>
             : isDirty ? <span className="font-medium text-amber-text">有未保存修改 · 点击右侧保存生效</span>
-              : isCustomGateway ? 'API Key 可选；支持选择协议、配置请求头/额外请求体与模型 ID。'
-                : isGoogleTranslate ? '免 API Key；保存自定义地址覆写后可测试连接。'
-                  : isLocal ? `预计统一内存：${(provider.estimated_memory_mb / 1024).toFixed(2)} GB` : `协议：${provider.protocol}`}
+              : isLocal && provider.estimated_memory_mb > 0 ? `预估内存 ${(provider.estimated_memory_mb / 1024).toFixed(2)} GB` : ''}
         </span>
         <MaybeTooltip content={customGatewayError}>
           <Button type="button" size="sm" variant={isDirty ? 'default' : 'secondary'} disabled={hasErrors} onClick={handleSave}>{SERVICE_HUB_COPY.saveConfig}</Button>

@@ -77,9 +77,9 @@ pub use engine::mcp::{
     McpServerConfig, McpServerHandle, DEFAULT_MCP_BIND_ADDR, MCP_PROTOCOL_VERSION,
 };
 pub use engine::memory_guard::{
-    classify_pressure, parse_vm_stat, recommended_app_safe_limit_mb, sample_system_pressure,
-    ActivationPlan, EvictionAction, LoadedModel, MemoryBudgetReport, MemoryGuard,
-    MemoryPressureLevel, ModelRole, VmStatSnapshot, DEFAULT_APP_SAFE_LIMIT_MB,
+    classify_pressure, parse_vm_stat, recommended_app_safe_limit_mb, sample_process_tree_rss_mb,
+    sample_system_pressure, ActivationPlan, EvictionAction, LoadedModel, MemoryBudgetReport,
+    MemoryGuard, MemoryPressureLevel, ModelRole, VmStatSnapshot, DEFAULT_APP_SAFE_LIMIT_MB,
     DEFAULT_TOTAL_UNIFIED_MEMORY_MB, DEFAULT_TRANSLATOR_IDLE_UNLOAD_SECS,
     DEFAULT_VLM_IDLE_UNLOAD_SECS,
 };

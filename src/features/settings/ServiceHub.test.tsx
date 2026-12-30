@@ -191,7 +191,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
   it('renders all 4 scene presets with descriptions and switches routes, offline lock, and memory bar dynamically', async () => {
     render(<Harness />)
 
-    expect(screen.getByText('本地解析准备')).toBeInTheDocument()
+    expect(screen.getByText('本地下载源与镜像')).toBeInTheDocument()
     expect(screen.getByTestId('overview-model-source-huggingface')).toBeInTheDocument()
     expect(screen.getByTestId('overview-model-source-hf_mirror')).toBeInTheDocument()
     expect(screen.getByTestId('overview-model-source-modelscope')).toBeInTheDocument()
@@ -203,18 +203,18 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(screen.getByTestId('preset-hybrid_fast')).toBeInTheDocument()
     expect(screen.getByTestId('preset-cloud_lite')).toBeInTheDocument()
     expect(screen.getByTestId('preset-custom')).toBeInTheDocument()
-    expect(screen.getByText(/8 项全部本地执行/)).toBeInTheDocument()
+    expect(screen.getByText(/全本地执行/)).toBeInTheDocument()
 
-    // Default hybrid_fast: 0 cloud, ~4.1 GB
+    // Default hybrid_fast uses OvisOCR 3.0 Q4 (1,260 MB) + omlx (256) + mdx (24) = 1.5 GB
     expect(screen.getByTestId('harness-cloud')).toHaveTextContent('0')
     expect(screen.getByTestId('harness-lock')).toHaveTextContent('unlocked')
-    expect(screen.getByTestId('memory-budget-value')).toHaveTextContent('4.1 / 16.0 GB')
+    expect(screen.getByTestId('memory-budget-value')).toHaveTextContent('1.5 / 16.0 GB')
 
     fireEvent.click(screen.getByTestId('preset-local_offline'))
     await waitFor(() => {
       expect(screen.getByTestId('harness-lock')).toHaveTextContent('locked')
       expect(screen.getByTestId('harness-cloud')).toHaveTextContent('0')
-      expect(screen.getByTestId('memory-budget-value')).toHaveTextContent('5.9 / 16.0 GB')
+      expect(screen.getByTestId('memory-budget-value')).toHaveTextContent('3.4 / 16.0 GB')
     })
 
     fireEvent.click(screen.getByTestId('preset-cloud_lite'))
@@ -297,10 +297,17 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(screen.queryByTestId('provider-tab-mineru_local')).not.toBeInTheDocument()
     expect(screen.queryByTestId('provider-tab-deepseek')).not.toBeInTheDocument()
 
-    // Back to all
+    // Back to all: local OCR sidebar orders OvisOCR 3.0 first, MinerU 4.5.6 second (fallback), and exposes 3-state legend
     fireEvent.click(screen.getByTestId('purpose-filter-all'))
+    expect(screen.getByTestId('provider-status-legend')).toBeInTheDocument()
+    const localOcrTabs = Array.from(
+      screen.getByTestId('provider-group-items-local_ocr').querySelectorAll('[role="tab"]'),
+    ).map((el) => el.getAttribute('data-testid'))
+    expect(localOcrTabs.slice(0, 2)).toEqual(['provider-tab-ovis_ocr3', 'provider-tab-mineru_local'])
 
-    // Default provider mineru_local: read-only model dir, MinerU lifecycle controls hosted here, NO concrete filenames
+    // Default selected provider is ovis_ocr3; select optional mineru_local to inspect MinerU controls
+    expect(screen.getByTestId('provider-editor-ovis_ocr3')).toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('provider-tab-mineru_local'))
     const readOnlyDir = screen.getByTestId('readonly-model-dir')
     expect(readOnlyDir).toHaveTextContent(DEFAULT_MODEL_DIR)
     expect(readOnlyDir.tagName).toBe('CODE')
@@ -392,6 +399,9 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     const { ipc } = await import('@/lib/ipc')
 
     let persistedSettings: AppSettings = createDefaultAppSettings('hybrid_fast')
+    persistedSettings.service_hub.routes = persistedSettings.service_hub.routes.map((r) =>
+      r.capability === 'ocr' ? { ...r, provider_id: 'mineru_local', model_id: 'MinerU-4.5-standard' } : r,
+    )
     ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
 
     const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockImplementation(async () =>
@@ -680,6 +690,9 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     const { ipc } = await import('@/lib/ipc')
 
     let persistedSettings: AppSettings = createDefaultAppSettings('hybrid_fast')
+    persistedSettings.service_hub.routes = persistedSettings.service_hub.routes.map((r) =>
+      r.capability === 'ocr' ? { ...r, provider_id: 'mineru_local', model_id: 'MinerU-4.5-standard' } : r,
+    )
     ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
 
     const installedCatalog = FALLBACK_MODELS.map((m) =>
@@ -759,6 +772,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       expect(spySetOfflineLock).not.toHaveBeenCalled()
 
       fireEvent.click(screen.getByTestId('settings-tab-providers'))
+      fireEvent.click(screen.getByTestId('provider-tab-mineru_local'))
       // Reveal in Finder button is shown for installed MinerU ONNX pack, not for uninstalled GGUF
       const revealBtn = screen.getByTestId('reveal-model-MinerU-4.5_models_onnx')
       expect(screen.queryByTestId('reveal-model-MinerU2.5-Pro-2605-1.2B-GGUF')).not.toBeInTheDocument()
@@ -889,6 +903,16 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     fireEvent.change(windowInput, { target: { value: '128' } })
     fireEvent.blur(windowInput)
     expect(windowInput.value).toBe('64')
+
+    // Modifying VLM idle unload seconds shows auto-save badge and immediately reflects in Overview tab
+    const vlmIdleInput = screen.getByLabelText('VLM 空闲卸载（秒）') as HTMLInputElement
+    fireEvent.change(vlmIdleInput, { target: { value: '240' } })
+    fireEvent.blur(vlmIdleInput)
+    expect(vlmIdleInput.value).toBe('240')
+    expect(screen.getByTestId('settings-autosave-status')).toHaveTextContent('已自动保存并生效')
+
+    fireEvent.click(screen.getByTestId('settings-tab-overview'))
+    expect(screen.getByText(/VLM 空闲 240 秒卸载/)).toBeInTheDocument()
   })
 
   it('calls backend openModelDir for ~/ paths, persists pypi_mirror, and keeps MinerU badge compact (B4, B8, B13)', async () => {
@@ -942,6 +966,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
 
       // B13 + B8: MinerU lifecycle controls & open_model_dir are inside mineru_local editor in providers tab
       fireEvent.click(screen.getByTestId('settings-tab-providers'))
+      fireEvent.click(screen.getByTestId('provider-tab-mineru_local'))
       await waitFor(() => {
         expect(screen.getByTestId('mineru-status-detail')).toHaveTextContent(longErr)
       })
@@ -988,10 +1013,17 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       username: null,
     })
 
-    expect(hasLocalMineruOcrRoute(FALLBACK_PRESETS.hybrid_fast)).toBe(true)
+    expect(hasLocalMineruOcrRoute(FALLBACK_PRESETS.hybrid_fast)).toBe(false)
     expect(hasLocalMineruOcrRoute(FALLBACK_PRESETS.cloud_lite)).toBe(false)
 
-    const syncedBasic = withSyncedParseTier(FALLBACK_PRESETS.hybrid_fast, 'basic')
+    const mineruHub = {
+      ...structuredClone(FALLBACK_PRESETS.hybrid_fast),
+      routes: structuredClone(FALLBACK_PRESETS.hybrid_fast).routes.map((r) =>
+        r.capability === 'ocr' ? { ...r, provider_id: 'mineru_local', model_id: 'MinerU-4.5-standard' } : r,
+      ),
+    }
+    expect(hasLocalMineruOcrRoute(mineruHub)).toBe(true)
+    const syncedBasic = withSyncedParseTier(mineruHub, 'basic')
     expect(syncedBasic.default_parse_tier).toBe('basic')
     expect(syncedBasic.routes.find((r) => r.capability === 'ocr')?.model_id).toBe('MinerU-4.5-basic')
 
@@ -1026,7 +1058,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       id: 'heavy_chat',
       estimated_memory_mb: 3200,
     }
-    const cfg16 = structuredClone(FALLBACK_PRESETS.hybrid_fast)
+    const cfg16 = structuredClone(mineruHub)
     cfg16.routes = cfg16.routes.map((r) =>
       r.capability === 'chat' ? { ...r, provider_id: 'heavy_chat' } : r,
     )
@@ -1358,7 +1390,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
 
       firstRender.unmount()
 
-      // Installed state: green status dot in sidebar + Reveal in Finder control
+      // Installed state: active solid dot when routed & installed; ready hollow ring when installed but not routed
       render(
         <TooltipProvider>
           <ServiceHub
@@ -1373,7 +1405,13 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
 
       const revealBtn = await screen.findByTestId('reveal-model-OvisOCR3-GGUF')
       const ovisTab = screen.getByTestId('provider-tab-ovis_ocr3')
+      expect(ovisTab).toHaveAttribute('data-provider-state', 'active')
       expect(ovisTab.querySelector('.bg-status-ok')).not.toBeNull()
+      // Unrouted local MinerU shows unconfigured; routed ovis_ocr3 shows active
+      expect(screen.getByTestId('provider-tab-mineru_local')).toHaveAttribute('data-provider-state', 'unconfigured')
+      // Google Translate (keyless, not routed by default) shows ready hollow ring
+      expect(screen.getByTestId('provider-tab-google_translate')).toHaveAttribute('data-provider-state', 'ready')
+      expect(screen.getByTestId('provider-dot-google_translate').className).toContain('border-status-ok')
 
       fireEvent.click(revealBtn)
       await waitFor(() => {
@@ -1398,6 +1436,9 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     const { ipc } = await import('@/lib/ipc')
 
     let persistedSettings: AppSettings = createDefaultAppSettings('hybrid_fast')
+    persistedSettings.service_hub.routes = persistedSettings.service_hub.routes.map((r) =>
+      r.capability === 'ocr' ? { ...r, provider_id: 'mineru_local', model_id: 'MinerU-4.5-standard' } : r,
+    )
     ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
 
     const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockImplementation(async () =>
@@ -1486,6 +1527,9 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     const { ipc } = await import('@/lib/ipc')
 
     let persistedSettings: AppSettings = createDefaultAppSettings('hybrid_fast')
+    persistedSettings.service_hub.routes = persistedSettings.service_hub.routes.map((r) =>
+      r.capability === 'ocr' ? { ...r, provider_id: 'mineru_local', model_id: 'MinerU-4.5-standard' } : r,
+    )
     persistedSettings.service_hub.default_parse_tier = 'advanced'
     ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
 
@@ -1868,6 +1912,9 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     const { ipc } = await import('@/lib/ipc')
 
     let persistedSettings: AppSettings = createDefaultAppSettings('hybrid_fast')
+    persistedSettings.service_hub.routes = persistedSettings.service_hub.routes.map((r) =>
+      r.capability === 'ocr' ? { ...r, provider_id: 'mineru_local', model_id: 'MinerU-4.5-standard' } : r,
+    )
     ;(window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = { mock: true }
 
     const spyGetSettings = vi.spyOn(ipc, 'getSettings').mockImplementation(async () =>
@@ -2064,16 +2111,16 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(providerList.className).not.toContain('md:max-h-[500px]')
     expect(providerList.className).not.toContain('lg:max-h-[580px]')
 
-    // MinerU prep hint + small model & pack variant hints exist in default mineru_local editor
+    // Default selected provider is OvisOCR 3.0 -> prep hint + quant hint
+    expect(screen.getByTestId('local-model-prep-hint-ovis_ocr3')).toBeInTheDocument()
+    expect(screen.getByTestId('model-variant-hint-OvisOCR3-GGUF')).toBeInTheDocument()
+
+    // Switch to MinerU -> prep hint + small model & pack variant hints exist
+    fireEvent.click(screen.getByTestId('provider-tab-mineru_local'))
     expect(screen.getByTestId('local-model-prep-hint-mineru_local')).toBeInTheDocument()
     expect(screen.getByTestId('model-variant-hint-MinerU-4.5_models_onnx')).toBeInTheDocument()
     expect(screen.getByTestId('model-variant-hint-MinerU-4.5_models_torch')).toBeInTheDocument()
     expect(screen.getByTestId('model-variant-hint-MinerU2.5-Pro-2605-1.2B-GGUF')).toBeInTheDocument()
-
-    // Switch to OvisOCR 3.0 -> prep hint + quant hint
-    fireEvent.click(screen.getByTestId('provider-tab-ovis_ocr3'))
-    expect(screen.getByTestId('local-model-prep-hint-ovis_ocr3')).toBeInTheDocument()
-    expect(screen.getByTestId('model-variant-hint-OvisOCR3-GGUF')).toBeInTheDocument()
 
     // Switch to llama.cpp -> prep hint + Hy-MT3 hint
     fireEvent.click(screen.getByTestId('provider-tab-llama_cpp'))

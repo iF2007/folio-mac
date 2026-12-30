@@ -1425,21 +1425,124 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     fireEvent.focus(exportBtn)
     expect(await screen.findByText('当前范围暂无可导出的摘录')).toBeInTheDocument()
 
+    const onSend = vi.fn()
+    const onSwitchChatModel = vi.fn().mockResolvedValue(true)
+    const onFetchProviderModels = vi.fn().mockResolvedValue(['gpt-6.3-astra', 'gpt-6.2-sol', 'custom-live-model'])
+    const providers = [
+      {
+        id: 'openai',
+        name: 'OpenAI',
+        kind: 'cloud' as const,
+        region: 'us' as const,
+        protocol: 'openai_compat',
+        base_url: 'https://api.openai.com/v1',
+        capabilities: ['chat' as const, 'vision_qa' as const],
+        default_models: ['gpt-6.3-astra', 'gpt-6.2-sol'],
+        secret_key_id: 'openai',
+        requires_api_key: true,
+        estimated_memory_mb: 0,
+        supports_clear_thinking: false,
+        rejects_thinking_disabled: false,
+        supports_provider_pin: false,
+        notes: 'OpenAI',
+      },
+      {
+        id: 'omlx',
+        name: 'oMLX（本地连续批处理）',
+        kind: 'local' as const,
+        region: 'local' as const,
+        protocol: 'openai_compat',
+        base_url: 'http://127.0.0.1:8088/v1',
+        capabilities: ['chat' as const, 'embedding' as const],
+        default_models: ['embeddinggemma-2'],
+        secret_key_id: null,
+        requires_api_key: false,
+        estimated_memory_mb: 256,
+        supports_clear_thinking: false,
+        rejects_thinking_disabled: false,
+        supports_provider_pin: false,
+        notes: 'oMLX',
+      },
+    ]
+
     render(
       <CompanionPanel
         bookTitle={sampleBook.title}
-        messages={[]}
+        messages={[
+          {
+            id: 'u1',
+            role: 'user',
+            content: '这句话是什么意思？',
+            selected_text: 'Self-attention connects all positions with constant operations.',
+          },
+        ]}
         loading={false}
         error={null}
-        attachedSelection={null}
+        attachedSelection="Scaled dot-product attention"
         attachedRegionLabel={null}
+        activeModelLabel="openai · gpt-6.3-astra"
+        chatRoute={{
+          capability: 'chat',
+          enabled: true,
+          target: 'cloud',
+          provider_id: 'openai',
+          model_id: 'gpt-6.3-astra',
+          fallback_policy: 'never_escalate_to_cloud',
+        }}
+        providers={providers}
+        onFetchProviderModels={onFetchProviderModels}
+        onSwitchChatModel={onSwitchChatModel}
         onClearSelection={vi.fn()}
-        onSend={vi.fn()}
+        onSend={onSend}
         onJumpToCitation={vi.fn()}
       />,
     )
     const thinkingSelect = screen.getByRole('combobox', { name: '思考深度' })
     expect(thinkingSelect.className).toContain('h-7')
     expect(thinkingSelect.className).not.toContain('h-6')
+
+    // User bubble displays quoted selected text & composer shows attached selection
+    expect(screen.getByTestId('companion-message-selection')).toHaveTextContent(
+      'Self-attention connects all positions with constant operations.',
+    )
+    expect(screen.getByTestId('companion-attached-context')).toHaveTextContent(
+      'Scaled dot-product attention',
+    )
+
+    // Companion model bar can refresh live models and switch model -> applies globally
+    fireEvent.click(screen.getByTestId('companion-refresh-models-btn'))
+    await waitFor(() => {
+      expect(onFetchProviderModels).toHaveBeenCalledWith('openai')
+    })
+    fireEvent.click(screen.getByTestId('companion-model-select-trigger'))
+    fireEvent.click(await screen.findByRole('option', { name: 'custom-live-model' }))
+    await waitFor(() => {
+      expect(onSwitchChatModel).toHaveBeenCalledWith('openai', 'custom-live-model')
+      expect(screen.getByTestId('companion-model-saved-badge')).toHaveTextContent('已生效')
+    })
+  })
+
+  it('positions floating selection toolbar near cursor/selection rect and clamps within container bounds', async () => {
+    const { computeSelectionPopoverStyle } = await import('@/features/reader/ReaderView')
+    const box = { left: 100, top: 80, width: 800, height: 600 }
+    // Selection in middle -> positioned directly above selection
+    const above = computeSelectionPopoverStyle(
+      { clientX: 420, clientY: 300, top: 290, bottom: 312, left: 360, right: 480 },
+      box,
+      300,
+      36,
+    )
+    expect(above.left).toBe(170)
+    expect(above.top).toBe(166)
+
+    // Selection near top edge -> flips below selection instead of clipping off top
+    const below = computeSelectionPopoverStyle(
+      { clientX: 120, clientY: 95, top: 90, bottom: 112, left: 110, right: 160 },
+      box,
+      300,
+      36,
+    )
+    expect(below.left).toBe(10)
+    expect(below.top).toBe(40)
   })
 })

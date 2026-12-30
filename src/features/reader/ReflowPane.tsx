@@ -13,6 +13,15 @@ import type { ParsedBlockRow, TranslateBlockResult } from '@/lib/ipc'
 import { estimateBlockHeightPx, renderLatexCached, sanitizeHtml, tokenizeInlineMath } from '@/lib/markdown'
 import { cn } from '@/lib/utils'
 
+export interface SelectionAnchor {
+  clientX: number
+  clientY: number
+  top: number
+  bottom: number
+  left: number
+  right: number
+}
+
 interface ReflowPaneProps {
   bookId: string; blocks: ParsedBlockRow[]; activeBlockId: string | null; bilingualEnabled: boolean
   translations: Record<string, TranslateBlockResult>; translationTargetLang?: string; translationRouteKey?: string
@@ -20,7 +29,7 @@ interface ReflowPaneProps {
   fontFamily: 'sans' | 'serif'; fontSizePx: number; lineHeight: number; measureCh: number
   onSelectBlock: (block: ParsedBlockRow) => void
   onUpgradeAdvanced: (pageIdx: number) => void
-  onTextSelection?: (text: string, block: ParsedBlockRow) => void
+  onTextSelection?: (text: string, block: ParsedBlockRow, anchor?: SelectionAnchor) => void
   onRequestTranslateVisible?: (blocks: ParsedBlockRow[]) => void | Promise<boolean | void>
 }
 
@@ -249,7 +258,28 @@ export function ReflowPane({
               <article
                 data-testid={`reflow-block-${block.id}`}
                 onClick={() => { if (!String(window.getSelection() ?? '').trim()) onSelectBlock(block) }}
-                onMouseUp={() => { const sel = String(window.getSelection() ?? '').trim(); if (sel && onTextSelection) onTextSelection(sel, block) }}
+                onMouseUp={(e) => {
+                  const selection = window.getSelection()
+                  const sel = String(selection ?? '').trim()
+                  if (!sel || !onTextSelection) return
+                  let anchor: SelectionAnchor | undefined
+                  try {
+                    if (selection && selection.rangeCount > 0) {
+                      const rect = selection.getRangeAt(0).getBoundingClientRect()
+                      if (rect.width > 0 || rect.height > 0) {
+                        anchor = {
+                          clientX: e.clientX || (rect.left + rect.right) / 2,
+                          clientY: e.clientY || rect.top,
+                          top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right,
+                        }
+                      }
+                    }
+                  } catch { /* fallback to pointer */ }
+                  if (!anchor && (e.clientX || e.clientY)) {
+                    anchor = { clientX: e.clientX, clientY: e.clientY, top: e.clientY, bottom: e.clientY, left: e.clientX, right: e.clientX }
+                  }
+                  onTextSelection(sel, block, anchor)
+                }}
                 className={cn('group/block relative rounded-md border px-3 py-2 transition-colors cursor-pointer', isActive ? 'folio-active-pulse border-amber-highlight/70 bg-amber-soft' : 'border-transparent hover:border-hairline hover:bg-surface/60')}
               >
                 <BlockCopyToolbar block={block} bilingualEnabled={bilingualEnabled} translation={translations[block.id]} isActive={isActive} />

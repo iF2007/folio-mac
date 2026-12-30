@@ -68,6 +68,11 @@ impl ManagedLocalServer {
             .as_mut()
             .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
     }
+    pub fn pid(&mut self) -> Option<u32> {
+        self.is_running()
+            .then(|| self.child.as_ref().and_then(Child::id))
+            .flatten()
+    }
     pub fn check_exited(&mut self) -> Option<String> {
         match self.child.as_mut()?.try_wait() {
             Ok(Some(status)) => {
@@ -474,6 +479,7 @@ pub struct LoadedVlmSignature {
     pub profile_id: String,
     pub model_path: PathBuf,
     pub mmproj_path: PathBuf,
+    pub parallel: u32,
     pub port: u16,
 }
 
@@ -632,6 +638,7 @@ struct FastReadyCache {
     profile_id: &'static str,
     model_dir: PathBuf,
     requested_model: Option<String>,
+    parallel: u32,
     base_url: String,
     weights: ResolvedVlmWeights,
     verified_at: Instant,
@@ -727,6 +734,7 @@ pub struct LocalVlmRuntimeManager {
     lifecycle: Arc<tokio::sync::Mutex<()>>,
     in_flight: Arc<AtomicUsize>,
     last_used_ms: Arc<AtomicU64>,
+    parallel_override: Option<u32>,
     offline_lock: bool,
     proxy_env: SubprocessProxyEnv,
 }
@@ -738,6 +746,24 @@ impl LocalVlmRuntimeManager {
     pub fn set_network_policy(&mut self, offline_lock: bool, proxy_env: SubprocessProxyEnv) {
         self.offline_lock = offline_lock;
         self.proxy_env = proxy_env;
+    }
+    pub fn set_parallel_override(&mut self, parallel: Option<u32>) {
+        let clamped = parallel.map(|p| p.clamp(1, 8));
+        if self.parallel_override != clamped {
+            self.parallel_override = clamped;
+            self.invalidate_fast_path();
+        }
+    }
+    pub fn effective_parallel(&self, profile: &VlmOcrProfile) -> u32 {
+        if let Some(p) = self.parallel_override {
+            return p.clamp(1, 8);
+        }
+        let rec_par = recommended_vlm_parallel(detected_host_memory_mb());
+        if profile.id == "ovis_ocr3" {
+            rec_par
+        } else {
+            profile.default_parallel.min(rec_par).max(1)
+        }
     }
     pub fn active_signature(&self) -> Option<&LoadedVlmSignature> {
         self.active_signature.as_ref()
@@ -777,6 +803,7 @@ impl LocalVlmRuntimeManager {
         profile_id: &'static str,
         model_dir: &Path,
         requested_model: Option<String>,
+        parallel: u32,
         base_url: &str,
         weights: &ResolvedVlmWeights,
     ) {
@@ -784,6 +811,7 @@ impl LocalVlmRuntimeManager {
             profile_id,
             model_dir: model_dir.to_path_buf(),
             requested_model,
+            parallel,
             base_url: base_url.into(),
             weights: weights.clone(),
             verified_at: Instant::now(),
@@ -796,6 +824,13 @@ impl LocalVlmRuntimeManager {
             self.clear_active();
         }
         ok
+    }
+    pub fn pid(&mut self) -> Option<u32> {
+        let pid = self.server.pid();
+        if pid.is_none() {
+            self.clear_active();
+        }
+        pid
     }
     pub fn check_exited(&mut self) -> Option<String> {
         let res = self.server.check_exited();
@@ -831,16 +866,12 @@ impl LocalVlmRuntimeManager {
         port: u16,
     ) -> Result<String, LocalServerError> {
         let mut lp = *profile;
-        let rec_par = recommended_vlm_parallel(detected_host_memory_mb());
-        lp.default_parallel = if lp.id == "ovis_ocr3" {
-            rec_par
-        } else {
-            lp.default_parallel.min(rec_par).max(1)
-        };
+        let par = self.effective_parallel(profile);
+        lp.default_parallel = par;
         lp.ctx_size = if lp.id == "ovis_ocr3" {
-            recommended_vlm_ctx(rec_par)
+            recommended_vlm_ctx(par)
         } else {
-            lp.ctx_size.min(recommended_vlm_ctx(lp.default_parallel))
+            lp.ctx_size.min(recommended_vlm_ctx(par))
         };
         let args =
             build_llama_server_args(&lp, &weights.model_path, &weights.mmproj_path, port, caps);
@@ -857,6 +888,7 @@ impl LocalVlmRuntimeManager {
             profile_id: profile.id.into(),
             model_path: weights.model_path.clone(),
             mmproj_path: weights.mmproj_path.clone(),
+            parallel: par,
             port,
         });
         self.active_port.store(port, Ordering::Release);
@@ -983,6 +1015,7 @@ pub async fn ensure_local_vlm_ready(
         .map(str::to_string);
     // Lock-free fast path within FAST_READY_TTL avoids FS scans, lifecycle lock, and /health round-trips.
     if let Ok(mut g) = manager.try_lock() {
+        let want_par = g.effective_parallel(profile);
         let cached = g
             .fast_ready
             .read()
@@ -992,6 +1025,7 @@ pub async fn ensure_local_vlm_ready(
                 c.profile_id == profile.id
                     && c.model_dir == model_dir
                     && c.requested_model == req_norm
+                    && c.parallel == want_par
                     && c.verified_at.elapsed() < FAST_READY_TTL
             })
             .map(|c| (c.base_url.clone(), c.weights.clone()));
@@ -1022,8 +1056,9 @@ pub async fn ensure_local_vlm_ready(
         (Arc::clone(&g.lifecycle), Arc::clone(&g.in_flight))
     };
     let _life = tokio::select! { _ = cancel.cancelled() => return Err(LocalServerError::Canceled), guard = lifecycle.lock() => guard };
-    let running_match_url = {
+    let running_match = {
         let mut g = manager.lock().await;
+        let want_par = g.effective_parallel(profile);
         g.is_running()
             .then(|| {
                 g.active_signature
@@ -1032,19 +1067,20 @@ pub async fn ensure_local_vlm_ready(
                         s.profile_id == profile.id
                             && s.model_path == weights.model_path
                             && s.mmproj_path == weights.mmproj_path
+                            && s.parallel == want_par
                     })
-                    .map(|s| format!("http://127.0.0.1:{}/v1", s.port))
+                    .map(|s| (format!("http://127.0.0.1:{}/v1", s.port), want_par))
             })
             .flatten()
     };
-    if let Some(url) = running_match_url {
+    if let Some((url, par)) = running_match {
         if check_llama_server_health(http, &url).await.0
             || wait_vlm_ready_unlocked(manager, http, &url, timeout, cancel.clone())
                 .await
                 .is_ok()
         {
             let g = manager.lock().await;
-            g.record_fast_ready(profile.id, model_dir, req_norm, &url, &weights);
+            g.record_fast_ready(profile.id, model_dir, req_norm, par, &url, &weights);
             return Ok((url, weights, g.acquire_in_flight()));
         }
         if cancel.is_cancelled() {
@@ -1082,16 +1118,23 @@ pub async fn ensure_local_vlm_ready(
     .await
     .map_err(|e| LocalServerError::Spawn(format!("分配本地端口失败: {e}")))??;
 
-    let base_url = manager
-        .lock()
-        .await
-        .spawn_prepared(profile, &weights, &binary, &caps, port)?;
+    let (base_url, active_par) = {
+        let mut g = manager.lock().await;
+        let url = g.spawn_prepared(profile, &weights, &binary, &caps, port)?;
+        let par = g
+            .active_signature
+            .as_ref()
+            .map_or_else(|| g.effective_parallel(profile), |s| s.parallel);
+        (url, par)
+    };
     if let Err(err) = wait_vlm_ready_unlocked(manager, http, &base_url, timeout, cancel).await {
         manager.lock().await.stop().await;
         return Err(err);
     }
     let g = manager.lock().await;
-    g.record_fast_ready(profile.id, model_dir, req_norm, &base_url, &weights);
+    g.record_fast_ready(
+        profile.id, model_dir, req_norm, active_par, &base_url, &weights,
+    );
     Ok((base_url, weights, g.acquire_in_flight()))
 }
 
@@ -1299,9 +1342,17 @@ mod tests {
             profile_id: OVIS_OCR3_PROFILE.id.into(),
             model_path: q4.model_path,
             mmproj_path: q4.mmproj_path,
+            parallel: 6,
             port: 18090,
         });
         assert!(mgr.is_running());
+
+        // Parallel override updates effective_parallel and clamps to [1, 8].
+        mgr.set_parallel_override(Some(3));
+        assert_eq!(mgr.effective_parallel(&OVIS_OCR3_PROFILE), 3);
+        mgr.set_parallel_override(Some(99));
+        assert_eq!(mgr.effective_parallel(&OVIS_OCR3_PROFILE), 8);
+        mgr.set_parallel_override(None);
 
         {
             let _guard = mgr.acquire_in_flight();
@@ -1581,10 +1632,12 @@ with S(("127.0.0.1", port), H) as httpd:
             )
             .unwrap();
         // Deliberately point at an unbound port so any HTTP /health roundtrip would fail!
+        let par = mgr.effective_parallel(&OVIS_OCR3_PROFILE);
         mgr.record_fast_ready(
             OVIS_OCR3_PROFILE.id,
             &root,
             Some("OvisOCR3-Q4_K_M".into()),
+            par,
             "http://127.0.0.1:1/v1",
             &weights,
         );

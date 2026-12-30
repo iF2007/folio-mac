@@ -514,6 +514,9 @@ impl MinerUManager {
     pub fn is_running(&mut self) -> bool {
         self.server.is_running()
     }
+    pub fn pid(&mut self) -> Option<u32> {
+        self.server.pid()
+    }
     pub fn check_exited(&mut self) -> Option<String> {
         self.server.check_exited()
     }

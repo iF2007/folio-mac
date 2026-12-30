@@ -30,7 +30,7 @@ const defaultRoute = (capability: CapabilityId): CapabilityRoute =>
 export interface QuickRoutingPopoverProps {
   config: ServiceHubConfig; providers?: ReadonlyArray<ProviderProfile>; ocrDescriptors?: ReadonlyArray<OcrEngineDescriptor>
   offlineLock: boolean; saving?: boolean; onOpenChange?: (open: boolean) => void
-  onUpdateRoute: (capability: CapabilityId, nextRoute: CapabilityRoute) => void | Promise<void>
+  onUpdateRoute: (capability: CapabilityId, nextRoute: CapabilityRoute) => void | Promise<unknown>
   onOpenDetailedSettings: () => void
   onRerunCapability?: (cap: CapabilityId, route: CapabilityRoute) => void | Promise<void>
   canRerunCapability?: (cap: CapabilityId) => boolean

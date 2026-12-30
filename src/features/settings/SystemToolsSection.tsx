@@ -188,10 +188,7 @@ export function SystemToolsSection({
       </SectionCard>
 
       <SectionCard variant="lg" className="space-y-3">
-        <div className="space-y-0.5">
-          <h2 className="text-sm font-semibold text-ink">系统工具与词典</h2>
-          <p className="text-xs text-ink-secondary">管理离线 .mdx 词典、本机只读 MCP、无凭据全库备份与 MinerU 阶段基准分析。</p>
-        </div>
+        <h2 className="text-sm font-semibold text-ink">系统工具与词典</h2>
 
         <SectionCard variant="canvas" className="space-y-2">
           <div className="flex items-center justify-between gap-2">
@@ -222,7 +219,7 @@ export function SystemToolsSection({
             <ToolHeading icon={Server} title="本机只读 MCP 服务">
               <Badge tone={mcp.enabled ? 'ok' : 'neutral'} data-testid="mcp-status-badge">{mcp.enabled ? '已开启' : '已关闭'}</Badge>
             </ToolHeading>
-            <p className="text-[11px] text-ink-muted tabular-nums">仅绑定 {mcp.bind_addr}，开放只读工具 list_books、search_blocks、list_excerpts；不暴露密钥与写接口。</p>
+            <p className="text-[11px] text-ink-muted tabular-nums">仅绑定 {mcp.bind_addr}（只读）。</p>
           </div>
           <Switch aria-label="切换本机只读 MCP 服务" checked={mcp.enabled} onCheckedChange={(v) => void handleToggleMcp(v)} />
         </SectionCard>

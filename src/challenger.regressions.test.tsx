@@ -750,6 +750,9 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
   it('clears setupNeeded promptly in App after switching to cloud_lite preset (F4)', async () => {
     const runtime = installMockTauriRuntime()
     let persisted = makeSettings()
+    persisted.service_hub.routes = persisted.service_hub.routes.map((r) =>
+      r.capability === 'ocr' ? { ...r, provider_id: 'mineru_local', model_id: 'MinerU-4.5-standard' } : r,
+    )
 
     const spyListBooks = vi.spyOn(ipc, 'listBooks').mockResolvedValue([])
     const spyListExcerpts = vi.spyOn(ipc, 'listExcerpts').mockResolvedValue([])
@@ -938,6 +941,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
 
       fireEvent.click(screen.getByRole('button', { name: '设置' }))
       fireEvent.click(await screen.findByTestId('settings-tab-providers'))
+      fireEvent.click(await screen.findByTestId('provider-tab-mineru_local'))
 
       // Default download path is read-only (not an editable input)
       const readonlyDir = await screen.findByTestId('readonly-model-dir')
