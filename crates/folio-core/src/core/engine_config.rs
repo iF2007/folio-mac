@@ -8,7 +8,7 @@ use thiserror::Error;
 use crate::core::types::ParseTier;
 
 pub const ENGINE_CONFIG_FILENAME: &str = "folio.yaml";
-const DEFAULT_ENGINE_CONFIG_YAML: &str = "# Folio engine config. Edit this file, then restart Folio.\n# MinerU reads the values Folio writes into its own mineru/config.yaml.\n\nmineru:\n  tier_ceiling: standard\n  small_backend: onnx\n  vlm_engine: llama-cpp\n  preload_models: true\n  image_analysis: true\n  pdf_render_dpi: 168\n  auto_upscale: true\n  processing_window_size: 16\n  max_concurrent_windows: 1\n";
+const DEFAULT_ENGINE_CONFIG_YAML: &str = "# Folio engine config. Edit this file, then restart Folio.\n# MinerU reads the values Folio writes into its own mineru/config.yaml.\n\nmineru:\n  tier_ceiling: standard\n  small_backend: onnx\n  vlm_engine: llama-cpp\n  preload_models: true\n  image_analysis: true\n  pdf_render_dpi: 168\n  auto_upscale: true\n  processing_window_size: 8\n  max_concurrent_windows: 1\n";
 
 #[derive(Debug, Error)]
 pub enum EngineConfigError {
@@ -91,7 +91,7 @@ impl Default for FolioEngineConfig {
                 image_analysis: true,
                 pdf_render_dpi: 168,
                 auto_upscale: true,
-                processing_window_size: 16,
+                processing_window_size: 8,
                 max_concurrent_windows: 1,
             },
         }
@@ -301,7 +301,7 @@ mod tests {
         let path = engine_config_path(&root);
         std::fs::write(
             &path,
-            "mineru:\n  tier_ceiling: standard\n  small_backend: cuda\n  vlm_engine: llama-cpp\n  preload_models: true\n  image_analysis: true\n  pdf_render_dpi: 168\n  auto_upscale: true\n  processing_window_size: 16\n  max_concurrent_windows: 1\n",
+            "mineru:\n  tier_ceiling: standard\n  small_backend: cuda\n  vlm_engine: llama-cpp\n  preload_models: true\n  image_analysis: true\n  pdf_render_dpi: 168\n  auto_upscale: true\n  processing_window_size: 8\n  max_concurrent_windows: 1\n",
         ).unwrap();
         assert!(matches!(
             load_or_create_engine_config(&root),

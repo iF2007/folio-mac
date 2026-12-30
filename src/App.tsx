@@ -1,8 +1,9 @@
-import { BookOpen, Highlighter, Library, Monitor, Moon, Settings, Sun } from 'lucide-react'
+import { BookOpen, Highlighter, Library, PanelLeftClose, PanelLeftOpen, Settings } from 'lucide-react'
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Toaster, toast } from 'sonner'
 import { LanguageSwitcher } from '@/components/LanguageSwitcher'
 import { QuickRoutingPopover } from '@/components/QuickRoutingPopover'
+import { ThemeSwitcher } from '@/components/ThemeSwitcher'
 import { Button } from '@/components/ui/button'
 import { StatusBadge } from '@/components/ui/badge'
 import { Switch } from '@/components/ui/switch'
@@ -40,7 +41,10 @@ const SetupDialog = lazy(() => import('@/features/setup/SetupDialog').then((m) =
 
 const NAV_ICONS: Record<NavSection, typeof Library> = { library: Library, reader: BookOpen, excerpts: Highlighter, settings: Settings }
 const THEME_CYCLE: ThemeMode[] = ['dark', 'light', 'system']
-const THEME_ICONS: Record<ThemeMode, typeof Moon> = { dark: Moon, light: Sun, system: Monitor }
+const SIDEBAR_COLLAPSED_KEY = 'folio-sidebar-collapsed'
+const loadSidebarCollapsed = (): boolean => {
+  try { return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true' } catch { return false }
+}
 const NAV_ORDER: ReadonlyArray<NavSection> = ['library', 'reader', 'excerpts', 'settings']
 const CLOUD_REQUEST_CANCELLED = '已取消本次请求'
 const isEpubBook = (book: Pick<BookRecord, 'file_format'> | null | undefined) => book?.file_format.toLowerCase() === 'epub'
@@ -101,6 +105,7 @@ function AppShell({ onLocaleStateSync }: { onLocaleStateSync: (next: Locale) => 
   const userChangedLocaleRef = useRef(false)
   const desktopConnected = isTauriRuntime()
   const [activeNav, setActiveNav] = useState<NavSection>('library')
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(loadSidebarCollapsed)
   const [settingsTab, setSettingsTab] = useState<ServiceHubTab>('overview')
   const [settingsProviderId, setSettingsProviderId] = useState('ovis_ocr3')
   const [paletteOpen, setPaletteOpen] = useState(false)
@@ -1058,8 +1063,14 @@ function AppShell({ onLocaleStateSync }: { onLocaleStateSync: (next: Locale) => 
     } finally { setRerunningCapabilities((prev) => ({ ...prev, [cap]: false })) }
   }
 
+  const handleToggleSidebar = useCallback(() => {
+    setSidebarCollapsed((prev) => {
+      const next = !prev
+      try { window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(next)) } catch { /* ignore */ }
+      return next
+    })
+  }, [])
   const section = t.emptyStates[activeNav]
-  const ThemeIcon = THEME_ICONS[theme]
   const disabledOcrDescriptor: OcrEngineDescriptor = useMemo(() => ({
     ...DISABLED_OCR_DESCRIPTOR,
     display_name: a.disabledOcrName,
@@ -1084,7 +1095,7 @@ function AppShell({ onLocaleStateSync }: { onLocaleStateSync: (next: Locale) => 
   return (
     <TooltipProvider>
       <div className="flex h-full w-full flex-col bg-canvas text-ink">
-        <header data-tauri-drag-region className="flex h-11 shrink-0 items-center justify-between border-b border-hairline bg-surface pl-[76px] pr-3">
+        <header data-tauri-drag-region className="flex h-11 shrink-0 items-center justify-between border-b border-hairline bg-surface pl-[88px] pr-3">
           <div className="flex items-center gap-2.5" data-tauri-drag-region>
             <span className="text-[13px] font-semibold tracking-tight text-ink">{t.common.appTitle}</span>
             <span className="h-3.5 w-px bg-hairline" aria-hidden="true" />
@@ -1108,36 +1119,97 @@ function AppShell({ onLocaleStateSync }: { onLocaleStateSync: (next: Locale) => 
               <Switch aria-label={t.status.offlineLockToggle} checked={offlineLock} onCheckedChange={handleToggleOfflineLock} />
             </div>
             <LanguageSwitcher onSelectLocale={handleSetLocale} />
-            <Tooltip content={t.theme.toggleTooltip(t.theme[theme])} side="bottom">
-              <Button variant="ghost" size="sm" onClick={handleCycleTheme} aria-label={t.theme.toggleTooltip(t.theme[theme])} data-testid="theme-toggle">
-                <ThemeIcon className="h-3.5 w-3.5" aria-hidden="true" /><span>{t.theme[theme]}</span>
-              </Button>
-            </Tooltip>
+            <ThemeSwitcher theme={theme} onSelectTheme={handleSetTheme} />
           </div>
         </header>
 
         <div className="flex min-h-0 flex-1">
-          <nav aria-label={t.common.mainNavLabel} className="flex w-12 shrink-0 flex-col items-center justify-between border-r border-hairline bg-surface py-2">
-            <div className="flex flex-col items-center gap-1">
+          <nav
+            aria-label={t.common.mainNavLabel}
+            data-testid="main-sidebar"
+            data-collapsed={sidebarCollapsed ? 'true' : 'false'}
+            className={cn(
+              'flex shrink-0 flex-col justify-between border-r border-hairline bg-surface py-2 motion-safe:transition-[width] motion-safe:duration-150',
+              sidebarCollapsed ? 'w-12 items-center' : 'w-[132px] px-2',
+            )}
+          >
+            <div className={cn('flex flex-col gap-1', sidebarCollapsed ? 'items-center' : 'w-full')}>
               {NAV_ORDER.map((id) => {
                 const Icon = NAV_ICONS[id], isActive = activeNav === id
                 const label = t.nav[id]
                 const updateLabel = id === 'settings' && updateInfo?.has_update ? t.nav.settingsUpdateAvailable(updateInfo.latest_tag) : undefined
-                return (
-                  <Tooltip key={id} content={label} side="right">
-                    <Button variant={isActive ? 'selected' : 'ghost'} size="icon" aria-describedby={updateLabel ? 'nav-settings-update' : undefined}
-                      type="button" onClick={() => setActiveNav(id)} aria-label={label} aria-current={isActive ? 'page' : undefined}
-                      className={cn('relative size-9', !isActive && 'border border-transparent text-ink-muted')}
-                    >
-                      {isActive && <span aria-hidden="true" className="absolute -left-1.5 bottom-1.5 top-1.5 w-0.5 rounded-full bg-accent-blue" />}
-                      <Icon className="h-4 w-4" strokeWidth={isActive ? 2.1 : 1.75} aria-hidden="true" />
-                      {updateLabel && (
-                        <StatusBadge state="update" iconOnly id="nav-settings-update" data-testid="nav-settings-update-dot" label={updateLabel} className="absolute -right-0.5 -top-0.5 p-0" />
-                      )}
-                    </Button>
-                  </Tooltip>
+                const navButton = (
+                  <Button
+                    key={sidebarCollapsed ? undefined : id}
+                    variant={isActive ? 'selected' : 'ghost'}
+                    size={sidebarCollapsed ? 'icon' : 'sm'}
+                    aria-describedby={updateLabel ? 'nav-settings-update' : undefined}
+                    type="button"
+                    onClick={() => setActiveNav(id)}
+                    aria-label={label}
+                    aria-current={isActive ? 'page' : undefined}
+                    className={cn(
+                      'relative',
+                      sidebarCollapsed ? 'size-9 justify-center' : 'h-9 w-full justify-start gap-2.5 px-2.5 text-xs',
+                      !isActive && 'border border-transparent text-ink-muted hover:text-ink',
+                    )}
+                  >
+                    {isActive && (
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          'absolute bottom-1.5 top-1.5 w-0.5 rounded-full bg-accent-blue',
+                          sidebarCollapsed ? '-left-1.5' : '-left-2',
+                        )}
+                      />
+                    )}
+                    <Icon className="h-4 w-4 shrink-0" strokeWidth={isActive ? 2.1 : 1.75} aria-hidden="true" />
+                    {!sidebarCollapsed && <span className="min-w-0 flex-1 truncate text-left whitespace-nowrap">{label}</span>}
+                    {updateLabel && (
+                      <StatusBadge
+                        state="update"
+                        iconOnly
+                        id="nav-settings-update"
+                        data-testid="nav-settings-update-dot"
+                        label={updateLabel}
+                        className={cn('p-0', sidebarCollapsed ? 'absolute -right-0.5 -top-0.5' : 'shrink-0')}
+                      />
+                    )}
+                  </Button>
                 )
+                return sidebarCollapsed ? (
+                  <Tooltip key={id} content={label} side="right">{navButton}</Tooltip>
+                ) : navButton
               })}
+            </div>
+            <div className={cn('border-t border-hairline/70 pt-2', sidebarCollapsed ? 'flex justify-center' : 'w-full')}>
+              {(() => {
+                const toggleLabel = sidebarCollapsed ? t.nav.expandSidebarAria : t.nav.collapseSidebarAria
+                const toggleBtn = (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size={sidebarCollapsed ? 'icon' : 'sm'}
+                    onClick={handleToggleSidebar}
+                    aria-label={toggleLabel}
+                    aria-expanded={!sidebarCollapsed}
+                    data-testid="sidebar-toggle"
+                    className={cn(
+                      sidebarCollapsed ? 'size-8 justify-center text-ink-muted hover:text-ink' : 'h-8 w-full justify-start gap-2.5 px-2.5 text-xs text-ink-muted hover:text-ink',
+                    )}
+                  >
+                    {sidebarCollapsed ? (
+                      <PanelLeftOpen className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    ) : (
+                      <>
+                        <PanelLeftClose className="h-4 w-4 shrink-0" aria-hidden="true" />
+                        <span className="truncate whitespace-nowrap">{t.nav.collapseSidebar}</span>
+                      </>
+                    )}
+                  </Button>
+                )
+                return sidebarCollapsed ? <Tooltip content={t.nav.expandSidebar} side="right">{toggleBtn}</Tooltip> : toggleBtn
+              })()}
             </div>
           </nav>
 

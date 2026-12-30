@@ -1,5 +1,6 @@
 import { Select as BaseSelect } from '@base-ui/react/select'
 import { Check, ChevronDown } from 'lucide-react'
+import { OPTION_POPUP_CLASS } from '@/components/HeaderOptionMenu'
 import { useI18n } from '@/lib/i18n'
 import { cn } from '@/lib/utils'
 
@@ -65,13 +66,13 @@ export function Select<T extends string = string>({
       </BaseSelect.Trigger>
       <BaseSelect.Portal>
         <BaseSelect.Positioner sideOffset={4} alignItemWithTrigger={false} className="z-50">
-          <BaseSelect.Popup className="max-h-64 min-w-[var(--anchor-width)] overflow-y-auto rounded-lg border border-hairline bg-surface-elevated p-1 text-xs text-ink shadow-xl folio-scroll focus:outline-none">
+          <BaseSelect.Popup className={cn('max-h-64 min-w-[var(--anchor-width)] overflow-y-auto folio-scroll', OPTION_POPUP_CLASS)}>
             {options.map((opt) => (
               <BaseSelect.Item
                 key={opt.value}
                 value={opt.value}
                 disabled={opt.disabled}
-                className="flex cursor-pointer items-center justify-between gap-3 rounded-md px-2.5 py-1.5 text-xs text-ink outline-none select-none data-[selected]:bg-accent-blue-soft/80 data-[selected]:font-semibold data-[selected]:text-accent-blue data-[highlighted]:bg-accent-blue-soft data-[highlighted]:text-accent-blue data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
+                className="flex cursor-pointer items-center justify-between gap-3 rounded-md px-2.5 py-1.5 text-xs text-ink outline-none select-none data-[selected]:bg-accent-blue-soft data-[selected]:font-semibold data-[selected]:text-accent-blue data-[highlighted]:bg-surface data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50"
               >
                 <BaseSelect.ItemText>{opt.label}</BaseSelect.ItemText>
                 <BaseSelect.ItemIndicator>

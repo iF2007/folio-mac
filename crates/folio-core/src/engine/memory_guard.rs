@@ -601,9 +601,67 @@ impl MemoryGuard {
     }
 }
 
+/// Read live macOS VM statistics via Mach `host_statistics64` (zero subprocess forks).
+#[cfg(target_os = "macos")]
+fn read_macos_vm_stat_native() -> Option<VmStatSnapshot> {
+    const HOST_VM_INFO64: i32 = 4;
+    const HOST_VM_INFO64_COUNT: u32 = 104;
+    #[repr(C, align(8))]
+    struct VmStat64Buf([u8; 416]);
+    extern "C" {
+        fn mach_host_self() -> u32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        static mach_task_self_: u32;
+        fn host_page_size(host: u32, page_size: *mut usize) -> i32;
+        fn host_statistics64(
+            host: u32,
+            flavor: i32,
+            host_info_out: *mut i32,
+            host_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+    let read_u32 = |buf: &[u8; 416], offset: usize| -> u64 {
+        let mut bytes = [0u8; 4];
+        bytes.copy_from_slice(&buf[offset..offset + 4]);
+        u64::from(u32::from_ne_bytes(bytes))
+    };
+    let mut page_size: usize = 0;
+    let mut buf = VmStat64Buf([0u8; 416]);
+    let mut count = HOST_VM_INFO64_COUNT;
+    // SAFETY: `host_page_size` and `host_statistics64` write at most `count * 4 == 416` bytes
+    // into `buf`, matching macOS `vm_statistics64_data_t` (size 416, align 8).
+    let (ps_rc, st_rc) = unsafe {
+        let host = mach_host_self();
+        let ps = host_page_size(host, &mut page_size);
+        let st = host_statistics64(
+            host,
+            HOST_VM_INFO64,
+            buf.0.as_mut_ptr().cast::<i32>(),
+            &mut count,
+        );
+        let _ = mach_port_deallocate(mach_task_self_, host);
+        (ps, st)
+    };
+    if ps_rc != 0 || st_rc != 0 || page_size == 0 {
+        return None;
+    }
+    Some(VmStatSnapshot {
+        page_size_bytes: page_size as u64,
+        free_pages: read_u32(&buf.0, 0),
+        active_pages: read_u32(&buf.0, 4),
+        inactive_pages: read_u32(&buf.0, 8),
+        wired_pages: read_u32(&buf.0, 12),
+        speculative_pages: read_u32(&buf.0, 92),
+        compressed_pages: read_u32(&buf.0, 128),
+    })
+}
+
 /// Read live macOS `vm_stat` output. Returns `None` on failure.
 #[cfg(target_os = "macos")]
 pub fn read_macos_vm_stat() -> Option<VmStatSnapshot> {
+    if let Some(snap) = read_macos_vm_stat_native() {
+        return Some(snap);
+    }
     let out = std::process::Command::new("vm_stat").output().ok()?;
     out.status
         .success()
@@ -623,8 +681,137 @@ pub fn sample_system_pressure(_total_mb: u32) -> MemoryPressureLevel {
     MemoryPressureLevel::Normal
 }
 
+/// Sample live memory footprint (MiB) of the given root PIDs and all of their descendant
+/// processes using native macOS `libproc` (`ri_phys_footprint`, matching Activity Monitor)
+/// with zero subprocess forks.
+#[cfg(target_os = "macos")]
+pub fn sample_process_tree_rss_mb(root_pids: &[u32]) -> u32 {
+    if root_pids.is_empty() {
+        return 0;
+    }
+    const PROC_ALL_PIDS: u32 = 1;
+    const PROC_PIDTBSDINFO: i32 = 3;
+    const RUSAGE_INFO_V4: i32 = 4;
+    const BSDINFO_SIZE: i32 = 136;
+    const RUSAGE_V4_SIZE: usize = 296;
+    const OFF_PBI_PID: usize = 12;
+    const OFF_PBI_PPID: usize = 16;
+    const OFF_RI_PHYS_FOOTPRINT: usize = 72;
+
+    #[repr(C, align(8))]
+    struct BsdInfoBuf([u8; BSDINFO_SIZE as usize]);
+    #[repr(C, align(8))]
+    struct RusageV4Buf([u8; RUSAGE_V4_SIZE]);
+
+    extern "C" {
+        fn proc_listpids(
+            kind: u32,
+            typeinfo: u32,
+            buffer: *mut std::ffi::c_void,
+            buffersize: i32,
+        ) -> i32;
+        fn proc_pidinfo(
+            pid: i32,
+            flavor: i32,
+            arg: u64,
+            buffer: *mut std::ffi::c_void,
+            buffersize: i32,
+        ) -> i32;
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut std::ffi::c_void) -> i32;
+    }
+
+    let read_u32 = |buf: &[u8], off: usize| -> u32 {
+        let mut bytes = [0u8; 4];
+        bytes.copy_from_slice(&buf[off..off + 4]);
+        u32::from_ne_bytes(bytes)
+    };
+    let read_u64 = |buf: &[u8], off: usize| -> u64 {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&buf[off..off + 8]);
+        u64::from_ne_bytes(bytes)
+    };
+
+    // SAFETY: Query required byte size, then allocate a properly aligned Vec<i32> with slack.
+    let mut pid_cap = unsafe {
+        let needed = proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0);
+        if needed <= 0 {
+            return 0;
+        }
+        (needed as usize / std::mem::size_of::<i32>()).saturating_add(64)
+    };
+    let mut pids = vec![0i32; pid_cap];
+    let bytes_written = unsafe {
+        proc_listpids(
+            PROC_ALL_PIDS,
+            0,
+            pids.as_mut_ptr().cast::<std::ffi::c_void>(),
+            (pids.len().saturating_mul(std::mem::size_of::<i32>())) as i32,
+        )
+    };
+    if bytes_written <= 0 {
+        return 0;
+    }
+    pid_cap = (bytes_written as usize / std::mem::size_of::<i32>()).min(pids.len());
+    pids.truncate(pid_cap);
+
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut bsd = BsdInfoBuf([0u8; BSDINFO_SIZE as usize]);
+    for &raw_pid in &pids {
+        if raw_pid <= 0 {
+            continue;
+        }
+        // SAFETY: `bsd` is 136 bytes (matching `struct proc_bsdinfo`) and 8-byte aligned.
+        let n = unsafe {
+            proc_pidinfo(
+                raw_pid,
+                PROC_PIDTBSDINFO,
+                0,
+                bsd.0.as_mut_ptr().cast::<std::ffi::c_void>(),
+                BSDINFO_SIZE,
+            )
+        };
+        if n == BSDINFO_SIZE {
+            let pid = read_u32(&bsd.0, OFF_PBI_PID);
+            let ppid = read_u32(&bsd.0, OFF_PBI_PPID);
+            if pid > 0 && ppid != pid {
+                children.entry(ppid).or_default().push(pid);
+            }
+        }
+    }
+
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut stack: Vec<u32> = root_pids.to_vec();
+    let mut total_bytes: u64 = 0;
+    let mut rusage = RusageV4Buf([0u8; RUSAGE_V4_SIZE]);
+    while let Some(pid) = stack.pop() {
+        if pid == 0 || !visited.insert(pid) {
+            continue;
+        }
+        if let Ok(ip) = i32::try_from(pid) {
+            rusage.0.fill(0);
+            // SAFETY: `rusage` is 296 bytes (matching `struct rusage_info_v4`) and 8-byte aligned.
+            // Apple declares `rusage_info_t *buffer`, which receives the struct address directly.
+            let rc = unsafe {
+                proc_pid_rusage(
+                    ip,
+                    RUSAGE_INFO_V4,
+                    rusage.0.as_mut_ptr().cast::<std::ffi::c_void>(),
+                )
+            };
+            if rc == 0 {
+                total_bytes =
+                    total_bytes.saturating_add(read_u64(&rusage.0, OFF_RI_PHYS_FOOTPRINT));
+            }
+        }
+        if let Some(kids) = children.get(&pid) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    u32::try_from(total_bytes / (1024 * 1024)).unwrap_or(u32::MAX)
+}
+
 /// Sample live resident set size (MiB) of the given root PIDs and all of their descendant processes.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn sample_process_tree_rss_mb(root_pids: &[u32]) -> u32 {
     if root_pids.is_empty() {
         return 0;
@@ -867,6 +1054,19 @@ Pages wired down:                          .
         assert_eq!(
             classify_pressure(&huge, 16_384),
             MemoryPressureLevel::Normal
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_macos_memory_samplers_report_live_values() {
+        let snap = read_macos_vm_stat_native().expect("host_statistics64 should succeed on macOS");
+        assert!(snap.page_size_bytes >= 4_096);
+        assert!(snap.active_pages > 0 || snap.wired_pages > 0);
+        let self_mb = sample_process_tree_rss_mb(&[std::process::id()]);
+        assert!(
+            self_mb > 0,
+            "expected non-zero footprint for current test process"
         );
     }
 }

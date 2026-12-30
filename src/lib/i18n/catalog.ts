@@ -242,14 +242,32 @@ export function localizeProviderNotes(provider: Pick<ProviderProfile, 'id' | 'no
   return PROVIDER_EN[provider.id]?.notes ?? provider.notes
 }
 
+const MODEL_PURPOSE_ZH: Record<string, string> = {
+  'MinerU-4.5_models_onnx': 'MinerU 默认小模型包，用于本地版面分析、OCR、表格与公式识别。',
+  'MinerU-4.5_models_torch': 'MinerU PyTorch MPS 小模型包，用于版面、OCR、表格与公式识别（非默认后端）。',
+  'MinerU2.5-Pro-2605-1.2B-GGUF': 'MinerU 视觉模型权重（主模型 + 视觉投影），用于标准/高级档精排复杂公式与版面。',
+  'OvisOCR3-GGUF': '本地视觉 OCR 权重（主模型 + 视觉投影），用于离线识别扫描页、公式、表格与双栏版面。',
+  'tencent/Hy-MT3-1.8B-GGUF': '本地双语翻译权重（Q8_0），供外部 llama-server 加载用于交错翻译。',
+}
+
+const MODEL_PURPOSE_EN: Record<string, string> = {
+  'MinerU-4.5_models_onnx': 'Default MinerU compact pack for local layout analysis, OCR, tables, and formulas.',
+  'MinerU-4.5_models_torch': 'PyTorch MPS MinerU compact pack for layout, OCR, tables, and formulas (non-default backend).',
+  'MinerU2.5-Pro-2605-1.2B-GGUF': 'MinerU vision weights (main + projector) for Standard and Advanced formula and layout parsing.',
+  'OvisOCR3-GGUF': 'Local vision OCR weights (main + projector) for offline scans, formulas, tables, and two-column layouts.',
+  'tencent/Hy-MT3-1.8B-GGUF': 'Local translation weights (Q8_0) for interleaved translation via an external llama-server.',
+}
+
 export function localizeModelEntry(model: ModelCatalogStatus, locale: Locale): {
   displayName: string
+  purposeNote: string
   notes: string
   unsupportedReason: string | null
 } {
   if (locale !== 'en') {
     return {
       displayName: model.entry.display_name,
+      purposeNote: MODEL_PURPOSE_ZH[model.entry.id] ?? model.entry.notes,
       notes: model.entry.notes,
       unsupportedReason: model.unsupported_reason ?? null,
     }
@@ -257,6 +275,7 @@ export function localizeModelEntry(model: ModelCatalogStatus, locale: Locale): {
   const ov = MODEL_EN[model.entry.id]
   return {
     displayName: ov?.display_name ?? model.entry.display_name,
+    purposeNote: MODEL_PURPOSE_EN[model.entry.id] ?? ov?.notes ?? model.entry.notes,
     notes: ov?.notes ?? model.entry.notes,
     unsupportedReason: ov?.unsupported_reason ?? model.unsupported_reason ?? null,
   }

@@ -1,10 +1,53 @@
-import { Check, Globe } from 'lucide-react'
-import { useState } from 'react'
-import { Button } from '@/components/ui/button'
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
-import { Tooltip } from '@/components/ui/tooltip'
+import { Globe } from 'lucide-react'
+import { HeaderOptionMenu, renderMenuIcon } from '@/components/HeaderOptionMenu'
 import { SUPPORTED_LANGUAGES, useI18n, type Locale } from '@/lib/i18n'
-import { cn } from '@/lib/utils'
+
+export function LanguageFlag({ locale }: { locale: Locale }) {
+  if (locale === 'zh-CN') {
+    return (
+      <svg
+        viewBox="0 0 18 12"
+        width="18"
+        height="12"
+        aria-hidden="true"
+        data-flag="zh-CN"
+        className="shrink-0 rounded-[2px] ring-1 ring-black/15"
+      >
+        <rect width="18" height="12" fill="#DE2910" />
+        <polygon fill="#FFDE00" points="3.6,1.8 4.1,3.3 5.7,3.3 4.4,4.2 4.9,5.7 3.6,4.8 2.3,5.7 2.8,4.2 1.5,3.3 3.1,3.3" />
+        <circle cx="7.0" cy="1.8" r="0.45" fill="#FFDE00" />
+        <circle cx="8.1" cy="3.0" r="0.45" fill="#FFDE00" />
+        <circle cx="8.1" cy="4.7" r="0.45" fill="#FFDE00" />
+        <circle cx="7.0" cy="5.9" r="0.45" fill="#FFDE00" />
+      </svg>
+    )
+  }
+  return (
+    <svg
+      viewBox="0 0 18 12"
+      width="18"
+      height="12"
+      aria-hidden="true"
+      data-flag="en"
+      className="shrink-0 rounded-[2px] ring-1 ring-black/15"
+    >
+      <rect width="18" height="12" fill="#FFFFFF" />
+      <rect y="0" width="18" height="1.7" fill="#B22234" />
+      <rect y="3.4" width="18" height="1.7" fill="#B22234" />
+      <rect y="6.8" width="18" height="1.7" fill="#B22234" />
+      <rect y="10.2" width="18" height="1.8" fill="#B22234" />
+      <rect width="8" height="6.8" fill="#3C3B6E" />
+      <circle cx="1.8" cy="1.6" r="0.45" fill="#FFFFFF" />
+      <circle cx="4.0" cy="1.6" r="0.45" fill="#FFFFFF" />
+      <circle cx="6.2" cy="1.6" r="0.45" fill="#FFFFFF" />
+      <circle cx="2.9" cy="3.4" r="0.45" fill="#FFFFFF" />
+      <circle cx="5.1" cy="3.4" r="0.45" fill="#FFFFFF" />
+      <circle cx="1.8" cy="5.2" r="0.45" fill="#FFFFFF" />
+      <circle cx="4.0" cy="5.2" r="0.45" fill="#FFFFFF" />
+      <circle cx="6.2" cy="5.2" r="0.45" fill="#FFFFFF" />
+    </svg>
+  )
+}
 
 export function LanguageSwitcher({
   onSelectLocale,
@@ -14,60 +57,31 @@ export function LanguageSwitcher({
   className?: string
 }) {
   const { locale, setLocale, t } = useI18n()
-  const [open, setOpen] = useState(false)
   const current = SUPPORTED_LANGUAGES.find((lang) => lang.code === locale) ?? SUPPORTED_LANGUAGES[0]
 
-  const choose = (next: Locale) => {
-    setLocale(next)
-    onSelectLocale?.(next)
-    setOpen(false)
-  }
-
   return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <Tooltip content={t.language.switcherTooltip} side="bottom">
-        <PopoverTrigger render={
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            aria-label={t.language.switcherAria}
-            data-testid="language-switcher"
-            className={cn('gap-1.5 px-2', className)}
-          >
-            <Globe className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            <span className="whitespace-nowrap">{current.nativeLabel}</span>
-          </Button>
-        } />
-      </Tooltip>
-      <PopoverContent align="end" sideOffset={6} data-testid="language-menu" className="w-48 space-y-0.5 p-1.5">
-        <p className="px-2 py-1 text-[10px] font-semibold text-ink-muted">{t.language.menuTitle}</p>
-        {SUPPORTED_LANGUAGES.map((lang) => {
-          const active = lang.code === locale
-          return (
-            <button
-              key={lang.code}
-              type="button"
-              role="menuitemradio"
-              aria-checked={active}
-              data-testid={`language-option-${lang.code}`}
-              onClick={() => choose(lang.code)}
-              className={cn(
-                'flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors',
-                active
-                  ? 'bg-accent-blue-soft font-semibold text-accent-blue'
-                  : 'text-ink hover:bg-surface',
-              )}
-            >
-              <span className="flex flex-col leading-tight">
-                <span>{lang.nativeLabel}</span>
-                <span className="text-[10px] font-normal text-ink-muted">{lang.secondaryLabel}</span>
-              </span>
-              {active && <Check className="h-3.5 w-3.5 shrink-0 text-accent-blue" aria-hidden="true" />}
-            </button>
-          )
-        })}
-      </PopoverContent>
-    </Popover>
+    <HeaderOptionMenu
+      value={locale}
+      triggerLabel={current.nativeLabel}
+      triggerLeading={renderMenuIcon(Globe)}
+      triggerAriaLabel={t.language.switcherAria}
+      triggerTooltip={t.language.switcherTooltip}
+      triggerTestId="language-switcher"
+      menuTitle={t.language.menuTitle}
+      menuTestId="language-menu"
+      menuClassName="w-48"
+      className={className}
+      options={SUPPORTED_LANGUAGES.map((lang) => ({
+        value: lang.code,
+        label: lang.nativeLabel,
+        secondaryLabel: lang.secondaryLabel,
+        leading: <LanguageFlag locale={lang.code} />,
+        testId: `language-option-${lang.code}`,
+      }))}
+      onSelect={(next) => {
+        setLocale(next)
+        onSelectLocale?.(next)
+      }}
+    />
   )
 }

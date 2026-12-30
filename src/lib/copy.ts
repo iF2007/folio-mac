@@ -59,7 +59,7 @@ export const SECTION_EMPTY_STATES: Record<NavSection, { heading: string; descrip
 export const SERVICE_HUB_COPY = {
   heading: '服务与模型',
   presetsTitle: '场景预设',
-  routingTitle: '能力路由',
+  routingTitle: '模型分配',
   poolTitle: '引擎与供应商',
   memoryTitle: '内存与运行状态',
   modelSourceTitle: '本地模型下载源',
@@ -134,10 +134,10 @@ export const REASONING_LEVEL_META: Record<ReasoningLevel, { label: string }> = {
   max: { label: 'max · 极限推理' },
 }
 export const PRESET_META: ReadonlyArray<{ id: PresetId; label: string; description: string }> = [
-  { id: 'local_offline', label: '本地离线', description: '使用本地模型，开启离线锁。' },
-  { id: 'hybrid_fast', label: '本地优先', description: '解析和问答优先使用本地模型，关闭离线锁。' },
-  { id: 'cloud_lite', label: '云端优先', description: '解析、问答和翻译改用云端，关闭离线锁。' },
-  { id: 'custom', label: '自定义', description: '分别选择各项功能使用的服务。' },
+  { id: 'local_offline', label: '本地离线', description: '纯本地 · 断网锁定' },
+  { id: 'hybrid_fast', label: '本地优先', description: '默认本地 · 允许联网' },
+  { id: 'cloud_lite', label: '云端优先', description: '云端主力 · 省内存' },
+  { id: 'custom', label: '自定义', description: '按项自选' },
 ]
 export const PRESET_LABELS = Object.fromEntries(PRESET_META.map((p) => [p.id, p.label])) as Record<PresetId, string>
 export const MODEL_SOURCE_META: ReadonlyArray<{ id: ModelSource; label: string; endpoint: string }> = [
@@ -168,7 +168,7 @@ export const CAPABILITY_META: Record<CapabilityId, { label: string; note: string
 }
 export const SERVICE_HUB_TABS: ReadonlyArray<{ id: ServiceHubTab; label: string }> = [
   { id: 'overview', label: '预设与概览' }, { id: 'providers', label: '引擎与供应商' },
-  { id: 'routing', label: '能力路由' }, { id: 'typography', label: '阅读与排版' }, { id: 'advanced', label: '高级与工具' },
+  { id: 'routing', label: '模型分配' }, { id: 'typography', label: '阅读与排版' }, { id: 'advanced', label: '高级与工具' },
 ]
 
 export const SETUP_COPY = {

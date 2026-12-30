@@ -250,6 +250,10 @@ export function ProviderEditor({
 
   const isLocal = provider.kind === 'local', isLocalVlmOcr = provider.protocol === 'local_vlm_ocr', isGoogleTranslate = provider.protocol === 'google_translate_free'
   const showModelStorage = isLocal && !isCustomLocal && provider.id !== 'mdx_local' && provider.id !== 'ollama'
+  const visibleModels = useMemo(
+    () => models.filter((item) => canDownloadModel(item) || item.installed || (item.installed_size_bytes ?? 0) > 0),
+    [models],
+  )
   const showApiKey = (provider.requires_api_key || Boolean(provider.secret_key_id)) && provider.protocol !== 'local_mdx' && !isLocalVlmOcr && !isGoogleTranslate
   const isTextIn = provider.id === 'textin'
   const localMappingRows = getLocalCapMap(provider.id, locale, LOCAL_CAP_MAP)
@@ -548,9 +552,9 @@ export function ProviderEditor({
             </div>
           </div>
           <ModelSourceSelector value={modelSource} onChange={onModelSourceChange} layout="between" testIdPrefix="model-source" showHint />
-          {models.length > 0 ? (
+          {visibleModels.length > 0 ? (
             <div className="space-y-2">
-              {models.map((item) => {
+              {visibleModels.map((item) => {
                 const localized = localizeModelEntry(item, locale)
                 const displayBytes = item.installed_size_bytes ?? item.entry.total_size_bytes
                 const sizeText = displayBytes ? formatModelBytes(displayBytes) : null
@@ -578,6 +582,11 @@ export function ProviderEditor({
                           {isDownloadable && support === 'external_runtime' && <BadgeWithHint state="external" label={sh.externalServiceBadge} hint={localized.unsupportedReason?.trim() || sh.externalRuntimeHint} ariaLabel={locale === 'en' ? `${localized.displayName} external runtime notes` : `查看 ${localized.displayName} 外部运行说明`} testId={`model-external-hint-${item.entry.id}`} />}
                           {sizeText && <span className="text-[11px] text-ink-muted tabular-nums">{sizeText}</span>}
                         </div>
+                        {localized.purposeNote && (
+                          <p data-testid={`model-note-${item.entry.id}`} className="text-[11px] leading-snug text-ink-muted">
+                            {localized.purposeNote}
+                          </p>
+                        )}
                       </div>
                       {isDownloadable && (
                         <div className="flex shrink-0 flex-wrap items-center gap-1.5">

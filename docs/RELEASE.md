@@ -4,7 +4,7 @@ Maintainer guide for building, signing, notarizing, and publishing `folio-mac` o
 
 ## Release rules
 
-1. Use tags like `v0.1.1-alpha.7` and mark alpha builds as GitHub pre-releases.
+1. Use tags like `v0.2.0` for regular releases (and `-alpha`/`-beta`/`-rc` suffixes for pre-releases).
 2. **Repository visibility**: Keep `iF2007/folio-mac` private (`isPrivate: true`) unless the owner explicitly approves going public.
 3. **Quarantine commands**: Every un-notarized release body must include both `xattr -dr com.apple.quarantine /Applications/Folio.app` and `xattr -cr /Applications/Folio.app`.
 4. **Platform scope**: Build, verify, and ship Apple Silicon macOS (`arm64`) assets only. Both `build-macos-arm64` and `publish-release` run exclusively on `macos-15`.
@@ -93,7 +93,7 @@ spctl --assess --type open --context context:primary-signature --verbose "$DMG_P
 | Repeated upgrade prompts | Sign consistently with the same Developer ID Application certificate |
 | Debug builds | Use the `0600` file-backed DEK store in `~/Library/Application Support/com.folio-mac.app/` |
 
-## Version alignment checklist (`0.1.1-alpha.7`)
+## Version alignment checklist (`0.2.0`)
 
 Synchronize the version string (without leading `v`) before tagging:
 
@@ -110,7 +110,7 @@ Synchronize the version string (without leading `v`) before tagging:
 | :--- | :--- |
 | Push tag `v*` | Runs `build-macos-arm64` + `publish-release` on `macos-15`, signs with `--pagesize=4096`, builds `ULMO` `.dmg` and `.app.tar.gz`, generates `SHA256SUMS.txt`, and publishes GitHub Release (`prerelease: true` for `-alpha`/`-beta`/`-rc`) |
 | `workflow_dispatch` (default) | Builds and uploads workflow artifacts for the selected ref |
-| `workflow_dispatch` (`create_release=true`, `tag=v0.1.1-alpha.7`) | Builds the selected ref and publishes the tag. An existing tag must point to the build commit. A new tag is created from that commit |
+| `workflow_dispatch` (`create_release=true`, `tag=v0.2.0`) | Builds the selected ref and publishes the tag. An existing tag must point to the build commit. A new tag is created from that commit |
 
 The build job verifies the version in the Cargo, npm, and Tauri manifests and locks before packaging. The publish job uses the build's tag and commit SHA. CI and Release select Xcode 26.3 on `macos-15` for its macOS 26 SDK and retain macOS 14 as the deployment target.
 
@@ -149,7 +149,7 @@ Use this path after GitHub reports a runner allocation failure and the hosted pu
 ## Pre-release gate checklist
 
 - [ ] Clean working tree (`git status -s` empty; no `.part`, `__pycache__`, or stray logs).
-- [ ] All version manifests match `0.1.1-alpha.7`.
+- [ ] All version manifests match `0.2.0`.
 - [ ] CI passed for the merge commit, or the manual path above passed the equivalent checks on that commit after a hosted runner allocation failure.
 - [ ] The remote tag points to the build commit. Release completed through the GitHub workflow or the manual path above.
 - [ ] The packaged app uses structured Vision OCR for the scanned table fixture on macOS 26 or later. Launch and check legacy Vision OCR on macOS 14 or 15.
