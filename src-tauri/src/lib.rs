@@ -101,6 +101,8 @@ pub fn run() {
             get_book_toc,
             get_epub_chapter,
             test_provider_connection,
+            check_local_vlm_status,
+            start_local_vlm,
             check_chat_readiness,
             list_conversations,
             list_messages,

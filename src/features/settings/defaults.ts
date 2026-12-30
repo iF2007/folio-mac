@@ -100,8 +100,8 @@ const C = (id: string, name: string, region: 'cn' | 'us', protocol: string, url:
 
 /** Synced 1:1 with `crates/folio-core/src/core/presets.rs` (28 curated providers). */
 export const FALLBACK_PROVIDERS: ProviderProfile[] = [
-  L('mineru_local', 'MinerU 4.5.6（本地 ONNX）', 'mineru_local_v1', 'http://127.0.0.1:8000/v1', ['ocr'], ['MinerU-4.5-standard', 'MinerU-4.5-basic', 'MinerU-4.5-flash', 'MinerU-4.5-advanced'], 3900, 'Folio 托管本地 ONNX 小模型 + 可选 VLM，专注复杂 PDF 版面、表格与公式 OCR。', 'mineru_local_api_key'),
-  L('ovis_ocr3', 'OvisOCR 3.0（本地 Metal）', 'local_vlm_ocr', 'http://127.0.0.1:18090/v1', ['ocr'], ['OvisOCR3-Q4_K_M', 'OvisOCR3-Q8_0'], 1260, 'Folio 托管本地 Metal llama-server 0.8B 视觉 OCR，低内存快速离线解析。'),
+  L('mineru_local', 'MinerU 4.5.6（本地 ONNX）', 'mineru_local_v1', 'http://127.0.0.1:47130/v1', ['ocr'], ['MinerU-4.5-standard', 'MinerU-4.5-basic', 'MinerU-4.5-flash', 'MinerU-4.5-advanced'], 3900, 'Folio 托管本地 ONNX 小模型 + 可选 VLM，专注复杂 PDF 版面、表格与公式 OCR。', 'mineru_local_api_key'),
+  L('ovis_ocr3', 'OvisOCR 3.0（本地 Metal）', 'local_vlm_ocr', 'http://127.0.0.1:47140/v1', ['ocr'], ['OvisOCR3-Q4_K_M', 'OvisOCR3-Q8_0'], 1260, 'Folio 托管本地 Metal llama-server 0.8B 视觉 OCR，低内存快速离线解析。'),
   L('mlx_vlm', 'mlx-vlm', 'openai_compat', 'http://127.0.0.1:8080/v1', ['ocr', 'vision_qa'], ['MinerU2.5-Pro-2605-1.2B-8bit'], 1800, '独立 MLX 视觉服务（127.0.0.1:8080/v1），专用于 MLX 8-bit 视觉 OCR 与框选视觉问答，约占 1.76 GB 内存。'),
   L('llama_cpp', 'llama.cpp（Metal）', 'openai_compat', 'http://127.0.0.1:30000/v1', ['chat', 'vision_qa', 'translation', 'embedding', 'reranker'], ['Hy-MT3-1.8B-Q8_0', 'Qwen3-Embedding-0.6B-Q8_0', 'Qwen3-Reranker-0.6B-Q8_0'], 1900, '通用 GGUF Metal 推理服务（127.0.0.1:30000/v1），适合 GGUF 翻译（Hy-MT3-1.8B-Q8_0）、GGUF 向量（Qwen3-Embedding-0.6B-Q8_0）与重排（Qwen3-Reranker-0.6B-Q8_0）。'),
   L('mlx_lm', 'mlx-lm', 'openai_compat', 'http://127.0.0.1:8081/v1', ['chat', 'translation', 'postprocess'], ['Hy-MT3-1.8B-8bit'], 1900, '轻量 MLX 纯文本服务（127.0.0.1:8081/v1），适合纯文本对话与 MLX 8-bit 翻译（Hy-MT3-1.8B-8bit）。'),

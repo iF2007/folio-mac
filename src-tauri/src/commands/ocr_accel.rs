@@ -366,6 +366,7 @@ fn promote_native_headings(blocks: &mut [DocumentBlock], lines: &[InspectedLine]
     }
     sizes.sort_by(f32::total_cmp);
     let med = sizes[sizes.len() / 2];
+    let mut doc_title_fs: Option<f32> = None;
     for blk in blocks
         .iter_mut()
         .filter(|b| b.block_type == BlockType::Text && b.text.chars().count() <= 140)
@@ -376,9 +377,24 @@ fn promote_native_headings(blocks: &mut [DocumentBlock], lines: &[InspectedLine]
             .filter(|l| rect_norm([l.x0, l.y0, l.x1, l.y1]).is_some_and(|r| rect_ioa(r, b) >= 0.5))
             .map(|l| l.font_size)
             .fold(0.0_f32, f32::max);
-        if max_fs >= med * 1.48 && blk.index <= 1 {
+        let t = blk.text.trim();
+        if has_math_text(t) || t.contains('=') {
+            continue;
+        }
+        let is_short_heading_line = !t.contains('\n')
+            && t.chars().count() <= 80
+            && !matches!(
+                t.chars().last(),
+                Some('.' | '。' | '!' | '！' | '?' | '？' | ';' | '；' | ':' | '：')
+            );
+        let is_smaller_subtitle = doc_title_fs.is_some_and(|tfs| max_fs <= tfs * 0.80);
+        if max_fs >= med * 1.32 && blk.index == 0 {
             (blk.block_type, blk.level) = (BlockType::DocTitle, Some(1));
-        } else if max_fs >= med * 1.25 {
+            doc_title_fs = Some(max_fs);
+        } else if max_fs >= med * 1.48 && blk.index <= 1 && !is_smaller_subtitle {
+            (blk.block_type, blk.level) = (BlockType::DocTitle, Some(1));
+            doc_title_fs = Some(doc_title_fs.map_or(max_fs, |prev| prev.max(max_fs)));
+        } else if max_fs >= med * 1.25 || (max_fs >= med * 1.07 && is_short_heading_line) {
             (blk.block_type, blk.level) = (BlockType::ParagraphTitle, Some(2));
         }
     }
@@ -1194,5 +1210,121 @@ mod tests {
         assert!(is_math_char('∑', true));
         assert!(is_math_char('α', true));
         assert!(!is_math_char('α', false));
+    }
+
+    #[test]
+    fn native_digital_layout_preserves_paragraphs_and_heading_hierarchy_across_fixtures() {
+        let cases = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../tests/ocr_cases/inputs");
+        let bridge = crate::pdf_bridge::MacOsPdfBridge::default();
+
+        let inspect_doc = |id: &str, path: &std::path::Path, page_idx: u32| {
+            let pages = bridge.open_document(id, path).unwrap();
+            assert!(page_idx < pages);
+            let ins = bridge.inspect_page(id, page_idx).unwrap();
+            let native_lines: Vec<NativeLineRect> = ins
+                .lines
+                .iter()
+                .filter_map(|l| to_native_line(&l.text, l.x0, l.y0, l.x1, l.y1))
+                .collect();
+            let mut doc =
+                build_native_flash_document(id, page_idx, "ovis_ocr3", &native_lines).unwrap();
+            promote_native_headings(&mut doc.pages[0].blocks, &ins.lines);
+            bridge.close_document(id);
+            doc.pages.pop().unwrap().blocks
+        };
+
+        // 01: two-column academic paper separates title, subtitle, abstract, section headings, and paragraphs.
+        let b1 = inspect_doc("lay_01", &cases.join("01_en_two_col_academic.pdf"), 0);
+        assert_eq!(b1[0].block_type, BlockType::DocTitle);
+        assert!(b1[0].text.contains("Attention and Optimization"));
+        let intro_pos = b1
+            .iter()
+            .position(|b| b.text == "1. Introduction")
+            .unwrap_or_else(|| panic!("1. Introduction merged: {b1:?}"));
+        assert_eq!(b1[intro_pos].block_type, BlockType::ParagraphTitle);
+        assert!(
+            b1.iter()
+                .any(|b| b.text.starts_with("Two-column scientific layouts")),
+            "left column second paragraph must be its own block: {b1:?}"
+        );
+        assert!(
+            b1.iter().any(|b| b.text == "3. Parsing Tier Comparison"
+                && b.block_type == BlockType::ParagraphTitle),
+            "right column heading must stay separate: {b1:?}"
+        );
+        assert!(
+            b1.iter()
+                .any(|b| b.text.starts_with("Given page tokens") && b.text.ends_with("decay:")),
+            "short trailing line 'decay:' must stay joined: {b1:?}"
+        );
+        assert!(
+            b1.iter()
+                .any(|b| b.text.starts_with("Here the scalar") && b.text.ends_with("prose.")),
+            "short trailing line 'prose.' must stay joined: {b1:?}"
+        );
+        assert!(
+            !b1.iter().any(|b| b.block_type == BlockType::ParagraphTitle
+                && (has_math_text(&b.text) || b.text.contains('='))),
+            "formula fragments must never be promoted to headings: {b1:?}"
+        );
+        assert!(
+            b1.iter()
+                .any(|b| b.text == "4. Layout Summary" && b.block_type == BlockType::ParagraphTitle),
+            "section 4 heading must stay separate: {b1:?}"
+        );
+
+        // 02: bilingual Chinese/English fixture separates title, sections, paragraphs, and tier items.
+        let b2 = inspect_doc("lay_02", &cases.join("02_zh_en_bilingual.pdf"), 0);
+        assert_eq!(b2[0].block_type, BlockType::DocTitle);
+        assert!(
+            b2.iter()
+                .any(|b| b.text == "1. 版面分析与检索分块"
+                    && b.block_type == BlockType::ParagraphTitle),
+            "b2={b2:?}"
+        );
+        assert!(
+            b2.iter()
+                .any(|b| b.text.starts_with("对于长度超过 128 个字符的长段落")),
+            "second paragraph must not merge into first: {b2:?}"
+        );
+        assert!(b2.iter().any(|b| b.text.starts_with("预览档（flash）")));
+        assert!(b2.iter().any(|b| b.text.starts_with("基础档（basic）")));
+        assert!(b2.iter().any(|b| b.text.starts_with("标准档（standard）")));
+
+        // 04: multi-page handout preserves headings and separate paragraphs across all 3 pages.
+        let p4 = cases.join("04_multipage_reading_order.pdf");
+        let b4_0 = inspect_doc("lay_04_p0", &p4, 0);
+        assert_eq!(b4_0[0].block_type, BlockType::DocTitle);
+        assert!(b4_0
+            .iter()
+            .any(|b| b.text == "1. Overview and Page Pipeline"
+                && b.block_type == BlockType::ParagraphTitle));
+        assert!(b4_0
+            .iter()
+            .any(|b| b.text.starts_with("This handout spans three pages")));
+        assert!(b4_0
+            .iter()
+            .any(|b| b.text == "2. Paragraph Continuation"
+                && b.block_type == BlockType::ParagraphTitle));
+        let b4_1 = inspect_doc("lay_04_p1", &p4, 1);
+        assert!(b4_1
+            .iter()
+            .any(|b| b.text == "3. Runtime Memory Budget"
+                && b.block_type == BlockType::ParagraphTitle));
+        assert!(b4_1
+            .iter()
+            .any(|b| b.text == "4. Partial Range Verification"
+                && b.block_type == BlockType::ParagraphTitle));
+        assert!(b4_1
+            .iter()
+            .any(|b| b.text.starts_with("Marker token for page-two verification")));
+        let b4_2 = inspect_doc("lay_04_p2", &p4, 2);
+        assert!(b4_2
+            .iter()
+            .any(|b| b.text == "5. Validation Checklist"
+                && b.block_type == BlockType::ParagraphTitle));
+        assert!(b4_2
+            .iter()
+            .any(|b| b.text == "6. Conclusion" && b.block_type == BlockType::ParagraphTitle));
     }
 }

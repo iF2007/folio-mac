@@ -107,7 +107,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(ovisOcr3).toBeDefined()
     expect(ovisOcr3?.name).toBe('OvisOCR 3.0（本地 Metal）')
     expect(ovisOcr3?.protocol).toBe('local_vlm_ocr')
-    expect(ovisOcr3?.base_url).toBe('http://127.0.0.1:18090/v1')
+    expect(ovisOcr3?.base_url).toBe('http://127.0.0.1:47140/v1')
     expect(ovisOcr3?.requires_api_key).toBe(false)
     expect(ovisOcr3?.secret_key_id).toBeNull()
     expect(ovisOcr3?.estimated_memory_mb).toBe(1260)
@@ -1413,7 +1413,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       // Readiness check succeeds cleanly via testProviderConnection
       fireEvent.click(screen.getByTestId('test-connection-btn'))
       await waitFor(() => {
-        expect(spyTestConn).toHaveBeenCalledWith('ovis_ocr3', 'http://127.0.0.1:18090/v1')
+        expect(spyTestConn).toHaveBeenCalledWith('ovis_ocr3', 'http://127.0.0.1:47140/v1')
         expect(screen.getByTestId('connection-test-result')).toHaveTextContent(/OvisOCR3-Q4_K_M/)
       })
 
