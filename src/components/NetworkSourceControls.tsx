@@ -59,9 +59,6 @@ export function ModelSourceSelector({
         />
       </div>
 
-      {showHint && value === 'hf_mirror' && (
-        <p className="font-mono text-[11px] text-ink-secondary">{SERVICE_HUB_COPY.hfMirrorEnvHint}</p>
-      )}
       {showHint && value === 'local' && (
         <p className="text-[11px] text-ink-secondary">{SERVICE_HUB_COPY.localModeNoRemote}</p>
       )}

@@ -1,6 +1,6 @@
 import { open, save } from '@tauri-apps/plugin-dialog'
 import { ArchiveRestore, BarChart3, BookText, Download, ExternalLink, Gauge, Loader2, RefreshCw, Server, Trash2 } from 'lucide-react'
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/dialog'
@@ -16,22 +16,21 @@ import {
 } from '@/lib/ipc'
 
 const UPDATE_STAGE_LABELS: Record<UpdateProgressEvent['stage'], string> = {
-  downloading: '正在下载更新包', verifying: '正在校验 SHA-256', extracting: '正在解压更新包',
-  installing: '正在替换应用包', restarting: '正在重启应用', completed: '更新完成', failed: '更新失败',
+  downloading: '正在下载更新包', verifying: '正在校验更新包', extracting: '正在解压更新包',
+  installing: '正在安装更新', restarting: '正在重启 Folio', completed: '更新包已准备好', failed: '安装更新失败',
 }
 const ACTIVE_UPDATE_STAGES = new Set<UpdateProgressEvent['stage']>(['downloading', 'verifying', 'extracting', 'installing', 'restarting'])
 
-const ToolHeading = ({ icon: Icon, title, children }: { icon: typeof BookText; title: string; children?: ReactNode }) => (
+const ToolHeading = ({ icon: Icon, title }: { icon: typeof BookText; title: string }) => (
   <div className="flex items-center gap-2 text-xs font-medium text-ink">
     <Icon className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />
     <span>{title}</span>
-    {children}
   </div>
 )
 
 function formatUpdateProgress(progress: UpdateProgressEvent | null, pct: number | null): string {
   const stage = progress ? UPDATE_STAGE_LABELS[progress.stage] : '正在准备更新'
-  const bytes = progress?.total_bytes ? ` · ${formatModelBytes(progress.downloaded_bytes)} / ${formatModelBytes(progress.total_bytes)}` : ''
+  const bytes = pct !== null && progress?.total_bytes ? ` · ${formatModelBytes(progress.downloaded_bytes)} / ${formatModelBytes(progress.total_bytes)}` : ''
   return `${stage}${bytes}${pct !== null ? ` (${pct}%)` : ''}`
 }
 
@@ -39,13 +38,14 @@ export interface SystemToolsSectionProps {
   onNotice: (msg: string, tone?: 'info' | 'error' | 'ok') => void; safeLimitMb?: number; onRestored?: () => void
   appVersion?: string; updates?: UpdatePreferences; updateInfo?: UpdateCheckResult | null
   updateProgress?: UpdateProgressEvent | null; updateChecking?: boolean; updateInstalling?: boolean; updateError?: string | null
+  updateErrorStage?: 'check' | 'install' | null
   onCheckUpdate?: () => void | Promise<void>; onInstallUpdate?: (tag?: string) => void | Promise<void>
   onOpenReleasePage?: (url: string) => void | Promise<void>; onUpdatePrefsChange?: (patch: Partial<UpdatePreferences>) => void | Promise<void>
 }
 
 export function SystemToolsSection({
   onNotice, safeLimitMb = 8704, onRestored, appVersion = '0.0.0', updates, updateInfo = null,
-  updateProgress = null, updateChecking = false, updateInstalling = false, updateError = null,
+  updateProgress = null, updateChecking = false, updateInstalling = false, updateError = null, updateErrorStage = null,
   onCheckUpdate, onInstallUpdate, onOpenReleasePage, onUpdatePrefsChange,
 }: SystemToolsSectionProps) {
   const desktopConnected = isTauriRuntime()
@@ -60,8 +60,16 @@ export function SystemToolsSection({
 
   const effectiveUpdates: UpdatePreferences = updates ?? localUpdates
   const updateBusy = updateInstalling || Boolean(updateProgress && ACTIVE_UPDATE_STAGES.has(updateProgress.stage))
-  const updatePct = updateProgress?.total_bytes && updateProgress.total_bytes > 0
+  const updatePct = updateProgress?.stage === 'downloading' && updateProgress.total_bytes && updateProgress.total_bytes > 0
     ? Math.min(100, Math.round((updateProgress.downloaded_bytes / updateProgress.total_bytes) * 100)) : null
+  const updateFailed = Boolean(updateError || updateProgress?.stage === 'failed')
+  const updateCompleted = updateProgress?.stage === 'completed'
+  const updateStatus = updateFailed
+    ? updateErrorStage === 'check' ? '检查更新失败' : updateErrorStage === 'install' || updateProgress?.stage === 'failed' ? UPDATE_STAGE_LABELS.failed : '更新失败'
+    : updateChecking ? '正在检查更新'
+      : updateCompleted ? UPDATE_STAGE_LABELS.completed
+        : updateInfo ? (updateInfo.has_update ? `发现新版本 ${updateInfo.latest_tag}` : '已是最新') : null
+  const updateErrorMessage = updateError || (updateProgress?.stage === 'failed' ? updateProgress.message : null)
   const handleToggleUpdatePref = (patch: Partial<UpdatePreferences>) =>
     onUpdatePrefsChange ? void onUpdatePrefsChange(patch) : setLocalUpdates((prev) => ({ ...prev, ...patch }))
   const runDesktopTask = (fallbackError: string, task: () => Promise<void>) =>
@@ -79,18 +87,16 @@ export function SystemToolsSection({
     const prev = mcp
     const next: McpServerConfig = { ...mcp, enabled, read_only: true }
     setMcp(next)
-    if (!desktopConnected) { onNotice(enabled ? '浏览器预览模式无法绑定 127.0.0.1 端口。' : '已关闭本机只读 MCP 服务。', 'info'); return }
+    if (!desktopConnected) { onNotice(PREVIEW_MODE_NOTICE, 'info'); return }
     try {
-      const saved = await ipc.setMcpConfig(next)
-      setMcp(saved)
-      onNotice(saved.enabled ? `已开启只读 MCP（${saved.bind_addr}）。` : '已关闭本机只读 MCP 服务。', 'ok')
+      setMcp(await ipc.setMcpConfig(next))
     } catch (err: unknown) { setMcp(prev); onNotice(ipcErrorMessage(err, '更新 MCP 状态失败。'), 'error') }
   }
 
   const handleParseBenchmark = () => benchRaw.trim()
     ? runDesktopTask('解析基准日志失败。', async () => {
         const parsed = await ipc.parseBenchmarkLog(benchRaw)
-        setStages(parsed); onNotice(`已解析 ${parsed.length} 条阶段耗时。`, 'ok')
+        setStages(parsed)
       })
     : undefined
 
@@ -109,7 +115,7 @@ export function SystemToolsSection({
     }
     await runDesktopTask('对比报告失败。', async () => {
       const res = await ipc.compareBenchmarkReports(parsed, safeLimitMb)
-      setComparison(res); onNotice(res.recommended_backend_id ? `推荐后端：${res.recommended_backend_id}` : '已完成对比。', 'ok')
+      setComparison(res)
     })
   }
 
@@ -118,21 +124,22 @@ export function SystemToolsSection({
     if (!selected || Array.isArray(selected)) return
     const added = await ipc.addDictionary(selected)
     setDicts((prev) => [...prev.filter((d) => d.id !== added.id), added])
-    onNotice(`已添加离线词典：${added.name}（${added.entry_count} 条）。`, 'ok')
   })
   const handleRemoveDict = async (id: string) => {
     if (!desktopConnected) { setDicts((prev) => prev.filter((d) => d.id !== id)); return }
-    await runDesktopTask('移除词典失败。', async () => { await ipc.removeDictionary(id); setDicts((prev) => prev.filter((d) => d.id !== id)); onNotice('已移除离线词典。', 'ok') })
+    await runDesktopTask('移除词典失败。', async () => { await ipc.removeDictionary(id); setDicts((prev) => prev.filter((d) => d.id !== id)) })
   }
   const handleExportBackup = () => runDesktopTask('导出备份失败。', async () => {
     const target = await save({ defaultPath: 'folio-backup.zip', filters: [{ name: 'Folio 备份归档', extensions: ['zip'] }] })
     if (!target) return
-    onNotice(`已导出备份（${(await ipc.exportBackup(target)).file_count} 个文件，已剔除凭据与 API Key）。`, 'ok')
+    await ipc.exportBackup(target)
+    onNotice('已导出备份。', 'ok')
   })
   const executeRestoreBackup = () => runDesktopTask('恢复备份失败。', async () => {
     const source = await open({ multiple: false, filters: [{ name: 'Folio 备份归档', extensions: ['zip'] }] })
     if (!source || Array.isArray(source)) return
-    onNotice(`已恢复备份（${(await ipc.restoreBackup(source)).file_count} 个文件，数据库已重载）。`, 'ok')
+    await ipc.restoreBackup(source)
+    onNotice('已恢复备份。可能需要重新填写凭据。', 'ok')
     onRestored?.()
   })
 
@@ -143,9 +150,9 @@ export function SystemToolsSection({
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-sm font-semibold text-ink">应用更新</h2>
             <Badge tone="neutral" data-testid="app-version-badge">v{appVersion.replace(/^v/, '')}</Badge>
-            {(updateError || updateInfo) && (
-              <Badge tone={updateError || updateInfo?.has_update ? 'amber' : 'ok'} data-testid="app-update-status-badge">
-                {updateError ? '检查失败' : updateInfo?.has_update ? `发现新版本 ${updateInfo.latest_tag}` : '已是最新'}
+            {updateStatus && (
+              <Badge tone={updateFailed || updateInfo?.has_update ? 'amber' : updateChecking ? 'neutral' : 'ok'} role="status" data-testid="app-update-status-badge">
+                {updateStatus}
               </Badge>
             )}
           </div>
@@ -154,7 +161,7 @@ export function SystemToolsSection({
               <>
                 <Button type="button" size="sm" variant="default" disabled={updateBusy} data-testid="install-app-update-btn" onClick={() => void onInstallUpdate?.(updateInfo.latest_tag)}>
                   {updateBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <Download className="h-3.5 w-3.5" aria-hidden="true" />}
-                  <span>立即更新并重启</span>
+                  <span>安装更新</span>
                 </Button>
                 <Button type="button" size="sm" variant="ghost" data-testid="open-release-page-btn" onClick={() => void onOpenReleasePage?.(updateInfo.release_url)}>
                   <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" /><span>发布说明</span>
@@ -167,9 +174,10 @@ export function SystemToolsSection({
             </Button>
           </div>
         </div>
-        {updateError && <p role="alert" className="text-[11px] text-status-warn">{updateError}</p>}
+        {updateErrorMessage && <p role="alert" className="text-[11px] text-status-warn">{updateErrorMessage}</p>}
+        {updateCompleted && <p className="text-[11px] text-ink-secondary">请在访达中手动替换应用。</p>}
         {updateBusy && (
-          <div data-testid="app-update-progress" className="space-y-1.5 rounded-md border border-accent-blue-border/50 bg-accent-blue-soft/60 px-2.5 py-2 text-[11px]">
+          <div role="status" data-testid="app-update-progress" className="space-y-1.5 rounded-md border border-accent-blue-border/50 bg-accent-blue-soft/60 px-2.5 py-2 text-[11px]">
             <span className="inline-flex items-center gap-1.5 font-medium text-accent-blue tabular-nums">
               <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /><span>{formatUpdateProgress(updateProgress, updatePct)}</span>
             </span>
@@ -179,10 +187,9 @@ export function SystemToolsSection({
         <div className="divide-y divide-hairline border-t border-hairline">
           <SettingSwitchRow className="py-2.5" label="启动时自动检查更新" testId="update-auto-check-switch" checked={effectiveUpdates.auto_check} onCheckedChange={(auto_check) => handleToggleUpdatePref({ auto_check })} />
           <SettingSwitchRow
-            className="pt-2.5" label="发现新版本自动下载并更新" testId="update-auto-update-switch"
+            className="pt-2.5" label="自动安装更新" testId="update-auto-update-switch"
             checked={effectiveUpdates.auto_update} onCheckedChange={(auto_update) => handleToggleUpdatePref({ auto_update })}
-            hint="检查 GitHub 最新发布（含测试/alpha 版本），下载后校验 SHA-256 并自动重启；遵循严格离线锁。"
-            hintAriaLabel="查看自动更新说明" hintTestId="update-auto-update-hint"
+            note="需要开启启动时检查。安装后会重启 Folio。"
           />
         </div>
       </SectionCard>
@@ -192,18 +199,18 @@ export function SystemToolsSection({
 
         <SectionCard variant="canvas" className="space-y-2">
           <div className="flex items-center justify-between gap-2">
-            <ToolHeading icon={BookText} title="离线 .mdx 词典"><Badge tone="neutral">{dicts.length} 本</Badge></ToolHeading>
+            <ToolHeading icon={BookText} title="离线 .mdx 词典" />
             <Button size="sm" variant="secondary" onClick={() => void handleAddDict()}>添加词典</Button>
           </div>
           {dicts.length === 0 ? (
-            <p className="text-[11px] text-ink-muted">未添加 .mdx 文件（支持 v1.2 / v2.0 明文与 0x02 索引混淆，查询耗时通常低于 1 ms）。</p>
+            <p className="text-[11px] text-ink-muted">添加 .mdx 文件即可离线查词。</p>
           ) : (
             <ul className="space-y-1.5 text-xs">
               {dicts.map((d) => (
                 <li key={d.id} className="flex items-center justify-between gap-2 rounded bg-surface px-2.5 py-1.5">
                   <div className="min-w-0">
                     <span className="font-medium text-ink">{d.name}</span>
-                    <span className="ml-2 text-[10px] text-ink-muted tabular-nums">v{d.format_version} · {d.entry_count} 条</span>
+                    <span className="ml-2 text-[10px] text-ink-muted tabular-nums">{d.entry_count} 条</span>
                   </div>
                   <Button type="button" size="icon" variant="ghost" className="h-7 w-7 shrink-0 text-ink-muted hover:text-ink" onClick={() => void handleRemoveDict(d.id)} aria-label={`移除词典 ${d.name}`}>
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -216,18 +223,20 @@ export function SystemToolsSection({
 
         <SectionCard variant="canvas" className="flex items-center justify-between gap-4">
           <div className="space-y-0.5">
-            <ToolHeading icon={Server} title="本机只读 MCP 服务">
-              <Badge tone={mcp.enabled ? 'ok' : 'neutral'} data-testid="mcp-status-badge">{mcp.enabled ? '已开启' : '已关闭'}</Badge>
-            </ToolHeading>
-            <p className="text-[11px] text-ink-muted tabular-nums">仅绑定 {mcp.bind_addr}（只读）。</p>
+            <ToolHeading icon={Server} title="本机只读 MCP 服务" />
+            <p className="text-[11px] text-ink-muted">开启后，本机 MCP 客户端可读取资源库。</p>
+            <details className="text-[11px] text-ink-secondary">
+              <summary className="cursor-pointer select-none">连接地址</summary>
+              <code className="font-mono">{mcp.bind_addr}</code>
+            </details>
           </div>
           <Switch aria-label="切换本机只读 MCP 服务" checked={mcp.enabled} onCheckedChange={(v) => void handleToggleMcp(v)} />
         </SectionCard>
 
         <SectionCard variant="canvas" className="flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-0.5">
-            <p className="text-xs font-medium text-ink">全库备份与恢复</p>
-            <p className="text-[11px] text-ink-muted">导出 SQLite 快照与资源库文件，自动剔除 secrets 表密文与 master.dek 主密钥。</p>
+            <p className="text-xs font-medium text-ink">备份与恢复</p>
+            <p className="text-[11px] text-ink-muted">包括资源库文档、摘录和设置。备份会移除密钥栏保存的 API Key 和可识别的凭据。恢复后可能需要重新填写凭据。</p>
           </div>
           <div className="flex items-center gap-2">
             <Button size="sm" variant="secondary" onClick={() => void handleExportBackup()}><Download className="h-3.5 w-3.5" aria-hidden="true" />导出备份</Button>
@@ -235,29 +244,32 @@ export function SystemToolsSection({
           </div>
         </SectionCard>
 
-        <SectionCard variant="canvas" className="space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <ToolHeading icon={Gauge} title="性能基准台（MINERU_PROFILE_STAGES=1）" />
+        <details className="rounded-md border border-hairline bg-canvas/50 p-3">
+          <summary className="cursor-pointer select-none text-xs font-medium text-ink">
+            <Gauge className="mr-1.5 inline h-3.5 w-3.5 text-accent-blue" aria-hidden="true" /><span>性能基准</span>
+          </summary>
+          <div className="mt-3 space-y-2">
+            <p className="text-[11px] text-ink-muted">粘贴启用 <code>MINERU_PROFILE_STAGES=1</code> 后生成的日志。</p>
+            <textarea rows={3} value={benchRaw} onChange={(e) => setBenchRaw(e.target.value)} aria-label="基准日志输入"
+              placeholder="MinerU stage: name=layout, elapsed_s=0.420500, pid=12345"
+              className="w-full rounded border border-hairline bg-surface p-2 font-mono text-[11px] text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none" />
             <Button size="sm" variant="secondary" onClick={() => void handleParseBenchmark()}>解析日志</Button>
+            {stages.length > 0 && (
+              <div className="grid grid-cols-2 gap-1.5 text-[11px] tabular-nums sm:grid-cols-3">
+                {stages.map((st, idx) => (
+                  <div key={`${st.stage}-${idx}`} className="flex justify-between rounded bg-surface px-2 py-1">
+                    <span className="text-ink-secondary">{st.stage}</span>
+                    <span className="font-medium text-ink">{st.duration_ms.toFixed(1)} ms</span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
-          <textarea rows={3} value={benchRaw} onChange={(e) => setBenchRaw(e.target.value)} aria-label="基准日志输入"
-            placeholder="粘贴日志，例如：MinerU stage: name=layout, elapsed_s=0.420500, pid=12345"
-            className="w-full rounded border border-hairline bg-surface p-2 font-mono text-[11px] text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none" />
-          {stages.length > 0 && (
-            <div className="grid grid-cols-2 gap-1.5 text-[11px] tabular-nums sm:grid-cols-3">
-              {stages.map((st, idx) => (
-                <div key={`${st.stage}-${idx}`} className="flex justify-between rounded bg-surface px-2 py-1">
-                  <span className="text-ink-secondary">{st.stage}</span>
-                  <span className="font-medium text-ink">{st.duration_ms.toFixed(1)} ms</span>
-                </div>
-              ))}
-            </div>
-          )}
-        </SectionCard>
+        </details>
 
         <details className="rounded-md border border-hairline bg-canvas/50 p-3">
-          <summary className="flex cursor-pointer select-none items-center gap-2 text-xs font-medium text-ink">
-            <BarChart3 className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" /><span>后端吞吐报告对比</span>
+          <summary className="cursor-pointer select-none text-xs font-medium text-ink">
+            <BarChart3 className="mr-1.5 inline h-3.5 w-3.5 text-accent-blue" aria-hidden="true" /><span>后端吞吐报告对比</span>
           </summary>
           <div className="mt-3 space-y-2.5">
             <textarea rows={4} value={reportsJson} onChange={(e) => setReportsJson(e.target.value)} aria-label="基准报告 JSON 输入"
@@ -294,8 +306,8 @@ export function SystemToolsSection({
           </div>
         </details>
 
-        <ConfirmDialog open={restoreConfirmOpen} onOpenChange={setRestoreConfirmOpen} title="确认恢复全库备份？"
-          description="恢复将用备份归档覆盖当前 SQLite 数据库与文档文件，现有未备份改动将被替换。密钥表保持隔离。"
+        <ConfirmDialog open={restoreConfirmOpen} onOpenChange={setRestoreConfirmOpen} title="恢复备份？"
+          description="备份会替换现有资源库、摘录和设置。恢复后可能需要重新填写凭据。"
           confirmLabel="选择归档并恢复" cancelLabel="取消" onConfirm={() => void executeRestoreBackup()} />
       </SectionCard>
     </div>

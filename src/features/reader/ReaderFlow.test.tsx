@@ -56,6 +56,7 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
       title: 'folio-fixture',
       file_format: 'epub',
       page_count: 2,
+      last_page_idx: 0,
       parse_tier: 'flash',
     }
     render(
@@ -69,8 +70,9 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
         onOpenSettings={vi.fn()}
       />,
     )
-    expect(screen.getByText('页数待识别')).toBeInTheDocument()
-    expect(screen.getByText('已索引')).toBeInTheDocument()
+    expect(screen.getByTestId('book-card-bk_0')).toHaveTextContent('—')
+    expect(screen.getByTestId('book-card-bk_epub')).toHaveTextContent('第 1 / 2 章')
+    expect(screen.queryByText('已索引')).not.toBeInTheDocument()
     expect(screen.queryByText('预览·待精排')).not.toBeInTheDocument()
 
     fireEvent.change(screen.getByRole('searchbox', { name: '搜索资源库' }), {
@@ -142,6 +144,8 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
 
   it('EPUB reflow renders the sandboxed chapter instead of flattened title text', () => {
     const epubBook: BookRecord = { ...sampleBook, id: 'bk_epub', title: 'folio-fixture', file_format: 'epub', page_count: 2 }
+    const excerpt: ExcerptRecord = { id: 'exc-epub', book_id: epubBook.id, page_idx: 1, bbox_json: '{}', quote_text: '章节摘录', note_text: '', color: 'amber', created_at: 1, updated_at: 1 }
+    const onJumpToExcerpt = vi.fn()
     render(
       <ReaderView
         book={epubBook}
@@ -159,7 +163,7 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
           },
         ]}
         toc={[]}
-        excerpts={[]}
+        excerpts={[excerpt]}
         snapshots={[]}
         nativePdfAvailable={false}
         fileUrl={null}
@@ -182,7 +186,7 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
         onLookupWord={vi.fn()}
         onCloseDict={vi.fn()}
         onExplainWordWithCompanion={vi.fn()}
-        onJumpToExcerpt={vi.fn()}
+        onJumpToExcerpt={onJumpToExcerpt}
         onBackToLibrary={vi.fn()}
       />,
     )
@@ -194,6 +198,12 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     // B14: EPUB hides split/PiP view-mode buttons and bilingual toggle
     expect(screen.queryByTestId('view-mode-split')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '切换双语对照' })).not.toBeInTheDocument()
+    expect(screen.getByRole('textbox', { name: '当前章节' })).toHaveValue('1')
+    fireEvent.click(screen.getByRole('button', { name: '切换目录与摘录抽屉' }))
+    fireEvent.click(screen.getByRole('tab', { name: '摘录 (1)' }))
+    const excerptButton = screen.getByRole('button', { name: /章节摘录.*第 2 章/ })
+    fireEvent.click(excerptButton)
+    expect(onJumpToExcerpt).toHaveBeenCalledWith(excerpt)
   })
 
   it('EpubSandbox isolates untrusted content without allow-same-origin and adapts to light theme', () => {
@@ -225,7 +235,7 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
         onExplainWithCompanion={onExplain}
       />,
     )
-    expect(screen.getByText(/默认不自动发起云端请求/)).toBeInTheDocument()
+    expect(screen.getByText('本地词典未找到释义。')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: '用伴读解释' }))
     expect(onExplain).toHaveBeenCalledWith('attention')
 
@@ -369,7 +379,7 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
         />,
       )
       expect(screen.getByTestId('formula-image-only')).toBeInTheDocument()
-      expect(screen.getByText('预览档仅保留公式原图，点击升档重排识别 LaTeX')).toBeInTheDocument()
+      expect(screen.getByText('公式原图')).toBeInTheDocument()
       expect(screen.queryByText(/解析失败/)).not.toBeInTheDocument()
       const img = screen.getByRole('img', { name: '第 3 页公式原图' })
       expect(img.getAttribute('src')).toBe('folio://localhost/bk_1/images/page_2_eq_0.webp')
@@ -433,7 +443,7 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     expect(screen.getAllByTestId('epub-sandbox-iframe')).toHaveLength(1)
   })
 
-  it('normalizes legacy medium/high/xhigh tiers in LibraryView and ReaderView (P0-8)', () => {
+  it('shows reading progress without legacy technical badges in the library', () => {
     const legacyBook: BookRecord = { ...sampleBook, id: 'bk_legacy', parse_tier: 'xhigh' }
     render(
       <LibraryView
@@ -446,7 +456,8 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
         onOpenSettings={vi.fn()}
       />,
     )
-    expect(screen.getByText('advanced')).toBeInTheDocument()
+    expect(screen.getByText('第 3 / 15 页')).toBeInTheDocument()
+    expect(screen.queryByText('advanced')).not.toBeInTheDocument()
     expect(screen.queryByText('xhigh')).not.toBeInTheDocument()
   })
 
@@ -545,7 +556,7 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
     await waitFor(() => {
       expect(exportBtn).toBeDisabled()
     })
-    expect(screen.getByText('当前所选文档暂无摘录记录。')).toBeInTheDocument()
+    expect(screen.getByText('当前文档暂无摘录。')).toBeInTheDocument()
   })
 
   it('ReaderView syncs selectedTier on book switch and hides PDF-only controls for image books (U4)', async () => {
@@ -1497,9 +1508,22 @@ describe('Phase 2-4 Reader, Companion, Excerpts, EPUB & Dict flows', () => {
         onJumpToCitation={vi.fn()}
       />,
     )
-    const thinkingSelect = screen.getByRole('combobox', { name: '思考深度' })
+    const thinkingSelect = screen.getByRole('combobox', { name: '思考' })
     expect(thinkingSelect.className).toContain('h-7')
     expect(thinkingSelect.className).not.toContain('h-6')
+    expect(thinkingSelect).toHaveTextContent('思考：默认')
+    fireEvent.click(thinkingSelect)
+    expect(await screen.findByRole('option', { name: '思考：关闭' })).toBeInTheDocument()
+    const enabledOption = screen.getByRole('option', { name: '思考：开启' })
+    fireEvent.pointerDown(enabledOption)
+    fireEvent.mouseDown(enabledOption)
+    fireEvent.pointerUp(enabledOption)
+    fireEvent.mouseUp(enabledOption)
+    fireEvent.click(enabledOption)
+    expect(thinkingSelect).toHaveTextContent('思考：开启')
+    fireEvent.change(screen.getByLabelText('伴读提问输入'), { target: { value: '解释这句话' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送问题' }))
+    expect(onSend).toHaveBeenCalledWith('解释这句话', 'enabled')
 
     // User bubble displays quoted selected text & composer shows attached selection
     expect(screen.getByTestId('companion-message-selection')).toHaveTextContent(

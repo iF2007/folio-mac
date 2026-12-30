@@ -83,7 +83,7 @@ export function DictPopover({
 
       <div className="folio-scroll mt-2.5 max-h-56 overflow-y-auto text-xs leading-relaxed text-ink-secondary">
         {loading ? (
-          <p className="text-ink-muted">正在检索本地 .mdx 词典…</p>
+          <p className="text-ink-muted">正在查词…</p>
         ) : error ? (
           <p role="alert" className="text-amber-text">{error}</p>
         ) : result ? (
@@ -93,7 +93,7 @@ export function DictPopover({
           />
         ) : (
           <div className="space-y-2.5">
-            <p className="text-ink-muted">本地 .mdx 词典未命中「{query}」。默认不自动发起云端请求。</p>
+            <p className="text-ink-muted">本地词典未找到释义。</p>
             <Button
               size="sm"
               variant="secondary"

@@ -26,20 +26,21 @@ export function ExcerptsView({ excerpts, books, onJumpToExcerpt, onSaveNote, onD
   const [noteDraft, setNoteDraft] = useState('')
   const [pendingDelete, setPendingDelete] = useState<ExcerptRecord | null>(null)
 
-  const bookTitles = useMemo(() => new Map(books.map((b) => [b.id, b.title])), [books])
+  const booksById = useMemo(() => new Map(books.map((b) => [b.id, b])), [books])
+  const location = (exc: ExcerptRecord) => `第 ${exc.page_idx + 1} ${booksById.get(exc.book_id)?.file_format.toLowerCase() === 'epub' ? '章' : '页'}`
   const targetBookId = bookFilter === 'all' ? null : bookFilter
   const bookScopedCount = useMemo(
     () => (targetBookId ? excerpts.filter((e) => e.book_id === targetBookId).length : excerpts.length),
     [excerpts, targetBookId],
   )
-  const selectedBookTitle = targetBookId ? bookTitles.get(targetBookId) ?? targetBookId : null
+  const selectedBookTitle = targetBookId ? booksById.get(targetBookId)?.title ?? '所选文档' : null
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     return excerpts.filter((e) => (bookFilter === 'all' || e.book_id === bookFilter) && (!q
       || e.quote_text.toLowerCase().includes(q)
       || e.note_text.toLowerCase().includes(q)
-      || (bookTitles.get(e.book_id) ?? '').toLowerCase().includes(q)))
-  }, [excerpts, bookFilter, query, bookTitles])
+      || (booksById.get(e.book_id)?.title ?? '').toLowerCase().includes(q)))
+  }, [excerpts, bookFilter, query, booksById])
 
   const handleCopyQuote = async (text: string) => {
     try { await navigator.clipboard.writeText(text); toast.success('已复制摘录') } catch { toast.error('无法访问剪贴板') }
@@ -54,7 +55,7 @@ export function ExcerptsView({ excerpts, books, onJumpToExcerpt, onSaveNote, onD
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="space-y-1">
           <h1 className="text-lg font-semibold tracking-tight text-ink">摘录</h1>
-          <p className="text-xs text-ink-secondary tabular-nums">共 {excerpts.length} 条 · 每条绑定页码与归一化坐标，导出为 Markdown。</p>
+          {excerpts.length > 0 && <p className="text-xs text-ink-secondary tabular-nums">共 {excerpts.length} 条</p>}
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative">
@@ -75,17 +76,16 @@ export function ExcerptsView({ excerpts, books, onJumpToExcerpt, onSaveNote, onD
       {filtered.length === 0 ? (
         <EmptyState icon={<Highlighter className="h-5 w-5" aria-hidden="true" />}
           heading={excerpts.length === 0 ? '尚无摘录记录' : '无匹配摘录'}
-          description={excerpts.length === 0 ? emptyMeta.description : query.trim() ? `未找到包含「${query.trim()}」的摘录或备注。` : '当前所选文档暂无摘录记录。'}
-          details={excerpts.length === 0 ? emptyMeta.details : undefined}
-          actions={<Button variant="secondary" onClick={onOpenReader}>{emptyMeta.actionLabel}</Button>} />
+          description={excerpts.length === 0 ? emptyMeta.description : query.trim() ? '清除搜索或更换文档。' : '当前文档暂无摘录。'}
+          actions={excerpts.length === 0 ? <Button variant="secondary" onClick={onOpenReader}>{emptyMeta.actionLabel}</Button> : undefined} />
       ) : (
         <div className="space-y-2.5">
           {filtered.map((exc) => (
             <article key={exc.id} data-testid={`excerpt-item-${exc.id}`} className="rounded-lg border border-hairline bg-surface p-3">
               <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5">
                 <div className="flex min-w-0 items-center gap-2">
-                  <Badge tone="amber">第 {exc.page_idx + 1} 页</Badge>
-                  <span className="truncate text-xs font-medium text-ink-secondary">{bookTitles.get(exc.book_id) ?? exc.book_id}</span>
+                  <Badge tone="amber">{location(exc)}</Badge>
+                  <span className="truncate text-xs font-medium text-ink-secondary">{booksById.get(exc.book_id)?.title ?? '文档'}</span>
                 </div>
                 <div className="flex items-center gap-1">
                   <Button size="sm" variant="ghost" onClick={() => onJumpToExcerpt(exc)}><ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />定位原文</Button>
@@ -117,7 +117,7 @@ export function ExcerptsView({ excerpts, books, onJumpToExcerpt, onSaveNote, onD
       )}
 
       <ConfirmDialog open={Boolean(pendingDelete)} onOpenChange={(open) => { if (!open) setPendingDelete(null) }}
-        title="确认删除摘录？" description={pendingDelete ? `将永久删除第 ${pendingDelete.page_idx + 1} 页的这条摘录及备注。` : ''}
+        title="确认删除摘录？" description={pendingDelete ? `将永久删除${location(pendingDelete)}的这条摘录及备注。` : ''}
         confirmLabel="删除摘录" cancelLabel="保留" onConfirm={() => { if (pendingDelete) onDeleteExcerpt(pendingDelete.id) }} />
     </section>
   )

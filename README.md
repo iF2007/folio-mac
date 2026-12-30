@@ -95,7 +95,7 @@ The [OCR benchmark](docs/OCR_BENCHMARK.md) records the `v0.1.1-alpha.5` manual r
    xattr -cr /Applications/Folio.app
    ```
 
-3. With the default OvisOCR route, Folio opens **资源库**. Its OCR status prompt links to setup when local weights or `llama-server` are missing. If you select MinerU and it needs setup, **准备本地解析** guides you through the Python environment and model pack.
+3. With the default OvisOCR route, Folio opens **资源库** and offers a setup link when the OCR model is missing. If you select MinerU and it needs setup, **配置 MinerU** guides you through installing MinerU and downloading models.
 
 ## Daily usage and shortcuts
 
@@ -121,7 +121,7 @@ The [OCR benchmark](docs/OCR_BENCHMARK.md) records the `v0.1.1-alpha.5` manual r
   - `4` `ManagedLocal` packs: `OvisOCR3-GGUF` (`702.5 MiB` `Q4_K_M` + `mmproj-bf16`, optional `Q8_0`), `MinerU-4.5_models_onnx` (`433 MB`), `MinerU-4.5_models_torch` (`412 MB`), `MinerU2.5-Pro-2605-1.2B-GGUF` (`1.24 GB`).
   - `1` `ExternalRuntime` pack: `tencent/Hy-MT3-1.8B-GGUF` (`1.91 GB`, downloaded in-app for external `llama-server`).
   - `5` `Unsupported` entries with setup hints.
-- **Mirrors and templates**: Downloads default to `Hugging Face` (`hf-mirror` -> `ModelScope` -> `本地离线`) with strict no-fallback on failure; MinerU installation defaults to `Aliyun` PyPI (`Tsinghua TUNA`, `PyPI Official` selectable). Engine defaults live in [`config/folio.yaml`](config/folio.yaml).
+- **Download sources**: Model downloads default to `Hugging Face`. You can select `hf-mirror`, `ModelScope`, or `仅本地文件`. MinerU installation uses the selected PyPI mirror and defaults to Aliyun. Engine defaults live in [`config/folio.yaml`](config/folio.yaml).
 
 ## Installer size snapshot (`v0.1.1-alpha.5`)
 

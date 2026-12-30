@@ -13,10 +13,10 @@ export interface ProxySettingsCardProps {
   onDeleteProxyPassword: () => void | Promise<void>
 }
 
-const PROXY_MODE_OPTIONS: ReadonlyArray<{ id: ProxyMode; label: string; hint: string }> = [
-  { id: 'direct', label: '直连', hint: '不经过任何代理，忽略系统环境变量。' },
-  { id: 'system', label: '系统代理', hint: '自动跟随 macOS 系统代理与环境变量设置。' },
-  { id: 'custom', label: '自定义代理', hint: '统一路由在线模型 API、模型下载与 Google 翻译流量。' },
+const PROXY_MODE_OPTIONS: ReadonlyArray<{ value: ProxyMode; label: string }> = [
+  { value: 'direct', label: '直连' },
+  { value: 'system', label: '系统代理' },
+  { value: 'custom', label: '自定义代理' },
 ]
 const PROXY_PROTOCOL_OPTIONS: ReadonlyArray<{ value: CustomProxyProtocol; label: string }> = [
   { value: 'http', label: 'HTTP' }, { value: 'socks5', label: 'SOCKS5' },
@@ -73,7 +73,6 @@ export function ProxySettingsCard({ proxy, passwordConfigured, saving = false, o
   const normalizedUsername = username.trim() || null
   const isDirty = mode !== proxy.mode || protocol !== proxy.protocol || host.trim() !== proxy.host.trim()
     || (parseStrictPort(portText) ?? -1) !== proxy.port || normalizedUsername !== (proxy.username?.trim() || null)
-  const activeModeMeta = PROXY_MODE_OPTIONS.find((item) => item.id === mode)
 
   const handleSelectMode = (nextMode: ProxyMode) => {
     setMode(nextMode); setValidationError(null)
@@ -99,17 +98,16 @@ export function ProxySettingsCard({ proxy, passwordConfigured, saving = false, o
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
           <Globe className="h-3.5 w-3.5 text-accent-blue" aria-hidden="true" />
-          <h2 className="text-xs font-semibold text-ink">应用全局代理</h2>
-          <Badge tone={mode === 'custom' ? 'blue' : 'neutral'} data-testid="proxy-mode-badge">{activeModeMeta?.label}</Badge>
+          <h2 className="text-xs font-semibold text-ink">应用代理</h2>
         </div>
-        <SegmentedControl value={mode} onValueChange={handleSelectMode} options={PROXY_MODE_OPTIONS.map((o) => ({ value: o.id, label: o.label }))}
+        <SegmentedControl value={mode} onValueChange={handleSelectMode} options={PROXY_MODE_OPTIONS}
           ariaLabel="代理模式" size="sm" disabled={saving} testIdPrefix="proxy-mode" />
       </div>
 
       {mode === 'custom' && (
         <div className="space-y-3 rounded-md border border-hairline bg-surface-elevated p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-medium text-ink">代理协议与地址</span>
+            <span className="text-xs font-medium text-ink">代理协议</span>
             <SegmentedControl value={protocol} onValueChange={(next) => { setProtocol(next); setValidationError(null) }}
               options={PROXY_PROTOCOL_OPTIONS} ariaLabel="自定义代理协议" size="sm" disabled={saving} testIdPrefix="proxy-protocol" />
           </div>
@@ -129,7 +127,7 @@ export function ProxySettingsCard({ proxy, passwordConfigured, saving = false, o
 
           <div className="grid items-start gap-3 md:grid-cols-2">
             <LabeledInput id="proxy-username-input" label="用户名（可选）" value={username} testId="proxy-username-input"
-              placeholder="无鉴权可留空" inputClassName="bg-surface" onChange={setUsername} />
+              inputClassName="bg-surface" onChange={setUsername} />
             <div className="space-y-1.5 text-xs">
               <div className="flex h-5 items-center justify-between gap-2">
                 <label htmlFor={`secret-${PROXY_PASSWORD_SECRET_ID}`} className="text-ink-secondary">密码（可选，加密存储）</label>
@@ -140,7 +138,7 @@ export function ProxySettingsCard({ proxy, passwordConfigured, saving = false, o
               <div className="flex items-center gap-1.5">
                 <input id={`secret-${PROXY_PASSWORD_SECRET_ID}`} type="password" value={passwordDraft} onChange={(e) => setPasswordDraft(e.target.value)}
                   onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); if (!e.nativeEvent.isComposing && e.keyCode !== 229) void handleSavePassword() } }}
-                  placeholder="写入本地安全库，不以明文保存在设置文件" data-testid="proxy-password-input"
+                  data-testid="proxy-password-input"
                   className="h-8 min-w-0 flex-1 rounded-md border border-hairline bg-surface px-2.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none" />
                 <Button type="button" size="md" variant="secondary" disabled={!passwordDraft.trim() || saving || savingPassword} data-testid="proxy-password-save" onClick={() => void handleSavePassword()}>
                   <Check className="h-3.5 w-3.5" aria-hidden="true" /><span>保存密码</span>
@@ -158,9 +156,9 @@ export function ProxySettingsCard({ proxy, passwordConfigured, saving = false, o
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-2.5">
             <span className="text-[11px] text-ink-muted">
-              {isDirty ? <span className="font-medium text-amber-text">有未保存代理修改</span> : '本地回环地址（127.0.0.1 / localhost / ::1）始终直连。'}
+              {isDirty ? <span className="font-medium text-amber-text">有未保存的修改</span> : '本机回环地址始终直连。'}
             </span>
-            <Button type="button" size="sm" variant={isDirty ? 'default' : 'secondary'} disabled={saving} data-testid="proxy-save-btn" onClick={handleApplyProxy}>应用代理</Button>
+            <Button type="button" size="sm" variant={isDirty ? 'default' : 'secondary'} disabled={saving} data-testid="proxy-save-btn" onClick={handleApplyProxy}>保存代理</Button>
           </div>
         </div>
       )}

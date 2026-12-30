@@ -24,15 +24,12 @@ function clickSelectOption(option: HTMLElement) {
 
 function Harness() {
   const [offlineLock, setOfflineLock] = useState(false)
-  const [cloudCount, setCloudCount] = useState(0)
   return (
     <TooltipProvider>
       <span data-testid="harness-lock">{offlineLock ? 'locked' : 'unlocked'}</span>
-      <span data-testid="harness-cloud">{cloudCount}</span>
       <ServiceHub
         offlineLock={offlineLock}
         onOfflineLockChange={setOfflineLock}
-        onActiveCloudCountChange={setCloudCount}
       />
     </TooltipProvider>
   )
@@ -164,7 +161,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     ])
   })
 
-  it('orders model download sources as Hugging Face -> hf-mirror -> ModelScope -> 本地离线 with Hugging Face default', () => {
+  it('orders download sources and labels local-only files separately from the offline preset', () => {
     expect(MODEL_SOURCE_META.map((m) => m.id)).toEqual([
       'huggingface',
       'hf_mirror',
@@ -175,13 +172,13 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       'Hugging Face',
       'hf-mirror',
       'ModelScope',
-      '本地离线',
+      '仅本地文件',
     ])
 
     render(<Harness />)
     const group = screen.getByRole('group', { name: SERVICE_HUB_COPY.modelSourceTitle })
     const buttons = Array.from(group.querySelectorAll('button')).map((b) => b.textContent)
-    expect(buttons).toEqual(['Hugging Face', 'hf-mirror', 'ModelScope', '本地离线'])
+    expect(buttons).toEqual(['Hugging Face', 'hf-mirror', 'ModelScope', '仅本地文件'])
     expect(screen.getByTestId('overview-model-source-huggingface')).toHaveAttribute(
       'aria-pressed',
       'true',
@@ -203,26 +200,34 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(screen.getByTestId('preset-hybrid_fast')).toBeInTheDocument()
     expect(screen.getByTestId('preset-cloud_lite')).toBeInTheDocument()
     expect(screen.getByTestId('preset-custom')).toBeInTheDocument()
-    expect(screen.getByText(/全本地执行/)).toBeInTheDocument()
+    expect(screen.getByTestId('preset-local_offline')).toHaveTextContent('开启离线锁')
+    expect(screen.getByTestId('preset-hybrid_fast')).toHaveTextContent('关闭离线锁')
+    expect(screen.getByTestId('preset-cloud_lite')).toHaveTextContent('关闭离线锁')
 
-    // Default hybrid_fast uses OvisOCR 3.0 Q4 (1,260 MB) + omlx (256) + mdx (24) = 1.5 GB
-    expect(screen.getByTestId('harness-cloud')).toHaveTextContent('0')
     expect(screen.getByTestId('harness-lock')).toHaveTextContent('unlocked')
+    expect(screen.getByRole('switch', { name: '切换离线锁' })).toHaveAttribute('aria-checked', 'false')
+    const memoryValue = screen.getByTestId('memory-budget-value')
+    expect(memoryValue.closest('details')).not.toHaveAttribute('open')
+    expect(memoryValue).not.toBeVisible()
+    fireEvent.click(screen.getByText('内存与运行状态'))
+    expect(memoryValue).toBeVisible()
+    // Default hybrid_fast uses OvisOCR 3.0 Q4 (1,260 MB) + omlx (256) + mdx (24) = 1.5 GB
     expect(screen.getByTestId('memory-budget-value')).toHaveTextContent('1.5 / 16.0 GB')
 
     fireEvent.click(screen.getByTestId('preset-local_offline'))
     await waitFor(() => {
       expect(screen.getByTestId('harness-lock')).toHaveTextContent('locked')
-      expect(screen.getByTestId('harness-cloud')).toHaveTextContent('0')
+      expect(screen.getByRole('switch', { name: '切换离线锁' })).toHaveAttribute('aria-checked', 'true')
       expect(screen.getByTestId('memory-budget-value')).toHaveTextContent('3.4 / 16.0 GB')
     })
 
     fireEvent.click(screen.getByTestId('preset-cloud_lite'))
     await waitFor(() => {
       expect(screen.getByTestId('harness-lock')).toHaveTextContent('unlocked')
-      expect(screen.getByTestId('harness-cloud')).toHaveTextContent('5')
       expect(screen.getByTestId('memory-budget-value')).toHaveTextContent('0.0 / 16.0 GB')
     })
+    fireEvent.click(screen.getByTestId('settings-tab-routing'))
+    expect(screen.getByLabelText('OCR / 文档解析运行位置')).toHaveTextContent('云端')
   })
 
   it('renders all 8 capability routing rows with editable model inputs', () => {
@@ -263,7 +268,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(screen.queryByTestId('overview-ocr-engine-card')).not.toBeInTheDocument()
   })
 
-  it('renders purpose-first non-duplicated provider sidebar groups, read-only model path, hidden concrete files, and google_translate no-key badge', () => {
+  it('groups providers by purpose, keeps a read-only model directory, and shows only relevant controls', () => {
     render(<Harness />)
     fireEvent.click(screen.getByTestId('settings-tab-providers'))
 
@@ -297,9 +302,8 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(screen.queryByTestId('provider-tab-mineru_local')).not.toBeInTheDocument()
     expect(screen.queryByTestId('provider-tab-deepseek')).not.toBeInTheDocument()
 
-    // Back to all: local OCR sidebar orders OvisOCR 3.0 first, MinerU 4.5.6 second (fallback), and exposes 3-state legend
+    // Back to all: local OCR sidebar orders OvisOCR 3.0 first, MinerU 4.5.6 second (fallback)
     fireEvent.click(screen.getByTestId('purpose-filter-all'))
-    expect(screen.getByTestId('provider-status-legend')).toBeInTheDocument()
     const localOcrTabs = Array.from(
       screen.getByTestId('provider-group-items-local_ocr').querySelectorAll('[role="tab"]'),
     ).map((el) => el.getAttribute('data-testid'))
@@ -311,6 +315,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     const readOnlyDir = screen.getByTestId('readonly-model-dir')
     expect(readOnlyDir).toHaveTextContent(DEFAULT_MODEL_DIR)
     expect(readOnlyDir.tagName).toBe('CODE')
+    expect(screen.getByText('模型目录')).toBeInTheDocument()
     expect(screen.getByTestId('mineru-service-controls')).toBeInTheDocument()
     expect(screen.queryByRole('textbox', { name: SERVICE_HUB_COPY.modelDirLabel })).not.toBeInTheDocument()
 
@@ -330,7 +335,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       screen.queryByTestId('download-model-google/embeddinggemma-2'),
     ).not.toBeInTheDocument()
     fireEvent.click(screen.getByTestId('model-source-hf_mirror'))
-    expect(screen.getByText(SERVICE_HUB_COPY.hfMirrorEnvHint)).toBeInTheDocument()
+    expect(screen.queryByText(/HF_ENDPOINT|HF_HUB_DISABLE_XET/)).not.toBeInTheDocument()
 
     // Back to mineru_local & local offline disables download buttons and renders disabled reason InfoHint
     fireEvent.click(screen.getByTestId('provider-tab-mineru_local'))
@@ -355,9 +360,9 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       screen.getByPlaceholderText(SERVICE_HUB_COPY.providerPinPlaceholder),
     ).toBeInTheDocument()
 
-    // Google Translate -> no API key badge, no API Key input
+    // Google Translate names the keyless service in the list and has no API Key input
     fireEvent.click(screen.getByTestId('provider-tab-google_translate'))
-    expect(screen.getByTestId('no-api-key-badge')).toHaveTextContent(SERVICE_HUB_COPY.noApiKeyRequired)
+    expect(screen.getByTestId('provider-tab-google_translate')).toHaveTextContent('免 API Key')
     expect(screen.queryByPlaceholderText(SERVICE_HUB_COPY.apiKeyPlaceholder)).not.toBeInTheDocument()
 
     // Custom local gateway exposes protocol, reasoning level selector, model input, headers, extra_body, without model storage
@@ -640,9 +645,9 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
         })
       })
 
-      // Pick a model from fetched pills, then verify manual override works too
-      const pill = await screen.findByRole('button', { name: 'qwen3-8b' })
-      fireEvent.click(pill)
+      // Pick a fetched model, then verify manual override works too.
+      fireEvent.click(await screen.findByTestId('custom-gateway-model-select'))
+      clickSelectOption(await screen.findByRole('option', { name: 'qwen3-8b' }))
       expect(screen.getByTestId('custom-gateway-model-input')).toHaveValue('qwen3-8b')
 
       fireEvent.change(screen.getByTestId('custom-gateway-model-input'), {
@@ -652,6 +657,8 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       // Select Reasoning Level (`xhigh`) on custom_local
       fireEvent.click(screen.getByTestId('custom-local-reasoning-level-select'))
       clickSelectOption(await screen.findByRole('option', { name: 'xhigh · 超高推理' }))
+      expect(screen.getByText('可用强度取决于模型。')).toBeVisible()
+      expect(screen.queryByText(/注入 reasoning_effort/)).not.toBeInTheDocument()
 
       // Save configuration
       fireEvent.click(screen.getByRole('button', { name: SERVICE_HUB_COPY.saveConfig }))
@@ -740,7 +747,6 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
 
     function DesktopHarness() {
       const [lock, setLock] = useState(false)
-      const [, setCloud] = useState(0)
       return (
         <TooltipProvider>
           <ServiceHub
@@ -750,7 +756,6 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
               setLock(v)
             }}
             onOfflineLockSync={setLock}
-            onActiveCloudCountChange={setCloud}
           />
         </TooltipProvider>
       )
@@ -838,7 +843,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(modelSourceHost('hf_mirror')).toBe('hf-mirror.com')
     expect(modelSourceHost('modelscope')).toBe('modelscope.cn')
     expect(STATUS_COPY.offlineBlocked(modelSourceHost('hf_mirror'))).toBe(
-      '严格离线锁已开启，已阻止请求 hf-mirror.com。',
+      '离线锁已开启，无法连接 hf-mirror.com。',
     )
   })
 
@@ -880,6 +885,10 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     fireEvent.click(screen.getByTestId('settings-tab-advanced'))
 
     const concurrentInput = screen.getByLabelText('并发窗口数') as HTMLInputElement
+    expect(concurrentInput.closest('details')).not.toHaveAttribute('open')
+    expect(concurrentInput).not.toBeVisible()
+    fireEvent.click(screen.getByText('本地性能调参'))
+    expect(concurrentInput).toBeVisible()
     expect(concurrentInput.min).toBe('1')
     expect(concurrentInput.max).toBe('2')
     fireEvent.change(concurrentInput, { target: { value: '4' } })
@@ -904,15 +913,12 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     fireEvent.blur(windowInput)
     expect(windowInput.value).toBe('64')
 
-    // Modifying VLM idle unload seconds shows auto-save badge and immediately reflects in Overview tab
+    // Modifying VLM idle unload seconds acknowledges the save.
     const vlmIdleInput = screen.getByLabelText('VLM 空闲卸载（秒）') as HTMLInputElement
     fireEvent.change(vlmIdleInput, { target: { value: '240' } })
     fireEvent.blur(vlmIdleInput)
     expect(vlmIdleInput.value).toBe('240')
-    expect(screen.getByTestId('settings-autosave-status')).toHaveTextContent('已自动保存并生效')
-
-    fireEvent.click(screen.getByTestId('settings-tab-overview'))
-    expect(screen.getByText(/VLM 空闲 240 秒卸载/)).toBeInTheDocument()
+    expect(screen.getByTestId('settings-autosave-status')).toHaveTextContent(/^已更新预览$/)
   })
 
   it('calls backend openModelDir for ~/ paths, persists pypi_mirror, and keeps MinerU badge compact (B4, B8, B13)', async () => {
@@ -962,6 +968,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       fireEvent.click(screen.getByTestId('overview-pypi-mirror-tsinghua'))
       await waitFor(() => {
         expect(spySetPypi).toHaveBeenCalledWith('tsinghua')
+        expect(screen.getByTestId('settings-autosave-status')).toHaveTextContent(/^已保存$/)
       })
 
       // B13 + B8: MinerU lifecycle controls & open_model_dir are inside mineru_local editor in providers tab
@@ -970,16 +977,16 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       await waitFor(() => {
         expect(screen.getByTestId('mineru-status-detail')).toHaveTextContent(longErr)
       })
-      expect(screen.getByTestId('mineru-status-badge')).toHaveTextContent('未启动')
+      expect(screen.getByTestId('mineru-status-badge')).toHaveTextContent('不可用')
 
       fireEvent.click(screen.getByRole('button', { name: '打开模型目录' }))
       await waitFor(() => {
         expect(spyOpenModelDir).toHaveBeenCalledTimes(1)
       })
 
-      // U2: Advanced tuning title reflects live device_profile and separates global vs MinerU tuning
+      // U2: Advanced tuning keeps the global and MinerU controls available behind the disclosure.
       fireEvent.click(screen.getByTestId('settings-tab-advanced'))
-      expect(screen.getByText('本地内存与引擎性能调参（Apple M5 16GB）')).toBeInTheDocument()
+      fireEvent.click(screen.getByText('本地性能调参'))
       expect(screen.getByTestId('global-memory-tuning')).toBeInTheDocument()
       expect(screen.getByTestId('mineru-scoped-tuning')).toBeInTheDocument()
     } finally {
@@ -1293,7 +1300,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     })
   })
 
-  it('renders OvisOCR 3.0 zero-friction card without API key clutter, shows OvisOCR3-GGUF download/Finder controls, and lights up ready dot when installed', async () => {
+  it('distinguishes downloaded and configured providers from selected and running providers', async () => {
     const { FALLBACK_PRESETS, FALLBACK_MODELS } = await import('./defaults')
     const { ipc, isOvisOcrModelId } = await import('@/lib/ipc')
 
@@ -1335,10 +1342,13 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       translator_idle_unload_secs: 180,
       summary: 'ok',
     })
-    const spySecrets = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([])
+    const spySecrets = vi.spyOn(ipc, 'getSecretStatus').mockResolvedValue([
+      { key_id: 'openai', configured: true },
+      { key_id: 'textin_secret', configured: true },
+    ])
     const spyHealth = vi.spyOn(ipc, 'checkMineruHealth').mockResolvedValue({
-      reachable: false,
-      status: 'stopped',
+      reachable: true,
+      status: 'running',
       endpoint: 'http://127.0.0.1:8000/v1',
     })
     const spyReveal = vi
@@ -1357,7 +1367,6 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
             initialTab="providers"
             initialProviderId="ovis_ocr3"
             onOfflineLockChange={vi.fn()}
-            onActiveCloudCountChange={vi.fn()}
           />
         </TooltipProvider>,
       )
@@ -1366,9 +1375,8 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
         expect(screen.getByTestId('provider-editor-ovis_ocr3')).toBeInTheDocument()
       })
       expect(screen.getByTestId('local-vlm-ocr-summary')).toBeInTheDocument()
-      expect(screen.getByTestId('no-api-key-badge')).toHaveTextContent(
-        SERVICE_HUB_COPY.noApiKeyRequired,
-      )
+      expect(screen.getByTestId('provider-tab-ovis_ocr3')).toHaveTextContent('已选用 · 未下载')
+      expect(screen.getByTestId('provider-tab-ovis_ocr3')).not.toHaveTextContent('运行中')
       expect(screen.queryByPlaceholderText(SERVICE_HUB_COPY.apiKeyPlaceholder)).not.toBeInTheDocument()
       expect(screen.queryByTestId('custom-gateway-config')).not.toBeInTheDocument()
       expect(screen.getByTestId('readonly-model-dir')).toHaveTextContent(DEFAULT_MODEL_DIR)
@@ -1390,7 +1398,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
 
       firstRender.unmount()
 
-      // Installed state: active solid dot when routed & installed; ready hollow ring when installed but not routed
+      // OvisOCR is now downloaded. Only MinerU reports a healthy local service.
       render(
         <TooltipProvider>
           <ServiceHub
@@ -1398,20 +1406,20 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
             initialTab="providers"
             initialProviderId="ovis_ocr3"
             onOfflineLockChange={vi.fn()}
-            onActiveCloudCountChange={vi.fn()}
           />
         </TooltipProvider>,
       )
 
       const revealBtn = await screen.findByTestId('reveal-model-OvisOCR3-GGUF')
       const ovisTab = screen.getByTestId('provider-tab-ovis_ocr3')
-      expect(ovisTab).toHaveAttribute('data-provider-state', 'active')
-      expect(ovisTab.querySelector('.bg-status-ok')).not.toBeNull()
-      // Unrouted local MinerU shows unconfigured; routed ovis_ocr3 shows active
-      expect(screen.getByTestId('provider-tab-mineru_local')).toHaveAttribute('data-provider-state', 'unconfigured')
-      // Google Translate (keyless, not routed by default) shows ready hollow ring
-      expect(screen.getByTestId('provider-tab-google_translate')).toHaveAttribute('data-provider-state', 'ready')
-      expect(screen.getByTestId('provider-dot-google_translate').className).toContain('border-status-ok')
+      expect(ovisTab).toHaveTextContent('已选用 · 本地已有')
+      expect(ovisTab).not.toHaveTextContent('运行中')
+      await waitFor(() => {
+        expect(screen.getByTestId('provider-tab-mineru_local')).toHaveTextContent('运行中')
+        expect(screen.getByTestId('provider-tab-mineru_local')).not.toHaveTextContent('已选用')
+        expect(screen.getByTestId('provider-tab-openai')).toHaveTextContent('已配置')
+        expect(screen.getByTestId('provider-tab-textin')).toHaveTextContent('未配置')
+      })
 
       fireEvent.click(revealBtn)
       await waitFor(() => {
@@ -1643,6 +1651,10 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
       expect(screen.getByTestId('active-ocr-engine-no-knobs')).toBeInTheDocument()
       expect(screen.getByTestId('global-guardrails-config')).toBeInTheDocument()
       expect(screen.getByTestId('translation-target-lang-select')).toBeInTheDocument()
+      expect(screen.getByLabelText('本地模型不可用时')).toHaveTextContent('仅本地回退')
+      expect(screen.getByText('用于问答和翻译。')).toBeVisible()
+      fireEvent.click(screen.getByLabelText('本地模型不可用时'))
+      expect(await screen.findByRole('option', { name: '询问后使用云端' })).toBeVisible()
       expect(screen.getByRole('switch', { name: '引用编号硬校验' })).toBeInTheDocument()
       expect(screen.getByRole('switch', { name: '翻译 LaTeX 公式保护' })).toBeInTheDocument()
     } finally {
@@ -1745,7 +1757,6 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
             initialTab="providers"
             initialProviderId="ovis_ocr3"
             onOfflineLockChange={vi.fn()}
-            onActiveCloudCountChange={vi.fn()}
             onModelsChanged={onModelsChanged}
           />
         </TooltipProvider>,
@@ -1813,7 +1824,6 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
           offlineLock={true}
           initialTab="routing"
           onOfflineLockChange={vi.fn()}
-          onActiveCloudCountChange={vi.fn()}
         />
       </TooltipProvider>,
     )
@@ -1973,7 +1983,6 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
             offlineLock={false}
             initialTab="providers"
             onOfflineLockChange={vi.fn()}
-            onActiveCloudCountChange={vi.fn()}
             onProvidersChanged={onProvidersChanged}
           />
         </TooltipProvider>,
@@ -2135,12 +2144,12 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(await screen.findByTestId('route-ovis-quant-hint')).toBeInTheDocument()
 
     // Spot-check hint copy stays accurate and concise
-    expect(LOCAL_MODEL_PREP_HINTS.ovis_ocr3).toContain('5–10 秒')
-    expect(LOCAL_MODEL_PREP_HINTS.mineru_local).toContain('10–15 秒')
-    expect(LOCAL_MODEL_PREP_HINTS.llama_cpp).toContain('2–5 秒')
+    expect(LOCAL_MODEL_PREP_HINTS.ovis_ocr3).toContain('按需加载')
+    expect(LOCAL_MODEL_PREP_HINTS.mineru_local).toContain('启动 MinerU')
+    expect(LOCAL_MODEL_PREP_HINTS.llama_cpp).toContain('通过 llama-server 加载')
     expect(MODEL_VARIANT_HINTS.mineruSmall).toContain('ONNX')
-    expect(MODEL_VARIANT_HINTS.ovisQuant).toContain('Q4_K_M')
-    expect(MODEL_VARIANT_HINTS.hyMt3).toContain('Q8_0')
+    expect(MODEL_VARIANT_HINTS.ovisQuant).toContain('Q4 为默认')
+    expect(MODEL_VARIANT_HINTS.hyMt3).toContain('内存不足')
 
     // Standalone ProviderEditor sanity check for OvisOCR3-GGUF hint
     const ovisProvider = FALLBACK_PROVIDERS.find((p) => p.id === 'ovis_ocr3')!

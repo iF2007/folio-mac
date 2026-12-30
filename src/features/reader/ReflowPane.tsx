@@ -74,10 +74,7 @@ function FormulaBlock({
   const [showOriginalImage, setShowOriginalImage] = useState(false)
 
   if (!normalizedLatex || !rendered?.ok || showOriginalImage) {
-    const notice = !normalizedLatex
-      ? canUpgrade ? '预览档仅保留公式原图，点击升档重排识别 LaTeX' : '当前引擎未返回该公式的 LaTeX，已保留公式原图。'
-      : rendered?.ok ? `第 ${pageIdx + 1} 页公式原图预览。`
-        : canUpgrade ? `第 ${pageIdx + 1} 页公式解析失败，已显示原图。可点击「升档重排」。` : `第 ${pageIdx + 1} 页公式解析失败，已显示原图。可在工具栏重新解析当前页。`
+    const notice = normalizedLatex && !rendered?.ok ? '公式无法显示' : '公式原图'
     return (
       <div data-testid={!normalizedLatex ? 'formula-image-only' : undefined} className="space-y-2 rounded-md border border-amber-highlight/40 bg-amber-soft px-3 py-2.5 text-xs">
         <p className="text-ink">{notice}</p>
@@ -191,8 +188,9 @@ export function ReflowPane({
 }: ReflowPaneProps) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const requestedTranslateRef = useRef(new Map<string, string>())
+  const pageIdx = blocks[0]?.page_idx
 
-  useEffect(() => { requestedTranslateRef.current = new Map() }, [bookId, translationTargetLang, translationRouteKey])
+  useEffect(() => { requestedTranslateRef.current = new Map() }, [bookId, pageIdx, translationTargetLang, translationRouteKey])
 
   const baseHeights = useMemo(() => blocks.map((b) => estimateBlockHeightPx(parseBboxOrDefault(b.bbox_json), b.block_type)), [blocks])
   const blockIndexById = useMemo(() => new Map(blocks.map((b, i) => [b.id, i])), [blocks])
@@ -302,8 +300,8 @@ export function ReflowPane({
                   <div data-testid={`translation-block-${block.id}`} className={cn('mt-2 rounded border-l-2 py-1 pl-3 text-[0.94em] transition-colors', isActive ? 'border-amber-highlight bg-amber-soft/70 text-ink' : 'border-accent-blue/60 bg-surface/60 text-ink-secondary')}>
                     <div className="mb-0.5 flex items-center gap-1.5 text-[10px] text-ink-muted">
                       <Languages className="h-3 w-3" aria-hidden="true" />
-                      <span>{tr.from_cache ? '缓存译文' : '实时译文'}</span>
-                      {tr.shield_fallback && <Badge tone="amber">公式保护已回退原文</Badge>}
+                      <span>译文</span>
+                      {tr.shield_fallback && <Badge tone="amber">公式保留原文</Badge>}
                     </div>
                     <p className="whitespace-pre-wrap">{tr.translated_text}</p>
                   </div>

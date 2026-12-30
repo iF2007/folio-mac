@@ -270,8 +270,6 @@ export function buildRouteTargetOptions(
   return { hasLocal, hasCloud, cloudDisabled, options }
 }
 
-export { computeActiveCloudCount } from '@/lib/ipc'
-
 export function computeDynamicMemoryMb(config: ServiceHubConfig, providers: ProviderProfile[]): { naiveMb: number; peakMb: number; mutualExcluded: boolean } {
   const map = new Map(providers.map((p) => [p.id, p]))
   const chat = config.routes.find((r) => r.capability === 'chat')

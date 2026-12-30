@@ -31,17 +31,17 @@ export function CustomCloudGatewayFields({
       <div className={cn('grid items-start gap-2.5 sm:grid-cols-2', showBaseUrl && 'lg:grid-cols-3')}>
         <LabeledInput
           id={`${idPrefix}-name`} label="网关名称" value={name} onChange={onNameChange} mono={false}
-          placeholder={isCreate ? '例如：公司 OpenAI 网关' : '例如：公司网关 / 自建 One API'}
+          placeholder="公司网关"
           testId={isCreate ? 'new-cloud-gw-name' : 'custom-cloud-name-input'}
         />
         {showBaseUrl && (
           <LabeledInput
-            id={`${idPrefix}-url`} label="接口地址（Base URL）" value={baseUrl} onChange={(v) => onBaseUrlChange?.(v)}
+            id={`${idPrefix}-url`} label="接口地址" value={baseUrl} onChange={(v) => onBaseUrlChange?.(v)}
             placeholder="https://gateway.example.com/v1" testId="new-cloud-gw-url"
           />
         )}
         <div className="space-y-1.5 text-xs">
-          <span className="flex h-5 items-center text-ink-secondary">{isCreate ? '协议' : '供应商协议'}</span>
+          <span className="flex h-5 items-center text-ink-secondary">供应商协议</span>
           <div className="flex h-8 items-center">
             <SegmentedControl
               value={protocol} onValueChange={onProtocolChange} size="sm"
@@ -56,7 +56,7 @@ export function CustomCloudGatewayFields({
       </div>
 
       <div className="space-y-1.5 text-xs">
-        <span className="block text-ink-secondary">{isCreate ? '能力标签（按需勾选）' : '支持的能力标签（可多选）'}</span>
+        <span className="block text-ink-secondary">支持的功能</span>
         <div className="flex flex-wrap gap-1.5">
           {CUSTOM_CLOUD_CAPABILITY_OPTIONS.map((cap) => {
             const checked = capabilities.includes(cap)
@@ -74,13 +74,12 @@ export function CustomCloudGatewayFields({
 
       <div className="grid items-start gap-2.5 sm:grid-cols-2">
         <LabeledInput
-          id={`${idPrefix}-models`} label={isCreate ? '默认模型（逗号分隔，可选）' : '预置模型列表（逗号分隔，可选）'}
+          id={`${idPrefix}-models`} label="模型列表（可选，用逗号分隔）"
           value={modelsText} onChange={onModelsTextChange} placeholder="gpt-4.1-mini, text-embedding-3-small"
           testId={isCreate ? 'new-cloud-gw-models' : 'custom-cloud-models-input'}
         />
         <LabeledInput
-          id={`${idPrefix}-notes`} label={isCreate ? '备注（可选）' : '备注说明（可选）'} value={notes} onChange={onNotesChange} mono={false}
-          placeholder={isCreate ? '例如：内部代理网关' : '例如：中转 API，支持问答与向量'}
+          id={`${idPrefix}-notes`} label="备注（可选）" value={notes} onChange={onNotesChange} mono={false}
           testId={isCreate ? 'new-cloud-gw-notes' : 'custom-cloud-notes-input'}
         />
       </div>

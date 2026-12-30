@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { useState } from 'react'
+import { toast } from 'sonner'
 import { describe, expect, it, vi } from 'vitest'
 import App from '@/App'
 import { ExcerptsView } from '@/features/excerpts/ExcerptsView'
@@ -301,6 +302,7 @@ function mockDesktopApp(books: BookRecord[], hub = structuredClone(FALLBACK_PRES
   vi.spyOn(ipc, 'getSetupStatus').mockResolvedValue(makeSetupStatus({ packChoice: 'recommended', mineruFound: true, onnxInstalled: true, ggufInstalled: true, showSetup: false }))
   vi.spyOn(ipc, 'listParseJobs').mockResolvedValue([])
   vi.spyOn(ipc, 'listDictionaries').mockResolvedValue([])
+  vi.spyOn(ipc, 'getMcpConfig').mockResolvedValue({ enabled: false, bind_addr: '127.0.0.1:47120', read_only: true })
   const getBlocks = vi.spyOn(ipc, 'getBookBlocks').mockResolvedValue([])
   const getNative = vi.spyOn(ipc, 'getBookNativeBlocks').mockResolvedValue([])
   vi.spyOn(ipc, 'getBookToc').mockResolvedValue([])
@@ -313,7 +315,7 @@ function mockDesktopApp(books: BookRecord[], hub = structuredClone(FALLBACK_PRES
     readSettings: () => settings,
     async openBook(book: BookRecord) {
       fireEvent.click(within(await screen.findByTestId('book-card-' + book.id)).getByRole('button', { name: '打开阅读' }))
-      await screen.findByLabelText('当前页码')
+      await screen.findByLabelText(book.file_format === 'epub' ? '当前章节' : '当前页码')
     },
     cleanup() { cleanup(); restoreLayout(); vi.restoreAllMocks(); vi.unstubAllGlobals(); runtime.cleanup() },
   }
@@ -402,7 +404,8 @@ describe('Reader and settings async boundaries', () => {
         for (const page_idx of [2, 3, 3]) app.runtime.emit('parse-job-updated', { book_id: book.id, page_idx, status: 'completed' })
       })
       await waitFor(() => expect(app.getBlocks.mock.calls.filter(([, page]) => page === 2 || page === 3)).toEqual([[book.id, 2], [book.id, 3]]))
-      expect(screen.getByText('0 处匹配')).toBeInTheDocument()
+      expect(screen.getByText('正在读取全文…')).toBeInTheDocument()
+      expect(screen.queryByText('0 处匹配')).not.toBeInTheDocument()
       await act(async () => slowPage.resolve([]))
       await act(async () => whole.resolve([first, makeBlock(book.id, 'p2', 'Old OCR hit', 2), makeBlock(book.id, 'p3', 'Removed OCR hit', 3)]))
       expect(await screen.findByText('1 / 1')).toBeInTheDocument()
@@ -413,7 +416,46 @@ describe('Reader and settings async boundaries', () => {
         fireEvent.change(query, { target: { value } })
         expect(screen.getByText('1 / 1')).toBeInTheDocument()
       }
+      fireEvent.change(query, { target: { value: 'Absent phrase' } })
+      expect(screen.getByText('0 处匹配')).toBeInTheDocument()
       expect(app.getBlocks.mock.calls.filter(([, page]) => page == null)).toEqual([[book.id, null]])
+    } finally { app.cleanup() }
+  })
+
+  it('ignores an old book search and can retry an incomplete native search', async () => {
+    const a = makeBook({ id: 'search-old', title: 'Old search' })
+    const b = makeBook({ id: 'search-new', title: 'New search', page_count: 2 })
+    const app = mockDesktopApp([a, b])
+    const old = deferred<ParsedBlockRow[]>(), missing = deferred<ParsedBlockRow[]>()
+    const parsed = makeBlock(b.id, 'parsed', 'Already parsed')
+    const hit = makeBlock(b.id, 'native-hit', 'Native-only match', 1)
+    app.nativePdf.mockResolvedValue(true)
+    app.getBlocks.mockImplementation(async (id, page) => id === a.id ? (page === null ? old.promise : []) : [parsed])
+    app.getNative.mockImplementation((_id, page) => page === 1 ? missing.promise : Promise.resolve([]))
+    const search = async () => {
+      fireEvent.keyDown(window, { key: 'f', metaKey: true })
+      fireEvent.change(await screen.findByRole('searchbox', { name: '文档内搜索' }), { target: { value: 'Native-only match' } })
+    }
+    try {
+      render(<App />)
+      await app.openBook(a)
+      await search()
+      await waitFor(() => expect(app.getBlocks).toHaveBeenCalledWith(a.id, null))
+      fireEvent.click(screen.getByRole('button', { name: '资源库' }))
+      await app.openBook(b)
+      expect(screen.queryByRole('searchbox', { name: '文档内搜索' })).not.toBeInTheDocument()
+      await search()
+      await waitFor(() => expect(app.getNative).toHaveBeenCalledWith(b.id, 1))
+      await act(async () => old.resolve([]))
+      expect(screen.getByText('正在读取全文…')).toBeInTheDocument()
+      await act(async () => missing.reject('第二页读取失败'))
+      expect(await screen.findByText('第二页读取失败')).toBeInTheDocument()
+      expect(screen.queryByText('0 处匹配')).not.toBeInTheDocument()
+      app.getNative.mockResolvedValue([hit])
+      fireEvent.click(screen.getByRole('button', { name: '重试全文搜索' }))
+      expect(await screen.findByText('1 / 1')).toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: '下一处匹配' }))
+      expect(await screen.findByText(hit.text)).toBeInTheDocument()
     } finally { app.cleanup() }
   })
 
@@ -425,15 +467,89 @@ describe('Reader and settings async boundaries', () => {
     const chapter = (index: number, text: string) => ({ index, page_count: 2, title: text, html: '<p>' + text + '</p>', text })
     const snapshot = (page_idx: number, engine_id: string) => ({ book_id: book.id, page_idx, tier: 'basic', engine_id, schema_version: '1', updated_at: page_idx })
     vi.spyOn(ipc, 'getEpubChapter').mockImplementation((_id, page) => page ? Promise.resolve(chapter(1, 'Second chapter')) : firstChapter.promise)
+    vi.spyOn(ipc, 'getSnapshotPayload').mockResolvedValue('{"text":"Second chapter payload"}')
     app.snapshots.mockImplementation((_id, page) => page ? Promise.resolve([snapshot(1, 'second-page-engine')]) : firstSnapshots.promise)
     try {
       render(<App />)
       await app.openBook(book)
-      fireEvent.click(screen.getByRole('button', { name: '下一页' }))
-      expect(await screen.findByText(/second-page-engine/)).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '上一章' })).toBeDisabled()
+      fireEvent.click(screen.getByRole('button', { name: '下一章' }))
+      expect(screen.queryByText(/second-page-engine/)).not.toBeInTheDocument()
+      fireEvent.click(screen.getByTestId('reader-more-trigger'))
+      const details = await screen.findByText('解析详情')
+      expect(details.closest('details')).not.toHaveAttribute('open')
+      fireEvent.click(details)
+      const nextSnapshot = await screen.findByRole('button', { name: /second-page-engine/ })
       await act(async () => { firstChapter.resolve(chapter(0, 'Late first chapter')); firstSnapshots.resolve([snapshot(0, 'old-page-engine')]) })
       expect(screen.getByTestId('epub-sandbox-iframe').getAttribute('srcdoc')).toContain('Second chapter')
       expect(screen.queryByText(/old-page-engine/)).not.toBeInTheDocument()
+      fireEvent.click(nextSnapshot)
+      expect(await screen.findByRole('heading', { name: '解析快照 · 第 2 章' })).toBeInTheDocument()
+      expect(screen.getByText(/Second chapter payload/)).toBeInTheDocument()
+    } finally { app.cleanup() }
+  })
+
+  it('finishes canceled cloud requests quietly and allows translation and companion retries', async () => {
+    const book = makeBook({ id: 'canceled', title: 'Cloud confirmation' })
+    const app = mockDesktopApp([book])
+    const source = makeBlock(book.id, 'source', 'Source awaiting translation')
+    const translation = deferred<TranslateBlockResult[]>(), answer = deferred<CompanionReply>()
+    const toastError = vi.spyOn(toast, 'error')
+    app.getBlocks.mockImplementation(async (_id, page) => page === 0 ? [source] : [])
+    const translate = vi.spyOn(ipc, 'translateBlocks').mockReturnValueOnce(translation.promise)
+      .mockRejectedValueOnce('已取消本次请求').mockRejectedValueOnce('已取消本次请求').mockResolvedValue([{
+        block_id: source.id, source_text: source.text, translated_text: '重试得到译文', from_cache: false, shield_fallback: false,
+      }])
+    vi.spyOn(ipc, 'askCompanion').mockReturnValueOnce(answer.promise).mockResolvedValue({
+      conversation_id: 'retry', message_id: 'reply', content: '重试得到回答', citations: [], valid_refs: [], invalid_refs: [], model: 'test',
+    })
+    try {
+      render(<App />)
+      await app.openBook(book)
+      await screen.findByText(source.text)
+      const bilingual = screen.getByRole('button', { name: '切换双语对照' })
+      fireEvent.click(bilingual)
+      await waitFor(() => expect(translate).toHaveBeenCalledTimes(1))
+      await act(async () => translation.reject('已取消本次请求'))
+      expect(toastError).not.toHaveBeenCalledWith('已取消本次请求')
+      await act(async () => app.runtime.emit('parse-job-updated', { book_id: book.id, page_idx: 0, status: 'completed' }))
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 160)) })
+      expect(translate).toHaveBeenCalledTimes(1)
+
+      fireEvent.click(screen.getByRole('button', { name: '下一页' }))
+      expect(screen.getByLabelText('当前页码')).toHaveValue('2')
+      fireEvent.click(screen.getByRole('button', { name: '上一页' }))
+      await waitFor(() => expect(translate).toHaveBeenCalledTimes(2))
+      fireEvent.click(bilingual)
+      const routing = screen.getByTestId('quick-routing-trigger')
+      fireEvent.click(routing)
+      const retranslate = await screen.findByRole('button', { name: '重译本页' })
+      fireEvent.click(retranslate)
+      await waitFor(() => expect(translate).toHaveBeenCalledTimes(3))
+      await waitFor(() => expect(retranslate).toBeEnabled())
+      expect(bilingual).toHaveAttribute('aria-pressed', 'false')
+      expect(toastError).not.toHaveBeenCalledWith('已取消本次请求')
+      fireEvent.click(retranslate)
+      expect(await screen.findByText('重试得到译文')).toBeInTheDocument()
+      fireEvent.click(routing)
+      expect(routing).toHaveAttribute('aria-expanded', 'false')
+
+      const companionToggle = screen.getByRole('button', { name: '开关伴读面板' })
+      fireEvent.click(companionToggle)
+      expect(companionToggle).toHaveAttribute('aria-pressed', 'true')
+      const composer = await screen.findByLabelText('伴读提问输入', undefined, { timeout: 5000 })
+      const send = screen.getByRole('button', { name: '发送问题' })
+      fireEvent.change(composer, { target: { value: 'Explain the source' } })
+      fireEvent.click(send)
+      expect(screen.getByText('正在生成…')).toBeInTheDocument()
+      await act(async () => answer.reject('已取消本次请求'))
+      expect(screen.queryByText('正在生成…')).not.toBeInTheDocument()
+      expect(within(screen.getByTestId('companion-panel')).queryByRole('alert')).not.toBeInTheDocument()
+      expect(screen.queryByTestId('companion-unconfigured-banner')).not.toBeInTheDocument()
+      fireEvent.change(composer, { target: { value: 'Explain the source again' } })
+      expect(send).toBeEnabled()
+      fireEvent.click(send)
+      expect(await screen.findByText('重试得到回答')).toBeInTheDocument()
     } finally { app.cleanup() }
   })
 
@@ -495,6 +611,8 @@ describe('Reader and settings async boundaries', () => {
       await app.openBook(book)
       crop()
       const composer = await screen.findByLabelText('伴读提问输入')
+      expect(screen.getByTestId('companion-attached-context')).toHaveTextContent('已附框选')
+      expect(screen.queryByText('已截取框选区域，可输入问题提问')).not.toBeInTheDocument()
       fireEvent.change(composer, { target: { value: 'Question with crop' } })
       fireEvent.click(screen.getByRole('button', { name: '发送问题' }))
       await screen.findByText('Crop response 1')
@@ -560,22 +678,44 @@ describe('Reader and settings async boundaries', () => {
       const save = app.saveSettings.getMockImplementation()!
       app.saveSettings.mockImplementationOnce(async (next) => { await proxyWrite.promise; return save(next) })
       const lock = vi.spyOn(ipc, 'setOfflineLock').mockResolvedValue(true)
+      const topLock = within(screen.getByRole('banner')).getByRole('switch', { name: STATUS_COPY.offlineLockToggle })
       fireEvent.click(screen.getByTestId('proxy-mode-direct'))
-      fireEvent.click(screen.getByRole('switch', { name: STATUS_COPY.offlineLockToggle }))
+      fireEvent.click(topLock)
       await act(async () => {})
       expect(lock).not.toHaveBeenCalled()
-      expect(screen.getByRole('switch', { name: STATUS_COPY.offlineLockToggle })).toHaveAttribute('aria-checked', 'false')
+      expect(topLock).toHaveAttribute('aria-checked', 'false')
       await act(async () => proxyWrite.resolve())
       await waitFor(() => expect(app.readSettings().proxy?.mode).toBe('direct'))
       expect(app.readSettings().service_hub.routes.find((r) => r.capability === 'chat')?.target).toBe('cloud')
       expect(lock).toHaveBeenCalledExactlyOnceWith(true)
-      expect(screen.getByRole('switch', { name: STATUS_COPY.offlineLockToggle })).toHaveAttribute('aria-checked', 'true')
+      expect(topLock).toHaveAttribute('aria-checked', 'true')
+    } finally { app.cleanup() }
+  })
+
+  it.each([false, true])('signals startup update availability with auto-install %s', async (autoInstall) => {
+    const app = mockDesktopApp([])
+    vi.mocked(ipc.getSettings).mockResolvedValue({ ...app.readSettings(), updates: { auto_check: true, auto_update: autoInstall } })
+    vi.spyOn(ipc, 'checkAppUpdate').mockResolvedValue({ current_version: '0.1.1-alpha.6', latest_version: '0.1.2-alpha.1', latest_tag: 'v0.1.2-alpha.1', release_url: 'https://example.com/release', is_prerelease: true, has_update: true })
+    const installed = deferred<string>()
+    const install = vi.spyOn(ipc, 'installAppUpdate').mockReturnValue(installed.promise)
+    try {
+      render(<App />)
+      expect(await screen.findByTestId('nav-settings-update-dot')).toHaveAttribute('aria-label', '发现新版本 v0.1.2-alpha.1')
+      expect(screen.queryByText('发现新版本 v0.1.2-alpha.1')).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: '查看更新' })).not.toBeInTheDocument()
+      if (autoInstall) {
+        expect(install).toHaveBeenCalledWith('v0.1.2-alpha.1')
+        expect(await screen.findByText(/正在后台下载并准备更新/)).toBeInTheDocument()
+        act(() => app.runtime.emit('app-update-progress', { stage: 'restarting', downloaded_bytes: 200, total_bytes: 200, message: '正在重启至新版本…' }))
+        expect(await screen.findByText('正在重启至新版本…')).toBeInTheDocument()
+        await act(async () => installed.resolve('已准备重启'))
+      } else expect(install).not.toHaveBeenCalled()
     } finally { app.cleanup() }
   })
 
   it('allows retry after the update command fails without a terminal progress event', async () => {
     const app = mockDesktopApp([])
-    vi.spyOn(ipc, 'checkAppUpdate').mockResolvedValue({ current_version: '0.1.1-alpha.6', latest_version: '0.1.2-alpha.1', latest_tag: 'v0.1.2-alpha.1', release_url: 'https://example.com/release', is_prerelease: true, has_update: true })
+    vi.spyOn(ipc, 'checkAppUpdate').mockRejectedValueOnce('更新检查不可用').mockResolvedValue({ current_version: '0.1.1-alpha.6', latest_version: '0.1.2-alpha.1', latest_tag: 'v0.1.2-alpha.1', release_url: 'https://example.com/release', is_prerelease: true, has_update: true })
     const download = deferred<string>()
     const install = vi.spyOn(ipc, 'installAppUpdate').mockReturnValue(download.promise)
     try {
@@ -583,10 +723,20 @@ describe('Reader and settings async boundaries', () => {
       fireEvent.click(screen.getByRole('button', { name: '设置' }))
       fireEvent.click(await screen.findByTestId('settings-tab-advanced'))
       fireEvent.click(await screen.findByTestId('check-app-update-btn'))
-      fireEvent.click(await screen.findByTestId('install-app-update-btn'))
+      const updateCard = screen.getByTestId('app-update-card')
+      expect(await within(updateCard).findByText('更新检查不可用')).toBeInTheDocument()
+      expect(screen.getByTestId('app-update-status-badge')).toHaveTextContent('检查更新失败')
+      expect(screen.getAllByText('更新检查不可用')).toHaveLength(1)
+      fireEvent.click(screen.getByTestId('check-app-update-btn'))
+      const installButton = await screen.findByTestId('install-app-update-btn')
+      expect(screen.getAllByText('发现新版本 v0.1.2-alpha.1')).toHaveLength(1)
+      fireEvent.click(installButton)
       act(() => app.runtime.emit('app-update-progress', { stage: 'downloading', downloaded_bytes: 100, total_bytes: 200 }))
+      expect(screen.getByTestId('app-update-progress')).toHaveTextContent('50%')
       await act(async () => download.reject('解包出错'))
-      expect(await screen.findAllByText('解包出错')).not.toHaveLength(0)
+      expect(await within(updateCard).findByText('解包出错')).toBeInTheDocument()
+      expect(screen.getByTestId('app-update-status-badge')).toHaveTextContent('安装更新失败')
+      expect(screen.getAllByText('解包出错')).toHaveLength(1)
       expect(screen.queryByTestId('app-update-progress')).not.toBeInTheDocument()
       expect(screen.getByTestId('check-app-update-btn')).toBeEnabled()
       expect(screen.getByTestId('install-app-update-btn')).toBeEnabled()
@@ -857,7 +1007,7 @@ describe('Challenger Suite 1: SetupDialog state machine adversarial regressions'
       // Step 2: User clicks one-click install MinerU 4.5.6
       fireEvent.click(screen.getByTestId('setup-install-mineru'))
       await waitFor(() => {
-        expect(screen.getByText(/已找到 mineru-api/)).toBeInTheDocument()
+        expect(screen.getByText(/^已找到 MinerU/)).toBeInTheDocument()
       })
 
       // Checklist MUST remain on small_only (15 files, zero GGUF), NOT drift back to recommended (17 files)
@@ -1082,7 +1232,7 @@ describe('Challenger Suite 1: SetupDialog state machine adversarial regressions'
       render(<UpgradeHarness />)
       expect(screen.getByRole('radio', { name: /仅小模型/ })).toBeChecked()
 
-      fireEvent.click(screen.getByRole('radio', { name: /推荐：ONNX 小模型/ }))
+      fireEvent.click(screen.getByRole('radio', { name: /常用模型包/ }))
       const dlBtn = await screen.findByRole('button', { name: SETUP_COPY.download })
       fireEvent.click(dlBtn)
 
@@ -1195,7 +1345,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
     try {
       render(<App />)
       // Initially hybrid_fast (local_ocr = true, runtime_ready = false) -> setup button visible on Library
-      expect(await screen.findByRole('button', { name: '完成本地解析设置' })).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: '配置 MinerU' })).toBeInTheDocument()
 
       // Switch to Settings -> click cloud_lite preset
       fireEvent.click(screen.getByRole('button', { name: '设置' }))
@@ -1213,7 +1363,7 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
 
       fireEvent.click(screen.getByRole('button', { name: '资源库' }))
       await waitFor(() => {
-        expect(screen.queryByRole('button', { name: '完成本地解析设置' })).not.toBeInTheDocument()
+        expect(screen.queryByRole('button', { name: '配置 MinerU' })).not.toBeInTheDocument()
       })
     } finally {
       cleanup()
@@ -1401,7 +1551,6 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
           initialTab="providers"
           initialProviderId="mineru_local"
           onOfflineLockChange={vi.fn()}
-          onActiveCloudCountChange={vi.fn()}
         />,
       )
 
@@ -1648,8 +1797,8 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
         expect(iframe.getAttribute('srcdoc') ?? '').toContain('Chapter 1 Initial')
       })
 
-      // Rapidly click Next Page twice (page 0 -> page 1 -> page 2)
-      const nextBtn = screen.getByRole('button', { name: '下一页' })
+      // Move ahead two chapters before either request resolves.
+      const nextBtn = screen.getByRole('button', { name: '下一章' })
       fireEvent.click(nextBtn)
       fireEvent.click(nextBtn)
 
@@ -1679,6 +1828,9 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
           'Chapter 3 Fresh Target',
         )
       })
+      fireEvent.click(screen.getByTestId('reader-more-trigger'))
+      fireEvent.click(await screen.findByText('解析详情'))
+      expect(screen.getByRole('button', { name: /fresh_engine_p2/ })).toBeInTheDocument()
 
       // Stale Page 1 resolves LATE -> MUST NOT overwrite Page 2 chapter or snapshots
       await act(async () => {
@@ -2015,7 +2167,6 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
           initialTab="providers"
           initialProviderId="mineru_local"
           onOfflineLockChange={vi.fn()}
-          onActiveCloudCountChange={vi.fn()}
         />,
       )
 
@@ -2117,7 +2268,6 @@ describe('Challenger Suite 2: ServiceHub, ProviderEditor & App sync and concurre
           initialTab="providers"
           initialProviderId="llama_cpp"
           onOfflineLockChange={vi.fn()}
-          onActiveCloudCountChange={vi.fn()}
         />,
       )
 

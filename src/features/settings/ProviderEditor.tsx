@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Check, Download, FolderOpen, KeyRound, Loader2, Play, PlugZap, Plus, RefreshCw, Square, Trash2, X } from 'lucide-react'
+import { Check, Download, FolderOpen, Loader2, Play, PlugZap, Plus, RefreshCw, Square, Trash2, X } from 'lucide-react'
 import { ModelSourceSelector } from '@/components/NetworkSourceControls'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -24,7 +24,7 @@ import { DEFAULT_MODEL_DIR } from './defaults'
 import type { FileDownloadProgress, ModelBatchProgress } from './useModelBatchDownload'
 
 export type { FileDownloadProgress, ModelBatchProgress }
-export interface ConnectionTestResult { ok: boolean; text: string; latencyMs?: number; models?: string[] }
+export interface ConnectionTestResult { ok: boolean; text: string; models?: string[] }
 export interface SaveProviderConfigPayload {
   clearThinking: boolean; providerPin: string; apiProtocol?: CustomGatewayProtocol; defaultModel?: string
   customHeaders?: Record<string, string>; extraBody?: Record<string, unknown> | null
@@ -130,10 +130,13 @@ const draftSig = (d: ProviderDraft, headers: Record<string, string>, eb: { value
     cc: isCloud ? { n: d.gatewayName.trim(), gp: d.gatewayProtocol, caps: [...d.gatewayCapabilities].sort(), ms: d.gatewayModelsText.trim(), nt: d.gatewayNotes.trim() } : null,
   })
 
-const CUSTOM_GATEWAY_PROTOCOLS: ReadonlyArray<{ id: CustomGatewayProtocol; label: string; path: string; hint: string }> = [
-  { id: 'chat_completions', label: 'Chat Completions', path: '/chat/completions', hint: '标准 OpenAI 兼容对话接口（POST /chat/completions），适用于 LM Studio、vLLM、One API 等。' },
-  { id: 'responses', label: 'Responses', path: '/responses', hint: 'OpenAI Responses 协议（POST /responses），支持 instructions、多模态 input 与增量事件流。' },
+const CUSTOM_GATEWAY_PROTOCOLS: ReadonlyArray<{ id: CustomGatewayProtocol; label: string }> = [
+  { id: 'chat_completions', label: 'Chat Completions' },
+  { id: 'responses', label: 'Responses' },
 ]
+
+export const canDownloadModel = (item: ModelCatalogStatus) =>
+  item.downloadable !== false && item.local_inference_support !== 'unsupported' && item.entry.default_files.length > 0
 
 const LOCAL_CAP_MAP: Record<string, ReadonlyArray<{ capability: string; format: string; models: string }>> = {
   omlx: [
@@ -174,7 +177,10 @@ function ProviderSecretField({ id, keyId, label, configured, onSaveKey, onDelete
   }
   return (
     <div className="space-y-1.5 text-xs">
-      <label htmlFor={id} className="flex h-5 items-center gap-1.5 text-ink-secondary">{label}</label>
+      <div className="flex h-5 items-center gap-1.5 text-ink-secondary">
+        <label htmlFor={id}>{label}</label>
+        {configured && <span className="text-[11px] text-status-ok">已保存</span>}
+      </div>
       <div className="flex items-center gap-2">
         <input id={id} type="password" value={draft} onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && e.keyCode !== 229) { e.preventDefault(); void submit() } }}
@@ -219,7 +225,6 @@ export function ProviderEditor({
   const showModelStorage = isLocal && !isCustomLocal && provider.id !== 'mdx_local' && provider.id !== 'ollama'
   const showApiKey = (provider.requires_api_key || Boolean(provider.secret_key_id)) && provider.protocol !== 'local_mdx' && !isLocalVlmOcr && !isGoogleTranslate
   const isTextIn = provider.id === 'textin'
-  const credentialsReady = keyConfigured && (!isTextIn || textInAppIdConfigured)
   const localMappingRows = LOCAL_CAP_MAP[provider.id] ?? null
   const prepHint = LOCAL_MODEL_PREP_HINTS[provider.id]
 
@@ -309,49 +314,36 @@ export function ProviderEditor({
     return { doneFiles: 0, totalFiles: files.length, downloadedBytes, totalBytes }
   }
 
-  const activeProto = CUSTOM_GATEWAY_PROTOCOLS.find((p) => p.id === draft.apiProtocol) ?? CUSTOM_GATEWAY_PROTOCOLS[0]
-  const mineruLabel = mineruHealth?.reachable ? `运行中${mineruHealth.version ? ` · ${mineruHealth.version}` : ''}` : !mineruHealth ? '未检测' : mineruHealth.status === 'stopped' ? '已停止' : '未启动'
+  const mineruLabel = mineruHealth?.reachable ? '运行中' : !mineruHealth ? '未检测' : mineruHealth.status === 'stopped' ? '已停止' : '不可用'
 
   return (
     <div className="space-y-3 rounded-lg border border-hairline bg-surface-elevated p-3.5" data-testid={`provider-editor-${provider.id}`}>
       <section className="space-y-2">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0 space-y-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <h3 className="text-sm font-semibold text-ink">{provider.name}</h3>
-              <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${isLocal ? 'border-local-border bg-local-bg text-local-text' : 'border-cloud-border bg-cloud-bg text-cloud-text'}`}>
-                {isLocal ? SERVICE_HUB_COPY.localRuntime : SERVICE_HUB_COPY.cloudProvider}
-              </span>
-              <Badge tone="neutral">{provider.protocol}</Badge>
-              {(isGoogleTranslate || isLocalVlmOcr) && <Badge tone="ok" data-testid="no-api-key-badge">{SERVICE_HUB_COPY.noApiKeyRequired}</Badge>}
-            </div>
-            {provider.capabilities.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1" data-testid="provider-capability-tags">
-                {provider.capabilities.map((cap) => <span key={cap} className="rounded border border-hairline bg-surface px-1.5 py-0.5 text-[10px] font-medium text-ink-secondary">{CAPABILITY_SHORT_LABELS[cap]}</span>)}
-              </div>
+            <h3 className="text-sm font-semibold text-ink">{provider.name}</h3>
+            {!isCustomCloud && provider.capabilities.length > 1 && (
+              <p className="text-[11px] text-ink-muted">{provider.capabilities.map((cap) => CAPABILITY_SHORT_LABELS[cap]).join(' · ')}</p>
             )}
-            <p className="text-xs text-ink-secondary">{provider.notes}</p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
-            {showApiKey && <Badge tone={credentialsReady ? 'ok' : 'neutral'}><KeyRound className="h-3 w-3" aria-hidden="true" /><span>{credentialsReady ? SERVICE_HUB_COPY.keyConfigured : SERVICE_HUB_COPY.keyMissing}</span></Badge>}
             {isCustomCloud && onDeleteCustomCloudGateway && (
               <Button type="button" size="sm" variant="ghost" data-testid="delete-custom-cloud-gateway-btn" onClick={() => setPendingDeleteGateway(true)} className="text-danger hover:text-danger">
                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /><span>{SERVICE_HUB_COPY.deleteCustomCloudGateway}</span>
               </Button>
             )}
-            <MaybeTooltip content={customGatewayError}>
+            {provider.id !== 'mdx_local' && <MaybeTooltip content={customGatewayError}>
               <Button size="sm" variant="secondary" disabled={testingConnection || hasErrors} data-testid="test-connection-btn" onClick={() => void onTestConnection(provider.id, draft.baseUrl, testOptions())}>
                 {testingConnection ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <PlugZap className="h-3.5 w-3.5" aria-hidden="true" />}
                 <span>{isLocalVlmOcr ? SERVICE_HUB_COPY.checkLocalVlmReady : SERVICE_HUB_COPY.testConnection}</span>
               </Button>
-            </MaybeTooltip>
+            </MaybeTooltip>}
           </div>
         </div>
 
         {connectionTestResult && (
           <div role="status" data-testid="connection-test-result" className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-1.5 text-[11px] ${connectionTestResult.ok ? 'border-status-ok/35 bg-status-ok/10 text-status-ok' : 'border-amber-highlight/40 bg-amber-soft text-amber-text'}`}>
             <span>{connectionTestResult.text}</span>
-            {typeof connectionTestResult.latencyMs === 'number' && <span className="font-mono tabular-nums">{connectionTestResult.latencyMs} ms</span>}
           </div>
         )}
 
@@ -359,7 +351,7 @@ export function ProviderEditor({
           <div data-testid="mineru-service-controls" className="flex flex-wrap items-center justify-between gap-2.5 rounded-md border border-hairline bg-surface px-3 py-2">
             <div className="min-w-0 flex-1 space-y-0.5">
               <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-ink">
-                <span>MinerU 本地服务进程</span>
+                <span>MinerU 服务</span>
                 <Badge tone={mineruHealth?.reachable ? 'ok' : 'neutral'} data-testid="mineru-status-badge">{mineruLabel}</Badge>
               </div>
               {mineruHealth && !mineruHealth.reachable && mineruHealth.status && mineruHealth.status !== 'stopped' && <p data-testid="mineru-status-detail" className="break-words text-[11px] text-ink-secondary">{mineruHealth.status}</p>}
@@ -374,17 +366,21 @@ export function ProviderEditor({
           </div>
         )}
 
-        {localMappingRows && (
-          <div data-testid={`engine-capability-map-${provider.id}`} className="space-y-1.5 rounded-md border border-hairline bg-surface px-3 py-2">
-            <div className="text-[11px] font-semibold text-ink">能力与模型格式对应</div>
-            <div className="space-y-1">
-              {localMappingRows.map((row) => (
-                <div key={row.capability} className="grid gap-1 text-[11px] sm:grid-cols-[118px_96px_minmax(0,1fr)]">
-                  <span className="font-medium text-ink">{row.capability}</span><span className="font-mono text-local-text">{row.format}</span><span className="text-ink-secondary">{row.models}</span>
-                </div>
-              ))}
-            </div>
-          </div>
+        {provider.id === 'mdx_local' && <p className="text-xs text-ink-secondary">在「高级与工具」中添加 .mdx 词典。</p>}
+        {!isCustomGateway && !isLocalVlmOcr && !isGoogleTranslate && provider.id !== 'mdx_local' && (provider.notes || localMappingRows) && (
+          <details className="text-[11px] text-ink-secondary">
+            <summary className="cursor-pointer select-none">供应商详情</summary>
+            {provider.notes && <p className="mt-1.5">{provider.notes}</p>}
+            {localMappingRows && (
+              <div data-testid={`engine-capability-map-${provider.id}`} className="mt-1.5 space-y-1">
+                {localMappingRows.map((row) => (
+                  <div key={row.capability} className="grid gap-1 sm:grid-cols-[118px_96px_minmax(0,1fr)]">
+                    <span className="font-medium text-ink">{row.capability}</span><span className="font-mono text-local-text">{row.format}</span><span>{row.models}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </details>
         )}
       </section>
 
@@ -402,8 +398,7 @@ export function ProviderEditor({
       ) : (
         <SectionCard className="space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <h4 className="text-xs font-semibold text-ink">连接与协议配置</h4>
-            {isGoogleTranslate && <span className="text-[11px] text-ink-muted">无需配置密钥；默认自动探测源语言并执行中英互译</span>}
+            <h4 className="text-xs font-semibold text-ink">连接设置</h4>
           </div>
           <div className="grid items-start gap-3 xl:grid-cols-2">
             <LabeledInput id={`base-url-${provider.id}`} label={SERVICE_HUB_COPY.baseUrlLabel} value={draft.baseUrl} onChange={(v) => patchDraft('baseUrl', v)} />
@@ -431,17 +426,16 @@ export function ProviderEditor({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="text-xs font-medium text-ink">接口协议</span>
                     <SegmentedControl value={draft.apiProtocol} onValueChange={(v) => patchDraft('apiProtocol', v)} ariaLabel="自定义网关协议" size="sm"
-                      options={CUSTOM_GATEWAY_PROTOCOLS.map((proto) => ({ value: proto.id, testId: `custom-protocol-${proto.id}`, label: <><span>{proto.label}</span><span className="font-mono text-[10px] opacity-80">{proto.path}</span></> }))}
+                      options={CUSTOM_GATEWAY_PROTOCOLS.map((proto) => ({ value: proto.id, testId: `custom-protocol-${proto.id}`, label: proto.label }))}
                     />
                   </div>
-                  <p className="text-[11px] text-ink-muted">{activeProto.hint}</p>
                 </div>
               )}
               {isCustomLocal && (
                 <div className="grid items-start gap-2.5 border-t border-hairline/70 pt-3 sm:grid-cols-[minmax(0,1fr)_220px]">
                   <div className="space-y-0.5">
                     <span className="text-xs font-medium text-ink">{SERVICE_HUB_COPY.reasoningLevelLabel}</span>
-                    <p className="text-[11px] text-ink-muted">{draft.reasoningLevel ? REASONING_LEVEL_META[draft.reasoningLevel].note : SERVICE_HUB_COPY.reasoningLevelHint}</p>
+                    <p className="text-[11px] text-ink-muted">{SERVICE_HUB_COPY.reasoningLevelHint}</p>
                   </div>
                   <Select ariaLabel={SERVICE_HUB_COPY.reasoningLevelLabel} testId="custom-local-reasoning-level-select" size="sm" value={draft.reasoningLevel} className="w-full"
                     options={[{ value: '', label: SERVICE_HUB_COPY.reasoningLevelDefault }, ...REASONING_LEVELS.map((lvl) => ({ value: lvl, label: REASONING_LEVEL_META[lvl].label }))]}
@@ -451,7 +445,7 @@ export function ProviderEditor({
               )}
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-medium text-ink">默认模型选择</span>
+                  <span className="text-xs font-medium text-ink">默认模型</span>
                   <MaybeTooltip content={customGatewayError}>
                     <Button type="button" size="sm" variant="secondary" disabled={testingConnection || hasErrors} data-testid="custom-gateway-fetch-models" onClick={() => void onTestConnection(provider.id, draft.baseUrl, testOptions())}>
                       {testingConnection ? <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" /> : <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
@@ -462,34 +456,25 @@ export function ProviderEditor({
                 <div className="grid items-start gap-2.5 md:grid-cols-2">
                   {fetchedModels.length > 0 && (
                     <div className="space-y-1.5 text-xs">
-                      <span className="flex h-5 items-center text-ink-secondary">已拉取模型（点选自动填入）</span>
-                      <Select ariaLabel="从拉取列表选择模型" testId="custom-gateway-model-select" value={fetchedModels.includes(draft.defaultModel) ? draft.defaultModel : ''} placeholder={`共 ${fetchedModels.length} 个模型，点击选择`} className="w-full" options={fetchedModels.map((m) => ({ value: m, label: m }))} onValueChange={(v) => patchDraft('defaultModel', v)} />
+                      <span className="flex h-5 items-center text-ink-secondary">已拉取模型</span>
+                      <Select ariaLabel="从拉取列表选择模型" testId="custom-gateway-model-select" value={fetchedModels.includes(draft.defaultModel) ? draft.defaultModel : ''} placeholder="选择模型" className="w-full" options={fetchedModels.map((m) => ({ value: m, label: m }))} onValueChange={(v) => patchDraft('defaultModel', v)} />
                     </div>
                   )}
                   <LabeledInput id="custom-gateway-model-id" label="模型 ID（支持手动输入）" value={draft.defaultModel} onChange={(v) => patchDraft('defaultModel', v)} placeholder="例如：qwen3-8b、gpt-4.1-mini 或网关部署名" testId="custom-gateway-model-input" className={fetchedModels.length ? undefined : 'md:col-span-2'} />
                 </div>
-                {fetchedModels.length > 0 && (
-                  <div className="flex flex-wrap gap-1.5" data-testid="custom-gateway-model-pills">
-                    {fetchedModels.slice(0, 8).map((id) => (
-                      <button key={id} type="button" aria-pressed={draft.defaultModel.trim() === id} onClick={() => patchDraft('defaultModel', id)}
-                        className={`cursor-pointer rounded-md border px-2 py-0.5 font-mono text-[11px] transition-colors ${draft.defaultModel.trim() === id ? 'border-accent-blue-border bg-accent-blue-soft font-semibold text-accent-blue' : 'border-hairline bg-surface-elevated text-ink-secondary hover:border-ink-muted hover:text-ink'}`}
-                      >{id}</button>
-                    ))}
-                  </div>
-                )}
               </div>
 
               <div className="space-y-2 border-t border-hairline/70 pt-3">
                 <div className="flex items-center justify-between gap-2">
                   <div className="space-y-0.5">
-                    <span className="text-xs font-medium text-ink">自定义 HTTP 请求头</span>
-                    <p className="text-[11px] text-ink-muted">随每次网关请求发送（包括拉取模型、问答、翻译与向量接口）。</p>
+                    <span className="text-xs font-medium text-ink">自定义请求头</span>
+                    <p className="text-[11px] text-ink-muted">随网关请求发送。</p>
                   </div>
                   <Button type="button" size="sm" variant="secondary" data-testid="custom-header-add" onClick={() => patchDraft('headerRows', [...draft.headerRows, { id: `hdr-new-${nextHeaderSeqRef.current++}`, name: '', value: '' }])}>
                     <Plus className="h-3.5 w-3.5" aria-hidden="true" /><span>添加请求头</span>
                   </Button>
                 </div>
-                {!draft.headerRows.length ? <p className="text-[11px] text-ink-muted">暂未配置自定义请求头。</p> : (
+                {draft.headerRows.length > 0 && (
                   <div className="space-y-1.5">
                     {draft.headerRows.map((row, idx) => (
                       <div key={row.id} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1.25fr)_auto] items-center gap-1.5" data-testid={`custom-header-row-${idx}`}>
@@ -507,7 +492,7 @@ export function ProviderEditor({
               <div className="space-y-1.5 border-t border-hairline/70 pt-3">
                 <label htmlFor="custom-extra-body" className="block space-y-0.5 text-xs">
                   <span className="font-medium text-ink">额外请求体（JSON 对象）</span>
-                  <p className="text-[11px] text-ink-muted">合并至对话 / 翻译 / 视觉请求顶层 JSON（如 reasoning、top_p、metadata）；不会注入向量与重排接口。</p>
+                  <span className="block text-[11px] text-ink-muted">合并到问答、翻译和视觉请求中。</span>
                 </label>
                 <textarea id="custom-extra-body" rows={4} value={draft.extraBodyText} onChange={(e) => patchDraft('extraBodyText', e.target.value)} placeholder={'{\n  "top_p": 0.9,\n  "reasoning": { "effort": "medium" }\n}'} data-testid="custom-extra-body-input" className="w-full rounded-md border border-hairline bg-surface-elevated p-2.5 font-mono text-xs text-ink placeholder:text-ink-muted focus:border-accent-blue focus:outline-none" />
                 {extraBodyValidation.error && <p role="alert" data-testid="custom-extra-body-error" className="text-[11px] text-danger">{extraBodyValidation.error}</p>}
@@ -530,7 +515,7 @@ export function ProviderEditor({
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-hairline bg-canvas/60 px-2.5 py-1.5">
               <code data-testid="readonly-model-dir" className="min-w-0 flex-1 select-all truncate font-mono text-xs text-ink-secondary">{modelDir.trim() || DEFAULT_MODEL_DIR}</code>
               {onOpenModelDir && (
-                <Tooltip content="在访达中打开默认模型目录" side="top">
+                <Tooltip content="在访达中打开模型目录" side="top">
                   <Button type="button" size="sm" variant="secondary" aria-label="打开模型目录" onClick={() => void onOpenModelDir()}><FolderOpen className="h-3.5 w-3.5" aria-hidden="true" /><span>打开目录</span></Button>
                 </Tooltip>
               )}
@@ -544,7 +529,7 @@ export function ProviderEditor({
                 const sizeText = displayBytes ? formatModelBytes(displayBytes) : null
                 const files = item.entry.default_files
                 const support = item.local_inference_support ?? 'managed_local'
-                const isDownloadable = item.downloadable !== false && support !== 'unsupported' && files.length >= 1
+                const isDownloadable = canDownloadModel(item)
                 const unsupportedReason = item.unsupported_reason?.trim() || SERVICE_HUB_COPY.noPresetPackHint
                 const missingMs = isDownloadable && modelSource === 'modelscope' && !item.entry.modelscope_repo
                 const isDownloading = Boolean(downloadingAllModels?.[item.entry.id]) || Boolean(standaloneBatch[item.entry.id]) || files.some((f) => Boolean(activeDownloads[`${item.entry.id}::${f.filename}`]))
@@ -565,7 +550,6 @@ export function ProviderEditor({
                           {isDownloadable && support === 'external_runtime' && <BadgeWithHint tone="amber" label="需外部服务" hint={item.unsupported_reason?.trim() || SERVICE_HUB_COPY.externalRuntimeHint} ariaLabel={`查看 ${item.entry.display_name} 外部运行说明`} testId={`model-external-hint-${item.entry.id}`} />}
                           {sizeText && <span className="text-[11px] text-ink-muted tabular-nums">{sizeText}</span>}
                         </div>
-                        <p className="truncate font-mono text-[11px] text-ink-muted">{modelSource === 'modelscope' && item.entry.modelscope_repo ? item.entry.modelscope_repo : item.entry.hf_repo}</p>
                       </div>
                       {isDownloadable && (
                         <div className="flex shrink-0 flex-wrap items-center gap-1.5">
@@ -621,10 +605,10 @@ export function ProviderEditor({
             </div>
           ) : provider.id === 'mlx_lm' ? (
             <div data-testid="mlx-lm-empty-models" className="flex items-center gap-2 rounded-md border border-hairline bg-surface-elevated px-3 py-2.5 text-[11px] text-ink-secondary">
-              <span>mlx-lm 仅加载 MLX 8-bit 权重，由外部 mlx-lm 进程自行拉取；Folio 不提供应用内 GGUF 预置下载。</span>
+              <span>模型由本机 mlx-lm 服务下载。</span>
               <InfoHint content="mlx-lm 无法加载 llama.cpp 的 GGUF 权重。请在终端启动 mlx-lm 服务（默认 http://127.0.0.1:8081/v1），由其直接拉取 MLX 权重后连接上方接口地址。" ariaLabel="查看 mlx-lm 本地模型说明" testId="mlx-lm-empty-hint" />
             </div>
-          ) : <p className="text-[11px] text-ink-muted">当前运行时无绑定预置下载包，请按服务地址连接本机已有实例或导入本地资源。</p>}
+          ) : <p className="text-[11px] text-ink-muted">请连接本机已启动的服务。</p>}
         </SectionCard>
       )}
 
@@ -644,8 +628,7 @@ export function ProviderEditor({
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-hairline pt-3">
         <span className="text-[11px] text-ink-muted tabular-nums">
           {hasErrors && customGatewayError ? <span className="font-medium text-danger" data-testid="custom-gateway-footer-error">{customGatewayError}</span>
-            : isDirty ? <span className="font-medium text-amber-text">有未保存修改 · 点击右侧保存生效</span>
-              : isLocal && provider.estimated_memory_mb > 0 ? `预估内存 ${(provider.estimated_memory_mb / 1024).toFixed(2)} GB` : ''}
+            : isDirty && <span className="font-medium text-amber-text">有未保存的修改</span>}
         </span>
         <MaybeTooltip content={customGatewayError}>
           <Button type="button" size="sm" variant={isDirty ? 'default' : 'secondary'} disabled={hasErrors} onClick={handleSave}>{SERVICE_HUB_COPY.saveConfig}</Button>

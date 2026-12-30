@@ -70,9 +70,9 @@ describe('Quiet Atelier Shell', () => {
     ).toBe('light dark')
   })
 
-  it('displays active cloud count badge and updates offline lock status accurately', async () => {
+  it('updates the top-bar offline lock without showing a cloud count', async () => {
     render(<App />)
-    expect(screen.getByTestId('cloud-count-badge')).toHaveTextContent('云端 0 项')
+    expect(screen.queryByText(/^云端 [0-9]+ 项$/)).not.toBeInTheDocument()
     expect(screen.getByTestId('offline-lock-status')).toHaveTextContent(
       STATUS_COPY.offlineLockOff,
     )
@@ -86,7 +86,6 @@ describe('Quiet Atelier Shell', () => {
   it('contains zero banned AI-fluff words and zero excluded scope terms across all views & copy tables', async () => {
     const tableCopy = [
       ...NAV_ITEMS.map((item) => item.label),
-      STATUS_COPY.activeCloudBadge(0),
       STATUS_COPY.offlineLockOn,
       STATUS_COPY.offlineLockOff,
       STATUS_COPY.offlineBlocked('api.deepseek.com'),
@@ -95,7 +94,6 @@ describe('Quiet Atelier Shell', () => {
         s.heading,
         s.description,
         s.actionLabel,
-        ...s.details,
       ]),
       ...Object.values(SETUP_COPY),
       ...Object.values(SERVICE_HUB_COPY),
@@ -526,7 +524,7 @@ describe('Quiet Atelier Shell', () => {
       unmountApp = rendered.unmount
 
       // On Library view (outside Settings), local OCR requires setup initially
-      expect(await screen.findByRole('button', { name: '完成本地解析设置' })).toBeInTheDocument()
+      expect(await screen.findByRole('button', { name: '配置 MinerU' })).toBeInTheDocument()
 
       // Open Quick Routing Popover from global header
       fireEvent.click(screen.getByTestId('quick-routing-trigger'))
@@ -546,7 +544,7 @@ describe('Quiet Atelier Shell', () => {
         expect(screen.getByTestId(`quick-route-row-${cap}`)).toBeInTheDocument()
       }
 
-      // Switch OCR target to cloud -> persists preset=custom, increments cloud count, clears setupNeeded
+      // Switching OCR to cloud persists the custom preset and clears the local setup action.
       await selectOption('quick-route-target-ocr', '云端')
       await waitFor(() => {
         expect(spySaveSettings).toHaveBeenCalled()
@@ -556,8 +554,8 @@ describe('Quiet Atelier Shell', () => {
         ).toBe('cloud')
       })
       await waitFor(() => {
-        expect(screen.getByTestId('cloud-count-badge')).toHaveTextContent('云端 1 项')
-        expect(screen.queryByRole('button', { name: '完成本地解析设置' })).not.toBeInTheDocument()
+        expect(screen.queryByText(/^云端 [0-9]+ 项$/)).not.toBeInTheDocument()
+        expect(screen.queryByRole('button', { name: '配置 MinerU' })).not.toBeInTheDocument()
       })
 
       // Switch translation to cloud -> pick Google 翻译（免 API Key）
@@ -1241,14 +1239,11 @@ describe('Quiet Atelier Shell', () => {
       const rendered = render(<App />)
       unmountApp = rendered.unmount
 
-      // Readiness strip shows OvisOCR 3.0 status (NOT "MinerU：未启动") and never opens MinerU SetupDialog
+      // The missing-model action opens the OvisOCR configuration.
       const pill = await screen.findByTestId('ocr-readiness-pill')
-      await waitFor(() => {
-        expect(pill).toHaveTextContent(SERVICE_HUB_COPY.ovisOcr3NeedDownload)
-      })
-      expect(screen.queryByText(/MinerU：未启动/)).not.toBeInTheDocument()
+      expect(pill).toHaveTextContent('缺少 OCR 模型')
       expect(screen.queryByTestId('setup-dialog')).not.toBeInTheDocument()
-      expect(screen.queryByRole('button', { name: '完成本地解析设置' })).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: '配置 MinerU' })).not.toBeInTheDocument()
 
       // Clicking the OvisOCR 3.0 readiness pill navigates directly to Settings -> Providers -> ovis_ocr3
       fireEvent.click(pill)
@@ -1263,7 +1258,7 @@ describe('Quiet Atelier Shell', () => {
         expect(ocrRoute?.provider_id).toBe('mineru_local')
         expect(ocrRoute?.model_id).toBe('MinerU-4.5-standard')
       })
-      expect(screen.getByTestId('ocr-readiness-pill')).toHaveTextContent(/MinerU：未启动/)
+      expect(await screen.findByRole('button', { name: '配置 MinerU' })).toBeInTheDocument()
 
       // Mark OvisOCR3-GGUF as installed and switch back to OvisOCR 3.0 via QuickRoutingPopover
       ovisInstalled = true
@@ -1273,13 +1268,9 @@ describe('Quiet Atelier Shell', () => {
         expect(ocrRoute?.provider_id).toBe('ovis_ocr3')
         expect(ocrRoute?.model_id).toBe('OvisOCR3-Q4_K_M')
       })
-      await waitFor(() => {
-        expect(screen.getByTestId('ocr-readiness-pill')).toHaveTextContent(
-          SERVICE_HUB_COPY.ovisOcr3Ready,
-        )
-      })
+      await waitFor(() => expect(screen.queryByTestId('readiness-strip')).not.toBeInTheDocument())
 
-      // Switch OCR to cloud -> LibraryView must NOT show misleading "MinerU：未启动" pill
+      // A cloud route has no local OCR setup action.
       await selectOption('quick-route-target-ocr', '云端')
       await waitFor(() => {
         const ocrRoute = persisted.service_hub.routes.find((r) => r.capability === 'ocr')
@@ -1288,7 +1279,7 @@ describe('Quiet Atelier Shell', () => {
       await waitFor(() => {
         expect(screen.queryByTestId('ocr-readiness-pill')).not.toBeInTheDocument()
       })
-      expect(screen.queryByText(/MinerU：未启动/)).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'MinerU 未运行，去配置' })).not.toBeInTheDocument()
     } finally {
       unmountApp?.()
       delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
@@ -1478,9 +1469,7 @@ describe('Quiet Atelier Shell', () => {
         await Promise.resolve()
       })
 
-      expect(screen.getByTestId('ocr-readiness-pill')).toHaveTextContent(
-        SERVICE_HUB_COPY.ovisOcr3Ready,
-      )
+      expect(screen.queryByTestId('readiness-strip')).not.toBeInTheDocument()
 
       // Advance past multiple 15s polling windows on Library -> checkMineruHealth must NEVER fire
       await act(async () => {
@@ -1696,7 +1685,7 @@ describe('Quiet Atelier Shell', () => {
       await screen.findByTestId('book-card-bk_disabled_ocr')
       // LibraryView readiness strip must NOT show MinerU pill or setup blocker
       expect(screen.queryByTestId('ocr-readiness-pill')).not.toBeInTheDocument()
-      expect(screen.queryByRole('button', { name: '完成本地解析设置' })).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: '配置 MinerU' })).not.toBeInTheDocument()
 
       // ReaderView popover shows disabled descriptor ("已关闭") with no MinerU tier selector
       fireEvent.click(screen.getByRole('button', { name: '打开阅读' }))
@@ -1728,7 +1717,7 @@ describe('Quiet Atelier Shell', () => {
   it('QuickRoutingPopover uses 580px width, purpose-first groups, distinct Local vs Cloud tokens, and A→Z provider sorting', async () => {
     const { QuickRoutingPopover } = await import('@/components/QuickRoutingPopover')
     const config = structuredClone(FALLBACK_PRESETS.hybrid_fast)
-    config.routes = config.routes.map((r) =>
+    config.routes = config.routes.filter((r) => r.capability !== 'dictionary').map((r) =>
       r.capability === 'chat'
         ? { ...r, enabled: true, target: 'cloud', provider_id: 'openai', model_id: 'gpt-6.3-astra' }
         : r,
@@ -1740,6 +1729,8 @@ describe('Quiet Atelier Shell', () => {
         providers={FALLBACK_PROVIDERS}
         offlineLock={false}
         onUpdateRoute={vi.fn()}
+        onRerunCapability={vi.fn()}
+        canRerunCapability={() => true}
         onOpenDetailedSettings={vi.fn()}
       />,
     )
@@ -1754,6 +1745,9 @@ describe('Quiet Atelier Shell', () => {
     expect(screen.getByTestId('quick-route-group-llm')).toBeInTheDocument()
     expect(screen.getByTestId('quick-route-group-semantic')).toBeInTheDocument()
     expect(screen.getByTestId('quick-route-group-dict_post')).toBeInTheDocument()
+    expect(popover).not.toHaveTextContent(/8 (已启用|项能力)/)
+    expect(screen.getByTestId('quick-route-row-dictionary')).toHaveAttribute('data-route-kind', 'disabled')
+    expect(screen.queryByTestId('quick-route-rerun-dictionary')).not.toBeInTheDocument()
 
     // Distinct Local vs Cloud semantic markers & token classes
     const ocrRow = screen.getByTestId('quick-route-row-ocr')
@@ -1999,8 +1993,15 @@ describe('Quiet Atelier Shell', () => {
         )
       })
 
-      // 2) Open QuickRoutingPopover in Reader: switch OCR -> ovis_ocr3 (normalizing flash -> basic)
+      // An unsuccessful save leaves the existing OCR route and its instructions unchanged.
       fireEvent.click(screen.getByTestId('quick-routing-trigger'))
+      spySaveSettings.mockRejectedValueOnce('无法保存路由')
+      await selectOption('quick-route-provider-ocr', 'OvisOCR 3.0（本地 Metal）')
+      expect(await screen.findByText('无法保存路由')).toBeInTheDocument()
+      expect(screen.queryByTestId('quick-route-ocr-hint')).not.toBeInTheDocument()
+      expect(screen.getByTestId('quick-route-provider-ocr')).toHaveTextContent('MinerU')
+
+      // Switching to OvisOCR normalizes flash to basic.
       await selectOption('quick-route-provider-ocr', 'OvisOCR 3.0（本地 Metal）')
       await waitFor(() => {
         expect(screen.getByTestId('quick-route-ocr-hint')).toBeInTheDocument()
@@ -2297,8 +2298,7 @@ describe('Quiet Atelier Shell', () => {
 
       // F-H2: Go back to Library -> click MinerU readiness pill -> opens Settings -> providers -> mineru_local
       fireEvent.click(screen.getByRole('button', { name: '资源库' }))
-      const pill = await screen.findByTestId('ocr-readiness-pill')
-      expect(pill).toHaveTextContent(/MinerU/)
+      const pill = await screen.findByRole('button', { name: 'MinerU 未运行，去配置' })
       fireEvent.click(pill)
       expect(await screen.findByTestId('settings-tab-providers')).toHaveAttribute(
         'aria-selected',
