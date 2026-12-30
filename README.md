@@ -1,10 +1,10 @@
 # Folio · PDF and EPUB reader for macOS
 
-Folio is a local-first reader for research papers, ebooks, and scans on Apple Silicon Macs. Read PDFs in their original layout or as reflowed text, run OCR on-device, translate passages, and jump from answers to cited sources.
+Folio is a local-first reader for research papers, ebooks, and scans on Apple Silicon Macs. Extract text, tables, and formulas offline with **OvisOCR 3.0 or MinerU**, or connect **Mistral OCR or PaddleOCR-VL**. For questions with source citations, use a local LLM through oMLX, llama.cpp, or Ollama, or connect a frontier cloud model such as GPT, Claude, Gemini, or DeepSeek.
 
 [Download Folio](https://github.com/iF2007/folio-mac/releases) · [OCR benchmarks](docs/OCR_BENCHMARK.md) · [Build from source](#build-from-source)
 
-Folio 是面向 Apple 芯片 Mac 的本地优先阅读器。支持 PDF 文献、EPUB 电子书和扫描件，提供离线 OCR、双语对照、摘录导出，以及带原文引用的 AI 伴读。界面为简体中文。
+Folio 是 Apple 芯片 Mac 上的 PDF、EPUB 和扫描件阅读器，界面为简体中文。可用 OvisOCR 或 MinerU 离线识别，用本机大语言模型问答和翻译。也可单独为 OCR 接入 Mistral OCR 或 PaddleOCR-VL，为伴读选用 GPT、Claude、Gemini 或 DeepSeek。
 
 > [!NOTE]
 > Folio requires an Apple Silicon Mac with macOS 14 or later. 16 GB of unified memory is recommended for local models.
@@ -41,14 +41,19 @@ Folio 是面向 Apple 芯片 Mac 的本地优先阅读器。支持 PDF 文献、
 > [!TIP]
 > Open **资源库** and drag in a PDF or EPUB to start reading. If you also need OCR, the library links to model setup when it detects missing OvisOCR weights.
 
-## Set up models and offline reading
+## Offline and cloud OCR and language models
 
 | Use case | Setup |
 | :--- | :--- |
 | Local OCR with OvisOCR 3.0 | Install `llama-server` through llama.cpp or use the one in an existing MinerU environment. In **引擎与供应商**, download the Q4 model and its vision projector (about 703 MiB together). |
 | Local OCR with MinerU | Choose the MinerU engine. **配置 MinerU** guides you through installing it and downloading its models. The installer supports Python 3.11 to 3.14, with 3.12 recommended. |
-| Local Q&A or translation | Choose and connect a model through oMLX, llama.cpp, Ollama, or a compatible local gateway. Translation can follow the main Q&A route or use its own model. |
-| Cloud Q&A, translation, or OCR | Choose the service for that capability in **能力路由**. For a fallback that requires consent, Folio shows the provider and the content the current request can send. |
+| Offline LLM for Q&A or translation | Load a chat model in oMLX, llama.cpp, or Ollama, then select its served model ID in Folio. Translation can follow the chat model or use a dedicated local model such as Hy-MT3-1.8B via llama.cpp. |
+| Online OCR | Choose Mistral OCR, PaddleOCR-VL, MinerU Cloud, or another document parsing service such as Azure Document Intelligence or LlamaParse. Folio maps the returned text and layout to the source pages. |
+| Online LLM for Q&A or translation | Choose GPT, Claude, Gemini, DeepSeek, or Qwen through a built-in provider. Custom gateways support OpenAI-compatible APIs or Anthropic Messages. For visual questions, select a provider and model with image support. |
+
+Set OCR, Q&A, and translation independently in **能力路由**. You can keep OCR on the Mac and use a cloud LLM for questions. If a fallback requires consent, Folio shows which provider will receive which content. [Provider presets](crates/folio-core/src/core/presets.rs)
+
+In **引擎与供应商**, **本地已有** means Folio found the model files, **路由已选用** means a capability uses that provider, and **运行中** means Folio detected a running service. A local model can be present and selected before its process starts.
 
 Select **本地离线** in **预设与概览** to switch to local routes and turn on the offline lock. The lock restricts Folio's network requests to loopback addresses. Set the model download source to **仅本地文件** to use weights you already have. Folio also supports Hugging Face, hf-mirror, and ModelScope for model downloads. Use **在访达中查看** to open the model directory.
 
