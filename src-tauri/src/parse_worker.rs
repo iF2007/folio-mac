@@ -19,10 +19,52 @@ struct ParseJobEvent {
     error: Option<String>,
 }
 
-fn auto_start_ok(s: &AppSettings) -> bool {
-    s.setup.auto_start_mineru
-        && s.setup.mineru_choice != MinerUSetupChoice::Later
-        && current_ocr_provider(s) == Some("mineru_local")
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StartupOcrAutoload {
+    None,
+    Mineru,
+    LocalVlm {
+        provider_id: &'static str,
+        model_id: Option<String>,
+    },
+}
+
+fn startup_ocr_autoload_plan(s: &AppSettings) -> StartupOcrAutoload {
+    let Some(route) = find_enabled_route(s, CapabilityId::Ocr) else {
+        return StartupOcrAutoload::None;
+    };
+    if route.target != RouteTargetKind::Local {
+        return StartupOcrAutoload::None;
+    }
+    let provider_id =
+        canonical_ocr_provider_id(route.provider_id.as_deref().unwrap_or("mineru_local"));
+    if provider_id == "mineru_local" {
+        return if s.setup.auto_start_mineru && s.setup.mineru_choice != MinerUSetupChoice::Later {
+            StartupOcrAutoload::Mineru
+        } else {
+            StartupOcrAutoload::None
+        };
+    }
+    if let Some(vp) = vlm_ocr_profile(provider_id) {
+        let base_ov = s
+            .service_hub
+            .provider_overrides
+            .get(vp.id)
+            .and_then(|o| o.base_url.as_deref());
+        if LocalVlmRuntimeManager::external_endpoint_override(vp, base_ov).is_none() {
+            let model_id = route
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string);
+            return StartupOcrAutoload::LocalVlm {
+                provider_id: vp.id,
+                model_id,
+            };
+        }
+    }
+    StartupOcrAutoload::None
 }
 
 pub async fn bootstrap_runtime(app: AppHandle) {
@@ -33,7 +75,7 @@ pub async fn bootstrap_runtime(app: AppHandle) {
     if let Ok(s) = load_app_settings_cached(&st).await {
         apply_runtime_settings(&st, &s).await;
     }
-    tokio::spawn(auto_start_mineru_if_ready(app.clone()));
+    tokio::spawn(auto_start_selected_ocr_if_ready(app.clone()));
     tokio::spawn(run_vlm_idle_unloader(app.clone()));
     tokio::join!(restore_mcp(&app), refresh_library_runtime(&app));
     let workers = (recommended_vlm_parallel(detected_host_memory_mb()).max(2) as usize) + 2;
@@ -59,16 +101,24 @@ async fn run_vlm_idle_unloader(app: AppHandle) {
     }
 }
 
-async fn auto_start_mineru_if_ready(app: AppHandle) {
+async fn auto_start_selected_ocr_if_ready(app: AppHandle) {
     let st = app.state::<AppState>();
     let Ok(s) = load_app_settings_cached(&st).await else {
         return;
     };
-    if !auto_start_ok(&s) {
-        return;
+    match startup_ocr_autoload_plan(&s) {
+        StartupOcrAutoload::None => {}
+        StartupOcrAutoload::Mineru => auto_start_mineru_if_ready(&st, s).await,
+        StartupOcrAutoload::LocalVlm {
+            provider_id,
+            model_id,
+        } => auto_start_local_vlm_if_ready(&st, s, provider_id, model_id).await,
     }
+}
+
+async fn auto_start_mineru_if_ready(st: &AppState, s: AppSettings) {
     let (eng, md, mm, sync) = (
-        cached_engine_config(&st),
+        cached_engine_config(st),
         expand_user_path(&s.service_hub.model_dir),
         st.mineru_models_root.clone(),
         Arc::clone(&st.pack_sync),
@@ -88,14 +138,93 @@ async fn auto_start_mineru_if_ready(app: AppHandle) {
     if !ready {
         return;
     }
-    if let Ok(latest) = load_app_settings_cached(&st).await {
-        if auto_start_ok(&latest) && !st.mineru.lock().await.is_running() {
-            apply_runtime_settings(&st, &latest).await;
-            if let Err(e) =
-                start_mineru_and_wait(&st, Duration::from_secs(120), "MinerU 健康检查未通过").await
+    if let Ok(latest) = load_app_settings_cached(st).await {
+        if startup_ocr_autoload_plan(&latest) == StartupOcrAutoload::Mineru
+            && !st.mineru.lock().await.is_running()
+        {
+            apply_runtime_settings(st, &latest).await;
+            match start_mineru_and_wait(st, Duration::from_secs(120), "MinerU 健康检查未通过").await
             {
-                tracing::warn!(error = %e, "启动时未能自动拉起 MinerU");
+                Ok(h) => {
+                    tracing::info!(endpoint = %h.endpoint, "启动时已自动加载本地 MinerU 服务");
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "启动时未能自动拉起 MinerU");
+                }
             }
+        }
+    }
+}
+
+async fn auto_start_local_vlm_if_ready(
+    st: &AppState,
+    s: AppSettings,
+    provider_id: &'static str,
+    model_id: Option<String>,
+) {
+    let Some(vp) = vlm_ocr_profile(provider_id) else {
+        return;
+    };
+    let (md, req_model) = (expand_user_path(&s.service_hub.model_dir), model_id.clone());
+    let ready = tokio::task::spawn_blocking(move || {
+        resolve_llama_server_binary().is_some()
+            && resolve_local_vlm_weights(vp, req_model.as_deref(), &md).is_ok()
+    })
+    .await
+    .unwrap_or(false);
+    if !ready {
+        return;
+    }
+    let Ok(latest) = load_app_settings_cached(st).await else {
+        return;
+    };
+    let expected = StartupOcrAutoload::LocalVlm {
+        provider_id,
+        model_id: model_id.clone(),
+    };
+    if startup_ocr_autoload_plan(&latest) != expected {
+        return;
+    }
+    {
+        let mut mgr = st.local_vlm.lock().await;
+        if mgr.is_running() {
+            return;
+        }
+        mgr.set_network_policy(
+            latest.service_hub.offline_lock,
+            st.http.subprocess_proxy_env(),
+        );
+        mgr.set_parallel_override(Some(latest.service_hub.memory_budget.llama_parallel));
+    }
+    stop_idle_mineru_for_16gb(st).await;
+    let model_dir = expand_user_path(&latest.service_hub.model_dir);
+    let base_ov = latest
+        .service_hub
+        .provider_overrides
+        .get(vp.id)
+        .and_then(|o| o.base_url.as_deref());
+    match ensure_local_vlm_ready(
+        &st.local_vlm,
+        vp,
+        model_id.as_deref(),
+        base_ov,
+        &model_dir,
+        &st.http,
+        Duration::from_secs(90),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    {
+        Ok((endpoint, weights, _guard)) => {
+            tracing::info!(
+                provider = vp.id,
+                model = %weights.active_model_id,
+                endpoint = %endpoint,
+                "启动时已自动加载本地视觉 OCR 服务"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(provider = vp.id, error = %e, "启动时未能自动拉起本地视觉 OCR");
         }
     }
 }
@@ -268,5 +397,141 @@ async fn run_parse_worker(app: AppHandle) {
             }
         }
         run_page_lease(&app, &st, lease).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_ocr_route(
+        s: &mut AppSettings,
+        enabled: bool,
+        target: RouteTargetKind,
+        provider_id: Option<&str>,
+        model_id: Option<&str>,
+    ) {
+        if let Some(r) = s
+            .service_hub
+            .routes
+            .iter_mut()
+            .find(|r| r.capability == CapabilityId::Ocr)
+        {
+            r.enabled = enabled;
+            r.target = target;
+            r.provider_id = provider_id.map(str::to_string);
+            r.model_id = model_id.map(str::to_string);
+        }
+    }
+
+    #[test]
+    fn fresh_install_defaults_to_autoloading_mineru() {
+        let s = default_app_settings();
+        assert_eq!(startup_ocr_autoload_plan(&s), StartupOcrAutoload::Mineru);
+    }
+
+    #[test]
+    fn mineru_respects_disabled_auto_start_and_later_choice() {
+        let mut disabled = default_app_settings();
+        disabled.setup.auto_start_mineru = false;
+        assert_eq!(
+            startup_ocr_autoload_plan(&disabled),
+            StartupOcrAutoload::None
+        );
+
+        let mut later = default_app_settings();
+        later.setup.mineru_choice = MinerUSetupChoice::Later;
+        assert_eq!(startup_ocr_autoload_plan(&later), StartupOcrAutoload::None);
+    }
+
+    #[test]
+    fn saved_ovis_ocr3_autoloads_even_when_mineru_deferred() {
+        let mut s = default_app_settings();
+        s.setup.auto_start_mineru = false;
+        s.setup.mineru_choice = MinerUSetupChoice::Later;
+        set_ocr_route(
+            &mut s,
+            true,
+            RouteTargetKind::Local,
+            Some("ovis_ocr3"),
+            Some("OvisOCR3-Q8_0"),
+        );
+        assert_eq!(
+            startup_ocr_autoload_plan(&s),
+            StartupOcrAutoload::LocalVlm {
+                provider_id: "ovis_ocr3",
+                model_id: Some("OvisOCR3-Q8_0".into()),
+            }
+        );
+
+        s.service_hub.provider_overrides.insert(
+            "ovis_ocr3".into(),
+            ProviderOverride {
+                base_url: Some("http://127.0.0.1:47140/v1".into()),
+                ..ProviderOverride::default()
+            },
+        );
+        assert_eq!(
+            startup_ocr_autoload_plan(&s),
+            StartupOcrAutoload::LocalVlm {
+                provider_id: "ovis_ocr3",
+                model_id: Some("OvisOCR3-Q8_0".into()),
+            }
+        );
+
+        s.service_hub.provider_overrides.insert(
+            "ovis_ocr3".into(),
+            ProviderOverride {
+                base_url: Some("http://127.0.0.1:18090/v1".into()),
+                ..ProviderOverride::default()
+            },
+        );
+        assert_eq!(startup_ocr_autoload_plan(&s), StartupOcrAutoload::None);
+    }
+
+    #[test]
+    fn cloud_external_disabled_and_malformed_cloud_routes_do_not_autoload() {
+        let mut cloud = default_app_settings();
+        set_ocr_route(
+            &mut cloud,
+            true,
+            RouteTargetKind::Cloud,
+            Some("mineru_cloud"),
+            Some("vlm"),
+        );
+        assert_eq!(startup_ocr_autoload_plan(&cloud), StartupOcrAutoload::None);
+
+        let mut cloud_missing_id = default_app_settings();
+        set_ocr_route(
+            &mut cloud_missing_id,
+            true,
+            RouteTargetKind::Cloud,
+            None,
+            None,
+        );
+        assert_eq!(
+            startup_ocr_autoload_plan(&cloud_missing_id),
+            StartupOcrAutoload::None
+        );
+
+        let mut ext_local = default_app_settings();
+        set_ocr_route(
+            &mut ext_local,
+            true,
+            RouteTargetKind::Local,
+            Some("mlx_vlm"),
+            Some("MinerU2.5-Pro-2605-1.2B-8bit"),
+        );
+        assert_eq!(
+            startup_ocr_autoload_plan(&ext_local),
+            StartupOcrAutoload::None
+        );
+
+        let mut disabled = default_app_settings();
+        set_ocr_route(&mut disabled, false, RouteTargetKind::Disabled, None, None);
+        assert_eq!(
+            startup_ocr_autoload_plan(&disabled),
+            StartupOcrAutoload::None
+        );
     }
 }
