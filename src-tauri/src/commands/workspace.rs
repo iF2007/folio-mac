@@ -611,7 +611,7 @@ fn parsed_has_searchable_text(doc: &ParsedDocument) -> bool {
         .flat_map(|p| &p.blocks)
         .any(|b| has_n_alnum(b.text.chars(), 8))
 }
-fn canonical_ocr_provider_id(id: &str) -> &str {
+pub(crate) fn canonical_ocr_provider_id(id: &str) -> &str {
     if id == "mistral_ocr" {
         "mistral"
     } else {
