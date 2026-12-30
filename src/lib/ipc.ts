@@ -115,11 +115,6 @@ export function withSyncedParseTier(hub: ServiceHubConfig, tier: ParseTier): Ser
 export interface ReaderTypography { font_family: 'sans' | 'serif'; font_size_px: number; line_height: number; measure_ch: number; preload_pages: number; original_dark_invert: boolean; view_mode: ViewMode }
 export const DEFAULT_TYPOGRAPHY: ReaderTypography = { font_family: 'sans', font_size_px: 16, line_height: 1.75, measure_ch: 68, preload_pages: 2, original_dark_invert: false, view_mode: 'split' }
 
-export function computeActiveCloudCount(config: ServiceHubConfig): number {
-  const chatIsCloud = config.routes.some((r) => r.capability === 'chat' && r.enabled && r.target === 'cloud')
-  return config.routes.filter((r) => r.enabled && (r.target === 'cloud' || (r.target === 'follow_chat' && chatIsCloud))).length
-}
-
 export function cleanLookupPhrase(raw: string, maxWords?: number): string {
   const trimmed = raw.trim().replace(/^[^A-Za-z0-9\u4e00-\u9fa5]+|[^A-Za-z0-9\u4e00-\u9fa5]+$/g, '')
   if (!maxWords) return trimmed

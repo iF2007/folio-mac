@@ -35,22 +35,23 @@ export interface QuickRoutingPopoverProps {
   onRerunCapability?: (cap: CapabilityId, route: CapabilityRoute) => void | Promise<void>
   canRerunCapability?: (cap: CapabilityId) => boolean
   rerunningCapabilities?: Partial<Record<CapabilityId, boolean>>
-  autoRerunCapabilities?: ReadonlyArray<CapabilityId>
 }
 
 export function QuickRoutingPopover({
   config, providers = FALLBACK_PROVIDERS, ocrDescriptors = FALLBACK_OCR_ENGINE_DESCRIPTORS,
   offlineLock, saving = false, onOpenChange, onUpdateRoute, onOpenDetailedSettings,
-  onRerunCapability, canRerunCapability, rerunningCapabilities, autoRerunCapabilities = [],
+  onRerunCapability, canRerunCapability, rerunningCapabilities,
 }: QuickRoutingPopoverProps) {
-  const [open, setOpen] = useState(false)
-  const [switchedCaps, setSwitchedCaps] = useState<Set<CapabilityId>>(() => new Set())
+  const [openedRoutes, setOpenedRoutes] = useState<ReadonlyMap<CapabilityId, CapabilityRoute> | null>(null)
+  const open = openedRoutes !== null
   const routesByCap = useMemo(() => new Map(config.routes.map((r) => [r.capability, r])), [config.routes])
-  const enabledCount = useMemo(() => config.routes.filter((r) => r.enabled && r.target !== 'disabled').length, [config.routes])
-  const autoRerunSet = useMemo(() => new Set(autoRerunCapabilities), [autoRerunCapabilities])
+
+  function handleOpenChange(next: boolean) {
+    setOpenedRoutes(next ? routesByCap : null)
+    onOpenChange?.(next)
+  }
 
   function emitPatch(cap: CapabilityId, patch: Partial<CapabilityRoute>) {
-    setSwitchedCaps((prev) => (prev.has(cap) ? prev : new Set(prev).add(cap)))
     const nextRoute = mergeRouteUpdate(config, cap, patch, ocrDescriptors).routes.find((r) => r.capability === cap)
     if (nextRoute) void onUpdateRoute(cap, nextRoute)
   }
@@ -59,8 +60,8 @@ export function QuickRoutingPopover({
   const chatKind = chatRoute?.enabled && (chatRoute.target === 'local' || chatRoute.target === 'cloud') ? chatRoute.target : null
 
   return (
-    <Popover open={open} onOpenChange={(next) => { setOpen(next); if (!next) setSwitchedCaps(new Set()); onOpenChange?.(next) }}>
-      <Tooltip content="快速切换全部能力路由" side="bottom">
+    <Popover open={open} onOpenChange={handleOpenChange}>
+      <Tooltip content="快速切换能力路由" side="bottom">
         <PopoverTrigger render={
           <Button type="button" size="sm" variant="ghost" aria-label="能力路由快捷切换" data-testid="quick-routing-trigger"
             className={cn('h-7 gap-1.5 border px-2 text-[11px]', open ? 'border-accent-blue-border bg-accent-blue-soft font-semibold text-accent-blue hover:bg-accent-blue-soft hover:text-accent-blue' : 'border-hairline bg-surface-elevated text-ink-secondary hover:border-ink-muted hover:text-ink')}
@@ -71,21 +72,14 @@ export function QuickRoutingPopover({
       </Tooltip>
 
       <PopoverContent align="end" sideOffset={8} data-testid="quick-routing-popover" className="w-[580px] max-w-[94vw] space-y-2.5 p-3">
-        <div className="flex items-start justify-between gap-2 border-b border-hairline pb-2">
-          <div className="space-y-0.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-semibold text-ink">快速切换能力路由</span>
-              <Badge tone="neutral">{enabledCount} / 8 已启用</Badge>
-              <span className="inline-flex items-center gap-2 text-[10px]">
-                {([['local', '本地'], ['cloud', '云端']] as const).map(([k, lbl]) => (
-                  <span key={k} className={cn('inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 font-medium', k === 'local' ? 'border-local-border bg-local-bg text-local-text' : 'border-cloud-border bg-cloud-bg text-cloud-text')}>
-                    <span className={cn('h-1.5 w-1.5 rounded-full', k === 'local' ? 'bg-local-text' : 'bg-cloud-text')} aria-hidden="true" />{lbl}
-                  </span>
-                ))}
+        <div className="flex items-center justify-between gap-2 border-b border-hairline pb-2">
+          <span className="inline-flex items-center gap-2 text-[10px]">
+            {([['local', '本地'], ['cloud', '云端']] as const).map(([k, lbl]) => (
+              <span key={k} className={cn('inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 font-medium', k === 'local' ? 'border-local-border bg-local-bg text-local-text' : 'border-cloud-border bg-cloud-bg text-cloud-text')}>
+                <span className={cn('h-1.5 w-1.5 rounded-full', k === 'local' ? 'bg-local-text' : 'bg-cloud-text')} aria-hidden="true" />{lbl}
               </span>
-            </div>
-            <p className="text-[11px] text-ink-muted">按功能分组切换并立即保存；未自动重跑的能力可点击右侧按钮重新执行。</p>
-          </div>
+            ))}
+          </span>
           {offlineLock && (
             <div className="flex shrink-0 items-center gap-1">
               <Badge tone="ok">离线锁</Badge>
@@ -110,8 +104,9 @@ export function QuickRoutingPopover({
                   const matching = currentTarget === 'local' || currentTarget === 'cloud' ? providers.filter((p) => p.kind === currentTarget && p.capabilities.includes(cap)).sort(compareProviderNames) : []
                   const showProviderSelect = matching.length > 0
                   const canRerun = Boolean(onRerunCapability) && currentTarget !== 'disabled' && Boolean(canRerunCapability?.(cap))
-                  const isSwitched = switchedCaps.has(cap), isAutoRerun = autoRerunSet.has(cap), isRerunning = Boolean(rerunningCapabilities?.[cap])
-                  const showAutoNotice = isSwitched && isAutoRerun && cap === 'translation'
+                  const prior = openedRoutes?.get(cap) ?? defaultRoute(cap)
+                  const isSwitched = open && (prior.target !== route.target || prior.provider_id !== route.provider_id || prior.model_id !== route.model_id)
+                  const isRerunning = Boolean(rerunningCapabilities?.[cap])
                   const showOcrHint = isSwitched && cap === 'ocr' && canRerun
                   return (
                     <div key={cap} data-testid={`quick-route-row-${cap}`} data-route-kind={currentTarget} data-effective-kind={effectiveKind}
@@ -138,25 +133,22 @@ export function QuickRoutingPopover({
                             value={route.provider_id ?? matching[0]?.id ?? ''} options={matching.map((p) => ({ value: p.id, label: p.name }))}
                             onValueChange={(pid) => emitPatch(cap, buildRouteProviderPatch(providers, cap, pid, config))}
                           />
-                        ) : (
+                        ) : currentTarget === 'follow_chat' ? (
                           <span className="truncate px-1.5 text-[11px] text-ink-muted">
-                            {currentTarget === 'follow_chat' ? `跟随主问答${chatKind === 'local' ? '（本地）' : chatKind === 'cloud' ? '（云端）' : ''}` : '已关闭'}
+                            {`跟随主问答${chatKind === 'local' ? '（本地）' : chatKind === 'cloud' ? '（云端）' : ''}`}
                           </span>
-                        )}
-                        <div className="flex min-w-[76px] items-center justify-end">
+                        ) : null}
+                        <div className="col-start-4 flex min-w-[76px] items-center justify-end">
                           {canRerun && (
-                            <Button type="button" size="sm" variant={isSwitched && !isAutoRerun ? 'default' : 'secondary'} disabled={saving || isRerunning} data-testid={`quick-route-rerun-${cap}`} onClick={() => void onRerunCapability?.(cap, route)} className="h-6 gap-1 px-2 text-[10px]">
+                            <Button type="button" size="sm" variant={isSwitched ? 'default' : 'secondary'} disabled={saving || isRerunning} data-testid={`quick-route-rerun-${cap}`} onClick={() => void onRerunCapability?.(cap, route)} className="h-6 gap-1 px-2 text-[10px]">
                               {isRerunning ? <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /> : <RefreshCw className="h-3 w-3" aria-hidden="true" />}
                               <span>{RERUN_LABELS[cap] ?? '重新回答'}</span>
                             </Button>
                           )}
                         </div>
                       </div>
-                      {(showOcrHint || showAutoNotice) && (
-                        <div className="mt-1 flex items-center justify-between gap-2 pl-3 text-[10px]">
-                          {showOcrHint ? <span data-testid="quick-route-ocr-hint" className="text-amber-text">切换后需点击「重新解析」以新引擎重跑当前页</span>
-                            : <span data-testid="quick-route-translation-auto-hint" className="text-status-ok">已自动重译当前页，也可点击「重译本页」强制刷新</span>}
-                        </div>
+                      {showOcrHint && (
+                        <p data-testid="quick-route-ocr-hint" className="mt-1 pl-3 text-[10px] text-amber-text">使用新引擎需重新解析本页。</p>
                       )}
                     </div>
                   )
@@ -166,9 +158,8 @@ export function QuickRoutingPopover({
           ))}
         </div>
 
-        <div className="flex items-center justify-between border-t border-hairline pt-2">
-          <span className="text-[10px] text-ink-muted">支持全部 8 项能力按功能分组即时路由</span>
-          <button type="button" data-testid="quick-routing-open-settings" onClick={() => { setOpen(false); onOpenDetailedSettings() }} className="inline-flex items-center gap-1 text-xs font-medium text-accent-blue hover:underline cursor-pointer">
+        <div className="flex justify-end border-t border-hairline pt-2">
+          <button type="button" data-testid="quick-routing-open-settings" onClick={() => { handleOpenChange(false); onOpenDetailedSettings() }} className="inline-flex items-center gap-1 text-xs font-medium text-accent-blue hover:underline cursor-pointer">
             <span>详细配置</span><ArrowRight className="h-3 w-3" aria-hidden="true" />
           </button>
         </div>

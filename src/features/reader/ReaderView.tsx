@@ -39,6 +39,7 @@ interface ReaderViewProps {
   defaultParseTier?: ParseTier; translations: Record<string, TranslateBlockResult>; bilingualEnabled: boolean
   translationTargetLang?: string; translationRouteKey?: string; typography: ReaderTypography; companionOpen: boolean
   reparsing?: boolean; activeBlockId: string | null; searchTrigger?: number
+  searchStatus?: 'pending' | 'ready' | 'failed'
   dictState: { open: boolean; query: string; loading: boolean; result: DictLookupResult | null; error: string | null }
   onChangePage: (pageIdx: number) => void; onSelectBlock: (block: ParsedBlockRow) => void
   onPrepareSearch?: () => void
@@ -173,7 +174,7 @@ export function ReaderView({
   book, pageIdx, blocks, toc, excerpts, snapshots, nativePdfAvailable, fileUrl, epubHtml,
   effectiveTheme = 'dark', packChoice = 'recommended', ocrDescriptor, defaultParseTier,
   translations, bilingualEnabled, translationTargetLang = 'auto', translationRouteKey = '',
-  typography, companionOpen, reparsing = false, activeBlockId, searchTrigger = 0, dictState,
+  typography, companionOpen, reparsing = false, activeBlockId, searchTrigger = 0, searchStatus = 'ready', dictState,
   onChangePage, onSelectBlock, onPrepareSearch, onToggleBilingual, onTranslationTargetLangChange, onTypographyChange,
   onToggleCompanion, onReparsePage, onRequestTranslateVisible, onAskSelection, onSaveExcerptSelection,
   onLookupWord, onCloseDict, onExplainWordWithCompanion, onRegionSelect, onJumpToExcerpt,
@@ -345,7 +346,7 @@ export function ReaderView({
     const emptyMeta = SECTION_EMPTY_STATES.reader
     return (
       <section className="mx-auto flex w-full max-w-xl flex-1 flex-col justify-center px-6 py-10">
-        <EmptyState icon={<BookOpen className="h-5 w-5" aria-hidden="true" />} heading="当前无打开文档" description={emptyMeta.description} details={emptyMeta.details} actions={<Button variant="default" onClick={onBackToLibrary}>{emptyMeta.actionLabel}</Button>} />
+        <EmptyState icon={<BookOpen className="h-5 w-5" aria-hidden="true" />} heading="当前无打开文档" description={emptyMeta.description} actions={<Button variant="default" onClick={onBackToLibrary}>{emptyMeta.actionLabel}</Button>} />
       </section>
     )
   }
@@ -353,6 +354,8 @@ export function ReaderView({
   const totalPages = Math.max(1, book.page_count, inferredPages)
   const format = book.file_format.toLowerCase()
   const isEpub = format === 'epub'
+  const locationUnit = isEpub ? '章' : '页'
+  const prevLabel = isEpub ? '上一章' : '上一页', nextLabel = isEpub ? '下一章' : '下一页'
   const isImage = ['png', 'jpg', 'jpeg', 'webp'].includes(format)
   const normalizedTier = normalizeParseTier(book.parse_tier)
   const bookEngineId = book.engine_id || activeOcrDescriptor.provider_id
@@ -451,14 +454,14 @@ export function ReaderView({
         </div>
 
         <div className="flex shrink-0 items-center gap-1 tabular-nums">
-          <ToolbarTooltipButton tooltip="上一页" ariaLabel="上一页" disabled={pageIdx <= 0} onClick={() => onChangePage(Math.max(0, pageIdx - 1))}><ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" /></ToolbarTooltipButton>
+          <ToolbarTooltipButton tooltip={prevLabel} ariaLabel={prevLabel} disabled={pageIdx <= 0} onClick={() => onChangePage(Math.max(0, pageIdx - 1))}><ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" /></ToolbarTooltipButton>
           <input
-            type="text" inputMode="numeric" aria-label="当前页码" value={pageInput} onChange={(e) => setPageInput(e.target.value)} onBlur={commitPageInput}
+            type="text" inputMode="numeric" aria-label={isEpub ? '当前章节' : '当前页码'} value={pageInput} onChange={(e) => setPageInput(e.target.value)} onBlur={commitPageInput}
             onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitPageInput() } }}
             className="h-6 w-10 rounded border border-hairline bg-canvas text-center text-xs text-ink focus:border-accent-blue focus:outline-none"
           />
-          <span className="text-xs text-ink-muted">/ {totalPages}</span>
-          <ToolbarTooltipButton tooltip="下一页" ariaLabel="下一页" disabled={pageIdx >= totalPages - 1} onClick={() => onChangePage(Math.min(totalPages - 1, pageIdx + 1))}><ChevronRight className="h-3.5 w-3.5" aria-hidden="true" /></ToolbarTooltipButton>
+          <span className="text-xs text-ink-muted">/ {totalPages}{isEpub && ' 章'}</span>
+          <ToolbarTooltipButton tooltip={nextLabel} ariaLabel={nextLabel} disabled={pageIdx >= totalPages - 1} onClick={() => onChangePage(Math.min(totalPages - 1, pageIdx + 1))}><ChevronRight className="h-3.5 w-3.5" aria-hidden="true" /></ToolbarTooltipButton>
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
@@ -509,6 +512,18 @@ export function ReaderView({
                   ) : renderReparseButton(activeOcrDescriptor.default_tier, '使用当前引擎重排当前页', 'w-full')}
                 </div>
               )}
+              {snapshots.length > 0 && (
+                <details className="border-b border-hairline pb-3 text-[11px]">
+                  <summary className="cursor-pointer select-none font-semibold text-ink">解析详情</summary>
+                  <div className="folio-scroll mt-2 flex max-h-40 flex-wrap items-center gap-1.5 overflow-y-auto">
+                    {snapshots.map((s) => (
+                      <button key={`${s.tier}-${s.engine_id}`} type="button" onClick={() => void handleInspectSnapshot(s)} className="cursor-pointer rounded-full border border-hairline bg-surface px-2 py-0.5 text-ink-secondary hover:border-accent-blue hover:text-accent-blue">
+                        {getTierMeta(s.tier).short} · {s.engine_id}
+                      </button>
+                    ))}
+                  </div>
+                </details>
+              )}
               {!isEpub && !isImage && (
                 <div className="space-y-2 border-b border-hairline pb-3">
                   <div className="flex items-center justify-between text-[11px]">
@@ -548,17 +563,6 @@ export function ReaderView({
         </div>
       </div>
 
-      {snapshots.length > 0 && (
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-hairline bg-surface-elevated/60 px-3 py-0.5 text-[11px] text-ink-secondary">
-          <span>本页快照（{snapshots.length}）：</span>
-          {snapshots.map((s) => (
-            <button key={`${s.tier}-${s.engine_id}`} type="button" onClick={() => void handleInspectSnapshot(s)} className="cursor-pointer rounded-full border border-hairline bg-surface px-2 py-0.5 text-[11px] text-ink-secondary hover:border-accent-blue hover:text-accent-blue">
-              {getTierMeta(s.tier).short} · {s.engine_id}
-            </button>
-          ))}
-        </div>
-      )}
-
       {searchOpen && (
         <div className="flex shrink-0 items-center gap-2 border-b border-hairline bg-surface px-3 py-1.5 text-xs">
           <input
@@ -572,7 +576,12 @@ export function ReaderView({
           />
           {searchQuery.trim() && (
             <div className="flex items-center gap-1 text-[11px] text-ink-muted tabular-nums">
-              <span>{searchHits.length > 0 ? `${searchHitIdx + 1} / ${searchHits.length}` : '0 处匹配'}</span>
+              {(searchHits.length > 0 || searchStatus !== 'failed') && (
+                <span role="status">{searchHits.length > 0 ? `${searchHitIdx + 1} / ${searchHits.length}` : searchStatus === 'pending' ? '正在读取全文…' : '0 处匹配'}</span>
+              )}
+              {searchStatus === 'failed' && onPrepareSearch && (
+                <Button size="sm" variant="ghost" aria-label="重试全文搜索" onClick={onPrepareSearch}>重试</Button>
+              )}
               {([['上一处匹配', -1, ChevronUp], ['下一处匹配', 1, ChevronDown]] as const).map(([label, delta, Icon]) => (
                 <Button key={label} size="sm" variant="ghost" aria-label={label} disabled={!searchHits.length} onClick={() => jumpToSearchHit(delta)}><Icon className="h-3.5 w-3.5" aria-hidden="true" /></Button>
               ))}
@@ -600,7 +609,7 @@ export function ReaderView({
                       <li key={exc.id}>
                         <button type="button" onClick={() => onJumpToExcerpt(exc)} className="w-full cursor-pointer rounded border border-hairline bg-surface-elevated p-2 text-left hover:border-amber-highlight/60">
                           <p className="line-clamp-3 text-ink">{exc.quote_text}</p>
-                          <p className="mt-1 text-[10px] text-ink-muted tabular-nums">第 {exc.page_idx + 1} 页</p>
+                          <p className="mt-1 text-[10px] text-ink-muted tabular-nums">第 {exc.page_idx + 1} {locationUnit}</p>
                         </button>
                       </li>
                     ))}
@@ -701,7 +710,7 @@ export function ReaderView({
 
       <Dialog open={Boolean(snapshotPreview)} onOpenChange={(open) => { if (!open) setSnapshotPreview(null) }}>
         <DialogContent showClose className="max-w-2xl">
-          <DialogTitle>解析快照 · 第 {(snapshotPreview?.meta.page_idx ?? 0) + 1} 页</DialogTitle>
+          <DialogTitle>解析快照 · 第 {(snapshotPreview?.meta.page_idx ?? 0) + 1} {locationUnit}</DialogTitle>
           <DialogDescription>{snapshotPreview ? `${snapshotPreview.meta.tier} · ${snapshotPreview.meta.engine_id} · schema ${snapshotPreview.meta.schema_version}` : ''}</DialogDescription>
           <pre className="folio-scroll mt-3 max-h-[60vh] overflow-auto rounded-lg border border-hairline bg-canvas p-3 font-mono text-[11px] text-ink-secondary">{snapshotPreview?.payload}</pre>
           <div className="mt-3 flex justify-end">

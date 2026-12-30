@@ -322,6 +322,29 @@ enum GenerationUse<'a> {
     Request(Option<&'a tauri::AppHandle>),
 }
 
+fn cloud_fallback_message(cap: CapabilityId, provider_name: &str) -> String {
+    let content = match cap {
+        CapabilityId::Chat => "问题、近期对话和相关原文",
+        CapabilityId::VisionQa => "问题、截图、近期对话和相关原文",
+        CapabilityId::Translation => "待译文字",
+        _ => "请求所需的内容",
+    };
+    format!("本地模型不可用。本次可能向 {provider_name} 发送{content}。")
+}
+
+async fn await_cloud_fallback_consent(
+    response: tokio::sync::oneshot::Receiver<bool>,
+    http: &HttpClient,
+) -> Result<(), &'static str> {
+    if !response.await.unwrap_or(false) {
+        return Err("已取消本次请求");
+    }
+    if http.is_offline_locked() {
+        return Err("严格离线锁已开启，已阻止本次云端请求。");
+    }
+    Ok(())
+}
+
 async fn resolve_gen(
     st: &AppState,
     s: &AppSettings,
@@ -427,10 +450,7 @@ async fn resolve_gen(
     if let GenerationUse::Request(Some(app)) = usage {
         let (tx, rx) = tokio::sync::oneshot::channel();
         app.dialog()
-            .message(format!(
-                "本地模型不可用。允许仅本次向 {} 发送请求及所需的文档内容？",
-                p.name
-            ))
+            .message(cloud_fallback_message(cap, &p.name))
             .title("确认使用云服务")
             .buttons(MessageDialogButtons::OkCancelCustom(
                 "仅本次发送".into(),
@@ -439,9 +459,7 @@ async fn resolve_gen(
             .show(move |accepted| {
                 let _ = tx.send(accepted);
             });
-        if !rx.await.unwrap_or(false) || st.http.is_offline_locked() {
-            return Ok(None);
-        }
+        await_cloud_fallback_consent(rx, &st.http).await?;
     }
     let (k, ov) = (
         opt_secret(st, p.secret_key_id.as_deref()).await,
@@ -476,7 +494,11 @@ pub async fn check_chat_readiness(
     })
 }
 
-fn localize_model_runtime_error(pid: &str, err: impl std::fmt::Display) -> String {
+fn localize_model_runtime_error(
+    pid: &str,
+    provider_kind: ProviderKind,
+    err: impl std::fmt::Display,
+) -> String {
     let m = err.to_string();
     let ks = [
         "error sending request",
@@ -485,7 +507,10 @@ fn localize_model_runtime_error(pid: &str, err: impl std::fmt::Display) -> Strin
         "dns error",
     ];
     if ks.iter().any(|k| m.contains(k)) {
-        format!("本地模型服务 {pid} 未启动或不可达。请前往「设置 → 服务与模型」启动该引擎，或改用已保存密钥的云端供应商。")
+        match provider_kind {
+            ProviderKind::Local => format!("本地模型服务 {pid} 未启动或不可达。请启动服务，或检查「设置 → 服务与模型」中的服务地址。"),
+            ProviderKind::Cloud => format!("无法连接云端供应商 {pid}。请检查网络、代理或服务地址。"),
+        }
     } else {
         m
     }
@@ -2220,7 +2245,7 @@ pub(crate) async fn test_provider_connection_inner(
             let (md, defaults) = (expand_user_path(&s.service_hub.model_dir), p.default_models);
             return run_blocking_res("检查本地视觉 OCR 就绪状态任务失败", move || {
                 ensure(resolve_llama_server_binary().is_some(), "未检测到本机 llama-server 运行时。请先安装 MinerU 运行环境或执行 brew install llama.cpp。")?;
-                let pri = resolve_local_vlm_weights(vp, None, &md).map_err(|_| format!("本地尚未下载 {} 权重（需要主模型与 mmproj-bf16 文件）。请点击「一键下载」或在模型目录放入权重后重试。", vp.model_hub_id))?;
+                let pri = resolve_local_vlm_weights(vp, None, &md).map_err(|_| format!("本地尚未下载 {} 权重（需要主模型与 mmproj-bf16 文件）。请点击「下载 OvisOCR 3.0」或在模型目录放入权重后重试。", vp.model_hub_id))?;
                 let found: Vec<_> = defaults.iter().filter(|c| resolve_local_vlm_weights(vp, Some(c), &md).is_ok_and(|w| {
                     let stem = w.model_path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_uppercase();
                     c.split('-').next_back().is_some_and(|q| stem.contains(&q.to_ascii_uppercase()))
@@ -2372,6 +2397,7 @@ pub async fn ask_companion(
     let err = "尚未配置对话模型或密钥，请前往「设置 → 服务与模型」配置。";
     let ResolvedGen(profile, api_key, prov_ov, model_id) = tgt.ok_or(err)?;
     let pid = profile.id.clone();
+    let provider_kind = profile.kind;
     let sel = args
         .selected_text
         .as_deref()
@@ -2454,7 +2480,7 @@ pub async fn ask_companion(
                 StreamEvent::Done { finish_reason } => ("done", None, finish_reason),
                 StreamEvent::Error { message } => (
                     "error",
-                    Some(localize_model_runtime_error(&fpid, message)),
+                    Some(localize_model_runtime_error(&fpid, provider_kind, message)),
                     None,
                 ),
             };
@@ -2473,7 +2499,7 @@ pub async fn ask_companion(
         .stream_chat(req, &state.http, tx, CancellationToken::new())
         .await;
     let _ = fwd.await;
-    let resp = res.map_err(|e| localize_model_runtime_error(&pid, e))?;
+    let resp = res.map_err(|e| localize_model_runtime_error(&pid, provider_kind, e))?;
     let val = if s.service_hub.citation_validation_enabled {
         let valid: HashSet<_> = citations.iter().map(|c| c.ref_id).collect();
         validate_citations(&resp.content, &valid)
@@ -2633,6 +2659,7 @@ pub(crate) async fn translate_blocks_inner(
     }
     let ResolvedGen(p, k, ov, mid) = llm.unwrap();
     let pid = p.id.clone();
+    let provider_kind = p.kind;
     let gw = wrap_override_gw(&s, &pid, p, k, ov.as_ref());
     translate_blocks_cached_with(
         &db,
@@ -2651,7 +2678,7 @@ pub(crate) async fn translate_blocks_inner(
         force,
     )
     .await
-    .map_err(|e| localize_model_runtime_error(&pid, e))
+    .map_err(|e| localize_model_runtime_error(&pid, provider_kind, e))
 }
 
 #[tauri::command]
@@ -3319,12 +3346,69 @@ mod tests {
             resolve_generation_model_id(None, Some(&custom_ov), &profile).as_deref(),
             Some("qwen3-custom-gw")
         );
-        let refused = localize_model_runtime_error(
-            "omlx",
-            "HTTP 请求失败: 请求失败: error sending request for url (http://127.0.0.1:8088/v1/chat/completions)",
+    }
+
+    #[test]
+    fn generation_runtime_errors_follow_provider_kind() {
+        let network = "HTTP 请求失败: 请求失败: error sending request for url (http://127.0.0.1:8088/v1/chat/completions)";
+        let local = localize_model_runtime_error("fixture", ProviderKind::Local, network);
+        assert!(
+            local.contains("本地模型服务 fixture 未启动或不可达"),
+            "{local}"
         );
-        assert!(refused.contains("未启动或不可达"), "{refused}");
-        assert!(!refused.contains("127.0.0.1:8088"), "{refused}");
+        assert!(!local.contains("127.0.0.1:8088"), "{local}");
+        let cloud = localize_model_runtime_error("fixture", ProviderKind::Cloud, network);
+        assert!(
+            cloud.contains("云端供应商 fixture") && cloud.contains("代理"),
+            "{cloud}"
+        );
+        assert!(!cloud.contains("本地模型"), "{cloud}");
+        let api_error = "服务端错误 (401): invalid API key";
+        assert_eq!(
+            localize_model_runtime_error("fixture", ProviderKind::Cloud, api_error),
+            api_error
+        );
+    }
+
+    #[test]
+    fn generation_cloud_consent_names_provider_and_request_content() {
+        for (cap, content) in [
+            (CapabilityId::Chat, "问题、近期对话和相关原文"),
+            (CapabilityId::VisionQa, "问题、截图、近期对话和相关原文"),
+            (CapabilityId::Translation, "待译文字"),
+        ] {
+            let message = cloud_fallback_message(cap, "Fixture Cloud");
+            assert!(
+                message.contains("Fixture Cloud") && message.contains(content),
+                "{cap:?}: {message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn generation_cloud_consent_reports_cancel() {
+        let http = HttpClient::new(Arc::new(false.into())).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(false).unwrap();
+        assert_eq!(
+            await_cloud_fallback_consent(rx, &http).await,
+            Err("已取消本次请求")
+        );
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(true).unwrap();
+        assert_eq!(await_cloud_fallback_consent(rx, &http).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn generation_cloud_consent_checks_live_offline_lock() {
+        let http = HttpClient::new(Arc::new(false.into())).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (result, ()) = tokio::join!(biased; await_cloud_fallback_consent(rx, &http), async {
+            tx.send(true).unwrap();
+            http.set_offline_lock(true);
+        });
+        assert_eq!(result, Err("严格离线锁已开启，已阻止本次云端请求。"));
     }
 
     #[test]
@@ -5036,7 +5120,7 @@ mod tests {
             .await
             .unwrap();
 
-        // Missing weights gives a clear Chinese actionable message (never Connection refused).
+        let has_runtime = resolve_llama_server_binary().is_some();
         let err = test_provider_connection_inner(&state, "ovis_ocr3", None, None, None, None)
             .await
             .unwrap_err();
@@ -5044,6 +5128,18 @@ mod tests {
             !err.contains("Connection refused"),
             "cold probe must not fail with Connection refused: {err}"
         );
+        if has_runtime {
+            assert!(
+                err.contains("「下载 OvisOCR 3.0」"),
+                "unexpected msg: {err}"
+            );
+            assert!(err.contains("模型目录放入权重"), "unexpected msg: {err}");
+        } else {
+            assert!(
+                err.contains("安装 MinerU 运行环境或执行 brew install llama.cpp"),
+                "unexpected msg: {err}"
+            );
+        }
 
         // Once GGUF + mmproj exist (and host has llama-server), cold probe returns Ok(models).
         let pack_dir = model_dir.join("OvisOCR3-GGUF");
@@ -5052,7 +5148,7 @@ mod tests {
         std::fs::write(pack_dir.join("OvisOCR3.mmproj-bf16.gguf"), vec![2u8; 2048]).unwrap();
 
         let res = test_provider_connection_inner(&state, "ovis_ocr3", None, None, None, None).await;
-        if resolve_llama_server_binary().is_some() {
+        if has_runtime {
             let models =
                 res.expect("cold ovis_ocr3 probe should succeed when binary+weights exist");
             assert!(

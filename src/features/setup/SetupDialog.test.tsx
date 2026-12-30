@@ -78,7 +78,7 @@ function makeStatusWithVersion(version: string, versionOk: boolean): SetupStatus
 }
 
 describe('SetupDialog', () => {
-  it('asks the user to install MinerU and choose a model pack', () => {
+  it('shows what is missing, the pending download size, and the next action with manual installation folded', () => {
     render(
       <SetupDialog
         open
@@ -91,15 +91,19 @@ describe('SetupDialog', () => {
       />,
     )
     expect(screen.getByTestId('setup-dialog')).toBeInTheDocument()
-    expect(screen.getByText('准备本地解析')).toBeInTheDocument()
-    expect(screen.getByText('未找到 mineru-api')).toBeInTheDocument()
-    expect(
-      screen.getByText(
-        'uv venv --python 3.12 ~/mineru-venv && uv pip install --python ~/mineru-venv/bin/python -U mineru==4.5.6',
-      ),
-    ).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: '复制命令' })).toBeInTheDocument()
-    expect(screen.getByText('推荐：ONNX 小模型 + GGUF 视觉模型')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: '配置 MinerU' })).toBeVisible()
+    expect(screen.getByText('未找到 MinerU')).toBeVisible()
+    expect(screen.getByText(/还缺模型.*MinerU-4.5_models_onnx/)).toBeVisible()
+    expect(screen.getByText('待下载 1 个文件，合计 8.3 MB')).toBeVisible()
+    expect(screen.getByRole('button', { name: '安装 MinerU' })).toBeEnabled()
+    const command = screen.getByTestId('setup-install-command')
+    expect(command.closest('details')).not.toHaveAttribute('open')
+    expect(command).not.toBeVisible()
+    fireEvent.click(screen.getByText('手动安装命令'))
+    expect(command).toBeVisible()
+    expect(command).toHaveTextContent(missingStatus.runtime.install_hint)
+    expect(screen.getByRole('button', { name: '复制命令' })).toBeVisible()
+    expect(screen.getByText('常用模型包')).toBeVisible()
     expect(screen.getByTestId('setup-pack-variant-hint')).toBeInTheDocument()
     expect(screen.getByText('先安装 MinerU，再下载模型。')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '下载所选模型' })).toBeDisabled()
@@ -120,11 +124,16 @@ describe('SetupDialog', () => {
     const group = screen.getByRole('group', { name: SETUP_COPY.downloadSource })
     const buttons = Array.from(group.querySelectorAll('button')).map((b) => b.textContent)
     expect(buttons).toEqual(['Hugging Face', 'hf-mirror', 'ModelScope'])
-    expect(screen.getByTestId('setup-readonly-model-dir')).toHaveTextContent(
+    const path = screen.getByTestId('setup-readonly-model-dir')
+    expect(path.closest('details')).not.toHaveAttribute('open')
+    expect(path).not.toBeVisible()
+    fireEvent.click(screen.getByText('路径详情'))
+    expect(path).toBeVisible()
+    expect(path).toHaveTextContent(
       '~/Library/Application Support/com.folio-mac.app/models',
     )
     fireEvent.click(screen.getByRole('radio', { name: /仅小模型/ }))
-    expect(screen.getByText('约 433 MB。适合 flash 和 basic。之后仍可再下载视觉模型。')).toBeInTheDocument()
+    expect(screen.getByText('约 433 MB，可使用预览和基础档。')).toBeInTheDocument()
   })
 
   it('blocks download when MinerU version is below 4.5.0 (P0-1)', () => {
@@ -282,17 +291,18 @@ describe('SetupDialog', () => {
     }
   })
 
-  it('displays detected python_path/uv_path and incompatible python details (B1, B17)', () => {
+  it('displays an incompatible Python version and keeps Python and uv paths in details (B1, B17)', () => {
     const incompatibleStatus: SetupStatus = {
       ...missingStatus,
       runtime: {
-        ...missingStatus.runtime,
+        ...makeStatusWithVersion('4.5.3', true).runtime,
         python_found: true,
         python_version: '3.15.3',
         python_path: '/opt/homebrew/bin/python3',
         python_ok: false,
         uv_found: true,
         uv_path: '/opt/local/bin/uv',
+        mineru_api_path: '/opt/local/bin/mineru-api',
       },
     }
     render(
@@ -307,8 +317,11 @@ describe('SetupDialog', () => {
       />,
     )
     expect(screen.getByText(SETUP_COPY.pythonOld)).toBeInTheDocument()
-    expect(screen.getByText('已检测到：Python 3.15.3（/opt/homebrew/bin/python3）')).toBeInTheDocument()
-    expect(screen.getByText(/\/opt\/local\/bin\/uv/)).toBeInTheDocument()
+    expect(screen.getByText(/已检测到.*Python 3.15.3/)).toBeVisible()
+    const paths = ['/opt/homebrew/bin/python3', '/opt/local/bin/uv', '/opt/local/bin/mineru-api']
+    for (const path of paths) expect(screen.getByText(path)).not.toBeVisible()
+    fireEvent.click(screen.getByText('路径详情'))
+    for (const path of paths) expect(screen.getByText(path)).toBeVisible()
     expect(screen.getByTestId('setup-install-mineru')).toBeDisabled()
   })
 
@@ -416,7 +429,7 @@ describe('SetupDialog', () => {
           onSettingsChange={vi.fn()}
         />,
       )
-      fireEvent.click(screen.getByRole('radio', { name: /推荐：ONNX 小模型/ }))
+      fireEvent.click(screen.getByRole('radio', { name: /常用模型包/ }))
       fireEvent.click(screen.getByRole('button', { name: SETUP_COPY.start }))
       await waitFor(() => {
         expect(onOpenChange).toHaveBeenCalledWith(false)

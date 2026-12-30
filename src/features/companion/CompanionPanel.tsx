@@ -207,10 +207,11 @@ export function CompanionPanel({
 
   async function applyModelSwitch(pid: string, modelId: string) {
     if (!pid || !onSwitchChatModel) return
-    const ok = await onSwitchChatModel(pid, modelId)
-    if (ok === false) return
-    setModelSavedHint(true)
+    setModelSavedHint(false)
     if (savedHintTimerRef.current) clearTimeout(savedHintTimerRef.current)
+    const ok = await onSwitchChatModel(pid, modelId)
+    if (ok === false) { setDraftProviderId(activeProviderId); return }
+    setModelSavedHint(true)
     savedHintTimerRef.current = setTimeout(() => setModelSavedHint(false), 2400)
   }
 
@@ -284,8 +285,8 @@ export function CompanionPanel({
             </Popover>
           )}
           <Select
-            ariaLabel="思考深度" size="sm" value={thinkingMode} className="max-w-[92px] shrink-0 px-2 text-[11px]"
-            options={[{ value: 'default', label: '思考：中' }, { value: 'enabled', label: '思考：高' }, { value: 'disabled', label: '思考：关' }]}
+            ariaLabel="思考" size="sm" value={thinkingMode} className="max-w-[92px] shrink-0 px-2 text-[11px]"
+            options={[{ value: 'default', label: '思考：默认' }, { value: 'enabled', label: '思考：开启' }, { value: 'disabled', label: '思考：关闭' }]}
             onValueChange={setThinkingMode}
           />
           {onClose && (
@@ -301,7 +302,7 @@ export function CompanionPanel({
       {onSwitchChatModel && chatProviders.length > 0 && (
         <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-hairline bg-surface-elevated/45 px-2.5 py-1 text-[11px]">
           <Popover open={modelPopoverOpen} onOpenChange={(next) => { setModelPopoverOpen(next); if (!next) setFetchError(null) }}>
-            <Tooltip content="切换或重新拉取伴读模型（同步应用到全局设置）" side="bottom">
+            <Tooltip content="切换伴读模型" side="bottom">
               <PopoverTrigger render={
                 <button
                   type="button" data-testid="companion-model-trigger" disabled={modelSwitching}
@@ -347,7 +348,7 @@ export function CompanionPanel({
                 />
               </div>
               {fetchError && <p role="alert" data-testid="companion-fetch-models-error" className="text-[11px] text-danger">{fetchError}</p>}
-              <p className="text-[10px] text-ink-muted">切换后将自动保存并同步到全局「能力路由 → 伴读主问答」。</p>
+              <p className="text-[10px] text-ink-muted">也会更新设置中的主问答路由。</p>
             </PopoverContent>
           </Popover>
           <div className="flex shrink-0 items-center gap-1">
@@ -385,13 +386,7 @@ export function CompanionPanel({
         className="folio-scroll flex-1 space-y-2.5 overflow-y-auto p-2.5 text-xs"
       >
         {messages.length === 0 ? (
-          <div className="space-y-1.5 rounded-md border border-hairline bg-surface-elevated/50 p-2.5 text-ink-secondary">
-            <p>围绕当前文档提问，回复中的 [n] 引用编号经硬校验后可点击跳转至原文坐标。</p>
-            <p className="text-[11px] text-ink-muted">选中段落可触发「问伴读」；点击工具栏「⋯ → 框选截图」或按住 Option 拖曳可框选图表提问。</p>
-            {activeModelLabel && !(onSwitchChatModel && chatProviders.length > 0) && (
-              <p className="text-[10px] font-mono text-ink-muted">当前路由：{activeModelLabel}</p>
-            )}
-          </div>
+          <p className="rounded-md border border-hairline bg-surface-elevated/50 p-2.5 text-ink-secondary">就当前文档提问</p>
         ) : messages.map((msg) => <MessageBubble key={msg.id} msg={msg} streamStore={streamStore} onJumpToCitation={onJumpToCitation} />)}
 
         {loading && !messages.some((m) => m.streaming) && (

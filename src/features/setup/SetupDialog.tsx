@@ -6,7 +6,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/compone
 import { InfoHint } from '@/components/ui/info-hint'
 import { ActionWithHint } from '@/components/ui/section'
 import { DEFAULT_MODEL_DIR } from '@/features/settings/defaults'
-import { MODEL_VARIANT_HINTS, SETUP_COPY } from '@/lib/copy'
+import { MODEL_VARIANT_HINTS, SERVICE_HUB_COPY, SETUP_COPY } from '@/lib/copy'
 import { mapPool, SETUP_DOWNLOAD_CONCURRENCY } from '@/lib/downloadPool'
 import { formatModelBytes } from '@/lib/format'
 import { cn } from '@/lib/utils'
@@ -39,8 +39,6 @@ interface SetupDialogProps {
 }
 interface DownloadProgressState { doneFiles: number; totalFiles: number; downloadedBytes: number; totalBytes: number }
 
-const pendingBytes = (status: SetupStatus) =>
-  status.runtime.downloads.filter((d) => !d.installed && d.filename).reduce((s, d) => s + (d.size_bytes ?? 0), 0)
 const resolveSetupParseTier = (currentTier: ParseTier, packChoice: MinerUPackChoice): ParseTier =>
   packChoice === 'small_only' ? 'basic' : currentTier === 'basic' ? 'standard' : currentTier
 const buildLocalSetupPrefs = (packChoice: MinerUPackChoice, completed: boolean) => ({
@@ -48,8 +46,6 @@ const buildLocalSetupPrefs = (packChoice: MinerUPackChoice, completed: boolean) 
 })
 const computeProgressPct = (downloaded: number, total: number): number | null =>
   total > 0 ? Math.min(100, Math.round((downloaded / total) * 100)) : null
-const PathSuffix = ({ path, monoClass = 'font-mono' }: { path?: string | null; monoClass?: string }) =>
-  path ? <span className={monoClass}>{` · ${path}`}</span> : null
 const StepSection = ({ title, className = 'mt-2.5 space-y-1.5', children }: { title: string; className?: string; children: ReactNode }) => (
   <section className={className}>
     <h3 className="text-xs font-medium text-ink">{title}</h3>
@@ -111,7 +107,8 @@ export function SetupDialog({ open, status, settings, offlineLock, onOpenChange,
   }, [open])
 
   const pending = useMemo(() => status.runtime.downloads.filter((item) => !item.installed && item.filename), [status.runtime.downloads])
-  const pendingSize = formatModelBytes(pendingBytes(status))
+  const pendingSize = pending.every((item) => item.size_bytes != null)
+    ? formatModelBytes(pending.reduce((sum, item) => sum + (item.size_bytes ?? 0), 0)) : ''
   const pypiMirror: PypiMirror = settings.service_hub.pypi_mirror ?? 'aliyun'
   const mineruVersion = status.runtime.mineru_version
   const parsedMineruVersion = parseSemver(mineruVersion)
@@ -245,22 +242,18 @@ export function SetupDialog({ open, status, settings, offlineLock, onOpenChange,
         <StepSection title={SETUP_COPY.stepPython} className="mt-3 space-y-1">
           <p className="break-words text-xs text-ink-secondary">
             {status.runtime.python_ok ? (
-              <>{SETUP_COPY.pythonReady}{status.runtime.python_version ? ` ${status.runtime.python_version}` : ''}<PathSuffix path={status.runtime.python_path} monoClass="font-mono text-[11px] text-ink-muted" /></>
+              <>{SETUP_COPY.pythonReady}{status.runtime.python_version ? ` ${status.runtime.python_version}` : ''}</>
             ) : status.runtime.python_found ? SETUP_COPY.pythonOld : SETUP_COPY.pythonMissing}
           </p>
           {!status.runtime.python_ok && status.runtime.python_found && (
-            <p className="break-words font-mono text-[11px] text-ink-muted">{SETUP_COPY.pythonDetected(status.runtime.python_version, status.runtime.python_path)}</p>
+            <p className="text-[11px] text-ink-muted">{SETUP_COPY.pythonDetected(status.runtime.python_version, null)}</p>
           )}
           {!status.runtime.python_ok && <p className="text-[11px] text-ink-muted">{SETUP_COPY.pythonHint}</p>}
-          <p className="break-words text-[11px] text-ink-muted">
-            {status.runtime.uv_found ? <>{SETUP_COPY.uvReady}<PathSuffix path={status.runtime.uv_path} /></> : SETUP_COPY.uvMissing}
-          </p>
         </StepSection>
 
         <StepSection title={SETUP_COPY.stepMineru}>
           <p className="break-words text-xs text-ink-secondary">
             {status.runtime.mineru_api_found ? SETUP_COPY.mineruReady : SETUP_COPY.mineruMissing}
-            {status.runtime.mineru_api_path ? ` · ${status.runtime.mineru_api_path}` : ''}
             {mineruVersion ? ` · ${SETUP_COPY.mineruVersion(mineruVersion)}` : ''}
           </p>
           {mineruIncompatible && <p role="alert" className="text-[11px] text-status-warn">{SETUP_COPY.mineruIncompatible}</p>}
@@ -281,35 +274,35 @@ export function SetupDialog({ open, status, settings, offlineLock, onOpenChange,
                     </Button>
                   </ActionWithHint>
                 )}
-                <Button type="button" variant="secondary" size="sm" disabled={installing} onClick={() => void handleCopy()}>{copied ? SETUP_COPY.copied : SETUP_COPY.copyCommand}</Button>
               </div>
               {installing && (
                 <div className="space-y-1.5 rounded border border-hairline bg-canvas p-2">
-                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-accent-blue">
+                  <div role="status" className="flex items-center gap-1.5 text-[11px] font-medium text-accent-blue">
                     <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" /><span>{installStageMessage ?? SETUP_COPY.installing}</span>
                   </div>
                   {installLogs.length > 0 && (
-                    <pre data-testid="setup-install-logs" className="folio-scroll max-h-28 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed text-ink-secondary">{installLogs.join('\n')}</pre>
+                    <details className="text-[11px] text-ink-secondary">
+                      <summary className="cursor-pointer select-none">安装日志</summary>
+                      <pre data-testid="setup-install-logs" className="folio-scroll max-h-28 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[10px] leading-relaxed">{installLogs.join('\n')}</pre>
+                    </details>
                   )}
                 </div>
               )}
-              <div>
-                <div className="text-[11px] text-ink-muted">{SETUP_COPY.installHintLabel}</div>
+              <details className="text-[11px] text-ink-secondary">
+                <summary className="cursor-pointer select-none">{SETUP_COPY.installHintLabel}</summary>
                 <code data-testid="setup-install-command" className="folio-scroll mt-1 block overflow-x-auto whitespace-pre-wrap break-words rounded bg-canvas/70 px-2 py-1.5 font-mono text-[11px] text-ink">{status.runtime.install_hint}</code>
                 <p className="mt-1.5 text-[11px] text-ink-muted">{SETUP_COPY.afterInstall}</p>
-              </div>
+                <Button type="button" variant="secondary" size="sm" className="mt-1.5" disabled={installing} onClick={() => void handleCopy()}>{copied ? SETUP_COPY.copied : SETUP_COPY.copyCommand}</Button>
+              </details>
             </div>
           )}
         </StepSection>
 
         <StepSection title={SETUP_COPY.stepModels}>
           <p className="break-words text-xs text-ink-secondary">
-            {status.runtime.missing_models.length === 0 ? SETUP_COPY.modelsReady : `${SETUP_COPY.modelsMissing}：${status.runtime.missing_models.join('、')}`}
+            {status.runtime.missing_models.length === 0 ? SETUP_COPY.modelsReady : `${SETUP_COPY.modelsMissing} ${status.runtime.missing_models.join('、')}`}
           </p>
           <ModelSourceSelector value={settings.service_hub.model_source} onChange={(src) => void handleSourceChange(src)} includeLocal={false} disabled={controlsLocked} label={SETUP_COPY.downloadSource} testIdPrefix="setup-model-source" />
-          <p className="text-[11px] text-ink-muted">
-            默认下载路径（只读）：<code data-testid="setup-readonly-model-dir" className="font-mono text-ink-secondary">{settings.service_hub.model_dir?.trim() || DEFAULT_MODEL_DIR}</code>
-          </p>
           <div className="flex items-center gap-1.5 text-[11px] font-medium text-ink-secondary">
             <span>选择模型包</span>
             <InfoHint content={MODEL_VARIANT_HINTS.mineruPack} ariaLabel="查看模型包选择说明" testId="setup-pack-variant-hint" />
@@ -331,11 +324,25 @@ export function SetupDialog({ open, status, settings, offlineLock, onOpenChange,
               )
             })}
           </fieldset>
+          {pending.length > 0 && <p className="text-[11px] text-ink-muted tabular-nums">{SETUP_COPY.pendingFiles(pending.length, pendingSize)}</p>}
         </StepSection>
 
-        {pending.length > 0 && <p className="mt-3 text-[11px] text-ink-muted tabular-nums">{SETUP_COPY.pendingFiles(pending.length, pendingSize)}</p>}
         {!status.runtime.mineru_api_found ? <p className="mt-2 text-[11px] text-ink-muted">{SETUP_COPY.downloadBlocked}</p>
           : !mineruVersionOk ? <p className="mt-2 text-[11px] text-status-warn">{SETUP_COPY.downloadBlockedVersion}</p> : null}
+
+        <details className="mt-2 text-[11px] text-ink-secondary">
+          <summary className="cursor-pointer select-none">路径详情</summary>
+          <dl className="mt-1 space-y-1 break-words">
+            {([['Python', status.runtime.python_path], ['uv', status.runtime.uv_path], ['MinerU', status.runtime.mineru_api_path]] as const).map(([label, path]) => path && (
+              <div key={label} className="flex flex-wrap gap-x-2"><dt>{label}</dt><dd><code>{path}</code></dd></div>
+            ))}
+            <div className="flex flex-wrap gap-x-2">
+              <dt>{SERVICE_HUB_COPY.modelDirLabel}</dt>
+              <dd><code data-testid="setup-readonly-model-dir">{settings.service_hub.model_dir?.trim() || DEFAULT_MODEL_DIR}</code></dd>
+            </div>
+          </dl>
+          {!status.runtime.uv_found && <p className="mt-1">{SETUP_COPY.uvMissing}</p>}
+        </details>
 
         {downloadProgress && (
           <div data-testid="setup-download-progress" className="mt-2.5 space-y-1.5 rounded-md border border-accent-blue/30 bg-accent-blue-soft px-3 py-2 text-[11px]">

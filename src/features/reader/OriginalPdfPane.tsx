@@ -168,12 +168,8 @@ export function OriginalPdfPane({
             />
           )
         ) : (
-          <div className="flex h-[520px] w-[390px] flex-col justify-between p-6 text-xs text-ink-muted" aria-label={`第 ${pageIdx + 1} 页占位`}>
-            <div className="space-y-1">
-              <p className="font-medium text-ink-secondary">原版页面 · 第 {pageIdx + 1} 页</p>
-              <p className="text-[11px]">macOS 桌面端使用原生 PDFKit 渲染；按住 Option 拖曳或从「⋯ → 框选截图」提问</p>
-            </div>
-            <span className="tabular-nums">渲染倍率 {Math.round(scale * 100)}%</span>
+          <div className="flex h-[520px] w-[390px] items-center justify-center p-6 text-xs text-ink-muted" aria-label={`第 ${pageIdx + 1} 页占位`}>
+            <p>第 {pageIdx + 1} 页原版暂不可用</p>
           </div>
         )}
 
