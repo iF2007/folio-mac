@@ -35,15 +35,17 @@ pub fn invalidate_runtime_probe_cache() {
 use serde::{Deserialize, Serialize};
 
 use crate::core::engine_config::{FolioEngineConfig, MinerUSmallBackend, MinerUVlmEngine};
+use crate::core::env_paths::{
+    home_dir, is_executable_file, mineru_venv_dir, path_dirs, push_unique_dir, standard_bin_dirs,
+};
 use crate::core::parse_leading_u32;
 use crate::core::types::{MinerUPackChoice, ParseTier, PypiMirror};
-use crate::providers::local_server::{is_executable_file, resolve_llama_server_binary};
+use crate::providers::local_server::resolve_llama_server_binary;
 use crate::providers::mineru::{
     mineru_version_near, mineru_version_supported, resolve_mineru_api_binary,
 };
 use crate::providers::model_hub::{
-    expand_user_path, find_model_entry, is_model_file_ready, is_model_installed, mineru_models_dir,
-    sync_mineru_packs,
+    find_model_entry, is_model_file_ready, is_model_installed, mineru_models_dir, sync_mineru_packs,
 };
 
 const ONNX_PACK: &str = "MinerU-4.5_models_onnx";
@@ -148,12 +150,7 @@ pub fn required_mineru_model_ids(
 }
 
 pub fn resolve_install_command_spec(pypi_mirror: PypiMirror) -> MinerUInstallPlan {
-    build_install_plan_in(
-        &candidate_dirs(),
-        expand_user_path(MINERU_VENV),
-        pypi_mirror,
-    )
-    .0
+    build_install_plan_in(&candidate_dirs(), mineru_venv_dir(), pypi_mirror).0
 }
 
 pub fn inspect_local_runtime(
@@ -289,11 +286,7 @@ fn inspect_local_runtime_uncached(
         }
     }
 
-    let (plan, raw_py) = build_install_plan_in(
-        &candidate_dirs(),
-        expand_user_path(MINERU_VENV),
-        pypi_mirror,
-    );
+    let (plan, raw_py) = build_install_plan_in(&candidate_dirs(), mineru_venv_dir(), pypi_mirror);
     let mineru_version = mineru_api_found
         .then(|| mineru_version_near(&binary))
         .flatten();
@@ -326,12 +319,6 @@ fn inspect_local_runtime_uncached(
     }
 }
 
-fn push_unique(dirs: &mut Vec<PathBuf>, d: PathBuf) {
-    if !d.as_os_str().is_empty() && !dirs.contains(&d) {
-        dirs.push(d);
-    }
-}
-
 fn push_child_bins(dirs: &mut Vec<PathBuf>, parent: PathBuf, rev: bool) {
     let Ok(rd) = std::fs::read_dir(&parent) else {
         return;
@@ -348,25 +335,22 @@ fn push_child_bins(dirs: &mut Vec<PathBuf>, parent: PathBuf, rev: bool) {
     for k in kids {
         let b = k.join("bin");
         if b.is_dir() {
-            push_unique(dirs, b);
+            push_unique_dir(dirs, b);
         }
     }
 }
 
 fn candidate_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(p) = std::env::var_os("PATH") {
-        std::env::split_paths(&p).for_each(|d| push_unique(&mut dirs, d));
+    let mut dirs = path_dirs();
+    for d in standard_bin_dirs() {
+        push_unique_dir(&mut dirs, d);
     }
-    for d in ["/opt/homebrew/bin", "/usr/local/bin"] {
-        push_unique(&mut dirs, PathBuf::from(d));
-    }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        for rel in ".local/bin .cargo/bin miniforge3/bin mambaforge/bin miniconda3/bin anaconda3/bin opt/miniforge3/bin opt/miniconda3/bin opt/anaconda3/bin".split_whitespace() {
-            push_unique(&mut dirs, home.join(rel));
+    if let Some(home) = home_dir() {
+        for rel in ".cargo/bin miniforge3/bin mambaforge/bin miniconda3/bin anaconda3/bin opt/miniforge3/bin opt/miniconda3/bin opt/anaconda3/bin".split_whitespace() {
+            push_unique_dir(&mut dirs, home.join(rel));
         }
         push_child_bins(&mut dirs, home.join(".pyenv/versions"), true);
-        push_unique(&mut dirs, home.join(".pyenv/shims"));
+        push_unique_dir(&mut dirs, home.join(".pyenv/shims"));
         push_child_bins(&mut dirs, home.join(".local/share/uv/python"), true);
         push_child_bins(
             &mut dirs,
@@ -378,7 +362,7 @@ fn candidate_dirs() -> Vec<PathBuf> {
         }
     }
     for d in "/opt/miniforge3/bin /opt/miniconda3/bin /opt/anaconda3/bin".split_whitespace() {
-        push_unique(&mut dirs, PathBuf::from(d));
+        push_unique_dir(&mut dirs, PathBuf::from(d));
     }
     for v in ["3.12", "3.13", "3.11", "3.14"] {
         for p in [
@@ -387,10 +371,10 @@ fn candidate_dirs() -> Vec<PathBuf> {
             format!("/opt/homebrew/opt/python@{v}/libexec/bin"),
             format!("/usr/local/opt/python@{v}/bin"),
         ] {
-            push_unique(&mut dirs, PathBuf::from(p));
+            push_unique_dir(&mut dirs, PathBuf::from(p));
         }
     }
-    push_unique(&mut dirs, PathBuf::from("/usr/bin"));
+    push_unique_dir(&mut dirs, PathBuf::from("/usr/bin"));
     dirs
 }
 

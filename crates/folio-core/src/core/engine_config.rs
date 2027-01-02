@@ -8,7 +8,7 @@ use thiserror::Error;
 use crate::core::types::ParseTier;
 
 pub const ENGINE_CONFIG_FILENAME: &str = "folio.yaml";
-const DEFAULT_ENGINE_CONFIG_YAML: &str = "# Folio engine config. Edit this file, then restart Folio.\n# MinerU reads the values Folio writes into its own mineru/config.yaml.\n\nmineru:\n  tier_ceiling: standard\n  small_backend: onnx\n  vlm_engine: llama-cpp\n  preload_models: true\n  image_analysis: true\n  pdf_render_dpi: 168\n  auto_upscale: true\n  processing_window_size: 8\n  max_concurrent_windows: 1\n";
+const DEFAULT_ENGINE_CONFIG_YAML: &str = "# Folio engine config. Edit this file, then restart Folio.\n# MinerU reads the values Folio writes into its own mineru/config.yaml.\n\nmineru:\n  tier_ceiling: standard\n  small_backend: auto\n  vlm_engine: llama-cpp\n  preload_models: true\n  image_analysis: true\n  pdf_render_dpi: 168\n  auto_upscale: true\n  processing_window_size: 8\n  max_concurrent_windows: 1\n";
 
 #[derive(Debug, Error)]
 pub enum EngineConfigError {
@@ -85,7 +85,7 @@ impl Default for FolioEngineConfig {
         Self {
             mineru: MinerUEngineConfig {
                 tier_ceiling: MinerUTierCeiling::Standard,
-                small_backend: MinerUSmallBackend::Onnx,
+                small_backend: MinerUSmallBackend::Auto,
                 vlm_engine: MinerUVlmEngine::LlamaCpp,
                 preload_models: true,
                 image_analysis: true,
@@ -274,7 +274,7 @@ mod tests {
         let cfg = parse_engine_config(DEFAULT_ENGINE_CONFIG_YAML, Path::new("folio.yaml")).unwrap();
         assert_eq!(cfg, FolioEngineConfig::default());
         assert_eq!(cfg.mineru.tier_ceiling, MinerUTierCeiling::Standard);
-        assert_eq!(cfg.mineru.small_backend, MinerUSmallBackend::Onnx);
+        assert_eq!(cfg.mineru.small_backend, MinerUSmallBackend::Auto);
         assert_eq!(cfg.mineru.vlm_engine, MinerUVlmEngine::LlamaCpp);
         assert_eq!(cfg.mineru.max_concurrent_windows, 1);
         let repo_default =
@@ -296,7 +296,7 @@ mod tests {
                 .unwrap()
                 .mineru
                 .small_backend,
-            MinerUSmallBackend::Onnx
+            MinerUSmallBackend::Auto
         );
         let path = engine_config_path(&root);
         std::fs::write(

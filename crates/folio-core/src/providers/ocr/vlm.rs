@@ -19,9 +19,9 @@ use crate::providers::llm::{
     strip_sse_data_prefix, ChatMessage, ChatRequest, LlmGateway, SseLineReader, SseReadError,
 };
 use crate::providers::ocr::{
-    apply_source_transform_bbox, auto_crop_image_margins, ensure_ok_or_err, is_placeholder_rect,
-    localize_markdown_blocks_from_image_bytes, make_block, parse_block_type, read_bounded_body,
-    send_cancellable_until, DocumentParser, OcrError, OcrRequest, MAX_HTTP_JSON_BYTES,
+    apply_source_transform_bbox, ensure_ok_or_err, is_placeholder_rect, make_block,
+    parse_block_type, read_bounded_body, send_cancellable_until, DocumentParser, OcrError,
+    OcrRequest, MAX_HTTP_JSON_BYTES,
 };
 
 pub const OVIS_OCR3_DOCUMENT_STRUCTURED_PROMPT: &str = r#"Analyze the document structure and extract text content. Return a single JSON array in natural reading order.
@@ -41,6 +41,50 @@ Rules:
 4. Output must be strictly valid JSON. Properly escape quotes and special characters inside content."#;
 
 pub const OVIS_OCR3_DOCUMENT_MARKDOWN_PROMPT: &str = "Extract all readable content from the image in natural human reading order and output the result as a single Markdown document. For charts or images, represent them using an HTML image tag: <img src=\"images/bbox_{left}_{top}_{right}_{bottom}.jpg\" />, where left, top, right, bottom are bounding box coordinates scaled to [0, 1000). Format formulas as LaTeX. Format tables as HTML: <table>...</table>. Transcribe all other text as standard Markdown. Preserve the original text without translation or paraphrasing.";
+
+pub const OVIS_OCR3_FORMULA_RECOGNITION_PROMPT: &str = "Recognize and transcribe every mathematical expression in the image as LaTeX. Directly output the formula content.\n\nRules:\n1. Preserve every visible symbol, operator, delimiter, superscript, subscript, accent, matrix row, alignment, and line break without translation, paraphrasing, correction, completion, or omission.\n2. Wrap each standalone or display expression as `$$ ... $$`.\n3. If multiple standalone expressions are visible, output one `$$ ... $$` block per expression in natural reading order, separated by a single line break.\n4. Use one decoded backslash for a LaTeX command and two decoded backslashes for a LaTeX row break. JSON serialization may escape these backslashes on disk, but the decoded target must retain valid LaTeX semantics.\n5. Output formula content only. Do not output prose, explanations, translations, Markdown code fences, HTML, document-level table markup, or JSON.";
+
+pub const OVIS_OCR3_REGION_OCR_PROMPT: &str = "Transcribe all readable text in the specified image region. Directly output the content.\nTarget region: {target_region}\n\nRules:\n1. Read only the visible text inside the target region.\n2. Preserve the original text exactly without translation, paraphrasing, correction, completion, or omission.\n3. Follow the natural human reading order within the target region.\n4. Output plain text only. Use spaces and line breaks only where needed to preserve text separation and reading order.\n5. Do not output the target region, bounding boxes, coordinates, category labels, Markdown formatting, HTML, JSON, explanations, or code fences.";
+
+pub const OVIS_OCR3_DOCUMENT_LAYOUT_PROMPT: &str = "Analyze the document structure and return a single JSON array in natural reading order.\n\nEach element follows this schema:\n`{\"bbox\": [x_min, y_min, x_max, y_max], \"category\": \"string\"}`\n\nRules:\n1. The bbox coordinates are integers scaled to [0, 1000).\n2. The category is exactly one of:\n[\"abstract\", \"algorithm\", \"aside_text\", \"chart\", \"content\", \"display_formula\", \"doc_title\", \"figure_title\", \"footer\", \"footer_image\", \"footnote\", \"formula_number\", \"header\", \"header_image\", \"image\", \"inline_formula\", \"number\", \"paragraph_title\", \"reference_content\", \"seal\", \"table\", \"text\", \"vertical_text\", \"vision_footnote\"].";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionTask<'a> {
+    Formula,
+    Table,
+    Region(&'a str),
+}
+
+impl<'a> RegionTask<'a> {
+    pub fn from_hint(hint: &'a str) -> Self {
+        match hint.trim().to_ascii_lowercase().as_str() {
+            "formula" | "equation" | "math" => Self::Formula,
+            "table" => Self::Table,
+            _ => Self::Region(hint.trim()),
+        }
+    }
+
+    pub fn prompt_and_max_tokens(self) -> (String, u32) {
+        match self {
+            Self::Formula => (OVIS_OCR3_FORMULA_RECOGNITION_PROMPT.to_string(), 256),
+            Self::Table => (
+                OVIS_OCR3_REGION_OCR_PROMPT.replace("{target_region}", "table"),
+                512,
+            ),
+            Self::Region(target) => {
+                let label = if target.is_empty() {
+                    "text block"
+                } else {
+                    target
+                };
+                (
+                    OVIS_OCR3_REGION_OCR_PROMPT.replace("{target_region}", label),
+                    512,
+                )
+            }
+        }
+    }
+}
 
 const GENERIC_VISION_OCR_PROMPT: &str = "提取页面中的文字、标题、表格和 LaTeX 公式。输出 JSON 数组，每项包含 {\"type\":\"text|equation|table|paragraph_title\",\"bbox\":[x0,y0,x1,y1],\"text\":\"...\",\"latex\":null}，bbox 归一化到 [0,1] 左上角原点。仅输出 JSON。";
 
@@ -93,12 +137,14 @@ macro_rules! vlm_profile {
         };
     };
 }
-vlm_profile!(OVIS_OCR3_PROFILE => "ovis_ocr3", "ovisocr-3.0", "OvisOCR3-GGUF", "OvisOCR3-Q4_K_M", OVIS_OCR3_DOCUMENT_STRUCTURED_PROMPT, Some(OVIS_OCR3_DOCUMENT_MARKDOWN_PROMPT), VlmOutputFormat::OvisStructuredJson, 120, 1536, 256, 1024, 6, 12_288, true, 47140, 1_260);
+vlm_profile!(OVIS_OCR3_PROFILE => "ovis_ocr3", "ovisocr-3.0", "OvisOCR3-GGUF", "OvisOCR3-Q4_K_M", OVIS_OCR3_DOCUMENT_STRUCTURED_PROMPT, Some(OVIS_OCR3_DOCUMENT_MARKDOWN_PROMPT), VlmOutputFormat::OvisStructuredJson, 120, 1536, 32, 1024, 6, 12_288, true, 47140, 1_260);
+vlm_profile!(PADDLEOCR_VL_18_PROFILE => "paddleocr_vl_18", "paddleocr-vl-1.8", "PaddleOCR-VL-1.8-GGUF", "PaddleOCR-VL-1.8-Q4_K_M", OVIS_OCR3_DOCUMENT_STRUCTURED_PROMPT, Some(OVIS_OCR3_DOCUMENT_MARKDOWN_PROMPT), VlmOutputFormat::OvisMarkdown, 144, 1536, 32, 1024, 4, 8_192, true, 47140, 1_450);
 vlm_profile!(GENERIC_VISION_PROFILE => "vision_llm", "vision-llm-ocr-1.0", "", "vision-ocr", GENERIC_VISION_OCR_PROMPT, None, VlmOutputFormat::GenericVisionJson, 144, 1536, 0, 0, 1, 8192, false, 47140, 0);
 
 pub fn vlm_ocr_profile(id: &str) -> Option<&'static VlmOcrProfile> {
     match id.trim().to_ascii_lowercase().as_str() {
         "ovis_ocr3" | "ovisocr3" => Some(&OVIS_OCR3_PROFILE),
+        "paddleocr_vl_18" | "paddleocr-vl-1.8" => Some(&PADDLEOCR_VL_18_PROFILE),
         "vision_llm" | "generic_vision" => Some(&GENERIC_VISION_PROFILE),
         _ => None,
     }
@@ -384,13 +430,8 @@ impl VlmOcrDriver {
         } else {
             (self.profile.prompt_structured, 4096)
         };
-        let cropped = (pre_cropped.is_none() && self.auto_crop_margins)
-            .then(|| auto_crop_image_margins(req.file_bytes.as_slice(), 16, 0.15))
-            .flatten();
-        let (send_bytes, send_media, crop_tf) = cropped.as_ref().map_or(
-            (req.file_bytes.as_slice(), orig_media, None),
-            |(jpg, tf)| (jpg.as_slice(), "image/jpeg", Some(*tf)),
-        );
+        let _ = skip_visual_bbox;
+        let (send_bytes, send_media) = (req.file_bytes.as_slice(), orig_media);
         let b64 = base64::engine::general_purpose::STANDARD.encode(send_bytes);
         let model = req
             .model_override
@@ -412,25 +453,14 @@ impl VlmOcrDriver {
             .await?;
         let mut blocks = match (self.profile.output_format, use_md) {
             (VlmOutputFormat::OvisStructuredJson, true) | (VlmOutputFormat::OvisMarkdown, _) => {
-                let mut blks = parse_ovis_markdown_blocks(&req.doc_id, 0, &raw);
-                if let Some(tf) = crop_tf {
-                    tf.map_blocks_to_full_page(&mut blks);
-                }
-                if !skip_visual_bbox {
-                    localize_markdown_blocks_from_image_bytes(&mut blks, req.file_bytes.as_slice());
-                }
-                blks
+                parse_ovis_markdown_blocks(&req.doc_id, 0, &raw)
             }
             (fmt, _) => {
-                let mut blks = if fmt == VlmOutputFormat::OvisStructuredJson {
+                if fmt == VlmOutputFormat::OvisStructuredJson {
                     parse_ovis_structured_blocks(&req.doc_id, 0, &raw)
                 } else {
                     parse_generic_vision_blocks(&req.doc_id, 0, &raw)
-                };
-                if let Some(tf) = crop_tf {
-                    tf.map_blocks_to_full_page(&mut blks);
                 }
-                blks
             }
         };
         if let Some(m) = pre_cropped.and_then(crop_rect_matrix) {
@@ -463,6 +493,8 @@ impl VlmOcrDriver {
         if jpeg_bytes.is_empty() {
             return Err(OcrError::InvalidInput("区域图像内容为空".into()));
         }
+        let task = RegionTask::from_hint(region_hint);
+        let (prompt, max_tokens) = task.prompt_and_max_tokens();
         let (doc_id, b64) = (
             format!("region-{region_hint}"),
             base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes),
@@ -471,10 +503,10 @@ impl VlmOcrDriver {
             .send_vlm_chat(
                 &doc_id,
                 &self.model,
-                OVIS_OCR3_DOCUMENT_MARKDOWN_PROMPT,
+                &prompt,
                 "image/jpeg",
                 b64,
-                1024,
+                max_tokens,
                 http,
                 cancel,
             )
@@ -1231,13 +1263,21 @@ mod tests {
             "client must close SSE stream early on repetition loop"
         );
         let r1: Value = serde_json::from_str(&captured.lock().unwrap()[0]).unwrap();
-        assert_eq!(r1["max_tokens"], 1024);
+        assert_eq!(r1["max_tokens"], 512);
         assert_eq!(r1["cache_prompt"], true);
         assert_eq!(r1["messages"][0]["content"][0]["type"], "text");
-        assert!(r1["messages"][0]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("single Markdown document"));
+        let sent_prompt = r1["messages"][0]["content"][0]["text"].as_str().unwrap();
+        assert!(sent_prompt.contains("Target region: table"));
+        assert!(!sent_prompt.contains("{target_region}"));
+
+        let (f_prompt, f_max) = RegionTask::from_hint("formula").prompt_and_max_tokens();
+        assert_eq!(f_max, 256);
+        assert_eq!(f_prompt, OVIS_OCR3_FORMULA_RECOGNITION_PROMPT);
+        let (r_prompt, r_max) = RegionTask::from_hint("caption").prompt_and_max_tokens();
+        assert_eq!(r_max, 512);
+        assert!(r_prompt.contains("Target region: caption"));
+        assert!(!r_prompt.contains("{target_region}"));
+        assert_eq!(OVIS_OCR3_PROFILE.min_image_tokens, 32);
     }
 
     #[test]

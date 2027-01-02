@@ -78,11 +78,10 @@ pub use engine::memory_guard::{
     DEFAULT_TRANSLATOR_IDLE_UNLOAD_SECS, DEFAULT_VLM_IDLE_UNLOAD_SECS,
 };
 pub use engine::pdf_native::{
-    dark_filter_preserve_images, encode_png_rgba, normalize_pdf_rect_to_top_left, parse_tile_query,
-    recommended_tile_cache_bytes, validate_doc_id, FallbackPdfBackend, NativePdfBackend,
-    PdfNativeError, PdfPageInfo, PdfTocEntry, RenderedImage, TileCache, TileCacheKey,
-    TileCacheStats, TileRequest, TileResult, DEFAULT_TILE_CACHE_BYTES, MAX_TILE_BYTES,
-    MAX_TILE_EDGE_PX,
+    normalize_pdf_rect_to_top_left, parse_tile_query, recommended_tile_cache_bytes,
+    validate_doc_id, FallbackPdfBackend, NativePdfBackend, PdfNativeError, PdfPageInfo,
+    PdfTocEntry, RenderedImage, TileCache, TileCacheKey, TileCacheStats, TileRequest, TileResult,
+    DEFAULT_TILE_CACHE_BYTES, MAX_TILE_BYTES, MAX_TILE_EDGE_PX,
 };
 pub use engine::rag::{
     hybrid_retrieve, reciprocal_rank_fusion, tokenize_for_fts, validate_citations,
@@ -141,17 +140,19 @@ pub use providers::model_hub::{
 };
 pub use providers::ocr::{
     apply_source_transform_bbox, clean_truncated_repeats, extract_mineru_zip,
-    has_uncovered_ink_region, has_visual_table_grid, interpolate_unaligned_bboxes,
-    is_placeholder_rect, normalize_azure_v4, normalize_llamaparse_bbox, normalize_llamaparse_v2,
-    normalize_mistral_ocr_4_1, normalize_paddleocr_vl, normalize_reducto_parse,
-    normalize_textin_xparse, parse_docvortex_middle_json, parse_ovis_markdown_blocks,
-    parse_ovis_structured_blocks, repair_inline_math_from_native, repair_ocr_recognition_text,
+    interpolate_unaligned_bboxes, is_placeholder_rect, normalize_azure_v4,
+    normalize_llamaparse_bbox, normalize_llamaparse_v2, normalize_mistral_ocr_4_1,
+    normalize_paddleocr_vl, normalize_reducto_parse, normalize_textin_xparse,
+    parse_docvortex_middle_json, parse_ovis_markdown_blocks, parse_ovis_structured_blocks,
+    repair_inline_math_from_native, repair_ocr_recognition_text,
     repair_parsed_document_from_native, repair_parsed_document_ocr_text,
     validate_llamaparse_tier_version, validate_mineru_filename, validate_mistral_ocr_model,
     validate_textin_dpi, vlm_ocr_profile, BboxAligner, DocumentParser, ExtractedMinerUZip,
-    MinerUV1Driver, NativeLineRect, OcrError, OcrRequest, StructuredDocApiDriver,
+    MinerUV1Driver, NativeLineRect, OcrError, OcrRequest, RegionTask, StructuredDocApiDriver,
     StructuredOcrKind, VlmOcrDriver, VlmOcrProfile, VlmOutputFormat, GENERIC_VISION_PROFILE,
-    OVIS_OCR3_DOCUMENT_MARKDOWN_PROMPT, OVIS_OCR3_DOCUMENT_STRUCTURED_PROMPT, OVIS_OCR3_PROFILE,
+    OVIS_OCR3_DOCUMENT_LAYOUT_PROMPT, OVIS_OCR3_DOCUMENT_MARKDOWN_PROMPT,
+    OVIS_OCR3_DOCUMENT_STRUCTURED_PROMPT, OVIS_OCR3_FORMULA_RECOGNITION_PROMPT, OVIS_OCR3_PROFILE,
+    OVIS_OCR3_REGION_OCR_PROMPT, PADDLEOCR_VL_18_PROFILE,
 };
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

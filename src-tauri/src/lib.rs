@@ -98,6 +98,7 @@ pub fn run() {
             get_snapshot_payload,
             reparse_page,
             get_book_native_blocks,
+            crop_image_region_jpeg,
             get_book_toc,
             get_epub_chapter,
             test_provider_connection,
@@ -213,6 +214,13 @@ fn build_app_state(data_dir: std::path::PathBuf) -> Result<AppState, Box<dyn std
         local_vlm_port: vlm_port,
         mineru_sem: Arc::new(tokio::sync::Semaphore::new(1)),
         local_vlm_sem: Arc::new(tokio::sync::Semaphore::new(vlm_par)),
+        vision_ane_sem: Arc::new(tokio::sync::Semaphore::new(
+            if pdf_bridge::hardware_profile().ane_count >= 2 {
+                4
+            } else {
+                2
+            },
+        )),
         mineru_base_url: Arc::new(Mutex::new(m_url)),
         mineru_port: Arc::new(AtomicU16::new(m_port)),
         mineru_lifecycle: Arc::new(tokio::sync::Mutex::new(())),

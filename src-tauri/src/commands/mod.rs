@@ -60,6 +60,7 @@ pub struct AppState {
     pub local_vlm_port: Arc<AtomicU16>,
     pub mineru_sem: Arc<tokio::sync::Semaphore>,
     pub local_vlm_sem: Arc<tokio::sync::Semaphore>,
+    pub vision_ane_sem: Arc<tokio::sync::Semaphore>,
     pub mineru_base_url: Arc<Mutex<String>>,
     pub mineru_port: Arc<AtomicU16>,
     pub mineru_lifecycle: Arc<tokio::sync::Mutex<()>>,
@@ -2515,6 +2516,7 @@ mod tests {
             local_vlm_port,
             mineru_sem: Arc::new(tokio::sync::Semaphore::new(1)),
             local_vlm_sem: Arc::new(tokio::sync::Semaphore::new(2)),
+            vision_ane_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             mineru_base_url: Arc::new(Mutex::new(base_url)),
             mineru_port: Arc::new(AtomicU16::new(port)),
             mineru_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
@@ -3799,7 +3801,7 @@ mod tests {
             ovis_keys,
             vec![
                 "OvisOCR3-GGUF".to_string(),
-                "prithivMLmods/ATH-MaaS-OvisOCR3-GGUF".to_string()
+                "mradermacher/OvisOCR3-GGUF".to_string()
             ]
         );
         let hymt = find_model_entry("tencent/Hy-MT3-1.8B-GGUF").unwrap();

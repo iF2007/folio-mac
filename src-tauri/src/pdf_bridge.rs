@@ -38,6 +38,23 @@ pub struct InspectedPdfPage {
     pub vector_curve_count: u32,
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct HardwareProfile {
+    pub supports_metal4: bool,
+    pub os_major: u32,
+    pub p_cores: u32,
+    pub ane_count: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct UncoveredBox {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    pub hint: String,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct VisionOcrBlock {
     pub kind: String,
@@ -47,6 +64,10 @@ pub struct VisionOcrBlock {
     pub x1: f32,
     pub y1: f32,
     pub conf: f32,
+    #[serde(default)]
+    pub alignment: u8,
+    #[serde(default)]
+    pub line_rects: Option<Vec<[f32; 4]>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -76,6 +97,16 @@ pub struct VisionOcrPage {
     pub blocks: Vec<VisionOcrBlock>,
     #[serde(default)]
     pub tables: Vec<VisionOcrTable>,
+    #[serde(default)]
+    pub orientation_deg: i32,
+    #[serde(default)]
+    pub uncovered: Vec<UncoveredBox>,
+    #[serde(default = "default_full_crop_rect")]
+    pub crop_rect: [f32; 4],
+}
+
+fn default_full_crop_rect() -> [f32; 4] {
+    [0.0, 0.0, 1.0, 1.0]
 }
 
 #[cfg(target_os = "macos")]
@@ -93,7 +124,7 @@ mod native {
         sync::{Arc, Condvar, Mutex},
     };
 
-    pub(super) const MAX_HANDLES_PER_DOC: usize = 4;
+    pub(super) const MAX_HANDLES_PER_DOC: usize = 8;
 
     extern "C" {
         fn folio_pdf_open(path_utf8: *const c_char) -> *mut c_void;
@@ -107,7 +138,7 @@ mod native {
             ht: *mut f32,
             r: *mut i32,
         ) -> i32;
-        fn folio_pdf_render_tile(
+        fn folio_pdf_render_region_png(
             h: *mut c_void,
             p: i32,
             nx: f32,
@@ -115,6 +146,7 @@ mod native {
             nw: f32,
             nh: f32,
             s: f32,
+            dark_mode: i32,
             ow: *mut i32,
             oh: *mut i32,
             ol: *mut i32,
@@ -171,16 +203,30 @@ mod native {
             count: i32,
             ol: *mut i32,
         ) -> *mut u8;
+        fn folio_image_crop_jpeg(
+            bytes: *const u8,
+            len: i32,
+            nx: f32,
+            ny: f32,
+            nw: f32,
+            nh: f32,
+            max_edge: i32,
+            quality: f32,
+            ow: *mut i32,
+            oh: *mut i32,
+            ol: *mut i32,
+        ) -> *mut u8;
         fn folio_pdf_inspect_page_json(h: *mut c_void, p: i32, ol: *mut i32) -> *mut u8;
-        fn folio_vision_ocr_image_json(bytes: *const u8, len: i32, ol: *mut i32) -> *mut u8;
+        fn folio_image_vision_and_ink_json(bytes: *const u8, len: i32, ol: *mut i32) -> *mut u8;
         fn folio_vision_warmup();
-        fn folio_pdf_vision_ocr_json(
+        fn folio_pdf_vision_and_ink_json(
             h: *mut c_void,
             p: i32,
             dpi: f32,
             max: i32,
             ol: *mut i32,
         ) -> *mut u8;
+        fn folio_hardware_profile_json(ol: *mut i32) -> *mut u8;
         fn folio_pdf_extract_line_rects_json(h: *mut c_void, p: i32, ol: *mut i32) -> *mut u8;
         fn folio_pdf_extract_toc_json(h: *mut c_void, ol: *mut i32) -> *mut u8;
         fn folio_pdf_free_buffer(ptr: *mut c_void, len: i32);
@@ -322,16 +368,46 @@ mod native {
         }
         let len = i32::try_from(bytes.len()).map_err(|_| "图像字节过大".to_string())?;
         call_json_ffi("Apple Vision 图像 OCR 失败", |ol| unsafe {
-            folio_vision_ocr_image_json(bytes.as_ptr(), len, ol)
+            folio_image_vision_and_ink_json(bytes.as_ptr(), len, ol)
         })?
         .ok_or_else(|| "Apple Vision 图像 OCR 失败: 原生返回空结果".into())
+    }
+
+    pub(super) fn crop_image_jpeg(
+        bytes: &[u8],
+        nx: f32,
+        ny: f32,
+        nw: f32,
+        nh: f32,
+        max_edge_px: u32,
+        quality: f32,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        if bytes.is_empty() {
+            return Err("图像字节为空".into());
+        }
+        let len = i32::try_from(bytes.len()).map_err(|_| "图像字节过大".to_string())?;
+        let max_edge = max_edge_px.clamp(64, folio_core::MAX_TILE_EDGE_PX) as i32;
+        let q = quality.clamp(0.1, 1.0);
+        call_bytes_ffi("图像区域裁切失败", |ow, oh, ol| unsafe {
+            folio_image_crop_jpeg(bytes.as_ptr(), len, nx, ny, nw, nh, max_edge, q, ow, oh, ol)
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    pub(super) fn probe_hardware_profile() -> HardwareProfile {
+        call_json_ffi("硬件能力探测失败", |ol| unsafe {
+            folio_hardware_profile_json(ol)
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_default()
     }
 
     pub(super) fn warmup() {
         unsafe { folio_vision_warmup() };
     }
 
-    /// Per-document lazy read-handle pool (cap 4) for lock-free concurrent PDFKit rendering.
+    /// Per-document lazy read-handle pool (cap 8) for lock-free concurrent PDFKit rendering.
     #[derive(Default)]
     pub struct MacOsPdfBridge {
         handles: Mutex<HashMap<String, Arc<DocHandlePool>>>,
@@ -412,23 +488,36 @@ mod native {
             })
         }
 
-        pub(super) fn render_tile_rgba(
+        #[allow(clippy::too_many_arguments)]
+        pub fn render_region_png(
             &self,
-            req: &TileRequest,
+            doc_id: &str,
+            page_idx: u32,
+            nx: f32,
+            ny: f32,
+            nw: f32,
+            nh: f32,
+            scale: f32,
+            dark_mode: bool,
         ) -> Result<(u32, u32, Vec<u8>), PdfNativeError> {
-            req.validate()?;
-            let (p, x, y, w, ht, s) = (
-                req.page_idx as i32,
-                req.x,
-                req.y,
-                req.width,
-                req.height,
-                req.scale,
-            );
             self.with_bytes(
-                &req.doc_id,
-                "CoreGraphics 瓦片渲染失败",
-                |h, ow, oh, ol| unsafe { folio_pdf_render_tile(h, p, x, y, w, ht, s, ow, oh, ol) },
+                doc_id,
+                "CoreGraphics PNG 区域渲染失败",
+                |h, ow, oh, ol| unsafe {
+                    folio_pdf_render_region_png(
+                        h,
+                        page_idx as i32,
+                        nx,
+                        ny,
+                        nw,
+                        nh,
+                        scale,
+                        i32::from(dark_mode),
+                        ow,
+                        oh,
+                        ol,
+                    )
+                },
             )
         }
 
@@ -573,7 +662,7 @@ mod native {
             })
         }
 
-        pub fn vision_ocr_pdf_page(
+        pub fn vision_and_ink_pdf_page(
             &self,
             doc_id: &str,
             page_idx: u32,
@@ -581,12 +670,16 @@ mod native {
             max_edge_px: u32,
         ) -> Result<VisionOcrPage, PdfNativeError> {
             let (dpi_f, max_edge) = clamp_render_params(dpi, max_edge_px);
-            self.with_json_req(doc_id, "Apple Vision PDF OCR 失败", |h, ol| unsafe {
-                folio_pdf_vision_ocr_json(h, page_idx as i32, dpi_f, max_edge, ol)
-            })
+            self.with_json_req(
+                doc_id,
+                "Apple Vision PDF OCR 与墨迹分析失败",
+                |h, ol| unsafe {
+                    folio_pdf_vision_and_ink_json(h, page_idx as i32, dpi_f, max_edge, ol)
+                },
+            )
         }
 
-        pub fn vision_ocr_image_bytes(&self, bytes: &[u8]) -> Result<VisionOcrPage, String> {
+        pub fn vision_and_ink_image_bytes(&self, bytes: &[u8]) -> Result<VisionOcrPage, String> {
             ocr_image_bytes(bytes)
         }
     }
@@ -653,11 +746,17 @@ mod native {
         }
 
         fn render_tile(&self, req: &TileRequest) -> Result<TileResult, PdfNativeError> {
-            let (width, height, mut rgba) = self.render_tile_rgba(req)?;
-            if req.dark_mode_preserve_images {
-                folio_core::dark_filter_preserve_images(&mut rgba, width as usize, height as usize);
-            }
-            let png_bytes = folio_core::encode_png_rgba(&rgba, width, height)?;
+            req.validate()?;
+            let (width, height, png_bytes) = self.render_region_png(
+                &req.doc_id,
+                req.page_idx,
+                req.x,
+                req.y,
+                req.width,
+                req.height,
+                req.scale,
+                req.dark_mode_preserve_images,
+            )?;
             Ok(TileResult {
                 width,
                 height,
@@ -729,7 +828,18 @@ pub fn vision_warmup() {
     native::warmup();
 }
 
-pub fn vision_ocr_image_bytes(bytes: &[u8]) -> Result<VisionOcrPage, String> {
+pub fn hardware_profile() -> HardwareProfile {
+    #[cfg(target_os = "macos")]
+    {
+        native::probe_hardware_profile()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        HardwareProfile::default()
+    }
+}
+
+pub fn vision_and_ink_image_bytes(bytes: &[u8]) -> Result<VisionOcrPage, String> {
     #[cfg(target_os = "macos")]
     {
         native::ocr_image_bytes(bytes)
@@ -738,6 +848,30 @@ pub fn vision_ocr_image_bytes(bytes: &[u8]) -> Result<VisionOcrPage, String> {
     {
         let _ = bytes;
         Err("Apple Vision OCR 仅在 macOS 上可用".into())
+    }
+}
+
+pub fn vision_ocr_image_bytes(bytes: &[u8]) -> Result<VisionOcrPage, String> {
+    vision_and_ink_image_bytes(bytes)
+}
+
+pub fn crop_image_region_jpeg(
+    bytes: &[u8],
+    nx: f32,
+    ny: f32,
+    nw: f32,
+    nh: f32,
+    max_edge_px: u32,
+    quality: f32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    #[cfg(target_os = "macos")]
+    {
+        native::crop_image_jpeg(bytes, nx, ny, nw, nh, max_edge_px, quality)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (bytes, nx, ny, nw, nh, max_edge_px, quality);
+        Err("图像区域裁切仅在 macOS 上可用".into())
     }
 }
 
@@ -891,6 +1025,107 @@ mod tests {
         }
     }
 
+    fn decode_png_rgba(png: &[u8]) -> (u32, u32, Vec<u8>) {
+        use std::ffi::c_void;
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CGPoint {
+            x: f64,
+            y: f64,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CGSize {
+            width: f64,
+            height: f64,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CGRect {
+            origin: CGPoint,
+            size: CGSize,
+        }
+        extern "C" {
+            fn CFDataCreate(alloc: *const c_void, bytes: *const u8, len: isize) -> *const c_void;
+            fn CFRelease(cf: *const c_void);
+            fn CGImageSourceCreateWithData(data: *const c_void, opts: *const c_void)
+                -> *mut c_void;
+            fn CGImageSourceCreateImageAtIndex(
+                src: *mut c_void,
+                idx: usize,
+                opts: *const c_void,
+            ) -> *mut c_void;
+            fn CGImageGetWidth(img: *const c_void) -> usize;
+            fn CGImageGetHeight(img: *const c_void) -> usize;
+            fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+            fn CGBitmapContextCreate(
+                data: *mut c_void,
+                width: usize,
+                height: usize,
+                bits_per_component: usize,
+                bytes_per_row: usize,
+                space: *const c_void,
+                bitmap_info: u32,
+            ) -> *mut c_void;
+            fn CGContextDrawImage(ctx: *mut c_void, rect: CGRect, img: *const c_void);
+        }
+        struct CfGuard(*const c_void);
+        impl Drop for CfGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { CFRelease(self.0) };
+                }
+            }
+        }
+        const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+        assert!(
+            png.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "invalid PNG magic header"
+        );
+        unsafe {
+            let len = isize::try_from(png.len()).expect("PNG length overflow");
+            let data = CfGuard(CFDataCreate(std::ptr::null(), png.as_ptr(), len));
+            assert!(!data.0.is_null(), "CFDataCreate failed");
+            let src =
+                CfGuard(CGImageSourceCreateWithData(data.0, std::ptr::null()) as *const c_void);
+            assert!(!src.0.is_null(), "CGImageSourceCreateWithData failed");
+            let img = CfGuard(CGImageSourceCreateImageAtIndex(
+                src.0 as *mut c_void,
+                0,
+                std::ptr::null(),
+            ) as *const c_void);
+            assert!(!img.0.is_null(), "CGImageSourceCreateImageAtIndex failed");
+            let (w, h) = (CGImageGetWidth(img.0), CGImageGetHeight(img.0));
+            let byte_len = w
+                .checked_mul(h)
+                .and_then(|p| p.checked_mul(4))
+                .expect("PNG dims overflow");
+            assert!(w > 0 && h > 0, "decoded PNG has zero dimensions");
+            let space = CfGuard(CGColorSpaceCreateDeviceRGB() as *const c_void);
+            assert!(!space.0.is_null(), "CGColorSpaceCreateDeviceRGB failed");
+            let mut rgba = vec![0u8; byte_len];
+            let ctx = CfGuard(CGBitmapContextCreate(
+                rgba.as_mut_ptr() as *mut c_void,
+                w,
+                h,
+                8,
+                w * 4,
+                space.0,
+                K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+            ) as *const c_void);
+            assert!(!ctx.0.is_null(), "CGBitmapContextCreate failed");
+            let rect = CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: w as f64,
+                    height: h as f64,
+                },
+            };
+            CGContextDrawImage(ctx.0 as *mut c_void, rect, img.0);
+            (u32::try_from(w).unwrap(), u32::try_from(h).unwrap(), rgba)
+        }
+    }
+
     const EXTREME_MEDIABOXES: [(&str, &str); 2] = [
         ("mb_1e20", "0 0 100000000000000000000 100000000000000000000"),
         (
@@ -929,36 +1164,43 @@ mod tests {
                 );
 
                 let full_req = TileRequest::full_page(&doc_id, 0, 1.0, false);
-                let (fw, fh, rgba) = bridge.render_tile_rgba(&full_req).unwrap();
+                let full_tile = bridge.render_tile(&full_req).unwrap();
+                let (fw, fh, rgba) = decode_png_rgba(&full_tile.png_bytes);
                 assert_eq!((fw, fh), (exp_w as u32, exp_h as u32));
-                for (px, py, exp, lbl) in [
-                    (fw / 4, fh / 4, tl, "TL"),
-                    (3 * fw / 4, fh / 4, tr, "TR"),
-                    (fw / 4, 3 * fh / 4, bl, "BL"),
-                    (3 * fw / 4, 3 * fh / 4, br, "BR"),
+                assert_eq!((full_tile.width, full_tile.height), (fw, fh));
+                for (px, py, exp) in [
+                    (fw / 4, fh / 4, tl),
+                    (3 * fw / 4, fh / 4, tr),
+                    (fw / 4, 3 * fh / 4, bl),
+                    (3 * fw / 4, 3 * fh / 4, br),
                 ] {
                     assert_eq!(
                         classify_pixel(&rgba, fw, px, py),
                         exp,
-                        "full {lbl} rot={rot} o=({ox},{oy})"
+                        "{doc_id} light ({px},{py})"
                     );
                 }
-                assert_eq!(
-                    bridge.render_tile(&full_req).unwrap().png_bytes,
-                    folio_core::encode_png_rgba(&rgba, fw, fh).unwrap()
-                );
 
                 let dark_tile = bridge
                     .render_tile(&TileRequest::full_page(&doc_id, 0, 1.0, true))
                     .unwrap();
-                let mut exp_dark = rgba.clone();
-                folio_core::dark_filter_preserve_images(&mut exp_dark, fw as usize, fh as usize);
-                assert_eq!(
-                    dark_tile.png_bytes,
-                    folio_core::encode_png_rgba(&exp_dark, fw, fh).unwrap()
-                );
+                let (dw, dh, dark_rgba) = decode_png_rgba(&dark_tile.png_bytes);
+                assert_eq!((dw, dh), (exp_w as u32, exp_h as u32));
+                assert_eq!((dark_tile.width, dark_tile.height), (dw, dh));
+                for (px, py, exp) in [
+                    (dw / 4, dh / 4, tl),
+                    (3 * dw / 4, dh / 4, tr),
+                    (dw / 4, 3 * dh / 4, bl),
+                    (3 * dw / 4, 3 * dh / 4, br),
+                ] {
+                    assert_eq!(
+                        classify_pixel(&dark_rgba, dw, px, py),
+                        exp,
+                        "{doc_id} dark preserved ({px},{py})"
+                    );
+                }
 
-                for (nx, ny, exp, lbl) in [
+                for (nx, ny, exp, label) in [
                     (0.0, 0.0, tl, "crop TL"),
                     (0.5, 0.0, tr, "crop TR"),
                     (0.0, 0.5, bl, "crop BL"),
@@ -974,11 +1216,13 @@ mod tests {
                         scale: 1.0,
                         dark_mode_preserve_images: false,
                     };
-                    let (cw, ch, c_rgba) = bridge.render_tile_rgba(&req).unwrap();
+                    let tile = bridge.render_tile(&req).unwrap();
+                    let (cw, ch, c_rgba) = decode_png_rgba(&tile.png_bytes);
+                    assert!(cw > 0 && ch > 0 && (cw, ch) == (tile.width, tile.height));
                     assert_eq!(
                         classify_pixel(&c_rgba, cw, cw / 2, ch / 2),
                         exp,
-                        "{lbl} rot={rot} o=({ox},{oy})"
+                        "{doc_id} {label}"
                     );
                 }
             }
@@ -1034,13 +1278,26 @@ mod tests {
 
         let bridge = MacOsPdfBridge::default();
         bridge.open_document("blank_doc", &pdf_path).unwrap();
-        let (w, h, rgba) = bridge
-            .render_tile_rgba(&TileRequest::full_page("blank_doc", 0, 1.0, false))
+        let tile = bridge
+            .render_tile(&TileRequest::full_page("blank_doc", 0, 1.0, false))
             .unwrap();
+        let (w, h, rgba) = decode_png_rgba(&tile.png_bytes);
         assert_eq!((w, h, rgba.len()), (64, 64, 64 * 64 * 4));
+        assert_eq!((tile.width, tile.height), (w, h));
         assert!(
             rgba.iter().all(|&b| b == 255),
-            "expected pure opaque white RGBA"
+            "blank light page must be pure opaque white"
+        );
+
+        let dark_tile = bridge
+            .render_tile(&TileRequest::full_page("blank_doc", 0, 1.0, true))
+            .unwrap();
+        let (dw, dh, dark_rgba) = decode_png_rgba(&dark_tile.png_bytes);
+        assert_eq!((dw, dh, dark_rgba.len()), (64, 64, 64 * 64 * 4));
+        assert_eq!((dark_tile.width, dark_tile.height), (dw, dh));
+        assert!(
+            dark_rgba.chunks_exact(4).all(|px| px == [26, 27, 30, 255]),
+            "blank dark page must invert to #1a1b1e opaque"
         );
 
         bridge.close_document("blank_doc");
@@ -1074,13 +1331,17 @@ mod tests {
         std::fs::write(&zero_path, build_pdf_with_page("0 0 0 0", None, None)).unwrap();
         if bridge.open_document("mb_zero", &zero_path).is_ok() {
             let req = TileRequest::full_page("mb_zero", 0, 1.0, false);
-            match bridge.render_tile_rgba(&req) {
+            match bridge.render_tile(&req) {
                 Err(PdfNativeError::RenderFailed(_)) => {}
-                Ok((w, h, rgba)) => {
-                    assert!(w > 0 && h > 0 && rgba.len() == (w as usize) * (h as usize) * 4);
-                    let tile = bridge.render_tile(&req).unwrap();
-                    assert_eq!((tile.width, tile.height), (w, h));
-                    assert!(!tile.png_bytes.is_empty());
+                Ok(tile) => {
+                    let (w, h, rgba) = decode_png_rgba(&tile.png_bytes);
+                    assert!(
+                        w == tile.width
+                            && h == tile.height
+                            && w > 0
+                            && h > 0
+                            && rgba.len() == (w as usize) * (h as usize) * 4
+                    );
                 }
                 Err(other) => panic!("unexpected error for mb_zero: {other:?}"),
             }

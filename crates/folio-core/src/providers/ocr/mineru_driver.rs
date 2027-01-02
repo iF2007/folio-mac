@@ -604,7 +604,7 @@ impl MinerUV1Driver {
         let purl = format!("{}/tasks/{tid}", self.base_url);
         let url = poll_until_ready(
             self.poll_interval,
-            Duration::from_millis(100),
+            Duration::from_millis(25),
             dl,
             &tid,
             c,

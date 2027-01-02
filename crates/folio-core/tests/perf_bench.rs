@@ -18,12 +18,11 @@ use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use folio_core::engine::translate::{translate_blocks_cached_with, TranslationBackend};
 use folio_core::{
-    adler32, dark_filter_preserve_images, encode_png_rgba, extract_epub_chapter_at,
-    extract_epub_chapters, hybrid_retrieve, parse_docvortex_middle_json, persist_parsed_document,
-    repair_parsed_document_ocr_text, BboxAligner, BlockType, BookRecord, DbHandle, DocumentBlock,
-    HttpClient, InlineSpan, JobKind, JobPriority, JobSpec, MdxDictionary, NativeLineRect,
-    NormalizedRect, ParseMode, ParseTier, ParsedDocument, ParsedPage, PriorityScheduler,
-    TranslateBlockInput,
+    adler32, extract_epub_chapter_at, extract_epub_chapters, hybrid_retrieve,
+    parse_docvortex_middle_json, persist_parsed_document, repair_parsed_document_ocr_text,
+    BboxAligner, BlockType, BookRecord, DbHandle, DocumentBlock, HttpClient, InlineSpan, JobKind,
+    JobPriority, JobSpec, MdxDictionary, NativeLineRect, NormalizedRect, ParseMode, ParseTier,
+    ParsedDocument, ParsedPage, PriorityScheduler, TranslateBlockInput,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -239,68 +238,6 @@ async fn bench_02_persist_and_hybrid_retrieve() {
     );
     println!(
         "[PERF] hybrid_retrieve | queries={query_runs} hits={total_hits} | elapsed_ms={search_ms:.2} | p50_ms={p50:.2} p95_ms={p95:.2} | throughput={qps:.1} q/s | rss_after_mb={rss_after:.2}"
-    );
-}
-
-#[test]
-#[ignore]
-fn bench_03_dark_filter_and_encode_png() {
-    let w = 1600usize;
-    let h = 2000usize;
-    let mut template = vec![255u8; w * h * 4];
-
-    // Dark monochrome text lines across the page
-    for row in (40..1400).step_by(32) {
-        for dy in 0..8 {
-            let y = row + dy;
-            for x in 120..1480 {
-                if (x / 10) % 7 != 0 {
-                    let idx = (y * w + x) * 4;
-                    template[idx] = 24;
-                    template[idx + 1] = 24;
-                    template[idx + 2] = 28;
-                }
-            }
-        }
-    }
-    // Colorful figure region preserved by dark filter
-    for y in 1450..1850 {
-        for x in 300..1300 {
-            let idx = (y * w + x) * 4;
-            template[idx] = ((x * 3) % 255) as u8;
-            template[idx + 1] = ((y * 5) % 255) as u8;
-            template[idx + 2] = (((x + y) * 7) % 255) as u8;
-        }
-    }
-
-    let tiles = 20usize;
-    let rss_before = current_rss_mb();
-    let mut peak_rss = rss_before;
-    let mut dark_ms_total = 0.0_f64;
-    let mut png_ms_total = 0.0_f64;
-    let mut total_png_bytes = 0usize;
-
-    let t_all = Instant::now();
-    for _ in 0..tiles {
-        let mut buf = template.clone();
-        let t_dark = Instant::now();
-        dark_filter_preserve_images(&mut buf, w, h);
-        dark_ms_total += t_dark.elapsed().as_secs_f64() * 1_000.0;
-
-        let t_png = Instant::now();
-        let png = encode_png_rgba(&buf, w as u32, h as u32).unwrap();
-        png_ms_total += t_png.elapsed().as_secs_f64() * 1_000.0;
-
-        total_png_bytes += png.len();
-        black_box(&png);
-    }
-    let total_ms = t_all.elapsed().as_secs_f64() * 1_000.0;
-    let rss_after = current_rss_mb();
-    peak_rss = peak_rss.max(rss_after);
-
-    println!(
-        "[PERF] dark_filter_and_encode_png | tiles={tiles} size={w}x{h} png_bytes={total_png_bytes} | total_ms={total_ms:.2} dark_ms={dark_ms_total:.2} png_ms={png_ms_total:.2} | throughput={:.2} tiles/s | rss_before_mb={rss_before:.2} rss_after_mb={rss_after:.2} peak_rss_mb={peak_rss:.2}",
-        tiles as f64 / (total_ms / 1_000.0).max(1e-9)
     );
 }
 

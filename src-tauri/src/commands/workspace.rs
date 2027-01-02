@@ -1028,15 +1028,7 @@ fn estimate_max_gap_ratio(ordered: &[&NativeLineRect]) -> f32 {
     }
 }
 fn column_max_right(ordered: &[&NativeLineRect], left_x0: f32, two_col: bool) -> f32 {
-    let right_limit = if two_col {
-        if left_x0 < 0.48 {
-            0.52
-        } else {
-            1.0
-        }
-    } else {
-        1.0
-    };
+    let right_limit = if two_col && left_x0 < 0.48 { 0.52 } else { 1.0 };
     let left_floor = if two_col {
         left_x0 - 0.06
     } else {
@@ -1248,7 +1240,6 @@ pub(crate) fn build_native_flash_document(
 struct VlmPageImage {
     source: (Arc<Vec<u8>>, String, String),
     crop: Option<[f32; 4]>,
-    vision: Option<Option<crate::pdf_bridge::VisionOcrPage>>,
 }
 
 async fn render_page_for_vlm(
@@ -1271,7 +1262,6 @@ async fn render_page_for_vlm(
         return Ok(VlmPageImage {
             source: read_book_src(st, b).await?,
             crop: None,
-            vision: None,
         });
     }
     ensure(
@@ -1295,7 +1285,6 @@ async fn render_page_for_vlm(
                 "image/jpeg".into(),
             ),
             crop: r.was_cropped.then_some(r.crop_rect),
-            vision: recognize_vision.then_some(r.vision),
         });
     }
     let pdf = Arc::clone(&st.pdf_backend);
@@ -1316,7 +1305,6 @@ async fn render_page_for_vlm(
             img.mime_type,
         ),
         crop: None,
-        vision: None,
     })
 }
 async fn crop_vlm_image_blocks(st: &AppState, bid: &str, pidx: u32, doc: &mut ParsedDocument) {
@@ -2004,29 +1992,41 @@ async fn parse_via_provider(
         {
             return Ok((hy, None));
         }
+        // Hoist Stage 1 Vision ANE ahead of engine branch so both local VLM and MinerU benefit.
+        let img_bytes_opt = if is_pdf {
+            None
+        } else {
+            read_book_src(st, b).await.ok().map(|(bytes, _, _)| bytes)
+        };
+        if let Some(ane) = ocr_accel::try_vision_ane_fast_path(
+            st,
+            Some(s),
+            &b.id,
+            page,
+            tier,
+            mode,
+            chosen,
+            is_pdf,
+            img_bytes_opt,
+            vlm_p,
+            m_ref,
+            b_ref,
+            key.clone(),
+            cancel.clone(),
+        )
+        .await
+        {
+            return Ok((ane, None));
+        }
     }
     if profile.protocol == ProviderProtocol::LocalVlmOcr {
         let vp = vlm_p.ok_or_else(|| format!("未注册本地视觉 OCR 引擎配置：{}", profile.id))?;
         let managed = LocalVlmRuntimeManager::external_endpoint_override(vp, b_ref).is_none();
         let edge = vp.max_edge_px.min(MAX_TILE_EDGE_PX);
-        let shared_vision = tier != ParseTier::Advanced && vp.default_dpi == 120 && edge == 1536;
         let VlmPageImage {
             source: (img, name, mime),
             crop,
-            vision,
-        } = render_page_for_vlm(st, b, page, vp.default_dpi, edge, true, shared_vision).await?;
-        #[cfg(not(target_os = "macos"))]
-        let _ = vision;
-        #[cfg(target_os = "macos")]
-        {
-            let (id, im) = (&b.id, Arc::clone(&img));
-            let ane = ocr_accel::try_vision_ane_fast_path(
-                st, id, page, tier, mode, chosen, im, crop, vision,
-            );
-            if let Some(ane) = ane.await {
-                return Ok((ane, None));
-            }
-        }
+        } = render_page_for_vlm(st, b, page, vp.default_dpi, edge, true, false).await?;
         let skip_bbox =
             !matches!(tier, ParseTier::Advanced) && is_pdf && !ins.native_lines.is_empty();
         let md = expand_user_path(&s.service_hub.model_dir);
@@ -2072,17 +2072,7 @@ async fn parse_via_provider(
                 .iter()
                 .map(|b| !is_placeholder_rect(b.bbox))
                 .collect();
-            if flags.iter().all(|&ok| !ok) {
-                folio_core::providers::ocr::postprocess::localize_markdown_blocks_from_image_bytes(
-                    &mut p.blocks,
-                    &img,
-                );
-                if let Some(rect) = crop {
-                    for b in p.blocks.iter_mut().filter(|b| !is_placeholder_rect(b.bbox)) {
-                        b.bbox = ocr_accel::map_crop_bbox(b.bbox, rect);
-                    }
-                }
-            } else if flags.iter().any(|&ok| !ok) {
+            if flags.iter().any(|&ok| ok) && flags.iter().any(|&ok| !ok) {
                 interpolate_unaligned_bboxes(&mut p.blocks, &flags);
             }
         }
@@ -2103,14 +2093,14 @@ async fn parse_via_provider(
         } else {
             None
         };
-        let source = if local {
+        let source = if local && !is_pdf {
             read_book_src(st, b).await?
         } else {
             read_cloud_ocr_source(st, b, page, 1).await?
         };
         let mut m_req = req(mode, dpi, source, model_ov);
-        if !local {
-            m_req.page_range = is_pdf.then(|| "1".into());
+        if is_pdf {
+            m_req.page_range = Some("1".into());
         }
         let (drv, adv) = if local {
             let (base, adv) = mineru_local_target(st, s, tier, manual, ov.as_ref()).await?;
@@ -2124,8 +2114,7 @@ async fn parse_via_provider(
         };
         let (mut doc, ext, used) =
             parse_mineru(st, &drv, m_req, local, manual, adv, cancel.clone()).await?;
-        doc.pages
-            .retain(|p| p.page_idx == if local { page } else { 0 });
+        doc.pages.retain(|p| p.page_idx == 0);
         ensure(!doc.pages.is_empty(), "MinerU OCR 响应未包含目标页。")?;
         ensure(!cancel.is_cancelled(), OcrError::Canceled.to_string())?;
         persist_extracted_images(&st.asset_root, &b.id, &mut doc.pages, ext.images).await?;
@@ -2200,6 +2189,57 @@ pub async fn get_book_native_blocks(
             }
             Ok(out)
         },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn crop_image_region_jpeg_inner(
+    state: &AppState,
+    book_id: &str,
+    nx: f32,
+    ny: f32,
+    nw: f32,
+    nh: f32,
+    max_edge_px: u32,
+    quality: f32,
+) -> Result<Vec<u8>, String> {
+    validate_doc_id(book_id).map_err(to_err)?;
+    let db = state.db_handle().await?;
+    let book = db
+        .get_book(book_id.to_string())
+        .await
+        .map_err(to_err)?
+        .ok_or_else(|| format!("未找到书籍记录：{book_id}"))?;
+    let (bytes, _, _) = read_book_src(state, &book).await?;
+    let (_, _, jpeg) = run_blocking_res("裁切图像区域任务失败", move || {
+        crate::pdf_bridge::crop_image_region_jpeg(&bytes, nx, ny, nw, nh, max_edge_px, quality)
+    })
+    .await?;
+    Ok(jpeg)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn crop_image_region_jpeg(
+    state: State<'_, AppState>,
+    book_id: String,
+    nx: f32,
+    ny: f32,
+    nw: f32,
+    nh: f32,
+    max_edge_px: Option<u32>,
+    quality: Option<f32>,
+) -> Result<Vec<u8>, String> {
+    crop_image_region_jpeg_inner(
+        &state,
+        &book_id,
+        nx,
+        ny,
+        nw,
+        nh,
+        max_edge_px.unwrap_or(1024),
+        quality.unwrap_or(0.85),
     )
     .await
 }
@@ -2400,7 +2440,7 @@ pub(crate) async fn test_provider_connection_inner(
             let (md, defaults) = (expand_user_path(&s.service_hub.model_dir), p.default_models);
             return run_blocking_res("检查本地视觉 OCR 就绪状态任务失败", move || {
                 ensure(resolve_llama_server_binary().is_some(), "未检测到本机 llama-server 运行时。请先安装 MinerU 运行环境或执行 brew install llama.cpp。")?;
-                let pri = resolve_local_vlm_weights(vp, None, &md).map_err(|_| format!("本地尚未下载 {} 权重（需要主模型与 mmproj-bf16 文件）。请点击「下载 OvisOCR 3.0」或在模型目录放入权重后重试。", vp.model_hub_id))?;
+                let pri = resolve_local_vlm_weights(vp, None, &md).map_err(|_| format!("本地尚未下载 {} 权重（需要主模型与 mmproj-Q8_0 文件）。请点击「下载 OvisOCR 3.0」或在模型目录放入权重后重试。", vp.model_hub_id))?;
                 let found: Vec<_> = defaults.iter().filter(|c| resolve_local_vlm_weights(vp, Some(c), &md).is_ok_and(|w| {
                     let stem = w.model_path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_uppercase();
                     c.split('-').next_back().is_some_and(|q| stem.contains(&q.to_ascii_uppercase()))
@@ -2521,7 +2561,7 @@ pub async fn check_local_vlm_status(
         }
         resolve_local_vlm_weights(vp, req_model.as_deref(), &md)
             .map(|w| w.active_model_id)
-            .map_err(|_| format!("本地尚未下载 {hub_id} 权重（需要主模型与 mmproj-bf16 文件）。"))
+            .map_err(|_| format!("本地尚未下载 {hub_id} 权重（需要主模型与 mmproj-Q8_0 文件）。"))
     })
     .await;
     match probe {
@@ -5736,6 +5776,75 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn native_flash_fast_path_splits_short_sentence_end_on_wide_margin_and_right_col() {
+        // Single-column wide margin (x0 = 0.15, outside fixed 0.08 anchor's [0.0, 0.12] window).
+        let wide_margin = vec![
+            NativeLineRect {
+                text: "First paragraph opening line runs across most of the wide margin column."
+                    .into(),
+                bbox: NormalizedRect::new(0.15, 0.10, 0.88, 0.13).unwrap(),
+            },
+            NativeLineRect {
+                text: "Ends short here.".into(),
+                bbox: NormalizedRect::new(0.15, 0.14, 0.40, 0.17).unwrap(),
+            },
+            NativeLineRect {
+                text: "Second paragraph must start in a separate block after the short ending."
+                    .into(),
+                bbox: NormalizedRect::new(0.15, 0.18, 0.88, 0.21).unwrap(),
+            },
+        ];
+        let single_doc = build_native_flash_document("bk_wide", 0, "ovis_ocr3", &wide_margin)
+            .expect("wide margin single-column page must parse");
+        let single_blocks = &single_doc.pages[0].blocks;
+        assert_eq!(
+            single_blocks.len(),
+            2,
+            "expected short sentence end at x0=0.15 to split paragraphs, got: {single_blocks:?}"
+        );
+        assert!(single_blocks[0].text.contains("Ends short here."));
+        assert!(single_blocks[1].text.starts_with("Second paragraph"));
+
+        // Two-column page with right column starting at x0 = 0.48 (outside fixed 0.55 anchor's [0.49, 0.59] window).
+        let two_col_48 = vec![
+            NativeLineRect {
+                text: "Left column first line fills left column.".into(),
+                bbox: NormalizedRect::new(0.06, 0.10, 0.44, 0.13).unwrap(),
+            },
+            NativeLineRect {
+                text: "Left column second line continues text.".into(),
+                bbox: NormalizedRect::new(0.06, 0.14, 0.44, 0.17).unwrap(),
+            },
+            NativeLineRect {
+                text: "Left column third line completes band.".into(),
+                bbox: NormalizedRect::new(0.06, 0.18, 0.44, 0.21).unwrap(),
+            },
+            NativeLineRect {
+                text: "Right column line spans full column width.".into(),
+                bbox: NormalizedRect::new(0.48, 0.10, 0.94, 0.13).unwrap(),
+            },
+            NativeLineRect {
+                text: "Right ends short.".into(),
+                bbox: NormalizedRect::new(0.48, 0.14, 0.68, 0.17).unwrap(),
+            },
+            NativeLineRect {
+                text: "Next right paragraph begins right here.".into(),
+                bbox: NormalizedRect::new(0.48, 0.18, 0.94, 0.21).unwrap(),
+            },
+        ];
+        let two_col_doc = build_native_flash_document("bk_col48", 0, "ovis_ocr3", &two_col_48)
+            .expect("two-column page with right x0=0.48 must parse");
+        let two_col_blocks = &two_col_doc.pages[0].blocks;
+        assert_eq!(
+            two_col_blocks.len(),
+            3,
+            "expected right column short sentence end at x0=0.48 to split paragraphs, got: {two_col_blocks:?}"
+        );
+        assert!(two_col_blocks[1].text.contains("Right ends short."));
+        assert!(two_col_blocks[2].text.starts_with("Next right paragraph"));
+    }
+
     #[tokio::test]
     async fn test_provider_connection_for_ovis_ocr3_checks_cold_readiness_without_connection_refused(
     ) {
@@ -5782,7 +5891,7 @@ mod tests {
         let pack_dir = model_dir.join("OvisOCR3-GGUF");
         std::fs::create_dir_all(&pack_dir).unwrap();
         std::fs::write(pack_dir.join("OvisOCR3.Q4_K_M.gguf"), vec![1u8; 2048]).unwrap();
-        std::fs::write(pack_dir.join("OvisOCR3.mmproj-bf16.gguf"), vec![2u8; 2048]).unwrap();
+        std::fs::write(pack_dir.join("OvisOCR3.mmproj-Q8_0.gguf"), vec![2u8; 2048]).unwrap();
 
         let res = test_provider_connection_inner(&state, "ovis_ocr3", None, None, None, None).await;
         if has_runtime {
@@ -6350,6 +6459,57 @@ mod tests {
             vec![CapabilityId::Chat, CapabilityId::Translation]
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn b8_crop_image_region_jpeg_validates_doc_id_and_uses_platform_stub() {
+        let root = std::env::temp_dir().join(format!("folio_b8_{}", folio_core::new_uuid()));
+        std::fs::create_dir_all(&root).unwrap();
+        let spy = Arc::new(SpyPdfBackend {
+            close_all_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let state = build_test_app_state(&root, spy);
+        assert!(
+            crop_image_region_jpeg_inner(&state, "../bad", 0.0, 0.0, 1.0, 1.0, 512, 0.85)
+                .await
+                .is_err()
+        );
+        let img_dir = state.asset_root.join("bk_img01");
+        std::fs::create_dir_all(&img_dir).unwrap();
+        let img_path = img_dir.join("source.png");
+        std::fs::write(&img_path, b"\x89PNG\r\n\x1a\n").unwrap();
+        state
+            .db_handle()
+            .await
+            .unwrap()
+            .upsert_book(BookRecord {
+                id: "bk_img01".into(),
+                title: "Img".into(),
+                authors_json: "[]".into(),
+                file_path: img_path.to_string_lossy().into_owned(),
+                file_sha256: "deadbeef".into(),
+                file_format: "png".into(),
+                page_count: 1,
+                last_page_idx: 0,
+                parse_tier: "standard".into(),
+                parse_mode: "auto".into(),
+                engine_id: Some("ovis_ocr3".into()),
+                added_at: 1,
+                updated_at: 1,
+            })
+            .await
+            .unwrap();
+        let res =
+            crop_image_region_jpeg_inner(&state, "bk_img01", 0.1, 0.1, 0.5, 0.5, 512, 0.85).await;
+        #[cfg(not(target_os = "macos"))]
+        assert!(res.unwrap_err().contains("仅在 macOS 上可用"));
+        #[cfg(target_os = "macos")]
+        let _ = res;
+        assert!(
+            crate::pdf_bridge::vision_and_ink_image_bytes(b"x").is_err()
+                || cfg!(target_os = "macos")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -177,7 +177,7 @@ Table/LynxTSR/head.onnx|4194299|f1e88cd6255c7083ce0a49fbd0210949686a0be921984e21
 Table/unet.onnx|8335007|0ea48d3a17e35ef5c2e498a5e799566073234d39b1079ca21d9f4fafe73c6d20";
 
 const MINERU_GGUF_FILES: &str = "MinerU2.5-Pro-2605-1.2B-Q8_0.gguf|531066496|\nmmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf|709409600|";
-const OVIS_FILES: &str = "OvisOCR3.Q4_K_M.gguf|529297568|c7b0faf006f146883dedaf1e3c886088e3a36eb8abbbb21f95122ec5c0166e1e\nOvisOCR3.mmproj-bf16.gguf|207346432|b75172bce7c24944f02b8dd6cf434b3d027b7cd89f94cde73dfd07f863d281ec";
+const OVIS_FILES: &str = "OvisOCR3.Q4_K_M.gguf|529297952|ccc8c8eb20ea2f195679d12a6ff2aaffb3543dde51d529d9ab0c670017233338\nOvisOCR3.mmproj-Q8_0.gguf|115923712|53ab114eac83f99c8043c190b36c2e622cb8795400429575b8a27cb4915dca63";
 const HYMT_FILES: &str = "Hy-MT3-1.8B-Q8_0.gguf|1908528448|03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8";
 
 use LocalInferenceSupport::{
@@ -204,7 +204,7 @@ const CATALOG: &[CatalogRow] = &[
     ("MinerU-4.5_models_onnx", "MinerU 4.5 小模型（ONNX）", "ocr_small_onnx", "opendatalab/MinerU-4.5_models_onnx", Some("OpenDataLab/MinerU-4.5_models_onnx"), Some(15), Some(433_220_824), ONNX_FILES, "15 个文件，433.2 MB（413.2 MiB），Folio 启动 MinerU 时使用的小模型后端（含实测 SHA-256）。", true, Managed, None, &["mineru_local"]),
     ("MinerU2.5-Pro-2605-1.2B", "MinerU2.5-Pro 1.2B（MLX / Safetensors）", "ocr_vlm_mlx", "opendatalab/MinerU2.5-Pro-2605-1.2B", Some("OpenDataLab/MinerU2.5-Pro-2605-1.2B"), None, None, "", "MinerU 4.5 使用的最新视觉权重（2605）。完整 safetensors，用于进阶 mlx-vlm 8-bit 后端。", false, Unsup, Some("完整 safetensors 仓库无固定预置文件清单，且 Folio 不托管 mlx-vlm 进程；请在终端运行 mlx-vlm 服务后通过上方接口地址连接。"), &["mlx_vlm"]),
     ("MinerU2.5-Pro-2605-1.2B-GGUF", "MinerU2.5-Pro 1.2B（GGUF Q8_0）", "ocr_vlm_gguf", "jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF", Some("jinzhenj/MinerU2.5-Pro-2605-1.2B-GGUF"), Some(2), Some(1_240_476_096), MINERU_GGUF_FILES, "MinerU 4.5 默认 llama.cpp 视觉权重（主模型 + mmproj，--parallel 2）。", true, Managed, None, &["mineru_local"]),
-    ("OvisOCR3-GGUF", "OvisOCR 3.0 0.8B（GGUF Q4_K_M + BF16 视觉）", "ocr_vlm_ovis", "prithivMLmods/ATH-MaaS-OvisOCR3-GGUF", Some("prithivMLmods/ATH-MaaS-OvisOCR3-GGUF"), Some(2), Some(736_644_000), OVIS_FILES, "OvisOCR 3.0 0.8B 本地视觉 OCR（702.5 MiB，含实测 SHA-256，动态 Metal 并行槽位 4/6/8），HF / HF-Mirror / ModelScope 全源一致，另可选下载 Q8_0。", true, Managed, None, &["ovis_ocr3"]),
+    ("OvisOCR3-GGUF", "OvisOCR 3.0 0.8B（GGUF Q4_K_M + Q8_0 视觉）", "ocr_vlm_ovis", "mradermacher/OvisOCR3-GGUF", None, Some(2), Some(645_221_664), OVIS_FILES, "OvisOCR 3.0 0.8B 本地视觉 OCR（615.3 MiB，含实测 SHA-256，动态 Metal 并行槽位 4/6/8），支持 HF / HF-Mirror，另可选下载 Q8_0。", true, Managed, None, &["ovis_ocr3"]),
     ("google/embeddinggemma-2", "EmbeddingGemma 2（768d）", "embedding", "google/embeddinggemma-2", None, None, None, "", "740M 参数，768 维原生（纯文本约占 191 MB）；GGUF 可选 ggml-org/embeddinggemma-2-GGUF。", false, Unsup, Some(OMLX_REASON), &["omlx"]),
     ("Qwen/Qwen3-Embedding-0.6B", "Qwen3-Embedding-0.6B（1024d）", "embedding", "Qwen/Qwen3-Embedding-0.6B", Some("Qwen/Qwen3-Embedding-0.6B"), None, None, "", "32K 上下文，1024 维原生，支持多语言 MRL。", false, Unsup, Some(OMLX_REASON), &["omlx"]),
     ("Qwen/Qwen3-Reranker-0.6B", "Qwen3-Reranker-0.6B", "reranker", "Qwen/Qwen3-Reranker-0.6B", Some("Qwen/Qwen3-Reranker-0.6B"), None, None, "", "0.6B 可选重排模型，默认关闭（优先 RRF 融合）。", false, Unsup, Some("Folio 不托管外部 llama-server 重排进程（oMLX 无原生 /rerank 接口）；请在 llama.cpp 中加载 GGUF 重排权重后连接本机端点。"), &["llama_cpp"]),
@@ -1551,23 +1551,29 @@ mod tests {
 
         let ovis = find_model_entry("OvisOCR3-GGUF").unwrap();
         assert_eq!(ovis.purpose, "ocr_vlm_ovis");
-        assert_eq!(ovis.hf_repo, "prithivMLmods/ATH-MaaS-OvisOCR3-GGUF");
-        assert_eq!(
-            ovis.modelscope_repo.as_deref(),
-            Some("prithivMLmods/ATH-MaaS-OvisOCR3-GGUF")
-        );
+        assert_eq!(ovis.hf_repo, "mradermacher/OvisOCR3-GGUF");
+        assert!(ovis.modelscope_repo.is_none());
         assert_eq!(ovis.file_count, Some(2));
-        assert_eq!(ovis.total_size_bytes, Some(736_644_000));
+        assert_eq!(ovis.total_size_bytes, Some(645_221_664));
         assert_eq!(
             ovis.default_files
                 .iter()
                 .map(|f| f.size_bytes.unwrap())
                 .sum::<u64>(),
-            736_644_000
+            645_221_664
         );
-        assert_eq!(resolve_download_url(&ovis, "OvisOCR3.Q4_K_M.gguf", ModelSource::Huggingface).unwrap(), "https://huggingface.co/prithivMLmods/ATH-MaaS-OvisOCR3-GGUF/resolve/main/OvisOCR3.Q4_K_M.gguf");
-        assert_eq!(resolve_download_url(&ovis, "OvisOCR3.Q4_K_M.gguf", ModelSource::HfMirror).unwrap(), "https://hf-mirror.com/prithivMLmods/ATH-MaaS-OvisOCR3-GGUF/resolve/main/OvisOCR3.Q4_K_M.gguf");
-        assert_eq!(resolve_download_url(&ovis, "OvisOCR3.Q4_K_M.gguf", ModelSource::Modelscope).unwrap(), "https://modelscope.cn/models/prithivMLmods/ATH-MaaS-OvisOCR3-GGUF/resolve/master/OvisOCR3.Q4_K_M.gguf");
+        assert_eq!(
+            resolve_download_url(&ovis, "OvisOCR3.Q4_K_M.gguf", ModelSource::Huggingface).unwrap(),
+            "https://huggingface.co/mradermacher/OvisOCR3-GGUF/resolve/main/OvisOCR3.Q4_K_M.gguf"
+        );
+        assert_eq!(
+            resolve_download_url(&ovis, "OvisOCR3.Q4_K_M.gguf", ModelSource::HfMirror).unwrap(),
+            "https://hf-mirror.com/mradermacher/OvisOCR3-GGUF/resolve/main/OvisOCR3.Q4_K_M.gguf"
+        );
+        assert!(matches!(
+            resolve_download_url(&ovis, "OvisOCR3.Q4_K_M.gguf", ModelSource::Modelscope),
+            Err(ModelHubError::ModelScopeUnavailable { .. })
+        ));
 
         let gemma = find_model_entry("google/embeddinggemma-2").unwrap();
         assert!(gemma.modelscope_repo.is_none());
@@ -1928,7 +1934,7 @@ mod tests {
         assert!(!is_model_installed(&root, &ovis));
         let (ovis_cat, ovis_repo) = (
             root.join("OvisOCR3-GGUF"),
-            root.join("prithivMLmods--ATH-MaaS-OvisOCR3-GGUF"),
+            root.join("mradermacher--OvisOCR3-GGUF"),
         );
         std::fs::create_dir_all(&ovis_cat).unwrap();
         std::fs::create_dir_all(&ovis_repo).unwrap();

@@ -1,7 +1,6 @@
-//! Shared OCR post-processing: `BboxAligner`, image-space visual layout / XY-cut
-//! bbox localization, whitespace margin auto-crop + inverse affine transform,
-//! vertical-slice interpolation, CJK punctuation/spacing repair, and native PDF
-//! inline-math recovery.
+//! Shared OCR post-processing: `BboxAligner`, `MarginCropTransform`,
+//! vertical-slice interpolation, code/URL/identifier-safe CJK punctuation/spacing repair,
+//! and native PDF inline-math recovery.
 
 use std::collections::{HashMap, HashSet};
 
@@ -43,1056 +42,6 @@ impl MarginCropTransform {
             blk.bbox = self.map_rect_to_full_page(blk.bbox);
         }
     }
-}
-
-/// Decoded 8-bit grayscale image buffer (`pixels.len() == width * height`).
-#[derive(Debug, Clone)]
-pub struct GrayImage {
-    pub width: u32,
-    pub height: u32,
-    pub pixels: Vec<u8>,
-}
-
-/// Fast macOS CoreGraphics/ImageIO FFI decoder & JPEG cropper (zero extra crates, `< 2 ms`).
-#[cfg(target_os = "macos")]
-mod macos_imageio {
-    use std::f64::consts::{FRAC_PI_2, PI};
-    use std::ffi::{c_char, c_void};
-
-    type Ref = *const c_void;
-    type MutRef = *mut c_void;
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CGRect {
-        x: f64,
-        y: f64,
-        w: f64,
-        h: f64,
-    }
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        fn CFRelease(cf: Ref);
-        fn CFDataCreate(a: Ref, b: *const u8, n: isize) -> Ref;
-        fn CFDataCreateMutable(a: Ref, c: isize) -> MutRef;
-        fn CFDataGetLength(d: Ref) -> isize;
-        fn CFDataGetBytePtr(d: Ref) -> *const u8;
-        fn CFStringCreateWithCString(a: Ref, s: *const c_char, e: u32) -> Ref;
-        fn CFNumberCreate(a: Ref, t: isize, v: Ref) -> Ref;
-        fn CFNumberGetValue(n: Ref, t: isize, v: MutRef) -> bool;
-        fn CFDictionaryCreate(
-            a: Ref,
-            k: *const Ref,
-            v: *const Ref,
-            n: isize,
-            kc: Ref,
-            vc: Ref,
-        ) -> Ref;
-        fn CFDictionaryGetValue(d: Ref, k: Ref) -> Ref;
-        static kCFTypeDictionaryKeyCallBacks: c_void;
-        static kCFTypeDictionaryValueCallBacks: c_void;
-    }
-    #[link(name = "CoreGraphics", kind = "framework")]
-    extern "C" {
-        fn CGImageGetWidth(i: Ref) -> usize;
-        fn CGImageGetHeight(i: Ref) -> usize;
-        fn CGImageCreateWithImageInRect(i: Ref, r: CGRect) -> Ref;
-        fn CGImageRelease(i: Ref);
-        fn CGColorSpaceCreateDeviceGray() -> Ref;
-        fn CGColorSpaceCreateWithName(n: Ref) -> Ref;
-        fn CGColorSpaceCreateDeviceRGB() -> Ref;
-        fn CGColorSpaceRelease(s: Ref);
-        fn CGBitmapContextCreate(
-            d: MutRef,
-            w: usize,
-            h: usize,
-            bpc: usize,
-            bpr: usize,
-            cs: Ref,
-            info: u32,
-        ) -> MutRef;
-        fn CGBitmapContextCreateImage(c: MutRef) -> Ref;
-        fn CGContextSetGrayFillColor(c: MutRef, g: f64, a: f64);
-        fn CGContextSetRGBFillColor(c: MutRef, r: f64, g: f64, b: f64, a: f64);
-        fn CGContextFillRect(c: MutRef, r: CGRect);
-        fn CGContextDrawImage(c: MutRef, r: CGRect, i: Ref);
-        fn CGContextTranslateCTM(c: MutRef, tx: f64, ty: f64);
-        fn CGContextScaleCTM(c: MutRef, sx: f64, sy: f64);
-        fn CGContextRotateCTM(c: MutRef, a: f64);
-        fn CGContextRelease(c: MutRef);
-        static kCGColorSpaceSRGB: Ref;
-    }
-    #[link(name = "ImageIO", kind = "framework")]
-    extern "C" {
-        fn CGImageSourceCreateWithData(d: Ref, o: Ref) -> Ref;
-        fn CGImageSourceCreateImageAtIndex(s: Ref, i: usize, o: Ref) -> Ref;
-        fn CGImageSourceCopyPropertiesAtIndex(s: Ref, i: usize, o: Ref) -> Ref;
-        fn CGImageDestinationCreateWithData(d: MutRef, u: Ref, n: usize, o: Ref) -> MutRef;
-        fn CGImageDestinationAddImage(d: MutRef, i: Ref, p: Ref);
-        fn CGImageDestinationFinalize(d: MutRef) -> bool;
-        static kCGImageDestinationLossyCompressionQuality: Ref;
-        static kCGImagePropertyOrientation: Ref;
-    }
-
-    macro_rules! cf_guard {
-        ($n:ident, $t:ty, $rel:ident) => {
-            struct $n($t);
-            impl Drop for $n {
-                fn drop(&mut self) {
-                    if !self.0.is_null() {
-                        unsafe { $rel(self.0) };
-                    }
-                }
-            }
-        };
-    }
-    cf_guard!(Cf, Ref, CFRelease);
-    cf_guard!(CgImg, Ref, CGImageRelease);
-    cf_guard!(CgCtx, MutRef, CGContextRelease);
-    cf_guard!(CgCs, Ref, CGColorSpaceRelease);
-
-    fn nn<T>(p: *const T) -> Option<*const T> {
-        (!p.is_null()).then_some(p)
-    }
-    fn nnm<T>(p: *mut T) -> Option<*mut T> {
-        (!p.is_null()).then_some(p)
-    }
-
-    unsafe fn exif_orient(src: Ref) -> u32 {
-        let Some(p) = nn(CGImageSourceCopyPropertiesAtIndex(src, 0, std::ptr::null())) else {
-            return 1;
-        };
-        let (_g, v, mut o) = (
-            Cf(p),
-            CFDictionaryGetValue(p, kCGImagePropertyOrientation),
-            1i32,
-        );
-        if !v.is_null()
-            && CFNumberGetValue(v, 3, (&mut o as *mut i32).cast())
-            && (1..=8).contains(&o)
-        {
-            o as u32
-        } else {
-            1
-        }
-    }
-    unsafe fn apply_ctm(c: MutRef, orient: u32, w: f64, h: f64) {
-        let (tx, ty, a, sx, sy) = match orient {
-            2 => (w, 0.0, 0.0, -1.0, 1.0),
-            3 => (w, h, PI, 1.0, 1.0),
-            4 => (0.0, h, 0.0, 1.0, -1.0),
-            5 => (w, h, -FRAC_PI_2, -1.0, 1.0),
-            6 => (0.0, h, -FRAC_PI_2, 1.0, 1.0),
-            7 => (0.0, 0.0, FRAC_PI_2, -1.0, 1.0),
-            8 => (w, 0.0, FRAC_PI_2, 1.0, 1.0),
-            _ => return,
-        };
-        if tx != 0.0 || ty != 0.0 {
-            CGContextTranslateCTM(c, tx, ty);
-        }
-        if a != 0.0 {
-            CGContextRotateCTM(c, a);
-        }
-        if sx != 1.0 || sy != 1.0 {
-            CGContextScaleCTM(c, sx, sy);
-        }
-    }
-    unsafe fn draw_on_white(
-        data: MutRef,
-        (dw, dh, bpr): (usize, usize, usize),
-        cs: Ref,
-        info: u32,
-        img: Ref,
-        (sw, sh): (usize, usize),
-        orient: u32,
-    ) -> Option<CgCtx> {
-        let c = nnm(CGBitmapContextCreate(data, dw, dh, 8, bpr, cs, info))?;
-        if info == 0 {
-            CGContextSetGrayFillColor(c, 1.0, 1.0);
-        } else {
-            CGContextSetRGBFillColor(c, 1.0, 1.0, 1.0, 1.0);
-        }
-        CGContextFillRect(
-            c,
-            CGRect {
-                x: 0.0,
-                y: 0.0,
-                w: dw as f64,
-                h: dh as f64,
-            },
-        );
-        apply_ctm(c, orient, dw as f64, dh as f64);
-        CGContextDrawImage(
-            c,
-            CGRect {
-                x: 0.0,
-                y: 0.0,
-                w: sw as f64,
-                h: sh as f64,
-            },
-            img,
-        );
-        Some(CgCtx(c))
-    }
-    fn decode_cg(bytes: &[u8]) -> Option<(CgImg, u32)> {
-        if bytes.is_empty() || bytes.len() > 64 * 1024 * 1024 {
-            return None;
-        }
-        unsafe {
-            let d = nn(CFDataCreate(
-                std::ptr::null(),
-                bytes.as_ptr(),
-                bytes.len() as isize,
-            ))?;
-            let _dg = Cf(d);
-            let s = nn(CGImageSourceCreateWithData(d, std::ptr::null()))?;
-            let _sg = Cf(s);
-            let orient = exif_orient(s);
-            Some((
-                CgImg(nn(CGImageSourceCreateImageAtIndex(s, 0, std::ptr::null()))?),
-                orient,
-            ))
-        }
-    }
-    fn decode_gray_cg(img: Ref, orient: u32) -> Option<super::GrayImage> {
-        unsafe {
-            let (sw, sh) = (CGImageGetWidth(img), CGImageGetHeight(img));
-            if sw == 0 || sh == 0 || sw > 8192 || sh > 8192 {
-                return None;
-            }
-            let (dw, dh) = if matches!(orient, 5..=8) {
-                (sh, sw)
-            } else {
-                (sw, sh)
-            };
-            let (mut pixels, cs) = (
-                vec![255u8; dw.checked_mul(dh)?],
-                nn(CGColorSpaceCreateDeviceGray())?,
-            );
-            let _cs = CgCs(cs);
-            let _ctx = draw_on_white(
-                pixels.as_mut_ptr().cast(),
-                (dw, dh, dw),
-                cs,
-                0,
-                img,
-                (sw, sh),
-                orient,
-            )?;
-            Some(super::GrayImage {
-                width: dw as u32,
-                height: dh as u32,
-                pixels,
-            })
-        }
-    }
-    fn crop_cg_to_jpeg(
-        img: Ref,
-        orient: u32,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-        quality: f64,
-    ) -> Option<Vec<u8>> {
-        if orient != 1 {
-            return None;
-        }
-        unsafe {
-            let (fw, fh) = (CGImageGetWidth(img) as u32, CGImageGetHeight(img) as u32);
-            if w == 0
-                || h == 0
-                || w > 8192
-                || h > 8192
-                || x.saturating_add(w) > fw
-                || y.saturating_add(h) > fh
-            {
-                return None;
-            }
-            let cr = CgImg(nn(CGImageCreateWithImageInRect(
-                img,
-                CGRect {
-                    x: x as f64,
-                    y: y as f64,
-                    w: w as f64,
-                    h: h as f64,
-                },
-            ))?);
-            let ((wu, hu), bpr) = ((w as usize, h as usize), (w as usize).checked_mul(4)?);
-            let mut rgbx = vec![255u8; bpr.checked_mul(hu)?];
-            let srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            let cs = CgCs(nn(if srgb.is_null() {
-                CGColorSpaceCreateDeviceRGB()
-            } else {
-                srgb
-            })?);
-            let ctx = draw_on_white(
-                rgbx.as_mut_ptr().cast(),
-                (wu, hu, bpr),
-                cs.0,
-                5,
-                cr.0,
-                (wu, hu),
-                1,
-            )?;
-            let norm = CgImg(nn(CGBitmapContextCreateImage(ctx.0))?);
-            let out = nnm(CFDataCreateMutable(std::ptr::null(), 0))?;
-            let _og = Cf(out as Ref);
-            let uti = Cf(nn(CFStringCreateWithCString(
-                std::ptr::null(),
-                c"public.jpeg".as_ptr(),
-                0x0800_0100,
-            ))?);
-            let dst = nnm(CGImageDestinationCreateWithData(
-                out,
-                uti.0,
-                1,
-                std::ptr::null(),
-            ))?;
-            let _dg = Cf(dst as Ref);
-            let q = quality.clamp(0.1, 1.0);
-            let num = Cf(CFNumberCreate(
-                std::ptr::null(),
-                13,
-                (&q as *const f64).cast(),
-            ));
-            let props = Cf(if num.0.is_null() {
-                std::ptr::null()
-            } else {
-                CFDictionaryCreate(
-                    std::ptr::null(),
-                    [kCGImageDestinationLossyCompressionQuality].as_ptr(),
-                    [num.0].as_ptr(),
-                    1,
-                    &raw const kCFTypeDictionaryKeyCallBacks,
-                    &raw const kCFTypeDictionaryValueCallBacks,
-                )
-            });
-            CGImageDestinationAddImage(dst, norm.0, props.0);
-            if !CGImageDestinationFinalize(dst) {
-                return None;
-            }
-            let (len, ptr) = (CFDataGetLength(out as Ref), CFDataGetBytePtr(out as Ref));
-            (!ptr.is_null() && len > 0)
-                .then(|| std::slice::from_raw_parts(ptr, len as usize).to_vec())
-        }
-    }
-    #[cfg(test)]
-    pub fn image_exif_orientation(bytes: &[u8]) -> Option<u32> {
-        decode_cg(bytes).map(|(_, o)| o)
-    }
-    #[cfg(test)]
-    pub fn crop_to_jpeg(bytes: &[u8], x: u32, y: u32, w: u32, h: u32, q: f64) -> Option<Vec<u8>> {
-        let (i, o) = decode_cg(bytes)?;
-        crop_cg_to_jpeg(i.0, o, x, y, w, h, q)
-    }
-    pub fn decode_grayscale(bytes: &[u8]) -> Option<super::GrayImage> {
-        let (i, o) = decode_cg(bytes)?;
-        decode_gray_cg(i.0, o)
-    }
-    pub fn auto_crop_margins(
-        bytes: &[u8],
-        pad: u32,
-        min_save: f32,
-    ) -> Option<(Vec<u8>, super::MarginCropTransform)> {
-        let (i, o) = decode_cg(bytes)?;
-        if o != 1 {
-            return None;
-        }
-        let tf = super::detect_whitespace_margin_crop(&decode_gray_cg(i.0, o)?, pad, min_save)?;
-        Some((
-            crop_cg_to_jpeg(i.0, o, tf.crop_x, tf.crop_y, tf.crop_w, tf.crop_h, 0.88)?,
-            tf,
-        ))
-    }
-}
-
-/// Decode JPEG/PNG/WebP image bytes into an 8-bit grayscale buffer.
-pub fn decode_image_grayscale(bytes: &[u8]) -> Option<GrayImage> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_imageio::decode_grayscale(bytes)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = bytes;
-        None
-    }
-}
-
-fn build_foreground_mask(gray: &GrayImage) -> (Vec<u8>, u8) {
-    let ((w, h), mut hist, mut cnt) = (
-        (gray.width as usize, gray.height as usize),
-        [0u32; 256],
-        0u32,
-    );
-    let mut add = |i: usize| {
-        hist[gray.pixels[i] as usize] += 1;
-        cnt += 1;
-    };
-    if w > 0 && h > 0 {
-        for x in 0..w {
-            add(x);
-            add((h - 1) * w + x);
-        }
-        for y in 1..h.saturating_sub(1) {
-            add(y * w);
-            add(y * w + w - 1);
-        }
-    }
-    let (mut acc, mut bg) = (0u32, 255u8);
-    for (v, &c) in hist.iter().enumerate() {
-        acc += c;
-        if acc >= cnt / 2 {
-            bg = v as u8;
-            break;
-        }
-    }
-    let (bg_i, thresh) = (i16::from(bg), if bg >= 230 { 18 } else { 15 });
-    (
-        gray.pixels
-            .iter()
-            .map(|&px| u8::from((i16::from(px) - bg_i).abs() > thresh))
-            .collect(),
-        bg,
-    )
-}
-
-pub fn detect_whitespace_margin_crop(
-    gray: &GrayImage,
-    pad_px: u32,
-    min_save_ratio: f32,
-) -> Option<MarginCropTransform> {
-    let (w, h) = (gray.width as usize, gray.height as usize);
-    if w < 128 || h < 128 || gray.pixels.len() < w * h {
-        return None;
-    }
-    let ((mask, _), min_row, min_col) = (
-        build_foreground_mask(gray),
-        (w / 500).max(2),
-        (h / 500).max(2),
-    );
-    let (mut y0, mut y1, mut cols) = (None, 0usize, vec![0usize; w]);
-    for y in 0..h {
-        let row = &mask[y * w..(y + 1) * w];
-        if row.iter().map(|&v| v as usize).sum::<usize>() > min_row {
-            y0.get_or_insert(y);
-            y1 = y + 1;
-            for (c, &v) in cols.iter_mut().zip(row) {
-                *c += v as usize;
-            }
-        }
-    }
-    let (y0, x0, x1) = (
-        y0?,
-        cols.iter().position(|&c| c > min_col)?,
-        cols.iter().rposition(|&c| c > min_col)? + 1,
-    );
-    let pad = pad_px as usize;
-    let (cx0, cy0, cx1, cy1) = (
-        x0.saturating_sub(pad),
-        y0.saturating_sub(pad),
-        (x1 + pad).min(w),
-        (y1 + pad).min(h),
-    );
-    let ((cw, ch), saved) = (
-        (cx1 - cx0, cy1 - cy0),
-        1.0 - ((cx1 - cx0) * (cy1 - cy0)) as f32 / (w * h) as f32,
-    );
-    (cw >= 64 && ch >= 64 && saved >= min_save_ratio).then_some(MarginCropTransform {
-        x0: cx0 as f32 / w as f32,
-        y0: cy0 as f32 / h as f32,
-        x1: cx1 as f32 / w as f32,
-        y1: cy1 as f32 / h as f32,
-        orig_w: gray.width,
-        orig_h: gray.height,
-        crop_x: cx0 as u32,
-        crop_y: cy0 as u32,
-        crop_w: cw as u32,
-        crop_h: ch as u32,
-        saved_area_ratio: saved,
-    })
-}
-
-/// Auto-crop uniform margins; skips EXIF Orientation != 1 to preserve orientation metadata.
-pub fn auto_crop_image_margins(
-    bytes: &[u8],
-    pad_px: u32,
-    min_save_ratio: f32,
-) -> Option<(Vec<u8>, MarginCropTransform)> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_imageio::auto_crop_margins(bytes, pad_px, min_save_ratio)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (bytes, pad_px, min_save_ratio);
-        None
-    }
-}
-
-/// Fast table-grid detector (`h_rules >= 3 || (h_rules >= 2 && v_rules >= 3)`).
-#[allow(dead_code)]
-pub fn has_visual_table_grid(bytes: &[u8]) -> bool {
-    decode_image_grayscale(bytes)
-        .as_ref()
-        .is_some_and(visual_table_grid)
-}
-
-fn visual_table_grid(g: &GrayImage) -> bool {
-    let (w, h) = (g.width as usize, g.height as usize);
-    if w < 32 || h < 32 || g.pixels.len() < w * h {
-        return false;
-    }
-    let (mask, _) = build_foreground_mask(g);
-    let count = |len: usize, max_t: usize, is_r: &mut dyn FnMut(usize) -> bool| {
-        let (mut n, mut i) = (0, 0);
-        while i < len {
-            if !is_r(i) {
-                i += 1;
-                continue;
-            }
-            let s = i;
-            while i + 1 < len && is_r(i + 1) {
-                i += 1;
-            }
-            let ok = i + 1 - s <= max_t;
-            n += usize::from(ok);
-            i += if ok { 7 } else { 1 };
-        }
-        n
-    };
-    fn has_run(len: usize, min_r: usize, at: impl Fn(usize) -> u8) -> bool {
-        let (mut run, mut gap) = (0, 0);
-        for k in 0..len {
-            if at(k) != 0 {
-                run += 1 + gap;
-                gap = 0;
-                if run >= min_r {
-                    return true;
-                }
-            } else if run > 0 && gap < 2 {
-                gap += 1;
-            } else {
-                (run, gap) = (0, 0);
-            }
-        }
-        false
-    }
-    let (min_h, min_v) = ((w * 25 / 100).max(16), (h * 10 / 100).max(16));
-    let hr = count(h, (h / 40).clamp(10, 24), &mut |y| {
-        has_run(w, min_h, |x| mask[y * w + x])
-    });
-    hr >= 3
-        || (hr >= 2
-            && count(w, (w / 40).clamp(10, 24), &mut |x| {
-                has_run(h, min_v, |y| mask[y * w + x])
-            }) >= 3)
-}
-
-/// Detects whether significant text-like ink regions (e.g., display equations silently omitted by
-/// Apple Vision) lie interior to the document's text span outside all `covered` boxes.
-pub fn has_uncovered_ink_region(bytes: &[u8], covered: &[[f32; 4]]) -> bool {
-    has_vision_ink_conflict(bytes, false, covered)
-}
-
-/// Reuse one decode when checking for grids or text missed by Apple Vision.
-pub fn has_vision_ink_conflict(bytes: &[u8], check_grid: bool, covered: &[[f32; 4]]) -> bool {
-    decode_image_grayscale(bytes).is_some_and(|gray| {
-        (check_grid && visual_table_grid(&gray)) || uncovered_ink_region(&gray, covered)
-    })
-}
-
-fn uncovered_ink_region(gray: &GrayImage, covered: &[[f32; 4]]) -> bool {
-    let (w, h) = (gray.width as usize, gray.height as usize);
-    if w < 64 || h < 64 || gray.pixels.len() < w * h || covered.is_empty() {
-        return false;
-    }
-    let (y_min, y_max) = (
-        covered.iter().map(|b| b[1]).fold(1.0_f32, f32::min),
-        covered.iter().map(|b| b[3]).fold(0.0_f32, f32::max),
-    );
-    if y_max - y_min < 0.15 {
-        return false;
-    }
-    const GW: usize = 32;
-    const GH: usize = 96;
-    let ((mask, _), pad_x, pad_y) = (build_foreground_mask(gray), 0.010_f32, 0.005_f32);
-    let (mut grid, mut row_hits, mut cov) = ([0u32; GW * GH], [0u32; GW * GH], [false; GW * GH]);
-    for gy in 0..GH {
-        let (cy0, cy1) = (gy as f32 / GH as f32, (gy + 1) as f32 / GH as f32);
-        let out_int = cy1 <= y_min + 0.01 || cy0 >= y_max - 0.01;
-        for gx in 0..GW {
-            let (cx0, cx1) = (gx as f32 / GW as f32, (gx + 1) as f32 / GW as f32);
-            cov[gy * GW + gx] = out_int
-                || covered.iter().any(|b| {
-                    cx0 <= b[2] + pad_x
-                        && cx1 >= b[0] - pad_x
-                        && cy0 <= b[3] + pad_y
-                        && cy1 >= b[1] - pad_y
-                });
-        }
-    }
-    for y in 0..h {
-        let (gy, mut seen) = ((y * GH / h).min(GH - 1), 0u32);
-        for (x, &m) in mask[y * w..(y + 1) * w].iter().enumerate() {
-            let gx = (x * GW / w).min(GW - 1);
-            let idx = gy * GW + gx;
-            if m == 0 || cov[idx] {
-                continue;
-            }
-            grid[idx] += 1;
-            if seen & (1u32 << gx) == 0 {
-                seen |= 1u32 << gx;
-                row_hits[idx] += 1;
-            }
-        }
-    }
-    let cell_px = ((w / GW).max(1) * (h / GH).max(1)) as u32;
-    let (min_cell_ink, max_cell_ink) = ((cell_px / 22).max(8), (cell_px * 60 / 100).max(20));
-    for gy in 0..GH {
-        let (mut run, mut run_ink) = (0usize, 0u32);
-        for gx in 0..GW {
-            let idx = gy * GW + gx;
-            let ink = grid[idx];
-            if ink >= min_cell_ink && ink <= max_cell_ink && row_hits[idx] >= 4 {
-                run += 1;
-                run_ink += ink;
-                if run >= 4 && run_ink >= 80 {
-                    return true;
-                }
-            } else {
-                (run, run_ink) = (0, 0);
-            }
-        }
-    }
-    false
-}
-
-/// Visual ink region detected in image space via recursive XY-cut projection profiles.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct VisualRegion {
-    pub bbox: NormalizedRect,
-    pub ink_pixels: usize,
-    pub is_wide_grid: bool,
-}
-
-fn split_runs(proj: &[usize], min_gap: usize, min_run: usize) -> Vec<(usize, usize)> {
-    let (n, mut out, mut i) = (proj.len(), vec![], 0);
-    while i < n {
-        if proj[i] == 0 {
-            i += 1;
-            continue;
-        }
-        let (s, mut end) = (i, i);
-        while i < n {
-            if proj[i] > 0 {
-                i += 1;
-                end = i;
-            } else {
-                let g = i;
-                while i < n && proj[i] == 0 {
-                    i += 1;
-                }
-                if i - g >= min_gap || i == n {
-                    end = g;
-                    break;
-                }
-            }
-        }
-        if end.saturating_sub(s) >= min_run {
-            out.push((s, end));
-        }
-    }
-    out
-}
-fn med(vals: &mut [usize]) -> usize {
-    if vals.is_empty() {
-        0
-    } else {
-        vals.sort_unstable();
-        vals[vals.len() / 2]
-    }
-}
-
-struct XyCtx<'a> {
-    mask: &'a [u8],
-    fw: usize,
-    fh: usize,
-    out: Vec<(usize, usize, usize, usize, usize)>,
-}
-impl<'a> XyCtx<'a> {
-    fn tight(
-        &self,
-        x0: usize,
-        y0: usize,
-        x1: usize,
-        y1: usize,
-    ) -> Option<(usize, usize, usize, usize, usize)> {
-        let (mut a, mut b, mut c, mut d, mut ink) = (x1, x0, y1, y0, 0usize);
-        for y in y0..y1 {
-            for (dx, &v) in self.mask[y * self.fw + x0..y * self.fw + x1]
-                .iter()
-                .enumerate()
-            {
-                if v != 0 {
-                    (a, b, c, d, ink) = (
-                        a.min(x0 + dx),
-                        b.max(x0 + dx + 1),
-                        c.min(y),
-                        d.max(y + 1),
-                        ink + 1,
-                    );
-                }
-            }
-        }
-        (ink > 0 && b > a && d > c).then_some((a, c, b, d, ink))
-    }
-    fn split_h(
-        &mut self,
-        tx0: usize,
-        ty0: usize,
-        tx1: usize,
-        spans: Vec<(usize, usize)>,
-        depth: u8,
-    ) {
-        for (a, b) in spans {
-            self.recurse(tx0, ty0 + a, tx1, ty0 + b, depth + 1);
-        }
-    }
-    fn recurse(&mut self, x0: usize, y0: usize, x1: usize, y1: usize, depth: u8) {
-        let Some((tx0, ty0, tx1, ty1, ink)) = self.tight(x0, y0, x1, y1) else {
-            return;
-        };
-        let (bw, bh) = (tx1 - tx0, ty1 - ty0);
-        if depth >= 5 || (bw < 16 && bh < 12) {
-            self.out.push((tx0, ty0, tx1, ty1, ink));
-            return;
-        }
-        let (mut rp, mut cp) = (vec![0usize; bh], vec![0usize; bw]);
-        for (y, r) in rp.iter_mut().enumerate() {
-            for (x, &v) in self.mask[(ty0 + y) * self.fw + tx0..(ty0 + y) * self.fw + tx1]
-                .iter()
-                .enumerate()
-            {
-                if v != 0 {
-                    *r += 1;
-                    cp[x] += 1;
-                }
-            }
-        }
-        if depth == 0 {
-            let hs = split_runs(&rp, (bh / 40).max(14), 6);
-            if hs.len() > 1 {
-                return self.split_h(tx0, ty0, tx1, hs, depth);
-            }
-        }
-        let vs = split_runs(&cp, (bw / 33).max(24), (bw * 15 / 100).max(40));
-        if vs.len() > 1 && bw * 100 > self.fw * 45 && bh * 100 > self.fh * 12 {
-            for (a, b) in vs {
-                self.recurse(tx0 + a, ty0, tx0 + b, ty1, depth + 1);
-            }
-            return;
-        }
-        let hl = split_runs(&rp, 2, 4);
-        if hl.len() >= 2 {
-            let mut g: Vec<usize> = hl.windows(2).map(|w| w[1].0 - w[0].1).collect();
-            let mut lh: Vec<usize> = hl.iter().map(|&(a, b)| b - a).collect();
-            let ps = split_runs(
-                &rp,
-                ((med(&mut g) * 165 / 100) + 2)
-                    .max(med(&mut lh) * 3 / 4)
-                    .max(10),
-                4,
-            );
-            if ps.len() > 1 {
-                return self.split_h(tx0, ty0, tx1, ps, depth);
-            }
-        }
-        if bh * 100 > bw * 115 {
-            let vl = split_runs(&cp, 3, 6);
-            if vl.len() >= 2 {
-                let mut vg: Vec<usize> = vl.windows(2).map(|w| w[1].0 - w[0].1).collect();
-                let vp = split_runs(&cp, (med(&mut vg) * 140 / 100).max(10), 6);
-                for (a, b) in if vp.len() >= 2 { vp } else { vl } {
-                    if let Some(tb) = self.tight(tx0 + a, ty0, tx0 + b, ty1) {
-                        self.out.push(tb);
-                    }
-                }
-                return;
-            }
-        }
-        self.out.push((tx0, ty0, tx1, ty1, ink));
-    }
-}
-
-/// Detect real ink-tight visual layout regions in reading order via recursive XY-cut.
-pub fn detect_visual_layout_regions(gray: &GrayImage) -> Vec<VisualRegion> {
-    let (w, h) = (gray.width as usize, gray.height as usize);
-    if w < 16 || h < 16 || gray.pixels.len() < w * h {
-        return vec![];
-    }
-    let (mask, _) = build_foreground_mask(gray);
-    let mut ctx = XyCtx {
-        mask: &mask,
-        fw: w,
-        fh: h,
-        out: vec![],
-    };
-    ctx.recurse(0, 0, w, h, 0);
-    let (wf, hf) = (w as f32, h as f32);
-    ctx.out
-        .into_iter()
-        .filter_map(|(x0, y0, x1, y1, ink)| {
-            if ink < 24 {
-                return None;
-            }
-            let (bw, bh) = (x1 - x0, y1 - y0);
-            let rules = (y0..y1)
-                .filter(|&y| {
-                    mask[y * w + x0..y * w + x1]
-                        .iter()
-                        .map(|&v| v as usize)
-                        .sum::<usize>()
-                        * 100
-                        >= bw * 65
-                })
-                .count();
-            let (nx0, ny0) = (
-                (x0 as f32 / wf).clamp(0.0, 0.998),
-                (y0 as f32 / hf).clamp(0.0, 0.998),
-            );
-            Some(VisualRegion {
-                bbox: NormalizedRect::clamped(
-                    nx0,
-                    ny0,
-                    (x1 as f32 / wf).clamp(nx0 + 0.001, 1.0),
-                    (y1 as f32 / hf).clamp(ny0 + 0.001, 1.0),
-                )
-                .ok()?,
-                ink_pixels: ink,
-                is_wide_grid: rules >= 2 && bw * 100 >= w * 35 && bh >= 40,
-            })
-        })
-        .collect()
-}
-
-pub fn is_placeholder_rect(r: NormalizedRect) -> bool {
-    [(r.x0, 0.05), (r.y0, 0.05), (r.x1, 0.95), (r.y1, 0.95)]
-        .into_iter()
-        .all(|(a, b)| (a - b).abs() < 1e-4)
-}
-fn is_fixed_image_block(b: &DocumentBlock) -> bool {
-    matches!(b.block_type, BlockType::Image | BlockType::Chart) && !is_placeholder_rect(b.bbox)
-}
-fn merge_rects(rects: &[NormalizedRect]) -> Option<NormalizedRect> {
-    let f = *rects.first()?;
-    let (x0, y0, x1, y1) = rects[1..].iter().fold((f.x0, f.y0, f.x1, f.y1), |a, r| {
-        (a.0.min(r.x0), a.1.min(r.y0), a.2.max(r.x1), a.3.max(r.y1))
-    });
-    NormalizedRect::clamped(x0, y0, x1, y1).ok()
-}
-fn block_weight(blk: &DocumentBlock) -> f32 {
-    let n = blk.text.chars().count() as f32;
-    match blk.block_type {
-        BlockType::Table => (n * 1.4).max(120.0),
-        BlockType::Equation => (n * 1.2).max(50.0),
-        BlockType::DocTitle | BlockType::ParagraphTitle => (n * 0.9).max(24.0),
-        _ => n.max(20.0),
-    }
-}
-fn split_rect_proportionally(rect: NormalizedRect, weights: &[f32]) -> Vec<NormalizedRect> {
-    let (n, rw, rh) = (weights.len(), rect.x1 - rect.x0, rect.y1 - rect.y0);
-    if n <= 1 || rw <= 2e-4 || rh <= 2e-4 {
-        return vec![rect; n];
-    }
-    let (total, vert, mut acc) = (
-        weights.iter().sum::<f32>().max(1.0),
-        rh > rw * 1.35 && rw < 0.45,
-        0.0_f32,
-    );
-    weights
-        .iter()
-        .enumerate()
-        .map(|(i, &w)| {
-            let f0 = acc / total;
-            acc += w;
-            let f1 = if i + 1 == n { 1.0 } else { acc / total };
-            if vert {
-                let x0 = (rect.x0 + rw * f0).clamp(rect.x0, rect.x1);
-                NormalizedRect::clamped(
-                    x0,
-                    rect.y0,
-                    (rect.x0 + rw * f1).clamp(x0, rect.x1),
-                    rect.y1,
-                )
-            } else {
-                let y0 = (rect.y0 + rh * f0).clamp(rect.y0, rect.y1);
-                NormalizedRect::clamped(
-                    rect.x0,
-                    y0,
-                    rect.x1,
-                    (rect.y0 + rh * f1).clamp(y0, rect.y1),
-                )
-            }
-            .unwrap_or(rect)
-        })
-        .collect()
-}
-fn partition_weights(src: &[f32], dst: &[f32]) -> Vec<(usize, usize)> {
-    let (m, n, s_tot, d_tot) = (
-        src.len(),
-        dst.len(),
-        src.iter().sum::<f32>().max(1.0),
-        dst.iter().sum::<f32>().max(1.0),
-    );
-    let (mut start, mut s_cum, mut d_pre, mut out) = (0, 0.0_f32, 0.0_f32, Vec::with_capacity(m));
-    for (idx, &sw) in src.iter().enumerate() {
-        s_cum += sw;
-        let max_end = n - (m - 1 - idx);
-        let end = if idx + 1 == m {
-            n
-        } else {
-            let (target, mut best, mut best_err, mut d_cum) =
-                (s_cum / s_tot, (start + 1).min(max_end), f32::MAX, d_pre);
-            for cand in (start + 1)..=max_end {
-                d_cum += dst[cand - 1];
-                let err = (d_cum / d_tot - target).abs();
-                if err < best_err {
-                    (best, best_err) = (cand, err);
-                }
-            }
-            best
-        };
-        d_pre += dst[start..end].iter().sum::<f32>();
-        out.push((start, end));
-        start = end;
-    }
-    out
-}
-fn place_adj(blocks: &mut [DocumentBlock], ts: &[usize], anchor: NormalizedRect, above: bool) {
-    let (y0, y1) = if above {
-        let t = anchor.y0.max(0.02);
-        ((t - 0.08).max(0.01), t)
-    } else {
-        let b = anchor.y1.min(0.98);
-        (b, (b + 0.08).min(0.99))
-    };
-    let rect = NormalizedRect::clamped(anchor.x0, y0, anchor.x1, y1).unwrap_or(anchor);
-    let ws: Vec<f32> = ts.iter().map(|&bi| block_weight(&blocks[bi])).collect();
-    for (&bi, r) in ts.iter().zip(split_rect_proportionally(rect, &ws)) {
-        blocks[bi].bbox = r;
-    }
-}
-
-/// Align placeholder markdown blocks to detected visual layout regions, preserving exact image bboxes.
-pub fn localize_markdown_blocks_from_image(
-    blocks: &mut [DocumentBlock],
-    gray: &GrayImage,
-) -> usize {
-    let regions = detect_visual_layout_regions(gray);
-    let targets: Vec<usize> = blocks
-        .iter()
-        .enumerate()
-        .filter_map(|(i, b)| (!is_fixed_image_block(b)).then_some(i))
-        .collect();
-    if regions.is_empty() || targets.is_empty() {
-        return 0;
-    }
-    let imgs: Vec<NormalizedRect> = blocks
-        .iter()
-        .filter(|b| is_fixed_image_block(b))
-        .map(|b| b.bbox)
-        .collect();
-    let filtered: Vec<VisualRegion> = regions
-        .iter()
-        .copied()
-        .filter(|reg| {
-            !imgs.iter().any(|im| {
-                let b = reg.bbox;
-                ((b.x1.min(im.x1) - b.x0.max(im.x0)).max(0.0)
-                    * (b.y1.min(im.y1) - b.y0.max(im.y0)).max(0.0))
-                    / ((b.x1 - b.x0) * (b.y1 - b.y0)).max(1e-6)
-                    > 0.65
-            })
-        })
-        .collect();
-    let avail = if filtered.is_empty() {
-        regions
-    } else {
-        filtered
-    };
-    let (m, k) = (targets.len(), avail.len());
-    let assign = |blocks: &mut [DocumentBlock], ts: &[usize], rs: &[VisualRegion]| {
-        if ts.is_empty() || rs.is_empty() {
-            return;
-        }
-        if ts.len() == rs.len() {
-            for (&bi, r) in ts.iter().zip(rs) {
-                blocks[bi].bbox = r.bbox;
-            }
-            return;
-        }
-        let (bw, rw): (Vec<f32>, Vec<f32>) = (
-            ts.iter().map(|&bi| block_weight(&blocks[bi])).collect(),
-            rs.iter().map(|r| (r.ink_pixels as f32).max(1.0)).collect(),
-        );
-        if rs.len() > ts.len() {
-            for (&bi, (a, b)) in ts.iter().zip(partition_weights(&bw, &rw)) {
-                if let Some(mg) = merge_rects(&rs[a..b].iter().map(|r| r.bbox).collect::<Vec<_>>())
-                {
-                    blocks[bi].bbox = mg;
-                }
-            }
-        } else {
-            for (r, (a, b)) in rs.iter().zip(partition_weights(&rw, &bw)) {
-                for (&bi, sub) in ts[a..b]
-                    .iter()
-                    .zip(split_rect_proportionally(r.bbox, &bw[a..b]))
-                {
-                    blocks[bi].bbox = sub;
-                }
-            }
-        }
-    };
-    let tbls: Vec<usize> = targets
-        .iter()
-        .enumerate()
-        .filter_map(|(p, &bi)| (blocks[bi].block_type == BlockType::Table).then_some(p))
-        .collect();
-    let grids: Vec<usize> = avail
-        .iter()
-        .enumerate()
-        .filter_map(|(ri, r)| r.is_wide_grid.then_some(ri))
-        .collect();
-    if tbls.is_empty() || tbls.len() != grids.len() {
-        assign(blocks, &targets, &avail);
-        return m;
-    }
-    let (mut tc, mut rc) = (0, 0);
-    for (tp, gr) in tbls.into_iter().zip(grids) {
-        if tp > tc && gr > rc {
-            assign(blocks, &targets[tc..tp], &avail[rc..gr]);
-        } else if tp > tc {
-            place_adj(blocks, &targets[tc..tp], avail[gr].bbox, true);
-        }
-        blocks[targets[tp]].bbox = avail[gr].bbox;
-        (tc, rc) = (tp + 1, gr + 1);
-    }
-    if tc < m {
-        if rc < k {
-            assign(blocks, &targets[tc..], &avail[rc..]);
-        } else {
-            place_adj(blocks, &targets[tc..], avail[k - 1].bbox, false);
-        }
-    }
-    m
-}
-pub fn localize_markdown_blocks_from_image_bytes(
-    blocks: &mut [DocumentBlock],
-    img_bytes: &[u8],
-) -> usize {
-    decode_image_grayscale(img_bytes).map_or(0, |g| localize_markdown_blocks_from_image(blocks, &g))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1245,6 +194,10 @@ impl BboxAligner {
     }
 }
 
+fn is_fixed_image_block(b: &DocumentBlock) -> bool {
+    matches!(b.block_type, BlockType::Image | BlockType::Chart) && !is_placeholder_rect(b.bbox)
+}
+
 /// Assign non-overlapping vertical slices between neighboring aligned blocks so unaligned
 /// formulas/tables never stack on an overlapping `[0.05, 0.05, 0.95, 0.95]` rectangle.
 pub fn interpolate_unaligned_bboxes(blocks: &mut [DocumentBlock], aligned: &[bool]) {
@@ -1322,7 +275,12 @@ fn math_seg_end(b: &[u8], s: usize) -> Option<usize> {
     }
 }
 
+pub fn is_placeholder_rect(r: NormalizedRect) -> bool {
+    (r.x1 - r.x0) >= 0.90 && (r.y1 - r.y0) >= 0.90
+}
+
 const COMMON_UNITS: &str = " px pt em rem vh vw ch ex ms ns us hz khz mhz ghz kb mb gb tb pb kib mib gib tib kbps mbps gbps dpi ppi fps rpm db kg mg ug cm mm um nm km ml kv mv ma kw mw gw wh kwh mah ";
+
 fn is_common_unit(cs: &[char], idx: usize, len: usize) -> bool {
     if len == 0 || len > 4 || idx + len > cs.len() {
         return false;
@@ -1336,6 +294,88 @@ fn is_common_unit(cs: &[char], idx: usize, len: usize) -> bool {
     }
     std::str::from_utf8(&pat[..len + 2]).is_ok_and(|p| COMMON_UNITS.contains(p))
 }
+
+fn url_span_end(cs: &[char], idx: usize) -> Option<usize> {
+    let min_len = if cs[idx..].starts_with(&['h', 't', 't', 'p', 's', ':', '/', '/']) {
+        8
+    } else if cs[idx..].starts_with(&['h', 't', 't', 'p', ':', '/', '/']) {
+        7
+    } else {
+        return None;
+    };
+    let mut end = idx + min_len;
+    let (mut open_p, mut close_p) = (0usize, 0usize);
+    while end < cs.len() {
+        let c = cs[end];
+        if c.is_whitespace()
+            || is_cjk(c)
+            || matches!(
+                c,
+                '`' | '<' | '>' | '"' | '\'' | '，' | '。' | '；' | '：' | '、' | '）' | '】'
+            )
+        {
+            break;
+        }
+        if c == '(' {
+            open_p += 1;
+        } else if c == ')' {
+            if close_p == open_p {
+                break;
+            }
+            close_p += 1;
+        }
+        end += 1;
+    }
+    while end > idx + min_len {
+        match cs[end - 1] {
+            ';' | ',' => end -= 1,
+            _ => break,
+        }
+    }
+    (end > idx + min_len).then_some(end)
+}
+
+fn build_paren_index(cs: &[char]) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    let n = cs.len();
+    let mut close_at = vec![usize::MAX; n];
+    let mut cjk_pf = vec![0usize; n + 1];
+    let mut delim_pf = vec![0usize; n + 1];
+    for (i, &c) in cs.iter().enumerate() {
+        cjk_pf[i + 1] = cjk_pf[i] + usize::from(is_cjk(c));
+        delim_pf[i + 1] = delim_pf[i] + usize::from(matches!(c, ',' | ';' | ':' | '=' | '|'));
+    }
+    let mut stack: Vec<usize> = Vec::new();
+    let mut has_more_tick = true;
+    let mut i = 0usize;
+    while i < n {
+        let c = cs[i];
+        if c == '`' && has_more_tick {
+            if let Some(rel) = cs[i + 1..].iter().position(|&x| x == '`') {
+                i += 2 + rel;
+                continue;
+            }
+            has_more_tick = false;
+        }
+        if c == 'h' {
+            if let Some(end) = url_span_end(cs, i) {
+                i = end;
+                continue;
+            }
+        }
+        match c {
+            '(' => stack.push(i),
+            ')' => {
+                if let Some(open) = stack.pop() {
+                    close_at[open] = i;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (close_at, cjk_pf, delim_pf)
+}
+
 fn needs_space(prev: char, ch: char, cs: &[char], idx: usize) -> bool {
     if (is_han(prev) && ch.is_ascii_alphanumeric()) || (prev.is_ascii_alphanumeric() && is_han(ch))
     {
@@ -1370,19 +410,58 @@ fn needs_space(prev: char, ch: char, cs: &[char], idx: usize) -> bool {
     }
     false
 }
+
+/// Single-pass O(N) CJK punctuation & spacing normalizer preserving inline code, URLs, and call parens.
 fn repair_prose_into(text: &str, out: &mut String) {
     if !text.chars().any(is_cjk) {
         out.push_str(text);
         return;
     }
-    let cs: Vec<char> = text
-        .replace("「;」", "「；」")
-        .replace("「:」", "「：」")
-        .replace("「,」", "「，」")
-        .chars()
-        .collect();
-    for (idx, &ch) in cs.iter().enumerate() {
-        let (prev, next) = (idx.checked_sub(1).map(|i| cs[i]), cs.get(idx + 1).copied());
+    let cs: Vec<char> = text.chars().collect();
+    let paren_idx = (text.contains('(') && text.contains(')')).then(|| build_paren_index(&cs));
+    let mut paren_stack: Vec<bool> = Vec::new();
+    let mut has_more_tick = true;
+    let mut idx = 0usize;
+    while idx < cs.len() {
+        let ch = cs[idx];
+        let prev = idx.checked_sub(1).map(|i| cs[i]);
+        let next = cs.get(idx + 1).copied();
+        // Protect inline backtick code spans verbatim.
+        if ch == '`' && has_more_tick {
+            if let Some(rel) = cs[idx + 1..].iter().position(|&c| c == '`') {
+                out.extend(&cs[idx..=idx + 1 + rel]);
+                idx += 2 + rel;
+                continue;
+            }
+            has_more_tick = false;
+        }
+        // Protect http:// and https:// URLs (including :port and balanced parens) verbatim.
+        if ch == 'h' {
+            if let Some(end) = url_span_end(&cs, idx) {
+                if prev.is_some_and(|p| needs_space(p, ch, &cs, idx)) {
+                    out.push(' ');
+                }
+                out.extend(&cs[idx..end]);
+                idx = end;
+                continue;
+            }
+        }
+        // Protect identifier calls ident(...) and ASCII arg lists like 调用(x, y)函数.
+        if ch == '(' {
+            let is_ident_call = prev.is_some_and(|p| p.is_ascii_alphanumeric() || p == '_');
+            if let Some((ref close_at, ref cjk_pf, ref delim_pf)) = paren_idx {
+                let close = close_at[idx];
+                if close != usize::MAX {
+                    let ascii_arg_list =
+                        cjk_pf[close] == cjk_pf[idx + 1] && delim_pf[close] > delim_pf[idx + 1];
+                    if is_ident_call || ascii_arg_list {
+                        out.extend(&cs[idx..=close]);
+                        idx = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
         let wide = match ch {
             ',' => Some('，'),
             ';' => Some('；'),
@@ -1391,32 +470,23 @@ fn repair_prose_into(text: &str, out: &mut String) {
             ')' => Some('）'),
             _ => None,
         };
-        let closes = || {
-            let mut d = 0usize;
-            for c in out.chars().rev() {
-                match c {
-                    ')' | '）' => d += 1,
-                    '(' | '（' if d == 0 => return c == '（',
-                    '(' | '（' => d -= 1,
-                    _ => {}
-                }
-            }
-            false
+        let is_wide = if ch == ')' {
+            paren_stack.pop().unwrap_or(false)
+        } else {
+            prev.is_some_and(is_cjk) || next.is_some_and(is_cjk)
         };
         let emit = match wide {
-            Some(w)
-                if prev.is_some_and(is_cjk)
-                    || next.is_some_and(is_cjk)
-                    || (ch == ')' && closes()) =>
-            {
-                w
-            }
+            Some(w) if is_wide => w,
             _ => ch,
         };
+        if ch == '(' {
+            paren_stack.push(emit == '（');
+        }
         if prev.is_some_and(|p| needs_space(p, emit, &cs, idx)) {
             out.push(' ');
         }
         out.push(emit);
+        idx += 1;
     }
 }
 fn map_outside(
@@ -2021,294 +1091,70 @@ mod tests {
     }
 
     #[test]
-    fn margin_crop_and_inverse_affine_transform_preserve_exact_full_page_coords() {
-        // 400x400 white page with ink only in [100..300, 80..240]
-        let (w, h) = (400usize, 400usize);
-        let mut pixels = vec![255u8; w * h];
-        for y in 80..240 {
-            for x in 100..300 {
-                pixels[y * w + x] = 20;
-            }
-        }
-        let gray = GrayImage {
-            width: w as u32,
-            height: h as u32,
-            pixels,
-        };
-        let tf = detect_whitespace_margin_crop(&gray, 16, 0.15).expect("should detect crop");
-        assert!(tf.saved_area_ratio > 0.50);
+    fn cjk_normalizer_protects_backticks_urls_and_identifier_calls() {
         assert_eq!(
-            (tf.crop_x, tf.crop_y, tf.crop_w, tf.crop_h),
-            (84, 64, 232, 192)
+            repair_ocr_recognition_text("调用 `parse_page(x, y)` 解析"),
+            "调用 `parse_page(x, y)` 解析"
         );
-        // Full cropped rect [0, 0, 1, 1] maps back to exact crop bounds in full page space.
-        let mapped = tf.map_rect_to_full_page(NormalizedRect::new(0.0, 0.0, 1.0, 1.0).unwrap());
-        assert!((mapped.x0 - 84.0 / 400.0).abs() < 1e-4);
-        assert!((mapped.y0 - 64.0 / 400.0).abs() < 1e-4);
-        assert!((mapped.x1 - 316.0 / 400.0).abs() < 1e-4);
-        assert!((mapped.y1 - 256.0 / 400.0).abs() < 1e-4);
-        // Inner half rect maps proportionally inside [x0..x1, y0..y1] with 0 violations.
-        let inner = tf.map_rect_to_full_page(NormalizedRect::new(0.1, 0.2, 0.9, 0.8).unwrap());
-        assert!(inner.x0 > mapped.x0 && inner.x1 < mapped.x1);
-        assert!(inner.y0 > mapped.y0 && inner.y1 < mapped.y1);
-
-        let placeholder = NormalizedRect::new(0.05, 0.05, 0.95, 0.95).unwrap();
-        let exact = NormalizedRect::new(0.1, 0.2, 0.9, 0.8).unwrap();
-        let block = |index, bounds| {
-            crate::providers::ocr::make_block(
-                "fixture",
-                0,
-                index,
-                BlockType::Image,
-                bounds,
-                String::new(),
-                false,
-            )
-        };
-        let mut blocks = [block(0, placeholder), block(1, exact)];
-        tf.map_blocks_to_full_page(&mut blocks);
-        assert_eq!(blocks[0].bbox, placeholder);
-        assert!((blocks[1].bbox.x0 - 0.268).abs() < 1e-4);
-        assert!((blocks[1].bbox.y0 - 0.256).abs() < 1e-4);
-    }
-
-    #[test]
-    fn xy_cut_visual_localizer_detects_columns_tables_and_rotated_vertical_bands() {
-        // Synthetic 600x800 page: top title band + two columns below.
-        let (w, h) = (600usize, 800usize);
-        let mut pixels = vec![255u8; w * h];
-        let mut fill = |x0: usize, y0: usize, x1: usize, y1: usize| {
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    pixels[y * w + x] = 30;
-                }
-            }
-        };
-        fill(120, 40, 480, 90); // Title
-        fill(40, 150, 260, 400); // Left column
-        fill(340, 150, 560, 400); // Right column
-        let gray = GrayImage {
-            width: w as u32,
-            height: h as u32,
-            pixels,
-        };
-        let regs = detect_visual_layout_regions(&gray);
-        assert_eq!(regs.len(), 3, "expected title + 2 cols: {regs:?}");
-        assert!(regs[0].bbox.y1 < 0.15);
-        assert!(regs[1].bbox.x1 < 0.50);
-        assert!(regs[2].bbox.x0 > 0.50);
-
-        let full = NormalizedRect::new(0.05, 0.05, 0.95, 0.95).unwrap();
-        let mk = |i: u32, text: &str| DocumentBlock {
-            id: format!("b{i}"),
-            page_idx: 0,
-            index: i,
-            block_type: BlockType::Text,
-            bbox: full,
-            content_html: None,
-            text: text.into(),
-            latex: None,
-            image_path: None,
-            level: None,
-            rotation_deg: 0.0,
-            spans: Vec::new(),
-        };
-        let mut blocks = vec![
-            mk(0, "Title"),
-            mk(1, "Left col text"),
-            mk(2, "Right col text"),
-        ];
-        let n = localize_markdown_blocks_from_image(&mut blocks, &gray);
-        assert_eq!(n, 3);
-        for blk in &blocks {
-            assert!(
-                !is_placeholder_rect(blk.bbox),
-                "must not remain placeholder"
-            );
-        }
-        assert!(blocks[1].bbox.x1 < 0.50 && blocks[2].bbox.x0 > 0.50);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn real_ocr_case_images_localize_without_placeholder_bboxes() {
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/ocr_cases/inputs");
-        let full = NormalizedRect::new(0.05, 0.05, 0.95, 0.95).unwrap();
-        for name in [
-            "05_img_clean_printed.png",
-            "06_img_math_block.png",
-            "07_img_table_grid.png",
-            "08_img_bilingual_para.png",
-            "09_img_rotated_90.png",
-            "10_img_low_contrast_small.jpg",
-        ] {
-            let bytes = std::fs::read(dir.join(name)).unwrap();
-            let gray = decode_image_grayscale(&bytes).expect("macOS ImageIO decode");
-            let regs = detect_visual_layout_regions(&gray);
-            assert!(
-                regs.len() >= 2,
-                "{name} expected >= 2 visual regions, got {}: {regs:?}",
-                regs.len()
-            );
-            let mut blocks: Vec<DocumentBlock> = (0..4)
-                .map(|i| DocumentBlock {
-                    id: format!("b{i}"),
-                    page_idx: 0,
-                    index: i,
-                    block_type: if i == 1 && name.contains("table") {
-                        BlockType::Table
-                    } else {
-                        BlockType::Text
-                    },
-                    bbox: full,
-                    content_html: None,
-                    text: format!("Sample text block {i} with content"),
-                    latex: None,
-                    image_path: None,
-                    level: None,
-                    rotation_deg: 0.0,
-                    spans: Vec::new(),
-                })
-                .collect();
-            let localized = localize_markdown_blocks_from_image_bytes(&mut blocks, &bytes);
-            assert_eq!(localized, 4);
-            for blk in &blocks {
-                assert!(
-                    !is_placeholder_rect(blk.bbox),
-                    "{name} still has placeholder bbox: {:?}",
-                    blk.bbox
-                );
-            }
-            // Auto-crop also works cleanly on real images with wide margins.
-            let cropped = auto_crop_image_margins(&bytes, 16, 0.15);
-            assert!(cropped.is_some(), "{name} should qualify for margin crop");
-            let (jpg, tf) = cropped.unwrap();
-            assert!(jpg.starts_with(&[0xFF, 0xD8]) && tf.saved_area_ratio >= 0.15);
-            let is_tbl = has_visual_table_grid(&bytes);
-            if name == "07_img_table_grid.png" {
-                assert!(is_tbl, "expected table grid detection on {name}");
-                assert!(has_vision_ink_conflict(&bytes, true, &[]));
-                assert!(!has_vision_ink_conflict(&bytes, false, &[]));
-            } else if name != "06_img_math_block.png" {
-                // 06_img_math_block.png intentionally draws 4 full-width bordered equation boxes (8 horizontal rules).
-                assert!(!is_tbl, "unexpected table grid false positive on {name}");
-            }
-        }
-    }
-
-    #[test]
-    fn split_rect_proportionally_never_panics_on_ultra_thin_rects() {
-        let thin_w = NormalizedRect::new(0.5, 0.1, 0.50005, 0.8).unwrap();
-        let out_w = split_rect_proportionally(thin_w, &[10.0, 20.0, 30.0]);
-        assert_eq!(out_w.len(), 3);
-        assert!(out_w.iter().all(|&r| r == thin_w));
-
-        let thin_h = NormalizedRect::new(0.1, 0.5, 0.8, 0.50005).unwrap();
-        let out_h = split_rect_proportionally(thin_h, &[1.0, 2.0]);
-        assert_eq!(out_h.len(), 2);
-        assert!(out_h.iter().all(|&r| r == thin_h));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn imageio_edge_cases_empty_corrupt_1x1_transparent_png_and_exif_orientation() {
-        use crate::engine::pdf_native::encode_png_rgba;
-
-        // 1. Empty & corrupt bytes fail cleanly without panics or leaks.
-        assert!(decode_image_grayscale(&[]).is_none());
-        assert!(auto_crop_image_margins(&[], 16, 0.15).is_none());
-        let corrupt = b"not a valid image payload \xFF\xD8\x00\x01garbage";
-        assert!(decode_image_grayscale(corrupt).is_none());
-        assert!(auto_crop_image_margins(corrupt, 16, 0.15).is_none());
-
-        // 2. 1x1 PNG decodes cleanly and skips auto-crop (< 128px minimum).
-        let px1 = encode_png_rgba(&[255, 255, 255, 255], 1, 1).unwrap();
-        let g1 = decode_image_grayscale(&px1).expect("1x1 PNG should decode");
-        assert_eq!((g1.width, g1.height, g1.pixels.len()), (1, 1, 1));
-        assert!(auto_crop_image_margins(&px1, 16, 0.15).is_none());
-
-        // 3. RGBA PNG with fully transparent margins (0,0,0,0) and dark ink center:
-        //    after crop_to_jpeg, the 16px padded transparent margins MUST composite to white
-        //    (>= 245 luminance), NOT black!
-        let (w, h) = (320usize, 320usize);
-        let mut rgba = vec![0u8; w * h * 4]; // fully transparent black (0, 0, 0, 0)
-        for y in 110..210 {
-            for x in 110..210 {
-                let off = (y * w + x) * 4;
-                rgba[off] = 20;
-                rgba[off + 1] = 20;
-                rgba[off + 2] = 20;
-                rgba[off + 3] = 255;
-            }
-        }
-        let transparent_png = encode_png_rgba(&rgba, w as u32, h as u32).unwrap();
-        let (jpg, tf) = auto_crop_image_margins(&transparent_png, 16, 0.15)
-            .expect("transparent PNG with ink center should auto-crop");
-        assert!(jpg.starts_with(&[0xFF, 0xD8]) && tf.saved_area_ratio > 0.50);
-        let cropped_gray = decode_image_grayscale(&jpg).expect("cropped JPEG should decode");
         assert_eq!(
-            (cropped_gray.width, cropped_gray.height),
-            (tf.crop_w, tf.crop_h)
+            repair_ocr_recognition_text("配置地址:https://folio.app/v2:8080 完成"),
+            "配置地址：https://folio.app/v2:8080 完成"
         );
-        // Corner pixel (2, 2) lies inside the 16px transparent margin -> must be white (>= 245).
-        let corner = cropped_gray.pixels[2 * cropped_gray.width as usize + 2];
-        assert!(
-            corner >= 245,
-            "transparent PNG margin turned dark in cropped JPEG (corner luma={corner})"
-        );
-        // Center pixel lies inside the dark ink square -> must stay dark (<= 40).
-        let center = cropped_gray.pixels[(cropped_gray.height as usize / 2)
-            * cropped_gray.width as usize
-            + (cropped_gray.width as usize / 2)];
-        assert!(
-            center <= 40,
-            "center ink lost in cropped JPEG (center luma={center})"
-        );
-
-        // 4. EXIF Orientation != 1 (e.g. Orientation=6, 90° CW): auto-crop must skip (`None`)
-        //    while decode_grayscale honors the orientation transform (swapping 320x200 -> 200x320).
-        let (ew, eh) = (320usize, 200usize);
-        let mut erect_rgba = vec![255u8; ew * eh * 4];
-        for y in 60..140 {
-            for x in 100..220 {
-                let off = (y * ew + x) * 4;
-                erect_rgba[off] = 15;
-                erect_rgba[off + 1] = 15;
-                erect_rgba[off + 2] = 15;
-            }
-        }
-        let erect_png = encode_png_rgba(&erect_rgba, ew as u32, eh as u32).unwrap();
-        let erect_jpg = macos_imageio::crop_to_jpeg(&erect_png, 0, 0, ew as u32, eh as u32, 0.9)
-            .expect("base JPEG");
-        // Inject minimal APP1 Exif segment with Orientation = 6 right after SOI (FF D8).
-        let exif_app1: &[u8] = &[
-            0xFF, 0xE1, 0x00, 0x22, // APP1, length 34 (2 + 6 + 8 + 2 + 12 + 4)
-            b'E', b'x', b'i', b'f', 0x00, 0x00, // Exif header
-            b'M', b'M', 0x00, 0x2A, 0x00, 0x00, 0x00,
-            0x08, // Big-endian TIFF header, IFD0 @ 8
-            0x00, 0x01, // 1 IFD entry
-            0x01, 0x12, // Tag 0x0112 = Orientation
-            0x00, 0x03, // Type SHORT (3)
-            0x00, 0x00, 0x00, 0x01, // Count = 1
-            0x00, 0x06, 0x00, 0x00, // Value = 6 (90° CW)
-            0x00, 0x00, 0x00, 0x00, // Next IFD = 0
-        ];
-        let mut exif_jpg = Vec::with_capacity(erect_jpg.len() + exif_app1.len());
-        exif_jpg.extend_from_slice(&erect_jpg[..2]);
-        exif_jpg.extend_from_slice(exif_app1);
-        exif_jpg.extend_from_slice(&erect_jpg[2..]);
-        assert_eq!(macos_imageio::image_exif_orientation(&exif_jpg), Some(6));
-        assert!(
-            auto_crop_image_margins(&exif_jpg, 16, 0.15).is_none(),
-            "EXIF-rotated JPEG must skip auto-crop"
-        );
-        let oriented_gray =
-            decode_image_grayscale(&exif_jpg).expect("EXIF-rotated JPEG should decode");
         assert_eq!(
-            (oriented_gray.width, oriented_gray.height),
-            (eh as u32, ew as u32),
-            "decode_grayscale must honor EXIF orientation 6 dimension swap"
+            repair_ocr_recognition_text("示例调用(x, y)函数与 ident(a, b) 返回"),
+            "示例调用(x, y)函数与 ident(a, b) 返回"
+        );
+        assert!(repair_ocr_recognition_text(",得到结果(如图1所示).")
+            .contains("，得到结果（如图 1 所示）"));
+        assert_eq!(
+            repair_ocr_recognition_text("配置地址:https://folio.app/v2:8080;说明"),
+            "配置地址：https://folio.app/v2:8080；说明"
+        );
+        assert_eq!(
+            repair_ocr_recognition_text("参考https://folio.app/a,说明"),
+            "参考 https://folio.app/a，说明"
+        );
+        assert_eq!(
+            repair_ocr_recognition_text("(见https://folio.app/a)说明"),
+            "（见 https://folio.app/a）说明"
+        );
+        assert_eq!(
+            repair_ocr_recognition_text(
+                "见https://en.wikipedia.org/wiki/Rust_(programming_language) 说明"
+            ),
+            "见 https://en.wikipedia.org/wiki/Rust_(programming_language) 说明"
+        );
+        assert_eq!(
+            repair_ocr_recognition_text("函数 `foo(` 调用(x, y)函数"),
+            "函数 `foo(` 调用(x, y)函数"
+        );
+        let unmatched = format!("中文{}{}", "(".repeat(20_000), "a)");
+        let unmatched_out = repair_ocr_recognition_text(&unmatched);
+        assert!(unmatched_out.starts_with("中文（") && unmatched_out.ends_with("(a)"));
+        let nested = format!("{}中{}", "(".repeat(5_000), ")".repeat(5_000));
+        let nested_out = repair_ocr_recognition_text(&nested);
+        assert!(
+            nested_out.contains("（中）") && nested_out.chars().count() == nested.chars().count()
+        );
+        let url_chars: Vec<char> = "https://foo.com/a)(b".chars().collect();
+        assert_eq!(url_span_end(&url_chars, 0), Some(17));
+        assert_eq!(
+            repair_ocr_recognition_text("中文(参考https://a.com/doc)."),
+            "中文（参考 https://a.com/doc）."
+        );
+        assert_eq!(
+            repair_ocr_recognition_text("中文(参考http://localhost:8080/api).结束"),
+            "中文（参考 http://localhost:8080/api）.结束"
+        );
+        assert_eq!(
+            repair_ocr_recognition_text("中文(https://foo.com/a)(中文)说明"),
+            "中文(https://foo.com/a)（中文）说明"
+        );
+        assert_eq!(
+            repair_ocr_recognition_text(
+                "中文(参考https://en.wikipedia.org/wiki/Rust_(programming_language))."
+            ),
+            "中文（参考 https://en.wikipedia.org/wiki/Rust_(programming_language)）."
         );
     }
 }

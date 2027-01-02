@@ -14,14 +14,15 @@ use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
 use crate::core::db::unix_now_ms;
+use crate::core::env_paths::{
+    explicit_bin_env, is_executable_file, mineru_venv_dir, push_unique_dir, standard_bin_dirs,
+};
 use crate::core::http::{
     is_loopback_or_unix_url, redact_proxy_credentials, HttpClient, SubprocessProxyEnv,
     PROXY_ENV_VARS, SUBPROCESS_NO_PROXY,
 };
 use crate::providers::mineru::resolve_mineru_api_binary;
-use crate::providers::model_hub::{
-    expand_user_path, find_model_entry, is_safe_gguf_quant, safe_model_dir_name,
-};
+use crate::providers::model_hub::{find_model_entry, is_safe_gguf_quant, safe_model_dir_name};
 use crate::providers::ocr::vlm::VlmOcrProfile;
 
 const MAX_STDERR_LINES: usize = 64;
@@ -284,20 +285,6 @@ pub fn reclaim_listener(port: u16, service: &str) -> Result<(), LocalServerError
         })
 }
 
-pub(crate) fn is_executable_file(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            m.is_file() && m.permissions().mode() & 0o111 != 0
-        }
-        #[cfg(not(unix))]
-        {
-            m.is_file()
-        }
-    })
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LlamaServerCapabilities {
     pub kv_unified: bool,
@@ -355,11 +342,48 @@ pub fn probe_llama_server_capabilities(binary: &Path) -> LlamaServerCapabilities
     caps
 }
 
+pub fn parse_llama_server_build_num(text: &str) -> Option<u32> {
+    let lower = text.to_ascii_lowercase();
+    for needle in ["version:", "build ", "build:"] {
+        if let Some(pos) = lower.find(needle) {
+            let digits: String = lower[pos + needle.len()..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if let Some(rest) = tok.strip_prefix('b') {
+            if rest.len() >= 4 && rest.chars().all(|c| c.is_ascii_digit()) {
+                if let Ok(n) = rest.parse::<u32>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn probe_llama_server_build_num(binary: &Path) -> Option<u32> {
+    let out = std::process::Command::new(binary)
+        .arg("--version")
+        .output()
+        .ok()?;
+    parse_llama_server_build_num(&format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    ))
+}
+
 pub fn resolve_llama_server_binary() -> Option<PathBuf> {
-    let explicit = std::env::var("FOLIO_LLAMA_SERVER_BIN")
-        .ok()
-        .map(|s| PathBuf::from(s.trim()))
-        .filter(|p| !p.as_os_str().is_empty());
+    let explicit = explicit_bin_env("FOLIO_LLAMA_SERVER_BIN");
     let mineru_bin = resolve_mineru_api_binary();
     let mut venvs = Vec::new();
     for v in [
@@ -369,24 +393,11 @@ pub fn resolve_llama_server_binary() -> Option<PathBuf> {
     .into_iter()
     .flatten()
     .filter_map(|p| p.parent().and_then(Path::parent).map(Path::to_path_buf))
-    .chain([expand_user_path("~/mineru-venv")])
+    .chain([mineru_venv_dir()])
     {
-        if !venvs.contains(&v) {
-            venvs.push(v);
-        }
+        push_unique_dir(&mut venvs, v);
     }
-    let mut bins = vec![
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-        expand_user_path("~/.local/bin"),
-    ];
-    if let Some(path_os) = std::env::var_os("PATH") {
-        for d in std::env::split_paths(&path_os) {
-            if !bins.contains(&d) {
-                bins.push(d);
-            }
-        }
-    }
+    let bins = standard_bin_dirs();
     resolve_llama_server_binary_in(explicit.as_deref(), &venvs, &bins)
 }
 
@@ -397,6 +408,14 @@ pub(crate) fn resolve_llama_server_binary_in(
 ) -> Option<PathBuf> {
     if let Some(p) = explicit.filter(|p| is_executable_file(p)) {
         return Some(p.to_path_buf());
+    }
+    let mut candidates: Vec<(bool, PathBuf)> = Vec::new();
+    for p in bin_dirs
+        .iter()
+        .map(|d| d.join("llama-server"))
+        .filter(|p| is_executable_file(p))
+    {
+        candidates.push((true, p));
     }
     for venv in venv_roots {
         let mut py_dirs: Vec<PathBuf> = std::fs::read_dir(venv.join("lib"))
@@ -417,13 +436,17 @@ pub(crate) fn resolve_llama_server_binary_in(
             .map(|d| d.join("site-packages/mineru_llama_cpp/bin/llama-server"))
             .find(|p| is_executable_file(p))
         {
-            return Some(c);
+            candidates.push((false, c));
         }
     }
-    bin_dirs
-        .iter()
-        .map(|d| d.join("llama-server"))
-        .find(|p| is_executable_file(p))
+    if candidates.len() <= 1 {
+        return candidates.into_iter().next().map(|(_, p)| p);
+    }
+    // Prefer higher build number (e.g. Homebrew >= b12503 over older mineru-venv), breaking ties in favor of bin_dirs.
+    candidates
+        .into_iter()
+        .max_by_key(|(is_bin_dir, p)| (probe_llama_server_build_num(p).unwrap_or(0), *is_bin_dir))
+        .map(|(_, p)| p)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -463,6 +486,10 @@ pub fn resolve_local_vlm_weights(
         if let Some(ms) = e.modelscope_repo {
             names.push(ms);
         }
+    }
+    // Keep legacy local directory lookup so already-downloaded OvisOCR3 weights continue working.
+    if profile.model_hub_id == "OvisOCR3-GGUF" {
+        names.push("prithivMLmods/ATH-MaaS-OvisOCR3-GGUF".into());
     }
     let mut dirs = Vec::new();
     for name in &names {
@@ -541,7 +568,10 @@ pub fn resolve_local_vlm_weights(
         .or_else(|| pick(&models, "Q4_K_M"))
         .or_else(|| pick(&models, "Q8_0"))
         .unwrap_or_else(|| models[0].clone());
-    let mmproj_path = pick(&mmprojs, "bf16").unwrap_or_else(|| mmprojs[0].clone());
+    let mmproj_path = pick(&mmprojs, "q8_0")
+        .or_else(|| pick(&mmprojs, "f16"))
+        .or_else(|| pick(&mmprojs, "bf16"))
+        .unwrap_or_else(|| mmprojs[0].clone());
     let active_model_id = model_path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -610,6 +640,24 @@ pub fn build_llama_server_args(
     port: u16,
     caps: &LlamaServerCapabilities,
 ) -> Vec<String> {
+    build_llama_server_args_with_kv(
+        profile,
+        model_path,
+        mmproj_path,
+        port,
+        caps,
+        detected_host_memory_mb() >= 15_000,
+    )
+}
+
+pub fn build_llama_server_args_with_kv(
+    profile: &VlmOcrProfile,
+    model_path: &Path,
+    mmproj_path: &Path,
+    port: u16,
+    caps: &LlamaServerCapabilities,
+    use_f16_kv: bool,
+) -> Vec<String> {
     let mut args = vec![
         "--model".into(),
         model_path.display().to_string(),
@@ -636,13 +684,14 @@ pub fn build_llama_server_args(
     } else {
         "512"
     };
+    let kv_type = if use_f16_kv { "f16" } else { "q8_0" };
     let (min_tok, max_tok) = (
         profile.min_image_tokens.to_string(),
         profile.max_image_tokens.to_string(),
     );
     for (on, flag, val) in [
-        (caps.cache_type_k, "-ctk", "q8_0"),
-        (caps.cache_type_v, "-ctv", "q8_0"),
+        (caps.cache_type_k, "-ctk", kv_type),
+        (caps.cache_type_v, "-ctv", kv_type),
         (caps.batch_size, "-b", "2048"),
         (caps.ubatch_size, "-ub", "512"),
         (caps.cache_reuse, "--cache-reuse", "256"),
@@ -823,6 +872,7 @@ impl LocalVlmRuntimeManager {
         binary: &Path,
         caps: &LlamaServerCapabilities,
         port: u16,
+        metal_tensor_disable: bool,
     ) -> Result<String, LocalServerError> {
         let mut lp = *profile;
         let par = self.effective_parallel(profile);
@@ -834,11 +884,15 @@ impl LocalVlmRuntimeManager {
         };
         let args =
             build_llama_server_args(&lp, &weights.model_path, &weights.mmproj_path, port, caps);
+        let mut extra_env = BTreeMap::new();
+        if metal_tensor_disable {
+            extra_env.insert("GGML_METAL_TENSOR_DISABLE".into(), "1".into());
+        }
         self.clear_active();
         self.server.spawn(
             binary,
             &args,
-            &BTreeMap::new(),
+            &extra_env,
             &self.proxy_env,
             self.offline_lock,
             None,
@@ -1081,16 +1135,43 @@ pub async fn ensure_local_vlm_ready(
 
     let (base_url, active_par) = {
         let mut g = manager.lock().await;
-        let url = g.spawn_prepared(profile, &weights, &binary, &caps, port)?;
+        let url = g.spawn_prepared(profile, &weights, &binary, &caps, port, false)?;
         let par = g
             .active_signature
             .as_ref()
             .map_or_else(|| g.effective_parallel(profile), |s| s.parallel);
         (url, par)
     };
-    if let Err(err) = wait_vlm_ready_unlocked(manager, http, &base_url, timeout, cancel).await {
+    if let Err(err) =
+        wait_vlm_ready_unlocked(manager, http, &base_url, timeout, cancel.clone()).await
+    {
+        let tail = manager
+            .lock()
+            .await
+            .server
+            .last_stderr_tail()
+            .join("\n")
+            .to_ascii_lowercase();
+        let is_metal_shader_err = !cancel.is_cancelled()
+            && (tail.contains("metal")
+                || tail.contains("shader")
+                || tail.contains("tensor")
+                || tail.contains("ggml_metal"));
         manager.lock().await.stop().await;
-        return Err(err);
+        if is_metal_shader_err {
+            let retry_url = {
+                let mut g = manager.lock().await;
+                g.spawn_prepared(profile, &weights, &binary, &caps, port, true)?
+            };
+            if let Err(retry_err) =
+                wait_vlm_ready_unlocked(manager, http, &retry_url, timeout, cancel).await
+            {
+                manager.lock().await.stop().await;
+                return Err(retry_err);
+            }
+        } else {
+            return Err(err);
+        }
     }
     let g = manager.lock().await;
     g.record_fast_ready(
@@ -1148,6 +1229,20 @@ mod tests {
         }
         let reuse_pos = args_full.iter().position(|a| a == "--cache-reuse").unwrap();
         assert_eq!(args_full[reuse_pos + 1], "256");
+        let ctk_pos = args_full.iter().position(|a| a == "-ctk").unwrap();
+        assert_eq!(args_full[ctk_pos + 1], "f16");
+        let ctv_pos = args_full.iter().position(|a| a == "-ctv").unwrap();
+        assert_eq!(args_full[ctv_pos + 1], "f16");
+        let args_low_mem = build_llama_server_args_with_kv(
+            &OVIS_OCR3_PROFILE,
+            Path::new("/m/OvisOCR3.Q4_K_M.gguf"),
+            Path::new("/m/OvisOCR3.mmproj-Q8_0.gguf"),
+            47140,
+            &full,
+            false,
+        );
+        let ctk_low = args_low_mem.iter().position(|a| a == "-ctk").unwrap();
+        assert_eq!(args_low_mem[ctk_low + 1], "q8_0");
         let ram_pos = args_full.iter().position(|a| a == "--cache-ram").unwrap();
         let expected_ram = if detected_host_memory_mb() >= 24_576 {
             "1024"
@@ -1155,6 +1250,14 @@ mod tests {
             "512"
         };
         assert_eq!(args_full[ram_pos + 1], expected_ram);
+        assert_eq!(
+            parse_llama_server_build_num("version: 12503 (abc123)"),
+            Some(12503)
+        );
+        assert_eq!(
+            parse_llama_server_build_num("llama.cpp b12504 metal"),
+            Some(12504)
+        );
         let old = LlamaServerCapabilities::from_help_text("--model FILE\n--port N\n");
         let args_old = build_llama_server_args(
             &OVIS_OCR3_PROFILE,

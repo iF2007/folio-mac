@@ -7,13 +7,17 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use crate::core::engine_config::{MinerUSmallBackend, MinerUTierCeiling, MinerUVlmEngine};
+use crate::core::env_paths::{
+    explicit_bin_env, home_dir, mineru_venv_dir, push_unique_dir, standard_bin_dirs,
+};
 use crate::core::http::{
     check_outbound_allowed, is_loopback_or_unix_url, HttpClient, HttpError, SubprocessProxyEnv,
 };
 use crate::core::parse_leading_u32;
 use crate::core::types::{MinerUPackChoice, ModelSource, ParseTier};
 use crate::providers::local_server::{
-    reclaim_listener, wait_ready_unlocked, LocalServerError, ManagedLocalServer,
+    detected_host_memory_mb, reclaim_listener, wait_ready_unlocked, LocalServerError,
+    ManagedLocalServer,
 };
 use crate::providers::model_hub::{
     default_folio_model_dir, mineru_models_dir, mirror_env_vars, sync_mineru_packs,
@@ -162,33 +166,19 @@ pub fn mineru_version_supported(version: Option<&str>) -> bool {
 
 fn mineru_candidate_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    let mut add = |p: PathBuf| {
-        if !p.as_os_str().is_empty() && !dirs.contains(&p) {
-            dirs.push(p);
-        }
-    };
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    if let Some(h) = &home {
-        add(h.join("mineru-venv/bin"));
-        add(h.join(".local/bin"));
+    push_unique_dir(&mut dirs, mineru_venv_dir().join("bin"));
+    if let Some(h) = home_dir() {
+        push_unique_dir(&mut dirs, h.join(".local/bin"));
+        push_unique_dir(&mut dirs, h.join(".venv/bin"));
     }
-    if let Some(p) = std::env::var_os("PATH") {
-        std::env::split_paths(&p).for_each(&mut add);
+    for d in standard_bin_dirs() {
+        push_unique_dir(&mut dirs, d);
     }
-    if let Some(h) = &home {
-        add(h.join(".venv/bin"));
-    }
-    add(PathBuf::from("/opt/homebrew/bin"));
-    add(PathBuf::from("/usr/local/bin"));
     dirs
 }
 
 fn explicit_mineru_env_bin() -> Option<PathBuf> {
-    std::env::var("MINERU_API_BIN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+    explicit_bin_env("MINERU_API_BIN")
 }
 
 fn resolve_mineru_api_binary_in(explicit: Option<&Path>, dirs: &[PathBuf]) -> PathBuf {
@@ -285,7 +275,7 @@ impl MinerULaunchConfig {
             processing_window_size: 8,
             max_concurrent_windows: 1,
             tier_ceiling: MinerUTierCeiling::Standard,
-            small_backend: MinerUSmallBackend::Onnx,
+            small_backend: MinerUSmallBackend::Auto,
             vlm_engine: MinerUVlmEngine::LlamaCpp,
             offline_lock: false,
             proxy_env: SubprocessProxyEnv::default(),
@@ -307,8 +297,26 @@ impl MinerULaunchConfig {
             (m.tier_ceiling, m.small_backend, m.vlm_engine);
         (self.preload_models, self.disable_image_analysis) = (m.preload_models, !m.image_analysis);
         (self.pdf_render_dpi, self.auto_upscale) = (m.pdf_render_dpi, m.auto_upscale);
-        (self.processing_window_size, self.max_concurrent_windows) =
-            (m.processing_window_size, m.max_concurrent_windows);
+        (self.processing_window_size, self.max_concurrent_windows) = (
+            m.processing_window_size,
+            effective_concurrent_windows(
+                m.max_concurrent_windows,
+                m.tier_ceiling,
+                detected_host_memory_mb(),
+            ),
+        );
+    }
+}
+
+pub(crate) fn effective_concurrent_windows(
+    requested: u32,
+    tier_ceiling: MinerUTierCeiling,
+    host_mem_mb: u32,
+) -> u32 {
+    if host_mem_mb < 24_576 && tier_ceiling >= ParseTier::Standard {
+        1
+    } else {
+        requested.max(1)
     }
 }
 
@@ -346,6 +354,12 @@ pub fn build_mineru_api_args(cfg: &MinerULaunchConfig) -> Vec<String> {
 }
 
 pub fn build_mineru_env(cfg: &MinerULaunchConfig) -> BTreeMap<String, String> {
+    let conc_windows = effective_concurrent_windows(
+        cfg.max_concurrent_windows,
+        cfg.tier_ceiling,
+        detected_host_memory_mb(),
+    );
+    let cpu_threads = cfg.p_cores.clamp(1, 8).to_string();
     let mut env = BTreeMap::from([
         ("MINERU_HOME".into(), cfg.mineru_home.display().to_string()),
         ("MINERU_TELEMETRY_DISABLED".into(), "1".into()),
@@ -355,13 +369,13 @@ pub fn build_mineru_env(cfg: &MinerULaunchConfig) -> BTreeMap<String, String> {
         ),
         (
             "MINERU_MAX_CONCURRENT_WINDOWS".into(),
-            cfg.max_concurrent_windows.max(1).to_string(),
+            conc_windows.to_string(),
         ),
         (
             "MINERU_PDF_RENDER_THREADS".into(),
             cfg.p_cores.clamp(1, 6).to_string(),
         ),
-        ("MINERU_CPU_NUM_THREADS".into(), "4".into()),
+        ("MINERU_CPU_NUM_THREADS".into(), cpu_threads),
         ("MINERU_INTRA_OP_NUM_THREADS".into(), "4".into()),
         ("MINERU_INTER_OP_NUM_THREADS".into(), "1".into()),
         (
@@ -372,8 +386,8 @@ pub fn build_mineru_env(cfg: &MinerULaunchConfig) -> BTreeMap<String, String> {
             "MINERU_PDF_AUTO_UPSCALE".into(),
             if cfg.auto_upscale { "1" } else { "0" }.into(),
         ),
-        ("PYTORCH_MPS_HIGH_WATERMARK_RATIO".into(), "0.7".into()),
-        ("PYTORCH_MPS_LOW_WATERMARK_RATIO".into(), "0.6".into()),
+        ("PYTORCH_MPS_HIGH_WATERMARK_RATIO".into(), "0.45".into()),
+        ("PYTORCH_MPS_LOW_WATERMARK_RATIO".into(), "0.35".into()),
         ("PYTORCH_ENABLE_MPS_FALLBACK".into(), "1".into()),
     ]);
     env.extend(mirror_env_vars(cfg.effective_model_source()));
@@ -662,23 +676,32 @@ mod tests {
             ("MINERU_PROCESSING_WINDOW_SIZE", "8"),
             ("MINERU_MAX_CONCURRENT_WINDOWS", "1"),
             ("MINERU_PDF_RENDER_THREADS", "6"),
-            ("MINERU_CPU_NUM_THREADS", "4"),
+            ("MINERU_CPU_NUM_THREADS", "8"),
             ("MINERU_INTRA_OP_NUM_THREADS", "4"),
             ("MINERU_INTER_OP_NUM_THREADS", "1"),
             ("MINERU_PDF_RENDER_DPI", "168"),
             ("MINERU_PDF_AUTO_UPSCALE", "1"),
-            ("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.7"),
-            ("PYTORCH_MPS_LOW_WATERMARK_RATIO", "0.6"),
+            ("PYTORCH_MPS_HIGH_WATERMARK_RATIO", "0.45"),
+            ("PYTORCH_MPS_LOW_WATERMARK_RATIO", "0.35"),
             ("PYTORCH_ENABLE_MPS_FALLBACK", "1"),
             ("HF_ENDPOINT", "https://hf-mirror.com"),
             ("HF_HUB_DISABLE_XET", "1"),
         ] {
             assert_eq!(env.get(k).map(String::as_str), Some(v), "{k}");
         }
+        assert_eq!(
+            effective_concurrent_windows(2, ParseTier::Standard, 16_384),
+            1
+        );
+        assert_eq!(effective_concurrent_windows(2, ParseTier::Basic, 16_384), 2);
+        assert_eq!(
+            effective_concurrent_windows(2, ParseTier::Standard, 32_768),
+            2
+        );
     }
 
     #[test]
-    fn prepare_mineru_runtime_points_models_at_folio_dir_and_onnx_backend() {
+    fn prepare_mineru_runtime_points_models_at_folio_dir_and_auto_backend() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test_tmp")
             .join(format!("mineru_runtime_{}", uuid::Uuid::new_v4()));
@@ -688,7 +711,7 @@ mod tests {
         prepare_mineru_runtime(&cfg).unwrap();
         let yaml = std::fs::read_to_string(mineru_home.join("config.yaml")).unwrap();
         assert!(
-            yaml.contains("small_backend: onnx")
+            yaml.contains("small_backend: auto")
                 && yaml.contains("engine: llama-cpp")
                 && yaml.contains("source: huggingface")
                 && yaml.contains(&model_dir.display().to_string())

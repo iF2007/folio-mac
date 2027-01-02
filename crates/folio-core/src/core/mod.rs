@@ -2,6 +2,7 @@ use std::borrow::Cow;
 
 pub mod db;
 pub mod engine_config;
+pub mod env_paths;
 pub mod http;
 pub mod ocr_engine;
 pub mod presets;

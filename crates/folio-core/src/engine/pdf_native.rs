@@ -1,11 +1,7 @@
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::io::Write;
 use std::sync::{Arc, Mutex};
-
-use flate2::write::ZlibEncoder;
-use flate2::Compression;
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::core::types::{NormalizedRect, RectError};
@@ -542,173 +538,6 @@ pub fn normalize_pdf_rect_to_top_left(
     Ok(NormalizedRect::clamped(rx0, ry0, rx1, ry1)?)
 }
 
-const DARK_LUT: [[u8; 3]; 256] = {
-    let mut lut = [[0u8; 3]; 256];
-    let mut luma = 0usize;
-    while luma < 256 {
-        let inv = 255 - luma;
-        lut[luma] = [
-            (15 + (inv * 217 + 127) / 255) as u8,
-            (16 + (inv * 214 + 127) / 255) as u8,
-            (18 + (inv * 206 + 127) / 255) as u8,
-        ];
-        luma += 1;
-    }
-    lut
-};
-const WHITE_DARK_STRIP: [u8; 32] = [
-    15, 16, 18, 255, 15, 16, 18, 255, 15, 16, 18, 255, 15, 16, 18, 255, 15, 16, 18, 255, 15, 16,
-    18, 255, 15, 16, 18, 255, 15, 16, 18, 255,
-];
-
-#[inline]
-fn is_all_white_strip(chunk: &[u8]) -> bool {
-    chunk.len() == 32
-        && (u128::from_ne_bytes(chunk[0..16].try_into().unwrap())
-            & u128::from_ne_bytes(chunk[16..32].try_into().unwrap()))
-            == u128::MAX
-}
-
-#[derive(Clone, Copy, Default)]
-struct BlockAcc {
-    count: u16,
-    colorful: u16,
-    midtone: u16,
-    sum: u32,
-    sq_sum: u32,
-}
-
-#[inline]
-fn rgb_chroma_luma(r: u8, g: u8, b: u8) -> (u8, u32) {
-    (
-        r.max(g).max(b) - r.min(g).min(b),
-        (77 * u32::from(r) + 150 * u32::from(g) + 29 * u32::from(b)) >> 8,
-    )
-}
-
-/// Luminance- and chroma-aware in-place dark-mode filter leaving photo blocks untouched.
-pub fn dark_filter_preserve_images(rgba: &mut [u8], width: usize, height: usize) {
-    let Some(expected) = width.checked_mul(height).and_then(|p| p.checked_mul(4)) else {
-        return;
-    };
-    if width == 0 || height == 0 || rgba.len() < expected {
-        return;
-    }
-    const BLOCK: usize = 8;
-    const STRIP: usize = BLOCK * 4;
-    let (row_bytes, bx_n, by_n) = (width * 4, width.div_ceil(BLOCK), height.div_ceil(BLOCK));
-    let (mut preserve, mut accs) = (vec![0u8; bx_n * by_n], vec![BlockAcc::default(); bx_n]);
-    for (by, band) in rgba[..expected].chunks(row_bytes * BLOCK).enumerate() {
-        accs.fill(BlockAcc::default());
-        for row in band.chunks_exact(row_bytes) {
-            for (bx, chunk) in row.chunks(STRIP).enumerate() {
-                let a = &mut accs[bx];
-                if is_all_white_strip(chunk) {
-                    (a.count, a.sum, a.sq_sum) = (a.count + 8, a.sum + 2040, a.sq_sum + 520_200);
-                    continue;
-                }
-                for &[r, g, b, al] in chunk.as_chunks::<4>().0 {
-                    if al < 16 {
-                        continue;
-                    }
-                    let (chroma, luma) = rgb_chroma_luma(r, g, b);
-                    a.colorful += u16::from(chroma > 24);
-                    a.midtone += u16::from(luma > 56 && luma < 199);
-                    (a.sum, a.sq_sum, a.count) =
-                        (a.sum + luma, a.sq_sum + luma * luma, a.count + 1);
-                }
-            }
-        }
-        for (bx, a) in accs.iter().enumerate() {
-            let cnt = u64::from(a.count);
-            if cnt == 0 {
-                continue;
-            }
-            let colorful = u64::from(a.colorful) * 25 >= cnt * 2;
-            let var_ok = (u64::from(a.sq_sum) * cnt).saturating_sub(u64::from(a.sum).pow(2)) * 10
-                >= 5202 * cnt * cnt;
-            if colorful || (u64::from(a.midtone) * 20 >= cnt * 9 && var_ok) {
-                preserve[by * bx_n + bx] = 1;
-            }
-        }
-    }
-    let mut dilated = preserve.clone();
-    for by in 0..by_n {
-        for (bx, &flag) in preserve[by * bx_n..(by + 1) * bx_n].iter().enumerate() {
-            if flag == 0 {
-                continue;
-            }
-            for ny in by.saturating_sub(1)..=(by + 1).min(by_n - 1) {
-                dilated[ny * bx_n + bx.saturating_sub(1)..=ny * bx_n + (bx + 1).min(bx_n - 1)]
-                    .fill(1);
-            }
-        }
-    }
-    for (by, band) in rgba[..expected].chunks_mut(row_bytes * BLOCK).enumerate() {
-        let mask_row = &dilated[by * bx_n..(by + 1) * bx_n];
-        for row in band.chunks_exact_mut(row_bytes) {
-            for (bx, chunk) in row.chunks_mut(STRIP).enumerate() {
-                if mask_row[bx] != 0 {
-                    continue;
-                }
-                if is_all_white_strip(chunk) {
-                    chunk.copy_from_slice(&WHITE_DARK_STRIP);
-                    continue;
-                }
-                for px in chunk.as_chunks_mut::<4>().0 {
-                    let (chroma, luma) = rgb_chroma_luma(px[0], px[1], px[2]);
-                    if px[3] >= 16 && chroma <= 40 {
-                        px[..3].copy_from_slice(&DARK_LUT[luma as usize]);
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Encode tightly packed RGBA8 pixels as PNG using streaming row-by-row `flate2`.
-pub fn encode_png_rgba(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, PdfNativeError> {
-    let err = |msg: &str| PdfNativeError::RenderFailed(msg.into());
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|p| p.checked_mul(4))
-        .ok_or_else(|| err("PNG 尺寸溢出"))?;
-    if width == 0 || height == 0 || rgba.len() < expected {
-        return Err(err("PNG 输入像素缓冲区无效"));
-    }
-    let mut out = Vec::with_capacity(64 + (expected / 16).min(512 * 1024));
-    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    let mut ihdr = [0u8; 13];
-    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
-    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
-    (ihdr[8], ihdr[9]) = (8, 6);
-    out.extend_from_slice(&13u32.to_be_bytes());
-    out.extend_from_slice(b"IHDR");
-    out.extend_from_slice(&ihdr);
-    let mut ihdr_crc = flate2::Crc::new();
-    ihdr_crc.update(&out[12..]);
-    out.extend_from_slice(&ihdr_crc.sum().to_be_bytes());
-    let idat_len_pos = out.len();
-    out.extend_from_slice(b"\0\0\0\0IDAT");
-    let idat_start = out.len();
-    let mut enc = ZlibEncoder::new(out, Compression::fast());
-    for row in rgba[..expected].chunks_exact(width as usize * 4) {
-        enc.write_all(&[0])
-            .and_then(|()| enc.write_all(row))
-            .map_err(|e| err(&format!("PNG 压缩失败: {e}")))?;
-    }
-    let mut out = enc
-        .finish()
-        .map_err(|e| err(&format!("PNG 结束失败: {e}")))?;
-    let idat_len = u32::try_from(out.len() - idat_start).map_err(|_| err("PNG IDAT 长度溢出"))?;
-    out[idat_len_pos..idat_len_pos + 4].copy_from_slice(&idat_len.to_be_bytes());
-    let mut idat_crc = flate2::Crc::new();
-    idat_crc.update(&out[idat_len_pos + 4..]);
-    out.extend_from_slice(&idat_crc.sum().to_be_bytes());
-    out.extend_from_slice(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82]);
-    Ok(out)
-}
-
 /// Stub backend used on non-macOS targets.
 #[derive(Debug, Default)]
 pub struct FallbackPdfBackend;
@@ -814,58 +643,6 @@ mod tests {
     }
 
     #[test]
-    fn dark_filter_inverts_paper_text_and_preserves_color_photo_region() {
-        let w = 32_usize;
-        let h = 16_usize;
-        let mut rgba = vec![0u8; w * h * 4];
-
-        // Fill everything with white paper (#FFFFFF)
-        for p in rgba.as_chunks_mut::<4>().0 {
-            p.copy_from_slice(&[255, 255, 255, 255]);
-        }
-        // Left top pixel: black text stroke on white paper
-        rgba[0..4].copy_from_slice(&[0, 0, 0, 255]);
-
-        // Right 8x8 block (x: 24..32, y: 0..8): colorful photo patch
-        for y in 0..8 {
-            for x in 24..32 {
-                let idx = (y * w + x) * 4;
-                rgba[idx] = 220;
-                rgba[idx + 1] = 80 + (x as u8 - 24) * 15;
-                rgba[idx + 2] = 40 + (y as u8) * 12;
-                rgba[idx + 3] = 255;
-            }
-        }
-        let photo_sample_before = rgba[(2 * w + 26) * 4..(2 * w + 26) * 4 + 4].to_vec();
-
-        dark_filter_preserve_images(&mut rgba, w, h);
-
-        // White paper pixel far from photo -> inverted to Obsidian Dark (#0F1012)
-        let paper_after = &rgba[(12 * w + 4) * 4..(12 * w + 4) * 4 + 4];
-        assert_eq!(
-            paper_after,
-            &[15, 16, 18, 255],
-            "paper must invert to #0F1012"
-        );
-
-        // Black text pixel -> inverted to warm off-white (#E8E6E0)
-        let text_after = &rgba[0..4];
-        assert_eq!(
-            text_after,
-            &[232, 230, 224, 255],
-            "black text must invert to light ink"
-        );
-
-        // Colorful photo pixel -> preserved untouched!
-        let photo_after = &rgba[(2 * w + 26) * 4..(2 * w + 26) * 4 + 4];
-        assert_eq!(
-            photo_after,
-            photo_sample_before.as_slice(),
-            "photo pixels must be preserved"
-        );
-    }
-
-    #[test]
     fn tile_cache_enforces_lru_eviction_and_doc_invalidation() {
         let cache = TileCache::new(1024);
         let k1 = TileRequest::full_page("a", 0, 1.0, false).cache_key();
@@ -963,25 +740,5 @@ mod tests {
         assert!((r180.x1 - 0.9).abs() < 1e-4);
         assert!((r180.y0 - 0.75).abs() < 1e-4);
         assert!((r180.y1 - 0.85).abs() < 1e-4);
-    }
-
-    #[test]
-    fn encode_png_rgba_writes_valid_png_signature_and_chunks() {
-        let rgba = [
-            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
-        ];
-        let png = encode_png_rgba(&rgba, 2, 2).unwrap();
-        assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
-        assert_eq!(&png[12..16], b"IHDR");
-        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
-    }
-
-    #[test]
-    fn dark_filter_preserve_images_handles_dimension_overflow_safely() {
-        let mut buf = [255_u8; 16];
-        dark_filter_preserve_images(&mut buf, usize::MAX, 2);
-        dark_filter_preserve_images(&mut buf, usize::MAX / 4 + 1, 1);
-        dark_filter_preserve_images(&mut buf, 1 << (usize::BITS / 2), 1 << (usize::BITS / 2));
-        assert_eq!(buf, [255_u8; 16]);
     }
 }
