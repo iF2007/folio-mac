@@ -65,8 +65,4 @@
 - **Wave 3（OCR 3-Stage ANE+GPU 流水线 & 非 OCR 5× 文本提速）**：Swift Vision `RecognizeDocumentsRequest`、`CGPDFScanner` 粗体检测、公式局部裁切、安全 CJK 规范器、SQLite v5 外部内容 FTS5 触发器、并发翻译、MDX 惰性解码。
 - **Wave 4（UI/UX 原生 macOS 重塑 & `B1`–`B30` 全量修复）**：Atelier Paper / Obsidian Ink 设计系统、原生菜单栏与窗口记忆、7 大界面精简重构与 30 项缺陷闭环。
 - **Wave 5（M5 真机验收 & 可选 Phase 2 MLX/Core ML）**：跑通 17 用例结构精度、内存峰值（`< 2,750 MB` / `< 8,704 MB`）与 LOC 终审。
-- **附带仓库更名清理（独立小 Fix）**：仓库所有者已从 `iF2007` 更名为 `windowsxd7`，后续建议同步更新以下文件中的旧仓库引用：
-  - `crates/folio-core/src/core/updater.rs`（`DEFAULT_GITHUB_REPO` 及单测 URL）
-  - `README.md`、`README.zh-CN.md`
-  - `docs/RELEASE.md`
-  - `LICENSE`（按需）
+- **仓库更名清理（已完成）**：`crates/folio-core/src/core/updater.rs`、`README.md`、`README.zh-CN.md`、`docs/RELEASE.md`、`LICENSE` 中的旧仓库引用 `iF2007` 已同步更新为 `windowsxd7`。

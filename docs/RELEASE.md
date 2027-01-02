@@ -5,7 +5,7 @@ Build, sign, notarize, and publish `folio-mac` for Apple Silicon macOS (`aarch64
 ## Release rules
 
 1. Tag regular releases as `v0.2.0` and pre-releases with `-alpha`, `-beta`, or `-rc`.
-2. Keep `iF2007/folio-mac` private (`isPrivate: true`) unless the owner approves making it public.
+2. Keep `windowsxd7/folio-mac` private (`isPrivate: true`) unless the owner approves making it public.
 3. Include both `xattr -dr com.apple.quarantine /Applications/Folio.app` and `xattr -cr /Applications/Folio.app` in every un-notarized release body.
 4. Ship Apple Silicon (`arm64`) assets only. CI runs on `macos-15`.
 
@@ -115,7 +115,7 @@ Use this path when GitHub fails to allocate a `macos-15` runner and the workflow
 	git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}" |
 		awk -v sha="$BUILD_SHA" '/\^\{\}$/ { peeled=$1; next } { direct=$1 } END { exit ((peeled ? peeled : direct) != sha) }'
 	shasum -a 256 -c release-assets/SHA256SUMS.txt
-	gh release create "$TAG" --repo iF2007/folio-mac --verify-tag --title "Folio $TAG" --notes-file RELEASE_NOTES.md \
+	gh release create "$TAG" --repo windowsxd7/folio-mac --verify-tag --title "Folio $TAG" --notes-file RELEASE_NOTES.md \
 		"release-assets/Folio_${TAG}_aarch64.dmg" "release-assets/Folio_${TAG}_aarch64.app.tar.gz" release-assets/SHA256SUMS.txt
 )
 ```
@@ -129,4 +129,4 @@ To refresh an existing release after replacing assets, re-upload with `gh releas
 - [ ] CI or `verify_local_mac.sh --build-app` passed on the release commit.
 - [ ] Remote tag points to the release commit.
 - [ ] Release contains the DMG, app tarball, `SHA256SUMS.txt`, and both `xattr` commands (`--prerelease` set only for prerelease tags).
-- [ ] `gh repo view iF2007/folio-mac --json isPrivate` returns `isPrivate: true`.
+- [ ] `gh repo view windowsxd7/folio-mac --json isPrivate` returns `isPrivate: true`.

@@ -9,7 +9,7 @@
 **[English](README.md) | [简体中文](README.zh-CN.md)**
 
 <p>
-  <a href="https://github.com/iF2007/folio-mac/releases">
+  <a href="https://github.com/windowsxd7/folio-mac/releases">
     <img alt="Release" src="https://img.shields.io/badge/release-v0.2.0-2563EB?style=for-the-badge&logo=github&logoColor=white" />
   </a>
   <img alt="离线与在线 OCR" src="https://img.shields.io/badge/OCR-%E7%A6%BB%E7%BA%BF_%26_%E5%9C%A8%E7%BA%BF-059669?style=for-the-badge" />
@@ -27,7 +27,7 @@
   <img alt="MCP 只读服务" src="https://img.shields.io/badge/MCP-%E6%9C%AC%E6%9C%BA%E5%8F%AA%E8%AF%BB-7C3AED?style=flat-square" />
 </p>
 
-[下载发布包](https://github.com/iF2007/folio-mac/releases) · [OCR 基准测试](docs/OCR_BENCHMARK.md) · [项目架构](PROJECT.md) · [打包发布指南](docs/RELEASE.md) · [从源码构建](#从源码构建)
+[下载发布包](https://github.com/windowsxd7/folio-mac/releases) · [OCR 基准测试](docs/OCR_BENCHMARK.md) · [项目架构](PROJECT.md) · [打包发布指南](docs/RELEASE.md) · [从源码构建](#从源码构建)
 
 </div>
 
@@ -102,7 +102,7 @@ Folio 运行在搭载 Apple 芯片的 Mac 上（macOS 14 及以上，建议 16 G
 
 ## 安装
 
-1. 前往 [GitHub Releases](https://github.com/iF2007/folio-mac/releases) 将 `Folio_v0.2.0_aarch64.dmg`（或 `Folio_v0.2.0_aarch64.app.tar.gz`）和 `SHA256SUMS.txt` 下载到同一目录。
+1. 前往 [GitHub Releases](https://github.com/windowsxd7/folio-mac/releases) 将 `Folio_v0.2.0_aarch64.dmg`（或 `Folio_v0.2.0_aarch64.app.tar.gz`）和 `SHA256SUMS.txt` 下载到同一目录。
 2. 校验文件 SHA-256。
 
 	```bash

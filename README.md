@@ -9,7 +9,7 @@ Extract text, tables, and formulas from documents offline with OvisOCR 3.0, Mine
 **[English](README.md) | [简体中文](README.zh-CN.md)**
 
 <p>
-  <a href="https://github.com/iF2007/folio-mac/releases">
+  <a href="https://github.com/windowsxd7/folio-mac/releases">
     <img alt="Release" src="https://img.shields.io/badge/release-v0.2.0-2563EB?style=for-the-badge&logo=github&logoColor=white" />
   </a>
   <img alt="Offline and Online OCR" src="https://img.shields.io/badge/OCR-Offline_%26_Online-059669?style=for-the-badge" />
@@ -27,7 +27,7 @@ Extract text, tables, and formulas from documents offline with OvisOCR 3.0, Mine
   <img alt="MCP Read-Only" src="https://img.shields.io/badge/MCP-Read--Only-7C3AED?style=flat-square" />
 </p>
 
-[Releases](https://github.com/iF2007/folio-mac/releases) · [OCR benchmark](docs/OCR_BENCHMARK.md) · [Architecture](PROJECT.md) · [Release runbook](docs/RELEASE.md) · [Build from source](#build-from-source)
+[Releases](https://github.com/windowsxd7/folio-mac/releases) · [OCR benchmark](docs/OCR_BENCHMARK.md) · [Architecture](PROJECT.md) · [Release runbook](docs/RELEASE.md) · [Build from source](#build-from-source)
 
 </div>
 
@@ -102,7 +102,7 @@ In **Engines & Providers**, each entry uses a status dot and matching pill badge
 
 ## Install
 
-1. Download `Folio_v0.2.0_aarch64.dmg` (or `Folio_v0.2.0_aarch64.app.tar.gz`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/iF2007/folio-mac/releases) into the same folder.
+1. Download `Folio_v0.2.0_aarch64.dmg` (or `Folio_v0.2.0_aarch64.app.tar.gz`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/windowsxd7/folio-mac/releases) into the same folder.
 2. Verify the SHA-256 checksum.
 
 	```bash

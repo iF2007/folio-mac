@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::core::http::{HttpClient, HttpError, HttpRequest};
 
-pub const DEFAULT_GITHUB_REPO: &str = "iF2007/folio-mac";
+pub const DEFAULT_GITHUB_REPO: &str = "windowsxd7/folio-mac";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(12);
 const ASSET_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MAX_CHECKSUM_BYTES: usize = 64 * 1024;
@@ -537,29 +537,29 @@ mod tests {
                 "prerelease": true,
                 "name": "Alpha 10",
                 "body": "notes",
-                "html_url": "https://github.com/iF2007/folio-mac/releases/tag/v0.1.1-alpha.10",
+                "html_url": "https://github.com/windowsxd7/folio-mac/releases/tag/v0.1.1-alpha.10",
                 "published_at": "2026-12-29T00:00:00Z",
                 "assets": [
                     {
                         "name": "Folio_x86_64.app.tar.gz",
-                        "browser_download_url": "https://github.com/iF2007/folio-mac/releases/download/v0.1.1-alpha.10/Folio_x86_64.app.tar.gz",
+                        "browser_download_url": "https://github.com/windowsxd7/folio-mac/releases/download/v0.1.1-alpha.10/Folio_x86_64.app.tar.gz",
                         "size": 100
                     },
                     {
                         "name": "Folio_aarch64.app.tar.gz",
-                        "url": "https://api.github.com/repos/iF2007/folio-mac/releases/assets/2",
-                        "browser_download_url": "https://github.com/iF2007/folio-mac/releases/download/v0.1.1-alpha.10/Folio_aarch64.app.tar.gz",
+                        "url": "https://api.github.com/repos/windowsxd7/folio-mac/releases/assets/2",
+                        "browser_download_url": "https://github.com/windowsxd7/folio-mac/releases/download/v0.1.1-alpha.10/Folio_aarch64.app.tar.gz",
                         "size": 200
                     },
                     {
                         "name": "Folio_aarch64.dmg",
-                        "browser_download_url": "https://github.com/iF2007/folio-mac/releases/download/v0.1.1-alpha.10/Folio_aarch64.dmg",
+                        "browser_download_url": "https://github.com/windowsxd7/folio-mac/releases/download/v0.1.1-alpha.10/Folio_aarch64.dmg",
                         "size": 300
                     },
                     {
                         "name": "SHA256SUMS.txt",
-                        "url": "https://api.github.com/repos/iF2007/folio-mac/releases/assets/4",
-                        "browser_download_url": "https://github.com/iF2007/folio-mac/releases/download/v0.1.1-alpha.10/SHA256SUMS.txt",
+                        "url": "https://api.github.com/repos/windowsxd7/folio-mac/releases/assets/4",
+                        "browser_download_url": "https://github.com/windowsxd7/folio-mac/releases/download/v0.1.1-alpha.10/SHA256SUMS.txt",
                         "size": 64
                     }
                 ]
@@ -590,11 +590,11 @@ mod tests {
             .ends_with("Folio_aarch64.dmg"));
         assert_eq!(
             res.tarball_url.as_deref(),
-            Some("https://api.github.com/repos/iF2007/folio-mac/releases/assets/2")
+            Some("https://api.github.com/repos/windowsxd7/folio-mac/releases/assets/2")
         );
         assert_eq!(
             res.checksums_url.as_deref(),
-            Some("https://api.github.com/repos/iF2007/folio-mac/releases/assets/4")
+            Some("https://api.github.com/repos/windowsxd7/folio-mac/releases/assets/4")
         );
 
         let same = select_latest_release(&releases, "0.1.1-alpha.10", DEFAULT_GITHUB_REPO).unwrap();
@@ -633,11 +633,11 @@ mod tests {
     fn validate_github_release_url_enforces_trusted_hosts_and_repo() {
         let repo = DEFAULT_GITHUB_REPO;
         for ok in [
-            "https://github.com/iF2007/folio-mac/releases/download/v0.1.1/Folio.app.tar.gz",
-            "https://github.com/iF2007/folio-mac/releases/tag/v0.1.1",
+            "https://github.com/windowsxd7/folio-mac/releases/download/v0.1.1/Folio.app.tar.gz",
+            "https://github.com/windowsxd7/folio-mac/releases/tag/v0.1.1",
             "https://objects.githubusercontent.com/github-production-release-asset/123",
             "https://release-assets.githubusercontent.com/assets/abc",
-            "https://api.github.com/repos/iF2007/folio-mac/releases/assets/99",
+            "https://api.github.com/repos/windowsxd7/folio-mac/releases/assets/99",
         ] {
             assert!(
                 validate_github_release_url(ok, repo).is_ok(),
@@ -645,13 +645,13 @@ mod tests {
             );
         }
         for bad in [
-            "http://github.com/iF2007/folio-mac/releases/download/v0.1.1/a.tar.gz",
+            "http://github.com/windowsxd7/folio-mac/releases/download/v0.1.1/a.tar.gz",
             "https://github.com/evil/folio-mac/releases/download/v0.1.1/a.tar.gz",
-            "https://github.com/iF2007/folio-mac/blob/main/a.tar.gz",
+            "https://github.com/windowsxd7/folio-mac/blob/main/a.tar.gz",
             "https://api.github.com/repos/evil/folio-mac/releases/assets/1",
             "https://evil.example.com/objects.githubusercontent.com/a",
-            "https://user:pass@github.com/iF2007/folio-mac/releases/tag/v1",
-            "https://github.com:8443/iF2007/folio-mac/releases/tag/v1",
+            "https://user:pass@github.com/windowsxd7/folio-mac/releases/tag/v1",
+            "https://github.com:8443/windowsxd7/folio-mac/releases/tag/v1",
         ] {
             assert!(
                 validate_github_release_url(bad, repo).is_err(),
