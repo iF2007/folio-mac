@@ -337,7 +337,7 @@ async fn await_cloud_fallback_consent(
     http: &HttpClient,
 ) -> Result<(), &'static str> {
     if !response.await.unwrap_or(false) {
-        return Err("已取消本次请求");
+        return Err("FOLIO_CANCELLED");
     }
     if http.is_offline_locked() {
         return Err("严格离线锁已开启，已阻止本次云端请求。");
@@ -1260,6 +1260,8 @@ async fn render_page_for_vlm(
     crop: bool,
     recognize_vision: bool,
 ) -> Result<VlmPageImage, String> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = (crop, recognize_vision);
     if b.file_format != "pdf" {
         check_size(
             Path::new(&b.file_path),
@@ -2013,6 +2015,8 @@ async fn parse_via_provider(
             crop,
             vision,
         } = render_page_for_vlm(st, b, page, vp.default_dpi, edge, true, shared_vision).await?;
+        #[cfg(not(target_os = "macos"))]
+        let _ = vision;
         #[cfg(target_os = "macos")]
         {
             let (id, im) = (&b.id, Arc::clone(&img));
@@ -2122,7 +2126,7 @@ async fn parse_via_provider(
             parse_mineru(st, &drv, m_req, local, manual, adv, cancel.clone()).await?;
         doc.pages
             .retain(|p| p.page_idx == if local { page } else { 0 });
-        ensure(!doc.pages.is_empty(), "矿工 OCR 响应未包含目标页。")?;
+        ensure(!doc.pages.is_empty(), "MinerU OCR 响应未包含目标页。")?;
         ensure(!cancel.is_cancelled(), OcrError::Canceled.to_string())?;
         persist_extracted_images(&st.asset_root, &b.id, &mut doc.pages, ext.images).await?;
         doc.tier = used;
@@ -2618,42 +2622,6 @@ pub async fn delete_conversation(
         .map_err(to_err)
 }
 
-async fn try_embed_query(
-    st: &AppState,
-    db: &DbHandle,
-    s: &AppSettings,
-    query: &str,
-) -> Option<(Vec<f32>, EmbeddingSpace)> {
-    let r = find_enabled_route(s, CapabilityId::Embedding)?;
-    let (pid, mid) = (r.provider_id.as_deref()?, r.model_id.as_deref()?);
-    let spaces = db.list_embedding_spaces().await.ok()?;
-    let (_, dim, space_version, _) = spaces.into_iter().find(|(m, _, _, c)| m == mid && *c > 0)?;
-    let (p, k, ov) = resolve_provider_and_key(st, s, pid).await.ok()?;
-    let emb = llm_gw(p, k, ov.as_ref())
-        .embed(mid, &[query.into()], &st.http)
-        .await;
-    let v = emb
-        .map_err(|e| tracing::warn!(error = %e, "查询向量化失败，回退至 FTS5/trigram 检索"))
-        .ok()?
-        .into_iter()
-        .next()?;
-    if v.len() as u32 != dim {
-        tracing::warn!(
-            actual = v.len(),
-            expected = dim,
-            "查询向量维度与索引不一致，回退至 FTS5/trigram 检索"
-        );
-        return None;
-    }
-    Some((
-        v,
-        EmbeddingSpace {
-            model_id: mid.into(),
-            dim,
-            space_version,
-        },
-    ))
-}
 async fn resolve_reranker(st: &AppState, s: &AppSettings) -> Option<ResolvedGen> {
     let r = find_enabled_route(s, CapabilityId::Reranker)?;
     let pid = non_empty_owned(r.provider_id.as_deref())?;
@@ -2700,12 +2668,188 @@ fn apply_rerank_and_renumber(
     res
 }
 
+fn is_english_locale(locale: &str) -> bool {
+    locale.trim().to_ascii_lowercase().starts_with("en")
+}
+
+fn build_companion_system_prompt(locale: &str, citations: &[CitationCandidate]) -> String {
+    if is_english_locale(locale) {
+        if citations.is_empty() {
+            return "You are an academic reading companion. Answer concisely and accurately; no relevant source passages were retrieved, so state that clearly.".into();
+        }
+        let body = citations
+            .iter()
+            .map(|c| format!("[{}] (p. {}) {}", c.ref_id, c.page_idx + 1, c.snippet))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        return format!(
+            "You are an academic reading companion. Answer strictly from the source passages below and cite them with [n] markers at the end of relevant sentences (never invent citation numbers):\n\n{body}"
+        );
+    }
+    if citations.is_empty() {
+        "你是学术阅读伴读助手。回答简明准确；当前未检索到相关原文片段，请明确说明。".into()
+    } else {
+        format!(
+            "你是学术阅读伴读助手。仅依据下列原文片段回答，并在句末使用 [n] 标注对应引用编号（禁止编造编号）：\n\n{}",
+            citations
+                .iter()
+                .map(|c| format!("[{}] (第 {} 页) {}", c.ref_id, c.page_idx + 1, c.snippet))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        )
+    }
+}
+
+fn build_companion_user_prompt(locale: &str, question: &str, selected: Option<&str>) -> String {
+    selected.map_or_else(
+        || question.to_string(),
+        |x| {
+            if is_english_locale(locale) {
+                format!("Selected text:\n{x}\n\nQuestion: {question}")
+            } else {
+                format!("选中原文：\n{x}\n\n问题：{question}")
+            }
+        },
+    )
+}
+
+fn register_companion_cancel(
+    cancels: &Arc<Mutex<HashMap<String, Arc<CancellationToken>>>>,
+    request_id: Option<&str>,
+) -> (Arc<CancellationToken>, Option<SlotGuard>) {
+    let cancel = Arc::new(CancellationToken::new());
+    let guard = request_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|rid| {
+            let key = rid.to_string();
+            let _ = lock_unpoison(cancels)
+                .insert(key.clone(), Arc::clone(&cancel))
+                .map(|prev| prev.cancel());
+            SlotGuard::map_remove_if_same(Arc::clone(cancels), key, Arc::clone(&cancel))
+        });
+    (cancel, guard)
+}
+
+fn cancel_companion_by_id(
+    cancels: &Arc<Mutex<HashMap<String, Arc<CancellationToken>>>>,
+    request_id: &str,
+) -> bool {
+    let tok = lock_unpoison(cancels).get(request_id.trim()).cloned();
+    if let Some(t) = tok {
+        t.cancel();
+        true
+    } else {
+        false
+    }
+}
+
+struct CompanionPersistCtx {
+    citation_validation_enabled: bool,
+    citations: Vec<CitationCandidate>,
+    existing: Option<ConversationRecord>,
+    conversation_id: String,
+    book_id: Option<String>,
+    pid: String,
+    question: String,
+    sel: Option<String>,
+}
+
+async fn finish_companion_reply_and_persist(
+    db: &DbHandle,
+    cancel: &CancellationToken,
+    ctx: CompanionPersistCtx,
+    resp: ChatResponse,
+) -> Result<CompanionReply, String> {
+    if cancel.is_cancelled() {
+        return Err("FOLIO_CANCELLED".into());
+    }
+    let val = if ctx.citation_validation_enabled {
+        let valid: HashSet<_> = ctx.citations.iter().map(|c| c.ref_id).collect();
+        validate_citations(&resp.content, &valid)
+    } else {
+        CitationValidationResult {
+            sanitized_text: resp.content.clone(),
+            valid_refs: Vec::new(),
+            invalid_refs: Vec::new(),
+        }
+    };
+    let now = unix_now_ms();
+    let short_q = || ctx.question.chars().take(40).collect();
+    let (title, created_at) = ctx
+        .existing
+        .map_or_else(|| (short_q(), now), |p| (p.title, p.created_at));
+    let conv = ConversationRecord {
+        id: ctx.conversation_id.clone(),
+        book_id: ctx.book_id,
+        title,
+        provider_id: Some(ctx.pid),
+        model_id: Some(resp.model.clone()),
+        created_at,
+        updated_at: now,
+    };
+    // Re-check immediately before persisting so end-of-stream cancels leave 0 DB rows.
+    if cancel.is_cancelled() {
+        return Err("FOLIO_CANCELLED".into());
+    }
+    db.upsert_conversation(conv).await.map_err(to_err)?;
+    let conversation_id = ctx.conversation_id;
+    let mk = |role: &str, content, selected_text, reasoning_content, cites: &str, created_at| {
+        MessageRecord {
+            id: format!("msg_{}", new_uuid()),
+            conversation_id: conversation_id.clone(),
+            role: role.into(),
+            content,
+            selected_text,
+            reasoning_content,
+            citations_json: cites.into(),
+            created_at,
+        }
+    };
+    let um = mk("user", ctx.question, ctx.sel, None, "[]", now);
+    db.insert_message(um)
+        .await
+        .map_err(ec("保存用户消息失败"))?;
+    let cj = serde_json::to_string(&ctx.citations).unwrap_or_else(|_| "[]".into());
+    let (content, reasoning_content) = (val.sanitized_text, resp.reasoning_content);
+    let am = mk(
+        "assistant",
+        content.clone(),
+        None,
+        reasoning_content.clone(),
+        &cj,
+        now + 1,
+    );
+    let message_id = am.id.clone();
+    db.insert_message(am)
+        .await
+        .map_err(ec("保存助手回复失败"))?;
+    let (valid_refs, invalid_refs, model) = (val.valid_refs, val.invalid_refs, resp.model);
+    Ok(CompanionReply {
+        conversation_id,
+        message_id,
+        content,
+        reasoning_content,
+        citations: ctx.citations,
+        valid_refs,
+        invalid_refs,
+        model,
+    })
+}
+
+#[tauri::command]
+pub fn cancel_companion(state: State<'_, AppState>, request_id: String) -> bool {
+    cancel_companion_by_id(&state.companion_cancels, &request_id)
+}
+
 #[tauri::command]
 pub async fn ask_companion(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     args: AskCompanionArgs,
 ) -> Result<CompanionReply, String> {
+    let (cancel, _cancel_guard) =
+        register_companion_cancel(&state.companion_cancels, args.request_id.as_deref());
     let db = state.db_handle().await?;
     let s = load_app_settings(&state).await?;
     let has_img = args.image_base64.as_deref().is_some_and(|x| !x.is_empty());
@@ -2725,6 +2869,9 @@ pub async fn ask_companion(
         GenerationUse::Request(Some(&app)),
     )
     .await?;
+    if cancel.is_cancelled() {
+        return Err("FOLIO_CANCELLED".into());
+    }
     let err = "尚未配置对话模型或密钥，请前往「设置 → 服务与模型」配置。";
     let ResolvedGen(profile, api_key, prov_ov, model_id) = tgt.ok_or(err)?;
     let pid = profile.id.clone();
@@ -2745,13 +2892,14 @@ pub async fn ask_companion(
         }
         _ => args.question.clone(),
     };
-    let emb = try_embed_query(&state, &db, &s, &q).await;
     let rr = resolve_reranker(&state, &s).await;
-    let emb_ref = emb.as_ref().map(|(v, sp)| (v.as_slice(), sp));
     let k = if rr.is_some() { 18 } else { top_k };
-    let raw = hybrid_retrieve(&db, args.book_id.clone(), &q, emb_ref, k)
+    let raw = hybrid_retrieve(&db, args.book_id.clone(), &q, k)
         .await
         .map_err(to_err)?;
+    if cancel.is_cancelled() {
+        return Err("FOLIO_CANCELLED".into());
+    }
     let items = if let Some(ResolvedGen(rp, rk, rov, rm)) = rr.filter(|_| raw.len() > 1) {
         let rpid = rp.id.clone();
         let docs: Vec<_> = raw.iter().map(|c| c.snippet.clone()).collect();
@@ -2767,11 +2915,7 @@ pub async fn ask_companion(
         .get_conversation(conversation_id.clone())
         .await
         .map_err(to_err)?;
-    let sys = if citations.is_empty() {
-        "你是学术阅读伴读助手。回答简明准确；当前未检索到相关原文片段，请明确说明。".into()
-    } else {
-        format!("你是学术阅读伴读助手。仅依据下列原文片段回答，并在句末使用 [n] 标注对应引用编号（禁止编造编号）：\n\n{}", citations.iter().map(|c| format!("[{}] (第 {} 页) {}", c.ref_id, c.page_idx + 1, c.snippet)).collect::<Vec<_>>().join("\n\n"))
-    };
+    let sys = build_companion_system_prompt(&s.locale, &citations);
     let mut msgs = vec![ChatMessage::text(ChatRole::System, sys)];
     if existing.is_some() {
         let h = db
@@ -2787,10 +2931,7 @@ pub async fn ask_companion(
             msgs.push(ChatMessage::text(role, m.content.clone()));
         }
     }
-    let prompt = sel.map_or_else(
-        || args.question.clone(),
-        |x| format!("选中原文：\n{x}\n\n问题：{}", args.question),
-    );
+    let prompt = build_companion_user_prompt(&s.locale, &args.question, sel);
     msgs.push(match (args.image_base64, args.image_media_type) {
         (Some(i), Some(mt)) if !i.is_empty() => ChatMessage::user_with_image(prompt, mt, i),
         _ => ChatMessage::text(ChatRole::User, prompt),
@@ -2801,6 +2942,9 @@ pub async fn ask_companion(
     req.clear_thinking = ov.and_then(|o| o.clear_thinking_enabled);
     req.provider_pin = ov.and_then(|o| o.provider_pin.clone());
     req.reasoning_level = resolve_effective_reasoning_level(req.thinking, ov);
+    if cancel.is_cancelled() {
+        return Err("FOLIO_CANCELLED".into());
+    }
     let (tx, mut rx) = mpsc::channel::<StreamEvent>(64);
     let (cid, fpid, request_id) = (conversation_id.clone(), pid.clone(), args.request_id);
     let fwd = tokio::spawn(async move {
@@ -2827,82 +2971,29 @@ pub async fn ask_companion(
     });
     let gw = llm_gw(profile, api_key, prov_ov.as_ref());
     let res = gw
-        .stream_chat(req, &state.http, tx, CancellationToken::new())
+        .stream_chat(req, &state.http, tx, (*cancel).clone())
         .await;
     let _ = fwd.await;
+    if cancel.is_cancelled() || matches!(res, Err(LlmError::Canceled)) {
+        return Err("FOLIO_CANCELLED".into());
+    }
     let resp = res.map_err(|e| localize_model_runtime_error(&pid, provider_kind, e))?;
-    let val = if s.service_hub.citation_validation_enabled {
-        let valid: HashSet<_> = citations.iter().map(|c| c.ref_id).collect();
-        validate_citations(&resp.content, &valid)
-    } else {
-        CitationValidationResult {
-            sanitized_text: resp.content.clone(),
-            valid_refs: Vec::new(),
-            invalid_refs: Vec::new(),
-        }
-    };
-    let now = unix_now_ms();
-    let short_q = || args.question.chars().take(40).collect();
-    let (title, created_at) =
-        existing.map_or_else(|| (short_q(), now), |p| (p.title, p.created_at));
-    let conv = ConversationRecord {
-        id: conversation_id.clone(),
-        book_id: args.book_id,
-        title,
-        provider_id: Some(pid),
-        model_id: Some(resp.model.clone()),
-        created_at,
-        updated_at: now,
-    };
-    db.upsert_conversation(conv).await.map_err(to_err)?;
-    let mk = |role: &str, content, selected_text, reasoning_content, cites: &str, created_at| {
-        MessageRecord {
-            id: format!("msg_{}", new_uuid()),
-            conversation_id: conversation_id.clone(),
-            role: role.into(),
-            content,
-            selected_text,
-            reasoning_content,
-            citations_json: cites.into(),
-            created_at,
-        }
-    };
-    let um = mk(
-        "user",
-        args.question,
-        sel.map(str::to_string),
-        None,
-        "[]",
-        now,
-    );
-    db.insert_message(um)
-        .await
-        .map_err(ec("保存用户消息失败"))?;
-    let cj = serde_json::to_string(&citations).unwrap_or_else(|_| "[]".into());
-    let (content, reasoning_content) = (val.sanitized_text, resp.reasoning_content);
-    let am = mk(
-        "assistant",
-        content.clone(),
-        None,
-        reasoning_content.clone(),
-        &cj,
-        now + 1,
-    );
-    let message_id = am.id.clone();
-    db.insert_message(am)
-        .await
-        .map_err(ec("保存助手回复失败"))?;
-    let (valid_refs, invalid_refs, model) = (val.valid_refs, val.invalid_refs, resp.model);
-    Ok(CompanionReply {
-        conversation_id,
-        message_id,
-        content,
-        reasoning_content,
-        citations,
-        valid_refs,
-        invalid_refs,
-        model,
-    })
+    finish_companion_reply_and_persist(
+        &db,
+        &cancel,
+        CompanionPersistCtx {
+            citation_validation_enabled: s.service_hub.citation_validation_enabled,
+            citations,
+            existing,
+            conversation_id,
+            book_id: args.book_id,
+            pid,
+            question: args.question,
+            sel: sel.map(str::to_string),
+        },
+        resp,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -3198,17 +3289,6 @@ pub async fn lookup_word_inner(st: &AppState, word: &str) -> Result<Option<DictL
     }).await
 }
 
-#[tauri::command]
-pub fn parse_benchmark_log(raw_log: String) -> Vec<StageTiming> {
-    parse_mineru_profile_stages(&raw_log)
-}
-#[tauri::command]
-pub fn compare_benchmark_reports(
-    reports: Vec<BackendBenchmarkReport>,
-    safe_limit_mb: Option<u32>,
-) -> BenchmarkComparison {
-    compare_backends(reports, safe_limit_mb.unwrap_or(DEFAULT_APP_SAFE_LIMIT_MB))
-}
 #[tauri::command]
 pub async fn export_backup(
     state: State<'_, AppState>,
@@ -3533,7 +3613,37 @@ where
         let _ = std::fs::remove_dir_all(&sc);
     })
     .await;
-    let restored: Option<AppSettings> = read_json_setting(&reopened, SETTINGS_DB_KEY).await;
+    let restored: Option<AppSettings> =
+        match read_json_setting::<serde_json::Value>(&reopened, SETTINGS_DB_KEY).await {
+            Some(mut val) => {
+                let scrubbed = scrub_legacy_postprocess_json(&mut val);
+                match serde_json::from_value::<AppSettings>(val) {
+                    Ok(s) => {
+                        if scrubbed {
+                            if let Ok(json) = serde_json::to_string(&s) {
+                                if let Err(err) =
+                                    reopened.set_setting(SETTINGS_DB_KEY.into(), json).await
+                                {
+                                    tracing::warn!(
+                                        error = %err,
+                                        "恢复备份后回写已清洗的旧版设置失败"
+                                    );
+                                }
+                            }
+                        }
+                        Some(s)
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "恢复备份后的设置 JSON 解析失败，回退为默认运行时策略"
+                        );
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
     if let Some(ref s) = restored {
         st.http.set_offline_lock(s.service_hub.offline_lock);
         if s.service_hub.offline_lock {
@@ -3723,7 +3833,7 @@ mod tests {
         tx.send(false).unwrap();
         assert_eq!(
             await_cloud_fallback_consent(rx, &http).await,
-            Err("已取消本次请求")
+            Err("FOLIO_CANCELLED")
         );
 
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -4609,24 +4719,26 @@ mod tests {
             updated_at: 1,
         };
         db.upsert_book(book.clone()).await.unwrap();
-        db.replace_page_blocks(
+        db.replace_book_blocks_batch(
             book.id.clone(),
-            0,
-            vec![ParsedBlockRow {
-                id: "bk_epub_cached-epub-0".into(),
-                book_id: book.id.clone(),
-                page_idx: 0,
-                block_index: 0,
-                block_type: "paragraph".into(),
-                bbox_json: "{}".into(),
-                tokenized_text: "chapter one".into(),
-                text: "Chapter One".into(),
-                content_html: Some("<p>Chapter One</p>".into()),
-                latex: None,
-                image_path: None,
-                level: Some(1),
-                rotation_deg: 0.0,
-            }],
+            vec![(
+                0,
+                vec![ParsedBlockRow {
+                    id: "bk_epub_cached-epub-0".into(),
+                    book_id: book.id.clone(),
+                    page_idx: 0,
+                    block_index: 0,
+                    block_type: "paragraph".into(),
+                    bbox_json: "{}".into(),
+                    tokenized_text: "chapter one".into(),
+                    text: "Chapter One".into(),
+                    content_html: Some("<p>Chapter One</p>".into()),
+                    latex: None,
+                    image_path: None,
+                    level: Some(1),
+                    rotation_deg: 0.0,
+                }],
+            )],
         )
         .await
         .unwrap();
@@ -4900,24 +5012,26 @@ mod tests {
         state.scheduler.cancel_book(&rec.id);
         let jobs_before = state.scheduler.list_jobs().len();
         let db = state.db_handle().await.unwrap();
-        db.replace_page_blocks(
+        db.replace_book_blocks_batch(
             rec.id.clone(),
-            0,
-            vec![ParsedBlockRow {
-                id: format!("{}-p0-b0", rec.id),
-                book_id: rec.id.clone(),
-                page_idx: 0,
-                block_index: 0,
-                block_type: "paragraph".into(),
-                bbox_json: "{}".into(),
-                tokenized_text: "indexed text".into(),
-                text: "indexed text".into(),
-                content_html: None,
-                latex: None,
-                image_path: None,
-                level: None,
-                rotation_deg: 0.0,
-            }],
+            vec![(
+                0,
+                vec![ParsedBlockRow {
+                    id: format!("{}-p0-b0", rec.id),
+                    book_id: rec.id.clone(),
+                    page_idx: 0,
+                    block_index: 0,
+                    block_type: "paragraph".into(),
+                    bbox_json: "{}".into(),
+                    tokenized_text: "indexed text".into(),
+                    text: "indexed text".into(),
+                    content_html: None,
+                    latex: None,
+                    image_path: None,
+                    level: None,
+                    rotation_deg: 0.0,
+                }],
+            )],
         )
         .await
         .unwrap();
@@ -5825,7 +5939,7 @@ mod tests {
                     .as_array()
                     .and_then(|arr| arr.iter().find_map(|v| v.as_str()))
                 {
-                    let hits = hybrid_retrieve(&db, Some(book.id.clone()), term, None, 5)
+                    let hits = hybrid_retrieve(&db, Some(book.id.clone()), term, 5)
                         .await
                         .map_err(|e| e.to_string())?;
                     assert!(
@@ -6006,6 +6120,236 @@ mod tests {
 
         std::fs::write(&out_path, serde_json::to_string_pretty(&records).unwrap()).unwrap();
         super::super::shutdown_app_state(&state).await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn companion_cancel_leaves_zero_db_rows_and_clears_map() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("b2_cancel_{}", new_uuid()));
+        let state =
+            crate::commands::tests::build_isolated_test_state(&dir, Arc::new(FallbackPdfBackend));
+        let db = state.db_handle().await.unwrap();
+
+        // 1) Unknown request_id returns false.
+        assert!(!cancel_companion_by_id(&state.companion_cancels, "missing"));
+
+        // 2) Mid-stream / end-of-stream cancel via companion_cancels leaves 0 DB rows & empties map.
+        for req_id in ["req-mid", "req-end"] {
+            let (cancel, guard) = register_companion_cancel(&state.companion_cancels, Some(req_id));
+            assert!(cancel_companion_by_id(&state.companion_cancels, req_id));
+            assert!(cancel.is_cancelled());
+
+            let res = finish_companion_reply_and_persist(
+                &db,
+                &cancel,
+                CompanionPersistCtx {
+                    citation_validation_enabled: true,
+                    citations: Vec::new(),
+                    existing: None,
+                    conversation_id: format!("conv_{req_id}"),
+                    book_id: None,
+                    pid: "openai".into(),
+                    question: "hello".into(),
+                    sel: None,
+                },
+                ChatResponse {
+                    content: "should never persist".into(),
+                    reasoning_content: None,
+                    model: "gpt-test".into(),
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                },
+            )
+            .await;
+            assert_eq!(res.unwrap_err(), "FOLIO_CANCELLED");
+            drop(guard);
+            assert!(
+                state.companion_cancels.lock().unwrap().is_empty(),
+                "companion_cancels must be empty after SlotGuard drop for {req_id}"
+            );
+        }
+
+        // 3) Replacing a request_id cancels older token and stale guard preserves newer entry.
+        let (older, old_guard) =
+            register_companion_cancel(&state.companion_cancels, Some("req-same"));
+        let (newer, new_guard) =
+            register_companion_cancel(&state.companion_cancels, Some("req-same"));
+        assert!(older.is_cancelled());
+        assert!(!newer.is_cancelled());
+        drop(old_guard);
+        assert_eq!(state.companion_cancels.lock().unwrap().len(), 1);
+        drop(new_guard);
+        assert!(state.companion_cancels.lock().unwrap().is_empty());
+
+        assert!(db.list_conversations(None).await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn companion_prompt_respects_english_locale() {
+        let is_han = |c: char| {
+            matches!(
+                c as u32,
+                0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+            )
+        };
+        let en_empty = build_companion_system_prompt("en", &[]);
+        assert!(
+            !en_empty.chars().any(is_han),
+            "en empty system prompt contained Han chars: {en_empty}"
+        );
+
+        let cites = vec![CitationCandidate {
+            ref_id: 1,
+            block_id: "b1".into(),
+            book_id: "bk1".into(),
+            page_idx: 2,
+            snippet: "Attention is all you need.".into(),
+            bbox_json: "{}".into(),
+            score: 1.0,
+        }];
+        let en_with_cites = build_companion_system_prompt("en-US", &cites);
+        assert!(en_with_cites.contains("[1] (p. 3)"));
+        assert!(
+            !en_with_cites.chars().any(is_han),
+            "en cited system prompt contained Han chars: {en_with_cites}"
+        );
+
+        let en_user = build_companion_user_prompt("en", "Explain?", Some("Quoted excerpt."));
+        assert!(en_user.starts_with("Selected text:\n"));
+        assert!(!en_user.chars().any(is_han));
+
+        let zh_with_cites = build_companion_system_prompt("zh-CN", &cites);
+        assert!(zh_with_cites.contains("(第 3 页)"));
+    }
+
+    #[tokio::test]
+    async fn restore_backup_scrubs_v020_postprocess_and_enforces_runtime_settings() {
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("restore_v020_postprocess_{}", new_uuid()));
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        // 1) Build a real backup ZIP containing v0.2.0 app_settings_v1 JSON with retired
+        //    "postprocess" in both service_hub.routes and custom_cloud_gateways[].capabilities,
+        //    alongside offline_lock: true, proxy.mode: "custom", and non-default prefs.
+        let src_spy = Arc::new(SpyPdfBackend {
+            close_all_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let src_state = build_test_app_state(&src_dir, src_spy);
+        let mut legacy_json = serde_json::to_value(default_app_settings()).unwrap();
+        let expected_route_count = legacy_json["service_hub"]["routes"]
+            .as_array()
+            .unwrap()
+            .len();
+        legacy_json["locale"] = serde_json::json!("en");
+        legacy_json["typography"]["font_size_px"] = serde_json::json!(21);
+        legacy_json["service_hub"]["offline_lock"] = serde_json::json!(true);
+        legacy_json["proxy"] = serde_json::json!({
+            "mode": "custom",
+            "protocol": "http",
+            "host": "127.0.0.1",
+            "port": 8899
+        });
+        legacy_json["service_hub"]["routes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "capability": "postprocess",
+                "enabled": false,
+                "target": "disabled",
+                "provider_id": null,
+                "model_id": null,
+                "fallback_policy": "never_escalate_to_cloud"
+            }));
+        legacy_json["service_hub"]["custom_cloud_gateways"] = serde_json::json!([
+            {
+                "id": "custom_cloud_v020",
+                "name": "Legacy V020 GW",
+                "protocol": "openai_compat",
+                "base_url": "https://example.com/v1",
+                "capabilities": ["chat", "postprocess", "translation"],
+                "default_models": ["gpt-test"],
+                "notes": "kept",
+                "secret_key_id": "custom_cloud_v020_api_key"
+            }
+        ]);
+        let legacy_raw = serde_json::to_string(&legacy_json).unwrap();
+        assert!(
+            serde_json::from_str::<AppSettings>(&legacy_raw).is_err(),
+            "legacy v0.2.0 JSON must fail raw AppSettings deserialization"
+        );
+        let src_db = src_state.db_handle().await.unwrap();
+        src_db
+            .set_setting(SETTINGS_DB_KEY.into(), legacy_raw)
+            .await
+            .unwrap();
+        let backup_zip = root.join("v020_backup.zip");
+        export_backup_inner(&src_state, &backup_zip).await.unwrap();
+
+        // 2) Restore into a fresh session with offline_lock=false and System proxy.
+        let dst_spy = Arc::new(SpyPdfBackend {
+            close_all_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let dst_state = build_test_app_state(&dst_dir, dst_spy);
+        assert!(!dst_state.http.is_offline_locked());
+        assert_eq!(dst_state.http.proxy_config().mode, ProxyMode::System);
+
+        restore_backup_inner(&dst_state, &backup_zip).await.unwrap();
+
+        // 3) Live runtime policy must be enforced immediately without app restart or reload.
+        assert!(
+            dst_state.http.is_offline_locked(),
+            "restored offline_lock=true must be enforced immediately"
+        );
+        let live_proxy = dst_state.http.proxy_config();
+        assert_eq!(live_proxy.mode, ProxyMode::Custom);
+        assert_eq!(live_proxy.protocol, CustomProxyProtocol::Http);
+        assert_eq!(live_proxy.host, "127.0.0.1");
+        assert_eq!(live_proxy.port, 8899);
+        {
+            let mineru = dst_state.mineru.lock().await;
+            assert!(
+                mineru.config().offline_lock,
+                "apply_runtime_settings must propagate offline_lock to MinerU config"
+            );
+            assert_eq!(
+                mineru.config().proxy_env,
+                dst_state.http.subprocess_proxy_env(),
+                "apply_runtime_settings must propagate restored proxy env to MinerU config"
+            );
+        }
+
+        // 4) Restored DB row must be scrubbed and preserve all non-postprocess fields.
+        let dst_db = dst_state.db_handle().await.unwrap();
+        let persisted_raw = dst_db
+            .get_setting(SETTINGS_DB_KEY.into())
+            .await
+            .unwrap()
+            .expect("restored settings row present");
+        assert!(
+            !persisted_raw.contains("\"postprocess\""),
+            "restored DB settings must not retain postprocess: {persisted_raw}"
+        );
+        let parsed: AppSettings = serde_json::from_str(&persisted_raw).unwrap();
+        assert!(parsed.service_hub.offline_lock);
+        assert_eq!(parsed.proxy.mode, ProxyMode::Custom);
+        assert_eq!(parsed.proxy.host, "127.0.0.1");
+        assert_eq!(parsed.proxy.port, 8899);
+        assert_eq!(parsed.locale, "en");
+        assert_eq!(parsed.typography.font_size_px, 21);
+        assert_eq!(parsed.service_hub.routes.len(), expected_route_count);
+        assert_eq!(parsed.service_hub.custom_cloud_gateways.len(), 1);
+        assert_eq!(
+            parsed.service_hub.custom_cloud_gateways[0].capabilities,
+            vec![CapabilityId::Chat, CapabilityId::Translation]
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

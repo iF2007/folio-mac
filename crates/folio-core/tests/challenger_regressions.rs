@@ -1296,8 +1296,14 @@ async fn probe_db_v3_migration_idempotency_batch_atomicity_concurrency_and_panic
     // 1) Migration v4 idempotency across repeated opens + upgrade from v2
     {
         let db = DbHandle::open(&db_path).unwrap();
-        let migrations = db.applied_migrations().await.unwrap();
-        assert_eq!(migrations.len(), 4);
+        let mig_count: i64 = db
+            .call(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+                    .map_err(DbError::from)
+            })
+            .await
+            .unwrap();
+        assert_eq!(mig_count, 4);
         db.close().await;
 
         // Simulate a v2 database by dropping v3 indexes & removing schema_migrations v3+ rows
@@ -1315,9 +1321,19 @@ async fn probe_db_v3_migration_idempotency_batch_atomicity_concurrency_and_panic
         // Reopen: must upgrade v2 -> v4 cleanly and recreate all 3 indexes
         for _ in 0..3 {
             let reopened = DbHandle::open(&db_path).unwrap();
-            let migs = reopened.applied_migrations().await.unwrap();
-            assert_eq!(migs.len(), 4);
-            assert_eq!(migs.last().unwrap().version, 4);
+            let (mig_count, max_ver): (i64, i64) = reopened
+                .call(|conn| {
+                    conn.query_row(
+                        "SELECT COUNT(*), COALESCE(MAX(version), 0) FROM schema_migrations",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .map_err(DbError::from)
+                })
+                .await
+                .unwrap();
+            assert_eq!(mig_count, 4);
+            assert_eq!(max_ver, 4);
             let idxs: Vec<String> = reopened
                 .call(|conn| {
                     let mut st = conn.prepare(
@@ -1414,21 +1430,30 @@ async fn probe_db_v3_migration_idempotency_batch_atomicity_concurrency_and_panic
         .unwrap();
     assert_eq!(p0_rows.len(), 1);
     assert_eq!(p0_rows[0].id, "old-p0-b0");
-    let fts_old = db
-        .search_blocks_fts(Some("bk_atom".into()), "原始零页稳定文本".into(), 5)
+    let (fts_old_n, fts_new_n, tri_new_n): (i64, i64, i64) = db
+        .call(|conn| {
+            let fo = conn.query_row(
+                "SELECT COUNT(*) FROM blocks_fts f JOIN blocks b ON b.rowid = f.rowid WHERE blocks_fts MATCH ?1 AND b.book_id = ?2",
+                rusqlite::params!["原始零页稳定文本", "bk_atom"],
+                |r| r.get(0),
+            )?;
+            let fn_ = conn.query_row(
+                "SELECT COUNT(*) FROM blocks_fts f JOIN blocks b ON b.rowid = f.rowid WHERE blocks_fts MATCH ?1 AND b.book_id = ?2",
+                rusqlite::params!["不应被提交的新零页", "bk_atom"],
+                |r| r.get(0),
+            )?;
+            let tn = conn.query_row(
+                "SELECT COUNT(*) FROM blocks_trigram f JOIN blocks b ON b.rowid = f.rowid WHERE blocks_trigram MATCH ?1 AND b.book_id = ?2",
+                rusqlite::params!["不应被提交", "bk_atom"],
+                |r| r.get(0),
+            )?;
+            Ok((fo, fn_, tn))
+        })
         .await
         .unwrap();
-    assert_eq!(fts_old.len(), 1);
-    let fts_new = db
-        .search_blocks_fts(Some("bk_atom".into()), "不应被提交的新零页".into(), 5)
-        .await
-        .unwrap();
-    assert!(fts_new.is_empty());
-    let tri_new = db
-        .search_blocks_trigram(Some("bk_atom".into()), "不应被提交".into(), 5)
-        .await
-        .unwrap();
-    assert!(tri_new.is_empty());
+    assert_eq!(fts_old_n, 1);
+    assert_eq!(fts_new_n, 0);
+    assert_eq!(tri_new_n, 0);
 
     // 3) Concurrent readers + writers stress on WAL file-backed DB
     let mut tasks = Vec::new();
@@ -1440,14 +1465,21 @@ async fn probe_db_v3_migration_idempotency_batch_atomicity_concurrency_and_panic
             h.set_setting(key.clone(), val).await.unwrap();
             let got = h.get_setting(key).await.unwrap();
             assert!(got.is_some());
-            let _ = h
-                .search_blocks_fts(Some("bk_atom".into()), "原始零页稳定文本".into(), 5)
-                .await
-                .unwrap();
-            let _ = h
-                .search_blocks_trigram(Some("bk_atom".into()), "稳定文本".into(), 5)
-                .await
-                .unwrap();
+            h.call(|conn| {
+                let _: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM blocks_fts f JOIN blocks b ON b.rowid = f.rowid WHERE blocks_fts MATCH ?1 AND b.book_id = ?2",
+                    rusqlite::params!["原始零页稳定文本", "bk_atom"],
+                    |r| r.get(0),
+                )?;
+                let _: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM blocks_trigram f JOIN blocks b ON b.rowid = f.rowid WHERE blocks_trigram MATCH ?1 AND b.book_id = ?2",
+                    rusqlite::params!["稳定文本", "bk_atom"],
+                    |r| r.get(0),
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
         }));
     }
     for t in tasks {

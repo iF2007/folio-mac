@@ -199,15 +199,8 @@ impl PriorityScheduler {
     pub fn max_concurrent(&self) -> usize {
         self.lock_inner().max_concurrent
     }
-    pub fn set_max_concurrent(&self, limit: usize) {
-        self.lock_inner().max_concurrent = limit.max(1);
-        self.notify.notify_waiters();
-    }
     pub fn set_preload_radius(&self, radius: u32) {
         self.lock_inner().preload_radius = radius;
-    }
-    pub fn running_count(&self) -> usize {
-        self.lock_inner().in_flight.len()
     }
 
     pub fn submit(&self, spec: JobSpec) -> JobHandle {
@@ -493,12 +486,6 @@ impl PriorityScheduler {
             )
         })
     }
-    pub fn get_job(&self, job_id: &str) -> Option<JobSnapshot> {
-        self.lock_inner()
-            .jobs
-            .get(job_id)
-            .map(|e| e.snapshot.clone())
-    }
 
     pub fn list_jobs(&self) -> Vec<JobSnapshot> {
         let mut out: Vec<JobSnapshot> = self
@@ -521,17 +508,6 @@ impl PriorityScheduler {
             )
         });
         out
-    }
-
-    pub fn clear_finished(&self) -> usize {
-        let mut inner = self.lock_inner();
-        let (before, in_flight) = (inner.jobs.len(), inner.in_flight.clone());
-        inner.jobs.retain(|id, e| {
-            in_flight.contains(id)
-                || matches!(e.snapshot.status, JobStatus::Queued | JobStatus::Running)
-        });
-        inner.finished_order.clear();
-        before - inner.jobs.len()
     }
 }
 
@@ -783,6 +759,32 @@ pub async fn persist_parse_result(
 mod tests {
     use super::*;
     use crate::core::types::{BlockType, DocumentBlock, NormalizedRect, ParsedPage};
+
+    impl PriorityScheduler {
+        fn set_max_concurrent(&self, limit: usize) {
+            self.lock_inner().max_concurrent = limit.max(1);
+            self.notify.notify_waiters();
+        }
+        fn running_count(&self) -> usize {
+            self.lock_inner().in_flight.len()
+        }
+        fn get_job(&self, job_id: &str) -> Option<JobSnapshot> {
+            self.lock_inner()
+                .jobs
+                .get(job_id)
+                .map(|e| e.snapshot.clone())
+        }
+        fn clear_finished(&self) -> usize {
+            let mut inner = self.lock_inner();
+            let (before, in_flight) = (inner.jobs.len(), inner.in_flight.clone());
+            inner.jobs.retain(|id, e| {
+                in_flight.contains(id)
+                    || matches!(e.snapshot.status, JobStatus::Queued | JobStatus::Running)
+            });
+            inner.finished_order.clear();
+            before - inner.jobs.len()
+        }
+    }
 
     #[test]
     fn scheduler_enforces_concurrency_cap_of_one() {
@@ -1240,11 +1242,14 @@ mod tests {
             .await
             .unwrap();
         assert!(rows[0].tokenized_text.contains(' '));
+        #[cfg(target_os = "macos")]
         assert!(rows[0].tokenized_text.contains("注意力"));
+        #[cfg(not(target_os = "macos"))]
+        assert!(rows[0].tokenized_text.contains("注意") && rows[0].tokenized_text.contains("意力"));
 
         for short_q in ["深度", "注意", "优化"] {
             let hits =
-                crate::engine::rag::hybrid_retrieve(&db, Some("book-cjk".into()), short_q, None, 5)
+                crate::engine::rag::hybrid_retrieve(&db, Some("book-cjk".into()), short_q, 5)
                     .await
                     .unwrap();
             assert_eq!(

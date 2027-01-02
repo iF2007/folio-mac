@@ -176,12 +176,11 @@ export const FALLBACK_MODELS: ModelCatalogStatus[] = [
   mkModel('Qwen/Qwen3-Embedding-0.6B', 'Qwen3-Embedding-0.6B（1024d · MLX）', 'embedding', 'Qwen/Qwen3-Embedding-0.6B', 'Qwen/Qwen3-Embedding-0.6B', null, null, [], '32K 上下文，1024 维原生，支持多语言 MRL；llama.cpp 请使用 GGUF（Qwen3-Embedding-0.6B-Q8_0）。', ['omlx'], 'unsupported', UNSUPPORTED_EXT),
   mkModel('Qwen/Qwen3-Reranker-0.6B', 'Qwen3-Reranker-0.6B（GGUF）', 'reranker', 'Qwen/Qwen3-Reranker-0.6B', 'Qwen/Qwen3-Reranker-0.6B', null, null, [], '0.6B 可选重排模型（需支持 /rerank 的 llama.cpp GGUF 服务），默认关闭（优先 RRF 融合）。', ['llama_cpp'], 'unsupported', UNSUPPORTED_EXT),
   mkModel('tencent/Hy-MT3-1.8B-GGUF', 'Hy-MT3 1.8B 翻译（GGUF）', 'translation', 'tencent/Hy-MT3-1.8B-GGUF', 'Tencent-Hunyuan/Hy-MT3-1.8B-GGUF', 1, 1_908_528_448, [['Hy-MT3-1.8B-Q8_0.gguf', 1_908_528_448, '03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8']], 'Hy-MT3 1.8B 本地翻译权重（Q8_0），支持从 Hugging Face、hf-mirror 或 ModelScope 下载。', ['llama_cpp'], 'external_runtime', 'Folio 可直接下载该 GGUF 权重，但不托管通用文本 llama-server；请在外部启动 llama-server（默认端口 30000）加载后连接。'),
-  mkModel('ggml-org/GLM-OCR-GGUF', 'GLM-OCR（GGUF Q8_0）', 'ocr_vlm_alt', 'ggml-org/GLM-OCR-GGUF', 'ggml-org/GLM-OCR-GGUF', 2, null, [['GLM-OCR-Q8_0.gguf'], ['mmproj-GLM-OCR-Q8_0.gguf']], '可选本地 GGUF 视觉 OCR 后端。', ['llama_cpp'], 'unsupported', '当前后端尚未接入 GLM-OCR 自动托管推理（MinerU 仅支持 MinerU2.5-Pro 视觉权重），暂不开放应用内一键下载。'),
 ]
 
 const LEGACY_PROVIDER_MODEL_PURPOSES: Record<string, ReadonlyArray<string>> = {
   mineru_local: ['ocr_small_mps', 'ocr_small_onnx', 'ocr_vlm_gguf'], ovis_ocr3: ['ocr_vlm_ovis'],
-  llama_cpp: ['ocr_vlm_alt', 'translation', 'reranker'], mlx_vlm: ['ocr_vlm_mlx'], omlx: ['embedding'],
+  llama_cpp: ['translation', 'reranker'], mlx_vlm: ['ocr_vlm_mlx'], omlx: ['embedding'],
 }
 export const filterModelsForProvider = (providerId: string, models: ReadonlyArray<ModelCatalogStatus>): ModelCatalogStatus[] =>
   models.filter((m) => Array.isArray(m.provider_ids) ? m.provider_ids.includes(providerId) : Boolean(LEGACY_PROVIDER_MODEL_PURPOSES[providerId]?.includes(m.entry.purpose)))

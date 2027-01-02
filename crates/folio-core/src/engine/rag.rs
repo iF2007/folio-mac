@@ -1,29 +1,11 @@
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::core::db::{
-    get_embedding_f16_by_ids_conn, list_embedding_bins_conn, query_fts_conn, query_in_chunks,
-    DbError, DbHandle, EmbeddingRecord, SearchHit,
-};
+use crate::core::db::{query_fts_conn, query_in_chunks, DbError, DbHandle, SearchHit};
 
-/// Lazy-initialized 256 KiB IEEE 754 `f16 -> f32` lookup table (L2-cache resident).
-static F16_LUT: OnceLock<Box<[f32; 65_536]>> = OnceLock::new();
 const CITATION_CHARS: usize = 400;
-
-#[inline]
-fn f16_lut() -> &'static [f32; 65_536] {
-    F16_LUT.get_or_init(|| {
-        let mut t = Box::new([0.0_f32; 65_536]);
-        for (bits, slot) in t.iter_mut().enumerate() {
-            *slot = f16_bits_to_f32(bits as u16);
-        }
-        t
-    })
-}
 
 #[inline]
 fn is_cjk(c: char) -> bool {
@@ -39,6 +21,7 @@ fn push_tok(out: &mut String, tok: &str) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn push_word_with_subgrams(out: &mut String, word: &str) {
     let w = word.trim();
     if w.is_empty() {
@@ -183,24 +166,6 @@ pub fn tokenize_for_fts(text: &str) -> String {
 pub enum RagError {
     #[error("数据库错误: {0}")]
     Db(#[from] DbError),
-    #[error("向量语义空间不匹配：当前查询 ({query_model}, dim={query_dim}, v{query_version}) 与索引 ({index_model}, dim={index_dim}, v{index_version}) 不一致")]
-    SpaceMismatch {
-        query_model: String,
-        query_dim: u32,
-        query_version: u32,
-        index_model: String,
-        index_dim: u32,
-        index_version: u32,
-    },
-    #[error("向量维度无效: {0}")]
-    InvalidDimension(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EmbeddingSpace {
-    pub model_id: String,
-    pub dim: u32,
-    pub space_version: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -356,202 +321,12 @@ fn compute_protected_ranges(text: &str) -> Vec<(usize, usize)> {
     ranges
 }
 
-/// Encode an `f32` vector into little-endian IEEE 754 `f16` bytes + sign-bit binary blob.
-pub fn encode_vector_f16_and_binary(vec: &[f32]) -> (Vec<u8>, Vec<u8>) {
-    let f16_blob: Vec<u8> = vec
-        .iter()
-        .flat_map(|&v| f32_to_f16_bits(v).to_le_bytes())
-        .collect();
-    (f16_blob, encode_binary_sign_bits(vec))
-}
-
-#[inline]
-fn encode_binary_sign_bits(vec: &[f32]) -> Vec<u8> {
-    vec.chunks(8)
-        .map(|chunk| {
-            chunk
-                .iter()
-                .enumerate()
-                .fold(0u8, |acc, (b, &v)| acc | (u8::from(v >= 0.0) << b))
-        })
-        .collect()
-}
-
-/// Compute Hamming distance between two sign-bit vectors via 64-bit XOR + POPCNT.
-#[inline]
-pub fn binary_hamming_distance(a: &[u8], b: &[u8]) -> u32 {
-    let n = a.len().min(b.len());
-    let ((ac, ar), (bc, br)) = (a[..n].as_chunks::<8>(), b[..n].as_chunks::<8>());
-    ac.iter()
-        .zip(bc)
-        .map(|(x, y)| (u64::from_ne_bytes(*x) ^ u64::from_ne_bytes(*y)).count_ones())
-        .sum::<u32>()
-        + ar.iter()
-            .zip(br)
-            .map(|(x, y)| (x ^ y).count_ones())
-            .sum::<u32>()
-}
-
-#[inline]
-fn prepare_query_for_cosine(query: &[f32]) -> Option<(Cow<'_, [f32]>, f64)> {
-    if query.is_empty() || query.iter().any(|q| !q.is_finite()) {
-        return None;
-    }
-    let max_abs = query.iter().fold(0.0_f32, |m, &q| m.max(q.abs()));
-    if max_abs == 0.0 {
-        return None;
-    }
-    let norm = |s: &[f32]| s.iter().map(|&q| f64::from(q) * f64::from(q)).sum::<f64>();
-    if (1e-15_f32..=1e15_f32).contains(&max_abs) {
-        let n = norm(query);
-        return (n.is_finite() && n > 1e-16).then_some((Cow::Borrowed(query), n));
-    }
-    let inv = 1.0_f64 / f64::from(max_abs);
-    let scaled: Vec<f32> = query.iter().map(|&q| (f64::from(q) * inv) as f32).collect();
-    let n = norm(&scaled);
-    (n.is_finite() && n > 1e-16).then_some((Cow::Owned(scaled), n))
-}
-
-#[inline]
-fn cosine_f32_f16_with_norm_q(
-    query: &[f32],
-    norm_q: f64,
-    f16_blob: &[u8],
-    lut: &[f32; 65_536],
-) -> f32 {
-    if query.is_empty()
-        || f16_blob.len() != query.len() * 2
-        || !(norm_q.is_finite() && norm_q > 1e-16)
-    {
-        return 0.0;
-    }
-    let (mut dot, mut nd) = ([0.0_f32; 4], [0.0_f32; 4]);
-    let ((q_chunks, q_rem), (b_chunks, b_rem)) =
-        (query.as_chunks::<4>(), f16_blob.as_chunks::<8>());
-    for (qc, bc) in q_chunks.iter().zip(b_chunks) {
-        for k in 0..4 {
-            let d = lut[u16::from_le_bytes([bc[k * 2], bc[k * 2 + 1]]) as usize];
-            dot[k] += qc[k] * d;
-            nd[k] += d * d;
-        }
-    }
-    let (mut dot_s, mut nd_s) = (
-        (dot[0] + dot[1]) + (dot[2] + dot[3]),
-        (nd[0] + nd[1]) + (nd[2] + nd[3]),
-    );
-    for (&q, pair) in q_rem.iter().zip(b_rem.as_chunks::<2>().0) {
-        let d = lut[u16::from_le_bytes(*pair) as usize];
-        dot_s += q * d;
-        nd_s += d * d;
-    }
-    let denom = (norm_q * f64::from(nd_s)).sqrt();
-    let score = if denom.is_finite() && denom > 1e-8 {
-        f64::from(dot_s) / denom
-    } else {
-        0.0
-    };
-    if score.is_finite() {
-        score as f32
-    } else {
-        0.0
-    }
-}
-
-pub fn cosine_f32_f16(query: &[f32], f16_blob: &[u8]) -> f32 {
-    prepare_query_for_cosine(query).map_or(0.0, |(p, n)| {
-        cosine_f32_f16_with_norm_q(&p, n, f16_blob, f16_lut())
-    })
-}
-
-fn check_query_dim(len: usize, expected: u32) -> Result<(), RagError> {
-    (len as u32 == expected)
-        .then_some(())
-        .ok_or_else(|| RagError::InvalidDimension(format!("查询向量维度 {len} != 期望 {expected}")))
-}
-
-fn select_coarse_indices(coarse: &mut Vec<(u32, u32)>, keep: usize) {
-    let keep = keep.min(coarse.len());
-    if keep > 0 && keep < coarse.len() {
-        coarse.select_nth_unstable_by_key(keep - 1, |&(d, _)| d);
-    }
-    coarse.truncate(keep);
-}
-
 fn sort_truncate_hits(hits: &mut Vec<SearchHit>, top_k: usize) {
     hits.sort_by(|a, b| b.score.total_cmp(&a.score));
     hits.truncate(top_k);
 }
 
-fn score_coarse_exact<'a>(
-    q_vec: &[f32],
-    norm_q: f64,
-    coarse: Vec<(u32, u32)>,
-    top_k: usize,
-    mut fetch: impl FnMut(u32) -> Option<(String, String, u32, &'a [u8])>,
-) -> Vec<SearchHit> {
-    let lut = f16_lut();
-    let mut hits: Vec<_> = coarse
-        .into_iter()
-        .filter_map(|(_, i)| {
-            let (block_id, book_id, page_idx, f16) = fetch(i)?;
-            Some(SearchHit {
-                block_id,
-                book_id,
-                page_idx,
-                score: cosine_f32_f16_with_norm_q(q_vec, norm_q, f16, lut) as f64,
-            })
-        })
-        .collect();
-    sort_truncate_hits(&mut hits, top_k);
-    hits
-}
-
-/// Two-stage exact vector search: binary XOR+POPCNT coarse filter, then exact `f16` cosine.
-pub fn search_vectors_two_stage(
-    query: &[f32],
-    entries: &[(EmbeddingRecord, String, u32)],
-    expected_space: &EmbeddingSpace,
-    coarse_k: usize,
-    top_k: usize,
-) -> Result<Vec<SearchHit>, RagError> {
-    check_query_dim(query.len(), expected_space.dim)?;
-    if entries.is_empty() || query.iter().any(|q| !q.is_finite()) {
-        return Ok(Vec::new());
-    }
-    let q_bin = encode_binary_sign_bits(query);
-    let mut coarse = Vec::with_capacity(entries.len());
-    for (i, (rec, _, _)) in entries.iter().enumerate() {
-        if rec.dim != expected_space.dim
-            || rec.space_version != expected_space.space_version
-            || rec.embedding_model_id != expected_space.model_id
-        {
-            return Err(RagError::SpaceMismatch {
-                query_model: expected_space.model_id.clone(),
-                query_dim: expected_space.dim,
-                query_version: expected_space.space_version,
-                index_model: rec.embedding_model_id.clone(),
-                index_dim: rec.dim,
-                index_version: rec.space_version,
-            });
-        }
-        coarse.push((binary_hamming_distance(&q_bin, &rec.bin_blob), i as u32));
-    }
-    select_coarse_indices(&mut coarse, coarse_k.max(top_k));
-    let Some((prepared, norm_q)) = prepare_query_for_cosine(query) else {
-        return Ok(Vec::new());
-    };
-    Ok(score_coarse_exact(&prepared, norm_q, coarse, top_k, |i| {
-        let (rec, book_id, page_idx) = &entries[i as usize];
-        Some((
-            rec.block_id.clone(),
-            book_id.clone(),
-            *page_idx,
-            &rec.f16_blob,
-        ))
-    }))
-}
-
-/// Reciprocal Rank Fusion (`k = 60.0`) merging BM25, trigram, and optional vector hits.
+/// Reciprocal Rank Fusion (`k = 60.0`) merging BM25 and trigram hits.
 pub fn reciprocal_rank_fusion(lists: &[Vec<SearchHit>], top_k: usize) -> Vec<SearchHit> {
     let mut scores: HashMap<String, (SearchHit, f64)> = HashMap::new();
     for list in lists {
@@ -574,34 +349,21 @@ pub fn reciprocal_rank_fusion(lists: &[Vec<SearchHit>], top_k: usize) -> Vec<Sea
     merged
 }
 
-/// Tri-signal hybrid retrieval inside a single DB read round-trip (binary-first vector scan).
+/// Dual-signal hybrid retrieval (FTS5 BM25 + trigram) inside a single DB read round-trip.
 pub async fn hybrid_retrieve(
     db: &DbHandle,
     book_id: Option<String>,
     query: &str,
-    query_embedding: Option<(&[f32], &EmbeddingSpace)>,
     top_k: usize,
 ) -> Result<Vec<CitationCandidate>, RagError> {
-    if let Some((q_vec, space)) = query_embedding {
-        check_query_dim(q_vec.len(), space.dim)?;
-    }
     let tokenized_query = tokenize_for_fts(query);
     let fts_query = sanitize_fts_query(&tokenized_query);
     let trimmed = query.trim();
     let tri_query =
         (trimmed.chars().count() >= 3).then(|| format!("\"{}\"", trimmed.replace('"', "")));
-    let emb_plan = query_embedding.and_then(|(q_vec, space)| {
-        let (p, n) = prepare_query_for_cosine(q_vec)?;
-        Some((
-            p.clone().into_owned(),
-            encode_binary_sign_bits(&p),
-            n,
-            space.clone(),
-        ))
-    });
     let (fused, rows) = db
         .call_read_snapshot(move |conn| {
-            let mut lists = Vec::with_capacity(3);
+            let mut lists = Vec::with_capacity(2);
             for (is_fts, q) in [
                 (true, (!fts_query.is_empty()).then_some(fts_query.as_str())),
                 (false, tri_query.as_deref()),
@@ -614,43 +376,6 @@ pub async fn hybrid_retrieve(
                         q,
                         top_k * 3,
                     )?);
-                }
-            }
-            if let Some((q_vec, q_bin, norm_q, space)) = emb_plan {
-                let bins = list_embedding_bins_conn(
-                    conn,
-                    book_id.as_deref(),
-                    &space.model_id,
-                    space.dim,
-                    space.space_version,
-                )?;
-                if !bins.is_empty() {
-                    let mut coarse: Vec<_> = bins
-                        .iter()
-                        .enumerate()
-                        .map(|(i, (_, b, _, _))| (binary_hamming_distance(&q_bin, b), i as u32))
-                        .collect();
-                    select_coarse_indices(&mut coarse, (top_k * 8).max(top_k * 3));
-                    let ids: Vec<_> = coarse
-                        .iter()
-                        .map(|&(_, i)| bins[i as usize].0.as_str())
-                        .collect();
-                    let f16_map = get_embedding_f16_by_ids_conn(
-                        conn,
-                        &ids,
-                        &space.model_id,
-                        space.dim,
-                        space.space_version,
-                    )?;
-                    lists.push(score_coarse_exact(&q_vec, norm_q, coarse, top_k * 3, |i| {
-                        let (ref blk, _, ref bid, page_idx) = bins[i as usize];
-                        Some((
-                            blk.clone(),
-                            bid.clone(),
-                            page_idx,
-                            f16_map.get(blk)?.as_slice(),
-                        ))
-                    }));
                 }
             }
             let fused = reciprocal_rank_fusion(&lists, top_k);
@@ -759,119 +484,9 @@ fn sanitize_fts_query(tokenized: &str) -> String {
         .join(" OR ")
 }
 
-/// Compact IEEE 754 `f32` -> `f16` bit conversion.
-#[inline]
-pub fn f32_to_f16_bits(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let (sign, exp, mant) = (
-        ((bits >> 16) & 0x8000) as u16,
-        ((bits >> 23) & 0xff) as i32 - 127 + 15,
-        bits & 0x007f_ffff,
-    );
-    if exp <= 0 {
-        if exp < -10 {
-            sign
-        } else {
-            sign | ((((mant | 0x0080_0000) >> (1 - exp)) + 0x1000) >> 13) as u16
-        }
-    } else if exp >= 31 {
-        sign | if exp == 143 && mant != 0 {
-            0x7e00
-        } else {
-            0x7c00
-        }
-    } else {
-        sign | (((exp as u16) << 10) + ((mant + 0x1000) >> 13) as u16).min(0x7c00)
-    }
-}
-
-/// Compact IEEE 754 `f16` -> `f32` bit conversion.
-#[inline]
-pub fn f16_bits_to_f32(bits: u16) -> f32 {
-    let (sign, exp, mut mant) = (
-        ((bits & 0x8000) as u32) << 16,
-        ((bits >> 10) & 0x1f) as i32,
-        (bits & 0x03ff) as u32,
-    );
-    if exp == 0 {
-        if mant == 0 {
-            return f32::from_bits(sign);
-        }
-        let mut e = 0_i32;
-        while (mant & 0x0400) == 0 {
-            mant <<= 1;
-            e -= 1;
-        }
-        f32::from_bits(sign | (((113 + e) as u32) << 23) | ((mant & 0x03ff) << 13))
-    } else if exp == 31 {
-        f32::from_bits(sign | 0x7f80_0000 | (mant << 13))
-    } else {
-        f32::from_bits(sign | (((exp + 112) as u32) << 23) | (mant << 13))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn f16_round_trip_and_two_stage_search() {
-        for x in [-1.5_f32, -0.0, 0.0, 0.125, 0.5, 1.0, 3.25] {
-            let decoded = f16_bits_to_f32(f32_to_f16_bits(x));
-            assert!((decoded - x).abs() < 1e-3, "x={x}, decoded={decoded}");
-        }
-        assert_eq!(f16_bits_to_f32(0x0001), 2_f32.powi(-24));
-        assert_eq!(f16_bits_to_f32(0x83ff), -1023.0 * 2_f32.powi(-24));
-        assert_eq!(f16_bits_to_f32(0x0400), 2_f32.powi(-14));
-
-        let space = EmbeddingSpace {
-            model_id: "embeddinggemma-2".into(),
-            dim: 4,
-            space_version: 1,
-        };
-        let (f1, b1) = encode_vector_f16_and_binary(&[1.0, 0.0, 0.0, 0.0]);
-        let (f2, b2) = encode_vector_f16_and_binary(&[0.0, 1.0, 0.0, 0.0]);
-        let entries = vec![
-            (
-                EmbeddingRecord {
-                    block_id: "blk1".into(),
-                    embedding_model_id: "embeddinggemma-2".into(),
-                    dim: 4,
-                    space_version: 1,
-                    f16_blob: f1,
-                    bin_blob: b1,
-                },
-                "bk1".into(),
-                0,
-            ),
-            (
-                EmbeddingRecord {
-                    block_id: "blk2".into(),
-                    embedding_model_id: "embeddinggemma-2".into(),
-                    dim: 4,
-                    space_version: 1,
-                    f16_blob: f2,
-                    bin_blob: b2,
-                },
-                "bk1".into(),
-                1,
-            ),
-        ];
-
-        let hits =
-            search_vectors_two_stage(&[0.95, 0.05, 0.0, 0.0], &entries, &space, 2, 1).unwrap();
-        assert_eq!(hits[0].block_id, "blk1");
-
-        let wrong_space = EmbeddingSpace {
-            model_id: "qwen3-embedding-0.6b".into(),
-            dim: 4,
-            space_version: 1,
-        };
-        assert!(matches!(
-            search_vectors_two_stage(&[1.0, 0.0, 0.0, 0.0], &entries, &wrong_space, 2, 1),
-            Err(RagError::SpaceMismatch { .. })
-        ));
-    }
 
     #[test]
     fn validate_citations_strips_out_of_range_refs() {
@@ -906,133 +521,16 @@ mod tests {
     }
 
     #[test]
-    fn f32_to_f16_bits_carries_exponent_and_overflows_to_inf() {
-        // exp_f16=15 (unbiased 0), mant=0x007f_f800 -> rounds up across mantissa into 2.0 (0x4000)
-        let almost_two = f32::from_bits((127_u32 << 23) | 0x007f_f800);
-        assert_eq!(f32_to_f16_bits(almost_two), 0x4000);
-        assert_eq!(f16_bits_to_f32(f32_to_f16_bits(almost_two)), 2.0);
-
-        // Max normal f16 is 65504.0 (0x7bff); 65536.0 or 65520.0 overflows to +inf (0x7c00)
-        let overflow_pos = f32::from_bits(((127 + 15) << 23) | 0x007f_f000);
-        assert_eq!(f32_to_f16_bits(overflow_pos), 0x7c00);
-        assert_eq!(f32_to_f16_bits(-overflow_pos), 0xfc00);
-        assert_eq!(f32_to_f16_bits(65504.0), 0x7bff);
-        assert_eq!(f32_to_f16_bits(f32::NAN) & 0x7c00, 0x7c00);
-        assert_ne!(f32_to_f16_bits(f32::NAN) & 0x03ff, 0);
-    }
-
-    #[test]
     fn jieba_tokenizes_chinese_text_lazily() {
         let tok = tokenize_for_fts("深度学习与注意力机制优化");
+        #[cfg(target_os = "macos")]
         assert!(tok.contains("深度") && tok.contains("注意力"));
-    }
-
-    #[test]
-    fn cosine_and_vector_search_resist_nan_inf_large_vectors_and_corrupt_f16() {
-        let space = EmbeddingSpace {
-            model_id: "embeddinggemma-2".into(),
-            dim: 4,
-            space_version: 1,
-        };
-        let (f_good, b_good) = encode_vector_f16_and_binary(&[1.0, 1.0, 0.0, 0.0]);
-        let (f_ortho, b_ortho) = encode_vector_f16_and_binary(&[0.0, 0.0, 1.0, 1.0]);
-        // Corrupt stored f16 vectors containing NaN (0x7e00) and +Inf (0x7c00)
-        let f_nan: Vec<u8> = [0x7e00_u16, 0x3c00, 0x0000, 0x0000]
-            .iter()
-            .flat_map(|b| b.to_le_bytes())
-            .collect();
-        let f_inf: Vec<u8> = [0x7c00_u16, 0x3c00, 0x0000, 0x0000]
-            .iter()
-            .flat_map(|b| b.to_le_bytes())
-            .collect();
-
-        let entries = vec![
-            (
-                EmbeddingRecord {
-                    block_id: "blk_nan".into(),
-                    embedding_model_id: space.model_id.clone(),
-                    dim: 4,
-                    space_version: 1,
-                    f16_blob: f_nan.clone(),
-                    bin_blob: b_good.clone(),
-                },
-                "bk1".into(),
-                0,
-            ),
-            (
-                EmbeddingRecord {
-                    block_id: "blk_inf".into(),
-                    embedding_model_id: space.model_id.clone(),
-                    dim: 4,
-                    space_version: 1,
-                    f16_blob: f_inf.clone(),
-                    bin_blob: b_good.clone(),
-                },
-                "bk1".into(),
-                1,
-            ),
-            (
-                EmbeddingRecord {
-                    block_id: "blk_good".into(),
-                    embedding_model_id: space.model_id.clone(),
-                    dim: 4,
-                    space_version: 1,
-                    f16_blob: f_good.clone(),
-                    bin_blob: b_good,
-                },
-                "bk1".into(),
-                2,
-            ),
-            (
-                EmbeddingRecord {
-                    block_id: "blk_ortho".into(),
-                    embedding_model_id: space.model_id.clone(),
-                    dim: 4,
-                    space_version: 1,
-                    f16_blob: f_ortho,
-                    bin_blob: b_ortho,
-                },
-                "bk1".into(),
-                3,
-            ),
-        ];
-
-        // 1. Query with NaN or Inf must return empty vector hits and 0.0 cosine
-        assert_eq!(cosine_f32_f16(&[f32::NAN, 1.0, 0.0, 0.0], &f_good), 0.0);
-        assert_eq!(
-            cosine_f32_f16(&[f32::INFINITY, 1.0, 0.0, 0.0], &f_good),
-            0.0
-        );
-        assert!(
-            search_vectors_two_stage(&[f32::NAN, 1.0, 0.0, 0.0], &entries, &space, 4, 2)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            search_vectors_two_stage(&[f32::INFINITY, 0.0, 0.0, 0.0], &entries, &space, 4, 2)
-                .unwrap()
-                .is_empty()
-        );
-
-        // 2. Large finite query [1e20, 1e20, 0, 0] must NOT overflow f32 or lose Top-1
-        let large_q = [1e20_f32, 1e20, 0.0, 0.0];
-        let sim = cosine_f32_f16(&large_q, &f_good);
-        assert!(sim.is_finite() && (sim - 1.0).abs() < 1e-3, "sim={sim}");
-        let hits = search_vectors_two_stage(&large_q, &entries, &space, 4, 4).unwrap();
-        assert_eq!(hits[0].block_id, "blk_good");
-        assert!(hits.iter().all(|h| h.score.is_finite()));
-
-        // 3. Corrupt stored f16 NaN/Inf vectors score 0.0 and never hijack Top-1
-        assert_eq!(cosine_f32_f16(&[1.0, 1.0, 0.0, 0.0], &f_nan), 0.0);
-        assert_eq!(cosine_f32_f16(&[1.0, 1.0, 0.0, 0.0], &f_inf), 0.0);
-        let hits_normal =
-            search_vectors_two_stage(&[1.0, 1.0, 0.0, 0.0], &entries, &space, 4, 4).unwrap();
-        assert_eq!(hits_normal[0].block_id, "blk_good");
-        assert!(hits_normal.iter().all(|h| h.score.is_finite()));
+        #[cfg(not(target_os = "macos"))]
+        assert!(tok.contains("深度") && tok.contains("注意") && tok.contains("意力"));
     }
 
     #[tokio::test]
-    async fn hybrid_retrieve_ignores_non_finite_query_embedding_without_nan_scores() {
+    async fn hybrid_retrieve_returns_bounded_citation_snippets() {
         use crate::core::db::{BookRecord, ParsedBlockRow};
         let db = DbHandle::open_in_memory().unwrap();
         let chapter = format!(
@@ -1041,10 +539,10 @@ mod tests {
             "后".repeat(500)
         );
         db.upsert_book(BookRecord {
-            id: "bk_nan".into(),
-            title: "Nan Test".into(),
+            id: "bk_snip".into(),
+            title: "Snippet Test".into(),
             authors_json: "[]".into(),
-            file_path: "/tmp/nan.pdf".into(),
+            file_path: "/tmp/snip.pdf".into(),
             file_sha256: "e".repeat(64),
             file_format: "pdf".into(),
             page_count: 1,
@@ -1057,81 +555,48 @@ mod tests {
         })
         .await
         .unwrap();
-        db.replace_page_blocks(
-            "bk_nan".into(),
-            0,
-            vec![ParsedBlockRow {
-                id: "b1".into(),
-                book_id: "bk_nan".into(),
-                page_idx: 0,
-                block_index: 0,
-                block_type: "text".into(),
-                bbox_json: "{}".into(),
-                tokenized_text: format!("{} Café", tokenize_for_fts(&chapter)),
-                text: chapter,
-                content_html: None,
-                latex: None,
-                image_path: None,
-                level: None,
-                rotation_deg: 0.0,
-            }],
+        db.replace_book_blocks_batch(
+            "bk_snip".into(),
+            vec![(
+                0,
+                vec![ParsedBlockRow {
+                    id: "b1".into(),
+                    book_id: "bk_snip".into(),
+                    page_idx: 0,
+                    block_index: 0,
+                    block_type: "text".into(),
+                    bbox_json: "{}".into(),
+                    tokenized_text: format!("{} Café", tokenize_for_fts(&chapter)),
+                    text: chapter,
+                    content_html: None,
+                    latex: None,
+                    image_path: None,
+                    level: None,
+                    rotation_deg: 0.0,
+                }],
+            )],
         )
         .await
         .unwrap();
-        let (f16_blob, bin_blob) = encode_vector_f16_and_binary(&[1.0, 0.0, 0.0, 0.0]);
-        db.put_embeddings(vec![EmbeddingRecord {
-            block_id: "b1".into(),
-            embedding_model_id: "m".into(),
-            dim: 4,
-            space_version: 1,
-            f16_blob,
-            bin_blob,
-        }])
-        .await
-        .unwrap();
-        let space = EmbeddingSpace {
-            model_id: "m".into(),
-            dim: 4,
-            space_version: 1,
-        };
-        let nan_q = [f32::NAN, 0.0, 0.0, 0.0];
-        let hits = hybrid_retrieve(
-            &db,
-            Some("bk_nan".into()),
-            "nonexistent_token_xyz",
-            Some((&nan_q, &space)),
-            5,
-        )
-        .await
-        .unwrap();
-        assert!(hits.is_empty());
 
-        let inf_q = [f32::INFINITY, 0.0, 0.0, 0.0];
-        let fts_hits = hybrid_retrieve(
-            &db,
-            Some("bk_nan".into()),
-            "注意力机制",
-            Some((&inf_q, &space)),
-            5,
-        )
-        .await
-        .unwrap();
+        let empty = hybrid_retrieve(&db, Some("bk_snip".into()), "nonexistent_token_xyz", 5)
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+
+        let fts_hits = hybrid_retrieve(&db, Some("bk_snip".into()), "注意力机制", 5)
+            .await
+            .unwrap();
         assert!(!fts_hits.is_empty());
         assert!(fts_hits.iter().all(|h| h.score.is_finite()));
         assert!(fts_hits[0].snippet.contains("注意力机制"));
         assert!(fts_hits[0].snippet.chars().count() <= 400);
-        let last = hybrid_retrieve(
-            &db,
-            Some("bk_nan".into()),
-            "find finaltoken please",
-            None,
-            5,
-        )
-        .await
-        .unwrap();
+        let last = hybrid_retrieve(&db, Some("bk_snip".into()), "find finaltoken please", 5)
+            .await
+            .unwrap();
         assert!(last[0].snippet.ends_with("FINALTOKEN"));
         assert!(last[0].snippet.chars().count() <= 400);
-        let accent = hybrid_retrieve(&db, Some("bk_nan".into()), "cafe", None, 5)
+        let accent = hybrid_retrieve(&db, Some("bk_snip".into()), "cafe", 5)
             .await
             .unwrap();
         assert!(accent[0].snippet.contains("Café"));

@@ -163,7 +163,7 @@ pub async fn handle_mcp_jsonrpc(db: &DbHandle, config: &McpServerConfig, request
                         .and_then(|v| v.as_u64())
                         .unwrap_or(6)
                         .clamp(1, 20) as usize;
-                    match hybrid_retrieve(db, book_id, query, None, top_k).await {
+                    match hybrid_retrieve(db, book_id, query, top_k).await {
                         Ok(hits) => {
                             jsonrpc_tool_text(id, serde_json::to_string(&hits).unwrap_or_default())
                         }

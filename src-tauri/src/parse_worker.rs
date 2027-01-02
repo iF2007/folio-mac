@@ -8,7 +8,6 @@ use folio_core::providers::local_server::detected_host_memory_mb;
 use folio_core::*;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::commands::workspace::*;
 use crate::commands::*;
 
 #[derive(Clone, serde::Serialize)]

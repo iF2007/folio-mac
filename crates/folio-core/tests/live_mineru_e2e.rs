@@ -271,7 +271,7 @@ async fn live_mineru_http_v1_tasks_and_fts5_e2e() {
                 .as_array()
                 .and_then(|arr| arr.iter().find_map(|v| v.as_str()))
             {
-                let hits = hybrid_retrieve(&db, Some(doc_id.clone()), first_term, None, 5)
+                let hits = hybrid_retrieve(&db, Some(doc_id.clone()), first_term, 5)
                     .await
                     .unwrap();
                 assert!(
@@ -342,7 +342,7 @@ async fn live_mineru_http_v1_tasks_and_fts5_e2e() {
         persist_parsed_document(&db, &doc, &extracted.middle_json)
             .await
             .unwrap();
-        let hits = hybrid_retrieve(&db, Some(doc_id), "MULTIPAGE-MARKER-P2", None, 5)
+        let hits = hybrid_retrieve(&db, Some(doc_id), "MULTIPAGE-MARKER-P2", 5)
             .await
             .unwrap();
         assert!(

@@ -1,6 +1,8 @@
+use folio_core::NativePdfBackend;
+#[cfg(target_os = "macos")]
 use folio_core::{
-    NativeLineRect, NativePdfBackend, PdfNativeError, PdfPageInfo, PdfTocEntry, RenderedImage,
-    TileRequest, TileResult,
+    NativeLineRect, PdfNativeError, PdfPageInfo, PdfTocEntry, RenderedImage, TileRequest,
+    TileResult,
 };
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

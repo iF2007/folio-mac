@@ -18,10 +18,9 @@ use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use folio_core::engine::translate::{translate_blocks_cached_with, TranslationBackend};
 use folio_core::{
-    adler32, dark_filter_preserve_images, encode_png_rgba, encode_vector_f16_and_binary,
-    extract_epub_chapter_at, extract_epub_chapters, hybrid_retrieve, parse_docvortex_middle_json,
-    persist_parsed_document, repair_parsed_document_ocr_text, search_vectors_two_stage,
-    BboxAligner, BlockType, BookRecord, DbHandle, DocumentBlock, EmbeddingRecord, EmbeddingSpace,
+    adler32, dark_filter_preserve_images, encode_png_rgba, extract_epub_chapter_at,
+    extract_epub_chapters, hybrid_retrieve, parse_docvortex_middle_json, persist_parsed_document,
+    repair_parsed_document_ocr_text, BboxAligner, BlockType, BookRecord, DbHandle, DocumentBlock,
     HttpClient, InlineSpan, JobKind, JobPriority, JobSpec, MdxDictionary, NativeLineRect,
     NormalizedRect, ParseMode, ParseTier, ParsedDocument, ParsedPage, PriorityScheduler,
     TranslateBlockInput,
@@ -221,7 +220,7 @@ async fn bench_02_persist_and_hybrid_retrieve() {
     for i in 0..query_runs {
         let q = queries[i % queries.len()];
         let q_start = Instant::now();
-        let hits = hybrid_retrieve(&db, Some(book_id.into()), q, None, 10)
+        let hits = hybrid_retrieve(&db, Some(book_id.into()), q, 10)
             .await
             .unwrap();
         latencies_ms.push(q_start.elapsed().as_secs_f64() * 1_000.0);
@@ -302,73 +301,6 @@ fn bench_03_dark_filter_and_encode_png() {
     println!(
         "[PERF] dark_filter_and_encode_png | tiles={tiles} size={w}x{h} png_bytes={total_png_bytes} | total_ms={total_ms:.2} dark_ms={dark_ms_total:.2} png_ms={png_ms_total:.2} | throughput={:.2} tiles/s | rss_before_mb={rss_before:.2} rss_after_mb={rss_after:.2} peak_rss_mb={peak_rss:.2}",
         tiles as f64 / (total_ms / 1_000.0).max(1e-9)
-    );
-}
-
-#[test]
-#[ignore]
-fn bench_04_search_vectors_two_stage() {
-    let dim = 768usize;
-    let count = 10_000usize;
-    let space = EmbeddingSpace {
-        model_id: "bench-embed-768".into(),
-        dim: dim as u32,
-        space_version: 1,
-    };
-
-    let make_vec = |seed: u64| -> Vec<f32> {
-        let mut state = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-        let mut v = Vec::with_capacity(dim);
-        for _ in 0..dim {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let bits = ((state >> 32) as u32) as f32 / (u32::MAX as f32);
-            v.push(bits * 2.0 - 1.0);
-        }
-        v
-    };
-
-    let mut entries: Vec<(EmbeddingRecord, String, u32)> = Vec::with_capacity(count);
-    for i in 0..count {
-        let vec = make_vec(i as u64 + 1);
-        let (f16_blob, bin_blob) = encode_vector_f16_and_binary(&vec);
-        entries.push((
-            EmbeddingRecord {
-                block_id: format!("blk-{i}"),
-                embedding_model_id: space.model_id.clone(),
-                dim: space.dim,
-                space_version: space.space_version,
-                f16_blob,
-                bin_blob,
-            },
-            "bk-vec".into(),
-            (i / 20) as u32,
-        ));
-    }
-    let queries: Vec<Vec<f32>> = (0..100).map(|i| make_vec(100_000 + i)).collect();
-
-    let rss_before = current_rss_mb();
-    let mut latencies_ms = Vec::with_capacity(queries.len());
-    let mut total_hits = 0usize;
-
-    let t_start = Instant::now();
-    for q in &queries {
-        let t_q = Instant::now();
-        let hits = search_vectors_two_stage(q, &entries, &space, 128, 20).unwrap();
-        latencies_ms.push(t_q.elapsed().as_secs_f64() * 1_000.0);
-        total_hits += hits.len();
-        black_box(&hits);
-    }
-    let elapsed_ms = t_start.elapsed().as_secs_f64() * 1_000.0;
-    let rss_after = current_rss_mb();
-    let p50 = percentile_ms(&mut latencies_ms, 0.50);
-    let p95 = percentile_ms(&mut latencies_ms, 0.95);
-    let qps = queries.len() as f64 / (elapsed_ms / 1_000.0).max(1e-9);
-
-    println!(
-        "[PERF] search_vectors_two_stage | vectors={count} dim={dim} queries={} hits={total_hits} | elapsed_ms={elapsed_ms:.2} | p50_ms={p50:.2} p95_ms={p95:.2} | throughput={qps:.1} q/s | rss_before_mb={rss_before:.2} rss_after_mb={rss_after:.2}",
-        queries.len()
     );
 }
 

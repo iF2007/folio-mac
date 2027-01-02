@@ -1,5 +1,4 @@
 pub mod backup;
-pub mod bench;
 pub mod dict;
 pub mod epub;
 pub mod mcp;

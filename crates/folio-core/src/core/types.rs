@@ -122,10 +122,10 @@ impl BlockType {
 
 wire_enum!(str CapabilityId {
     Ocr => "ocr", Chat => "chat", VisionQa => "vision_qa", Translation => "translation",
-    Embedding => "embedding", Reranker => "reranker", Dictionary => "dictionary", Postprocess => "postprocess",
+    Embedding => "embedding", Reranker => "reranker", Dictionary => "dictionary",
 });
 impl CapabilityId {
-    pub const ALL: [CapabilityId; 8] = [
+    pub const ALL: [CapabilityId; 7] = [
         Self::Ocr,
         Self::Chat,
         Self::VisionQa,
@@ -133,7 +133,6 @@ impl CapabilityId {
         Self::Embedding,
         Self::Reranker,
         Self::Dictionary,
-        Self::Postprocess,
     ];
 }
 
@@ -889,10 +888,10 @@ mod tests {
     }
 
     #[test]
-    fn capability_id_has_all_eight_capabilities() {
-        assert_eq!(CapabilityId::ALL.len(), 8);
+    fn capability_id_has_all_seven_capabilities() {
+        assert_eq!(CapabilityId::ALL.len(), 7);
         assert_eq!(CapabilityId::Ocr.as_str(), "ocr");
-        assert_eq!(CapabilityId::Postprocess.as_str(), "postprocess");
+        assert_eq!(CapabilityId::Dictionary.as_str(), "dictionary");
     }
 
     #[test]

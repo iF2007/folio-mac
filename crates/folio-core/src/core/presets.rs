@@ -44,7 +44,7 @@ macro_rules! preset_routes_tbl {
             mk(Ocr, true, $ot, $op, $om), mk(Chat, true, $ct, $cp, $cm),
             mk(VisionQa, true, FollowChat, None, None), mk(Translation, true, $tt, $tp, $tm),
             mk(Embedding, true, $et, $ep, $em), mk(Reranker, false, Disabled, None, None),
-            mk(Dictionary, true, Local, Some("mdx_local"), None), mk(Postprocess, false, Disabled, None, None),
+            mk(Dictionary, true, Local, Some("mdx_local"), None),
         ],)* }
     }};
 }
@@ -183,12 +183,12 @@ pub fn local_runtime_presets() -> Vec<ProviderProfile> {
     provider_rows! { local
         "mineru_local" | "MinerU 4.5.6（本地 ONNX）" | MineruLocalV1 | "http://127.0.0.1:47130/v1" | [Ocr] | ["MinerU-4.5-standard", "MinerU-4.5-basic", "MinerU-4.5-flash", "MinerU-4.5-advanced"] | Some("mineru_local_api_key"), 3_900, "Folio 托管本地 ONNX 小模型 + 可选 VLM，专注复杂 PDF 版面、表格与公式 OCR。";
         "ovis_ocr3" | "OvisOCR 3.0（本地 Metal）" | LocalVlmOcr | "http://127.0.0.1:47140/v1" | [Ocr] | ["OvisOCR3-Q4_K_M", "OvisOCR3-Q8_0"] | None, 1_260, "Folio 托管本地 Metal llama-server 0.8B 视觉 OCR，低内存快速离线解析。";
-        "omlx" | "oMLX（本地连续批处理）" | OpenaiCompat | "http://127.0.0.1:8088/v1" | [Chat, VisionQa, Translation, Embedding, Postprocess] | ["embeddinggemma-2", "Qwen3-Embedding-0.6B"] | None, 256, "Apple Silicon MLX 连续批处理服务（127.0.0.1:8088/v1），支持 SSD KV 缓存，同时承载 MLX 对话/视觉/翻译与 MLX 向量模型（如 embeddinggemma-2、Qwen3-Embedding-0.6B；无原生 /rerank）。";
+        "omlx" | "oMLX（本地连续批处理）" | OpenaiCompat | "http://127.0.0.1:8088/v1" | [Chat, VisionQa, Translation, Embedding] | ["embeddinggemma-2", "Qwen3-Embedding-0.6B"] | None, 256, "Apple Silicon MLX 连续批处理服务（127.0.0.1:8088/v1），支持 SSD KV 缓存，同时承载 MLX 对话/视觉/翻译与 MLX 向量模型（如 embeddinggemma-2、Qwen3-Embedding-0.6B；无原生 /rerank）。";
         "llama_cpp" | "llama.cpp（Metal）" | OpenaiCompat | "http://127.0.0.1:30000/v1" | [Chat, VisionQa, Translation, Embedding, Reranker] | ["Hy-MT3-1.8B-Q8_0", "Qwen3-Embedding-0.6B-Q8_0", "Qwen3-Reranker-0.6B-Q8_0"] | None, 1_900, "通用 GGUF Metal 推理服务（127.0.0.1:30000/v1），适合 GGUF 翻译（Hy-MT3-1.8B-Q8_0）、GGUF 向量（Qwen3-Embedding-0.6B-Q8_0）与重排（Qwen3-Reranker-0.6B-Q8_0）。";
-        "mlx_lm" | "mlx-lm" | OpenaiCompat | "http://127.0.0.1:8081/v1" | [Chat, Translation, Postprocess] | ["Hy-MT3-1.8B-8bit"] | None, 1_900, "轻量 MLX 纯文本服务（127.0.0.1:8081/v1），适合纯文本对话与 MLX 8-bit 翻译（Hy-MT3-1.8B-8bit）。";
+        "mlx_lm" | "mlx-lm" | OpenaiCompat | "http://127.0.0.1:8081/v1" | [Chat, Translation] | ["Hy-MT3-1.8B-8bit"] | None, 1_900, "轻量 MLX 纯文本服务（127.0.0.1:8081/v1），适合纯文本对话与 MLX 8-bit 翻译（Hy-MT3-1.8B-8bit）。";
         "mlx_vlm" | "mlx-vlm" | OpenaiCompat | "http://127.0.0.1:8080/v1" | [Ocr, VisionQa] | ["MinerU2.5-Pro-2605-1.2B-8bit"] | None, 1_800, "独立 MLX 视觉服务（127.0.0.1:8080/v1），专用于 MLX 8-bit 视觉 OCR 与框选视觉问答。";
         "ollama" | "Ollama" | Ollama | "http://127.0.0.1:11434/v1" | [Chat, VisionQa, Translation, Embedding] | [] | None, 0, "本机 Ollama 服务（127.0.0.1:11434/v1），复用已拉取的本地对话/视觉/向量模型（无原生 /rerank）。";
-        "custom_local" | "自定义本地网关" | OpenaiCompat | "http://127.0.0.1:1234/v1" | [Chat, VisionQa, Translation, Embedding, Postprocess] | [] | Some("custom_local_api_key"), 0, "自定义本地 OpenAI 兼容网关（支持 Chat Completions / Responses、Reasoning Level、自定义请求头与额外请求体）。";
+        "custom_local" | "自定义本地网关" | OpenaiCompat | "http://127.0.0.1:1234/v1" | [Chat, VisionQa, Translation, Embedding] | [] | Some("custom_local_api_key"), 0, "自定义本地 OpenAI 兼容网关（支持 Chat Completions / Responses、Reasoning Level、自定义请求头与额外请求体）。";
         "mdx_local" | "本地 .mdx 词典" | LocalMdx | "file://local-mdx" | [Dictionary] | [] | None, 24, "本地只读 .mdx 词典映射（memmap2），支持 MDict v1.2 / v2.0 词库。";
     }
 }
@@ -197,20 +197,20 @@ pub fn local_runtime_presets() -> Vec<ProviderProfile> {
 pub fn provider_presets() -> Vec<ProviderProfile> {
     let mut providers = local_runtime_presets();
     providers.extend(provider_rows! { cloud
-        Cn | "dashscope" | "Alibaba DashScope（阿里云百炼 / Qwen）" | OpenaiCompat | "https://dashscope.aliyuncs.com/compatible-mode/v1" | [Ocr, Chat, VisionQa, Translation, Embedding, Reranker, Postprocess] | ["qwen3.5-ocr", "qwen-vl-ocr-2025-11-20", "qwen3.7-text-embedding", "text-embedding-v4", "qwen3.7-text-rerank", "qwen3-rerank"] | "重排接口使用复数路径 /compatible-api/v1/reranks。";
-        Cn | "deepseek" | "DeepSeek" | OpenaiCompat | "https://api.deepseek.com/v1" | [Chat, Translation, Postprocess] | ["deepseek-v4-pro", "deepseek-flash"] | "支持 reasoning_content 思考流；工作日高峰计费为离峰 2 倍。";
-        Cn | "moonshot" | "Moonshot Kimi" | OpenaiCompat | "https://api.moonshot.cn/v1" | [Chat, Translation, Postprocess] | ["kimi-k3.1-pro", "kimi-k3"] | "长上下文对话与推理，支持 stream_options.include_usage。";
-        Cn | "tencent" | "Tencent Hunyuan（腾讯混元）" | OpenaiCompat | "https://api.hunyuan.cloud.tencent.com/v1" | [Chat, VisionQa, Translation, Embedding, Postprocess] | ["hunyuan-turbos-latest", "hunyuan-t1-latest", "hunyuan-vision", "hunyuan-embedding"] | "腾讯混元 OpenAI 兼容接口，支持对话、T1 推理、视觉、翻译与向量。";
-        Cn | "volc_ark" | "Volcengine Ark（火山引擎豆包）" | OpenaiCompat | "https://ark.cn-beijing.volces.com/api/v3" | [Chat, VisionQa, Translation, Postprocess] | [] | "需填写控制台部署的推理接入点 ID（ep-...）。";
-        Cn | "zhipu_glm" | "Zhipu GLM（智谱 Z.ai）" | OpenaiCompat | "https://open.bigmodel.cn/api/paas/v4" | [Ocr, Chat, VisionQa, Translation, Postprocess] | ["glm-5.4", "glm-5.3-flash", "zai-org/glm-ocr"] | "支持 clear_thinking 裁剪；GLM-5.4 不接受 thinking.type=disabled。";
+        Cn | "dashscope" | "Alibaba DashScope（阿里云百炼 / Qwen）" | OpenaiCompat | "https://dashscope.aliyuncs.com/compatible-mode/v1" | [Ocr, Chat, VisionQa, Translation, Embedding, Reranker] | ["qwen3.5-ocr", "qwen-vl-ocr-2025-11-20", "qwen3.7-text-embedding", "text-embedding-v4", "qwen3.7-text-rerank", "qwen3-rerank"] | "重排接口使用复数路径 /compatible-api/v1/reranks。";
+        Cn | "deepseek" | "DeepSeek" | OpenaiCompat | "https://api.deepseek.com/v1" | [Chat, Translation] | ["deepseek-v4-pro", "deepseek-flash"] | "支持 reasoning_content 思考流；工作日高峰计费为离峰 2 倍。";
+        Cn | "moonshot" | "Moonshot Kimi" | OpenaiCompat | "https://api.moonshot.cn/v1" | [Chat, Translation] | ["kimi-k3.1-pro", "kimi-k3"] | "长上下文对话与推理，支持 stream_options.include_usage。";
+        Cn | "tencent" | "Tencent Hunyuan（腾讯混元）" | OpenaiCompat | "https://api.hunyuan.cloud.tencent.com/v1" | [Chat, VisionQa, Translation, Embedding] | ["hunyuan-turbos-latest", "hunyuan-t1-latest", "hunyuan-vision", "hunyuan-embedding"] | "腾讯混元 OpenAI 兼容接口，支持对话、T1 推理、视觉、翻译与向量。";
+        Cn | "volc_ark" | "Volcengine Ark（火山引擎豆包）" | OpenaiCompat | "https://ark.cn-beijing.volces.com/api/v3" | [Chat, VisionQa, Translation] | [] | "需填写控制台部署的推理接入点 ID（ep-...）。";
+        Cn | "zhipu_glm" | "Zhipu GLM（智谱 Z.ai）" | OpenaiCompat | "https://open.bigmodel.cn/api/paas/v4" | [Ocr, Chat, VisionQa, Translation] | ["glm-5.4", "glm-5.3-flash", "zai-org/glm-ocr"] | "支持 clear_thinking 裁剪；GLM-5.4 不接受 thinking.type=disabled。";
     });
     providers.extend(provider_rows! { cloud
-        Us | "anthropic" | "Anthropic Claude" | AnthropicMessages | "https://api.anthropic.com" | [Chat, VisionQa, Translation, Postprocess] | ["claude-sonnet-5-6", "claude-opus-5-6"] | "原生 Messages API（x-api-key，anthropic-version: 2023-06-01）。";
-        Us | "gemini" | "Google Gemini" | OpenaiCompat | "https://generativelanguage.googleapis.com/v1beta/openai/" | [Chat, VisionQa, Translation, Postprocess] | ["gemini-helium", "gemini-3.8-flash"] | "Base URL 需保留末尾 /v1beta/openai/；部分 OpenAI 参数兼容。";
-        Us | "mistral" | "Mistral AI" | OpenaiCompat | "https://api.mistral.ai/v1" | [Ocr, Chat, Translation, Postprocess] | ["mistral-ocr-4-1", "mistral-ocr-latest"] | "OCR 使用 mistral-ocr-4-1（美国区勿用 mistral-ocr-4 别名）。";
-        Us | "openai" | "OpenAI" | OpenaiCompat | "https://api.openai.com/v1" | [Chat, VisionQa, Translation, Embedding, Postprocess] | ["gpt-6.3-astra", "gpt-6.2-sol", "text-embedding-3-small"] | "支持对话、视觉、reasoning_effort 与向量接口。";
-        Us | "openrouter" | "OpenRouter" | OpenaiCompat | "https://openrouter.ai/api/v1" | [Chat, VisionQa, Translation, Postprocess] | [] | "支持 provider 路由固定与 ZDR；已拦截 HTTP 200 content: null 异常响应。";
-        Us | "xai" | "xAI Grok" | OpenaiCompat | "https://api.grok.com/v1" | [Chat, VisionQa, Translation, Postprocess] | ["grok-4.7"] | "OpenAI 兼容接口，支持视觉与推理。";
+        Us | "anthropic" | "Anthropic Claude" | AnthropicMessages | "https://api.anthropic.com" | [Chat, VisionQa, Translation] | ["claude-sonnet-5-6", "claude-opus-5-6"] | "原生 Messages API（x-api-key，anthropic-version: 2023-06-01）。";
+        Us | "gemini" | "Google Gemini" | OpenaiCompat | "https://generativelanguage.googleapis.com/v1beta/openai/" | [Chat, VisionQa, Translation] | ["gemini-helium", "gemini-3.8-flash"] | "Base URL 需保留末尾 /v1beta/openai/；部分 OpenAI 参数兼容。";
+        Us | "mistral" | "Mistral AI" | OpenaiCompat | "https://api.mistral.ai/v1" | [Ocr, Chat, Translation] | ["mistral-ocr-4-1", "mistral-ocr-latest"] | "OCR 使用 mistral-ocr-4-1（美国区勿用 mistral-ocr-4 别名）。";
+        Us | "openai" | "OpenAI" | OpenaiCompat | "https://api.openai.com/v1" | [Chat, VisionQa, Translation, Embedding] | ["gpt-6.3-astra", "gpt-6.2-sol", "text-embedding-3-small"] | "支持对话、视觉、reasoning_effort 与向量接口。";
+        Us | "openrouter" | "OpenRouter" | OpenaiCompat | "https://openrouter.ai/api/v1" | [Chat, VisionQa, Translation] | [] | "支持 provider 路由固定与 ZDR；已拦截 HTTP 200 content: null 异常响应。";
+        Us | "xai" | "xAI Grok" | OpenaiCompat | "https://api.grok.com/v1" | [Chat, VisionQa, Translation] | ["grok-4.7"] | "OpenAI 兼容接口，支持视觉与推理。";
     });
     providers.extend(provider_rows! { cloud
         Us | "google_translate" | "Google 翻译（免 API Key）" | GoogleTranslateFree | "https://translate.googleapis.com/translate_a/single" | [Translation] | ["google-translate-free"] | "免 API Key，支持自动探测源语言、默认中英互译与显式目标语言，遵循全局代理与离线锁。";
@@ -331,10 +331,10 @@ macro_rules! legacy_templates {
 fn legacy_removed_provider_template(legacy_id: &str) -> Option<CustomCloudGateway> {
     legacy_templates! {
         legacy_id;
-        "fireworks" | "Fireworks AI（已迁移）" | "https://api.fireworks.ai/inference/v1" | [Chat, VisionQa, Translation, Postprocess] | [] | "由旧版内置供应商 Fireworks AI 自动迁移，保留原有加密密钥。";
-        "together" | "Together AI（已迁移）" | "https://api.together.xyz/v1" | [Chat, VisionQa, Translation, Embedding, Postprocess] | [] | "由旧版内置供应商 Together AI 自动迁移，保留原有加密密钥。";
-        "minimax" | "MiniMax（已迁移）" | "https://api.minimaxi.com/v1" | [Chat, VisionQa, Translation, Postprocess] | ["MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash"] | "由旧版内置供应商 MiniMax 自动迁移，保留原有加密密钥。";
-        "siliconflow" | "SiliconFlow（已迁移）" | "https://api.siliconflow.cn/v1" | [Chat, VisionQa, Translation, Embedding, Reranker, Postprocess] | ["Qwen/Qwen3-Reranker-0.6B", "BAAI/bge-reranker-v2-m3"] | "由旧版内置供应商 SiliconFlow 自动迁移，保留原有加密密钥。";
+        "fireworks" | "Fireworks AI（已迁移）" | "https://api.fireworks.ai/inference/v1" | [Chat, VisionQa, Translation] | [] | "由旧版内置供应商 Fireworks AI 自动迁移，保留原有加密密钥。";
+        "together" | "Together AI（已迁移）" | "https://api.together.xyz/v1" | [Chat, VisionQa, Translation, Embedding] | [] | "由旧版内置供应商 Together AI 自动迁移，保留原有加密密钥。";
+        "minimax" | "MiniMax（已迁移）" | "https://api.minimaxi.com/v1" | [Chat, VisionQa, Translation] | ["MiniMax-M4", "MiniMax-M4-Highspeed", "MiniMax-M3.1-Flash"] | "由旧版内置供应商 MiniMax 自动迁移，保留原有加密密钥。";
+        "siliconflow" | "SiliconFlow（已迁移）" | "https://api.siliconflow.cn/v1" | [Chat, VisionQa, Translation, Embedding, Reranker] | ["Qwen/Qwen3-Reranker-0.6B", "BAAI/bge-reranker-v2-m3"] | "由旧版内置供应商 SiliconFlow 自动迁移，保留原有加密密钥。";
     }
 }
 
@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(hub.memory_budget.max_concurrent_windows, 1);
         assert_eq!(hub.memory_budget.llama_parallel, 6);
         assert_eq!(hub.memory_budget.vlm_idle_unload_secs, 90);
-        assert_eq!(hub.routes.len(), 8);
+        assert_eq!(hub.routes.len(), 7);
         assert_eq!(active_cloud_count(hub), 0);
         let ocr = hub
             .routes
@@ -455,32 +455,26 @@ mod tests {
         assert_eq!(ocr.provider_id.as_deref(), Some("mineru_local"));
         assert_eq!(ocr.model_id.as_deref(), Some("MinerU-4.5-standard"));
 
-        // Postprocess and reranker must default OFF
+        // Reranker must default OFF
         let rerank = hub
             .routes
             .iter()
             .find(|r| r.capability == CapabilityId::Reranker)
             .unwrap();
         assert!(!rerank.enabled);
-        let post = hub
-            .routes
-            .iter()
-            .find(|r| r.capability == CapabilityId::Postprocess)
-            .unwrap();
-        assert!(!post.enabled);
     }
 
     #[test]
-    fn scene_presets_cover_all_eight_capabilities_and_offline_lock() {
+    fn scene_presets_cover_all_seven_capabilities_and_offline_lock() {
         let local = scene_preset_config(PresetId::LocalOffline);
         assert!(local.offline_lock);
         assert_eq!(active_cloud_count(&local), 0);
-        assert_eq!(local.routes.len(), 8);
+        assert_eq!(local.routes.len(), 7);
 
         let cloud = scene_preset_config(PresetId::CloudLite);
         assert!(!cloud.offline_lock);
         assert_eq!(active_cloud_count(&cloud), 5); // ocr, chat, vision_qa(follow chat), translation, embedding
-        assert_eq!(cloud.routes.len(), 8);
+        assert_eq!(cloud.routes.len(), 7);
     }
 
     #[test]
@@ -555,7 +549,6 @@ mod tests {
                 CapabilityId::VisionQa,
                 CapabilityId::Translation,
                 CapabilityId::Embedding,
-                CapabilityId::Postprocess,
             ]
         );
         assert!(tencent

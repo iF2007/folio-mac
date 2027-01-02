@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +10,6 @@ pub const DEFAULT_TOTAL_UNIFIED_MEMORY_MB: u32 = 16_384;
 pub const DEFAULT_APP_SAFE_LIMIT_MB: u32 = 8_704; // 8.5 GiB ceiling on 16GB M1 Pro
 pub const DEFAULT_VLM_IDLE_UNLOAD_SECS: u64 = 90;
 pub const DEFAULT_TRANSLATOR_IDLE_UNLOAD_SECS: u64 = 180;
-pub const DEFAULT_EMBEDDING_IDLE_UNLOAD_SECS: u64 = 300;
 pub const LARGE_MODEL_THRESHOLD_MB: u32 = 2_800;
 
 /// Authoritative formula for Folio's application unified-memory safe ceiling (MB).
@@ -22,50 +20,6 @@ pub fn recommended_app_safe_limit_mb(total_mb: u32) -> u32 {
         .max(2_048) as u32
     } else {
         ((u64::from(total_mb) * 60) / 100) as u32
-    }
-}
-
-/// Functional role used for idle timeout and mutual-exclusion policies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelRole {
-    Vlm,
-    SmallOcr,
-    Chat,
-    Translator,
-    Embedding,
-    Dictionary,
-}
-
-fn heavy_slot(role: ModelRole, mb: u32) -> Option<usize> {
-    match role {
-        ModelRole::Vlm => Some(0),
-        ModelRole::Chat if is_large(mb) => Some(1),
-        ModelRole::Translator if is_large(mb) => Some(2),
-        _ => None,
-    }
-}
-
-fn is_heavy_llm(role: ModelRole, mb: u32) -> bool {
-    matches!(role, ModelRole::Chat | ModelRole::Translator) && is_large(mb)
-}
-
-fn role_idle_timeout(role: ModelRole, vlm_secs: u64, trans_secs: u64) -> Option<Duration> {
-    let secs = match role {
-        ModelRole::Vlm => vlm_secs,
-        ModelRole::Translator | ModelRole::Chat => trans_secs,
-        ModelRole::Embedding => DEFAULT_EMBEDDING_IDLE_UNLOAD_SECS,
-        ModelRole::SmallOcr | ModelRole::Dictionary => return None,
-    };
-    Some(Duration::from_secs(secs))
-}
-
-fn evict_action(m: &LoadedModel, reason: String) -> EvictionAction {
-    EvictionAction {
-        model_id: m.model_id.clone(),
-        role: m.role,
-        freed_mb: m.footprint_mb,
-        reason,
     }
 }
 
@@ -83,36 +37,6 @@ pub enum MemoryPressureLevel {
     Normal,
     Warning,
     Critical,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LoadedModel {
-    pub model_id: String,
-    pub role: ModelRole,
-    pub footprint_mb: u32,
-    #[serde(skip, default = "Instant::now")]
-    pub last_used: Instant,
-    pub pinned: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EvictionAction {
-    pub model_id: String,
-    pub role: ModelRole,
-    pub freed_mb: u32,
-    pub reason: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActivationPlan {
-    pub model_id: String,
-    pub required_mb: u32,
-    pub current_used_mb: u32,
-    pub projected_used_mb: u32,
-    pub app_safe_limit_mb: u32,
-    pub allowed_immediately: bool,
-    pub evictions: Vec<EvictionAction>,
-    pub warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,7 +157,6 @@ pub struct MemoryGuard {
     pub app_safe_limit_mb: u32,
     pub vlm_idle_unload_secs: u64,
     pub translator_idle_unload_secs: u64,
-    loaded: HashMap<String, LoadedModel>,
     pressure: MemoryPressureLevel,
 }
 
@@ -265,7 +188,6 @@ impl MemoryGuard {
             app_safe_limit_mb: app_safe_limit_mb.min(total_unified_memory_mb),
             vlm_idle_unload_secs,
             translator_idle_unload_secs: DEFAULT_TRANSLATOR_IDLE_UNLOAD_SECS,
-            loaded: HashMap::new(),
             pressure: MemoryPressureLevel::Normal,
         }
     }
@@ -278,226 +200,6 @@ impl MemoryGuard {
     }
     pub fn set_vlm_idle_unload_secs(&mut self, secs: u64) {
         self.vlm_idle_unload_secs = secs.clamp(15, 600);
-    }
-    pub fn current_used_mb(&self) -> u32 {
-        self.loaded.values().map(|m| m.footprint_mb).sum()
-    }
-    pub fn loaded_models(&self) -> Vec<LoadedModel> {
-        let mut items: Vec<_> = self.loaded.values().cloned().collect();
-        items.sort_by(|a, b| a.model_id.cmp(&b.model_id));
-        items
-    }
-    pub fn mark_used(
-        &mut self,
-        model_id: impl Into<String>,
-        role: ModelRole,
-        footprint_mb: u32,
-        now: Instant,
-    ) {
-        let id = model_id.into();
-        let entry = self.loaded.entry(id.clone()).or_insert(LoadedModel {
-            model_id: id,
-            role,
-            footprint_mb,
-            last_used: now,
-            pinned: false,
-        });
-        (entry.role, entry.footprint_mb, entry.last_used) = (role, footprint_mb, now);
-    }
-    pub fn set_pinned(&mut self, model_id: &str, pinned: bool) {
-        if let Some(m) = self.loaded.get_mut(model_id) {
-            m.pinned = pinned;
-        }
-    }
-    pub fn mark_unloaded(&mut self, model_id: &str) -> Option<LoadedModel> {
-        self.loaded.remove(model_id)
-    }
-    fn idle_timeout_for(&self, role: ModelRole) -> Option<Duration> {
-        role_idle_timeout(
-            role,
-            self.vlm_idle_unload_secs,
-            self.translator_idle_unload_secs,
-        )
-    }
-
-    pub fn evict_idle(&mut self, now: Instant) -> Vec<EvictionAction> {
-        let mut due: Vec<_> = self
-            .loaded
-            .values()
-            .filter_map(|m| {
-                let lim = (!m.pinned)
-                    .then(|| self.idle_timeout_for(m.role))
-                    .flatten()?;
-                (now.saturating_duration_since(m.last_used) >= lim)
-                    .then(|| (m.model_id.clone(), lim.as_secs()))
-            })
-            .collect();
-        due.sort_by(|a, b| a.0.cmp(&b.0));
-        due.into_iter()
-            .filter_map(|(id, secs)| {
-                self.loaded
-                    .remove(&id)
-                    .map(|m| evict_action(&m, format!("空闲超过 {secs} 秒，自动卸载释放内存。")))
-            })
-            .collect()
-    }
-
-    pub fn handle_pressure(
-        &mut self,
-        level: MemoryPressureLevel,
-        now: Instant,
-    ) -> Vec<EvictionAction> {
-        self.pressure = level;
-        match level {
-            MemoryPressureLevel::Normal => Vec::new(),
-            MemoryPressureLevel::Warning => self.evict_idle(now),
-            MemoryPressureLevel::Critical => {
-                let mut cands: Vec<_> = self
-                    .loaded
-                    .values()
-                    .filter(|m| !m.pinned && m.role != ModelRole::Dictionary)
-                    .cloned()
-                    .collect();
-                cands.sort_by(|a, b| {
-                    b.footprint_mb
-                        .cmp(&a.footprint_mb)
-                        .then_with(|| a.last_used.cmp(&b.last_used))
-                });
-                cands
-                    .into_iter()
-                    .filter_map(|c| self.loaded.remove(&c.model_id))
-                    .map(|m| {
-                        evict_action(&m, "系统内存压力达到临界值，立即卸载释放统一内存。".into())
-                    })
-                    .collect()
-            }
-        }
-    }
-
-    /// Compute an activation plan enforcing <=16GB mutual exclusion (Rule A), idle eviction (Rule B),
-    /// and LRU eviction (Rule C) to respect `app_safe_limit_mb`.
-    pub fn plan_activation(
-        &self,
-        model_id: &str,
-        role: ModelRole,
-        required_mb: u32,
-        now: Instant,
-    ) -> ActivationPlan {
-        let current_used_mb = self.current_used_mb();
-        let existing_mb = self.loaded.get(model_id).map_or(0, |m| m.footprint_mb);
-        let mut projected = current_used_mb.saturating_add(required_mb.saturating_sub(existing_mb));
-        let mut evictions = Vec::new();
-        let mut evicted: HashSet<String> = HashSet::new();
-        let mut cands: Vec<&LoadedModel> = self
-            .loaded
-            .values()
-            .filter(|m| m.model_id != model_id && !m.pinned && m.role != ModelRole::Dictionary)
-            .collect();
-        let mut push_evict = |proj: &mut u32, m: &LoadedModel, reason: String| -> bool {
-            if !evicted.insert(m.model_id.clone()) {
-                return false;
-            }
-            *proj = proj.saturating_sub(m.footprint_mb);
-            evictions.push(evict_action(m, reason));
-            true
-        };
-        if self.total_unified_memory_mb <= DEFAULT_TOTAL_UNIFIED_MEMORY_MB {
-            let mut active = [false; 3];
-            for (r, mb) in std::iter::once((role, required_mb))
-                .chain(self.loaded.values().map(|m| (m.role, m.footprint_mb)))
-            {
-                if let Some(i) = heavy_slot(r, mb) {
-                    active[i] = true;
-                }
-            }
-            let cnt = |a: [bool; 3]| a.into_iter().filter(|&b| b).count();
-            if cnt(active) >= 3
-                || (active[0] && is_heavy_llm(role, required_mb))
-                || (role == ModelRole::Vlm && (active[1] || active[2]))
-            {
-                let mut conflicts: Vec<_> = cands
-                    .iter()
-                    .copied()
-                    .filter(|m| {
-                        (role == ModelRole::Vlm && is_heavy_llm(m.role, m.footprint_mb))
-                            || (is_heavy_llm(role, required_mb)
-                                && (m.role == ModelRole::Vlm
-                                    || (m.role != role && is_heavy_llm(m.role, m.footprint_mb))))
-                    })
-                    .collect();
-                conflicts.sort_by_key(|m| m.last_used);
-                for c in conflicts {
-                    if push_evict(
-                        &mut projected,
-                        c,
-                        "16 GB 互斥策略：避免同时常驻 VLM、大聊天与大翻译模型。".into(),
-                    ) {
-                        if let Some(i) = heavy_slot(c.role, c.footprint_mb) {
-                            active[i] = false;
-                        }
-                    }
-                    if cnt(active) < 2 {
-                        break;
-                    }
-                }
-            }
-        }
-        // Rule B (already-idle) then Rule C (LRU, largest tiebreak) while over safe limit.
-        cands.sort_by(|a, b| {
-            a.last_used
-                .cmp(&b.last_used)
-                .then_with(|| b.footprint_mb.cmp(&a.footprint_mb))
-        });
-        for idle_only in [true, false] {
-            if projected <= self.app_safe_limit_mb {
-                break;
-            }
-            for &c in &cands {
-                let reason = if idle_only {
-                    let Some(lim) = self
-                        .idle_timeout_for(c.role)
-                        .filter(|&l| now.saturating_duration_since(c.last_used) >= l)
-                    else {
-                        continue;
-                    };
-                    format!("空闲超过 {} 秒，先卸载以腾出预算。", lim.as_secs())
-                } else {
-                    format!(
-                        "预计占用超过应用安全线 {:.1} GB，建议按 LRU 卸载。",
-                        gb(self.app_safe_limit_mb)
-                    )
-                };
-                push_evict(&mut projected, c, reason);
-                if projected <= self.app_safe_limit_mb {
-                    break;
-                }
-            }
-        }
-        let allowed_immediately = evictions.is_empty() && projected <= self.app_safe_limit_mb;
-        let warning = if projected > self.app_safe_limit_mb {
-            Some(format!(
-                "预计占用 {:.1} GB，仍高于应用安全线 {:.1} GB。",
-                gb(projected),
-                gb(self.app_safe_limit_mb)
-            ))
-        } else if !evictions.is_empty() {
-            Some(format!(
-                "加载 {model_id} 前需先卸载 {} 个本地模型。",
-                evictions.len()
-            ))
-        } else {
-            None
-        };
-        ActivationPlan {
-            model_id: model_id.to_string(),
-            required_mb,
-            current_used_mb,
-            projected_used_mb: projected,
-            app_safe_limit_mb: self.app_safe_limit_mb,
-            allowed_immediately,
-            evictions,
-            warning,
-        }
     }
 
     /// Calculate a dynamic unified memory budget report from `ServiceHubConfig` routes.
@@ -588,7 +290,7 @@ impl MemoryGuard {
             app_safe_limit_mb: self.app_safe_limit_mb,
             naive_sum_mb,
             peak_active_mb,
-            resident_mb: self.current_used_mb(),
+            resident_mb: 0,
             active_local_providers,
             running_local_providers: Vec::new(),
             mutual_exclusion_groups,
@@ -923,71 +625,6 @@ mod tests {
         assert!(report.mutual_exclusion_groups.is_empty());
         assert_eq!(report.peak_active_mb, 7_980);
         assert!(!report.over_safe_limit);
-    }
-
-    #[test]
-    fn idle_eviction_respects_90s_vlm_and_180s_translator() {
-        let mut guard = MemoryGuard::new_m1_pro_16gb();
-        let t0 = Instant::now();
-        guard.mark_used("mineru-vlm-q8", ModelRole::Vlm, 1_200, t0);
-        guard.mark_used("hy-mt2-1.8b", ModelRole::Translator, 1_900, t0);
-        guard.mark_used("mineru-small-mps", ModelRole::SmallOcr, 1_300, t0);
-
-        // At +89s: nothing evicted
-        assert!(guard.evict_idle(t0 + Duration::from_secs(89)).is_empty());
-        assert_eq!(guard.current_used_mb(), 4_400);
-
-        // At +90s: VLM evicted, translator and small OCR kept
-        let evicted_90 = guard.evict_idle(t0 + Duration::from_secs(90));
-        assert_eq!(evicted_90.len(), 1);
-        assert_eq!(evicted_90[0].model_id, "mineru-vlm-q8");
-        assert_eq!(guard.current_used_mb(), 3_200);
-
-        // At +180s: translator evicted, small OCR persists
-        let evicted_180 = guard.evict_idle(t0 + Duration::from_secs(180));
-        assert_eq!(evicted_180.len(), 1);
-        assert_eq!(evicted_180[0].model_id, "hy-mt2-1.8b");
-        assert_eq!(guard.current_used_mb(), 1_300);
-    }
-
-    #[test]
-    fn mutual_exclusion_prevents_vlm_plus_8b_chat_plus_7b_translator() {
-        let mut guard = MemoryGuard::new_m1_pro_16gb();
-        let t0 = Instant::now();
-        guard.mark_used("chat-8b", ModelRole::Chat, 4_800, t0);
-        guard.mark_used(
-            "translator-7b",
-            ModelRole::Translator,
-            4_100,
-            t0 + Duration::from_secs(1),
-        );
-
-        let plan = guard.plan_activation(
-            "mineru-vlm-q8",
-            ModelRole::Vlm,
-            1_200,
-            t0 + Duration::from_secs(2),
-        );
-        assert!(!plan.allowed_immediately);
-        assert!(!plan.evictions.is_empty());
-        assert!(plan.projected_used_mb <= guard.app_safe_limit_mb);
-        assert!(plan.evictions.iter().any(|e| e.model_id == "chat-8b"));
-    }
-
-    #[test]
-    fn critical_pressure_evicts_all_unpinned_non_dictionary_models() {
-        let mut guard = MemoryGuard::new_m1_pro_16gb();
-        let t0 = Instant::now();
-        guard.mark_used("mdx-dict", ModelRole::Dictionary, 24, t0);
-        guard.mark_used("mineru-vlm-q8", ModelRole::Vlm, 1_200, t0);
-        guard.mark_used("hy-mt2-1.8b", ModelRole::Translator, 1_900, t0);
-
-        let evicted =
-            guard.handle_pressure(MemoryPressureLevel::Critical, t0 + Duration::from_secs(5));
-        assert_eq!(evicted.len(), 2);
-        assert_eq!(evicted[0].model_id, "hy-mt2-1.8b"); // largest first
-        assert_eq!(guard.pressure_level(), MemoryPressureLevel::Critical);
-        assert_eq!(guard.current_used_mb(), 24);
     }
 
     #[test]

@@ -76,6 +76,7 @@ pub struct AppState {
     pub mcp_config: Arc<Mutex<McpServerConfig>>,
     pub mcp_server: Arc<tokio::sync::Mutex<Option<McpServerHandle>>>,
     pub download_tokens: Arc<Mutex<HashMap<String, Arc<CancellationToken>>>>,
+    pub companion_cancels: Arc<Mutex<HashMap<String, Arc<CancellationToken>>>>,
     pub model_ops_lock: Arc<Mutex<HashMap<String, std::sync::Weak<tokio::sync::RwLock<()>>>>>,
     pub pack_sync: Arc<Mutex<()>>,
     pub book_paths: Arc<Mutex<HashMap<String, PathBuf>>>,
@@ -353,38 +354,83 @@ fn sync_ocr_tier_and_route_model(s: &mut AppSettings, prev: Option<&AppSettings>
     ch
 }
 
-struct DownloadTokenGuard {
-    tokens: Arc<Mutex<HashMap<String, Arc<CancellationToken>>>>,
-    key: String,
-    token: Arc<CancellationToken>,
-}
-impl Drop for DownloadTokenGuard {
-    fn drop(&mut self) {
-        let mut m = lock_unpoison(&self.tokens);
-        let _ = m
-            .get(&self.key)
-            .is_some_and(|c| Arc::ptr_eq(c, &self.token))
-            .then(|| m.remove(&self.key));
+/// Generic RAII guard running a cleanup closure on drop.
+pub(crate) struct SlotGuard(Option<Box<dyn FnOnce() + Send>>);
+impl SlotGuard {
+    pub(crate) fn map_remove_if_same<V: Send + Sync + 'static>(
+        map: Arc<Mutex<HashMap<String, Arc<V>>>>,
+        key: String,
+        token: Arc<V>,
+    ) -> Self {
+        Self(Some(Box::new(move || {
+            let mut m = lock_unpoison(&map);
+            let _ = m
+                .get(&key)
+                .is_some_and(|c| Arc::ptr_eq(c, &token))
+                .then(|| m.remove(&key));
+        })))
+    }
+    pub(crate) fn option_clear_if_same<V: Send + Sync + 'static>(
+        slot: Arc<Mutex<Option<Arc<V>>>>,
+        token: Arc<V>,
+    ) -> Self {
+        Self(Some(Box::new(move || {
+            let mut g = lock_unpoison(&slot);
+            let _ = g
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, &token))
+                .then(|| *g = None);
+        })))
+    }
+    pub(crate) fn option_clear<V: Send + 'static>(slot: Arc<Mutex<Option<V>>>) -> Self {
+        Self(Some(Box::new(move || {
+            *lock_unpoison(&slot) = None;
+        })))
     }
 }
-struct StartCancelGuard {
-    slot: Arc<Mutex<Option<Arc<CancellationToken>>>>,
-    token: Arc<CancellationToken>,
-}
-impl Drop for StartCancelGuard {
+impl Drop for SlotGuard {
     fn drop(&mut self) {
-        let mut g = lock_unpoison(&self.slot);
-        let _ = g
-            .as_ref()
-            .is_some_and(|c| Arc::ptr_eq(c, &self.token))
-            .then(|| *g = None);
+        if let Some(f) = self.0.take() {
+            f();
+        }
     }
 }
-struct ClearInstallGuard(Arc<Mutex<Option<ActiveInstallControl>>>);
-impl Drop for ClearInstallGuard {
-    fn drop(&mut self) {
-        *lock_unpoison(&self.0) = None;
+
+/// Remove retired v0.2.0 `"postprocess"` capability entries from raw `AppSettings` JSON.
+pub fn scrub_legacy_postprocess_json(val: &mut serde_json::Value) -> bool {
+    let Some(hub) = val
+        .get_mut("service_hub")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return false;
+    };
+    let mut scrubbed = false;
+    if let Some(routes) = hub
+        .get_mut("routes")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        let before = routes.len();
+        routes.retain(|r| {
+            r.get("capability").and_then(serde_json::Value::as_str) != Some("postprocess")
+        });
+        scrubbed |= routes.len() != before;
     }
+    if let Some(gateways) = hub
+        .get_mut("custom_cloud_gateways")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for gw in gateways {
+            if let Some(caps) = gw
+                .get_mut("capabilities")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                let before = caps.len();
+                caps.retain(|c| c.as_str() != Some("postprocess"));
+                scrubbed |= caps.len() != before;
+            }
+        }
+    }
+    scrubbed
 }
 
 struct MineruVenvUpgrade {
@@ -509,9 +555,15 @@ pub async fn load_app_settings(st: &AppState) -> Result<AppSettings, String> {
         .get_setting(SETTINGS_DB_KEY.into())
         .await
         .map_err(to_err)?;
-    let (mut s, wb, strict) = match raw.map(|r| serde_json::from_str::<AppSettings>(&r)) {
-        Some(Ok(mut p)) => {
-            let mut ch = migrate_legacy_route_models(&mut p)
+    let (mut s, wb, strict) = match raw.map(|r| {
+        serde_json::from_str::<serde_json::Value>(&r).and_then(|mut v| {
+            let scrubbed = scrub_legacy_postprocess_json(&mut v);
+            serde_json::from_value::<AppSettings>(v).map(|p| (p, scrubbed))
+        })
+    }) {
+        Some(Ok((mut p, scrubbed))) => {
+            let mut ch = scrubbed
+                | migrate_legacy_route_models(&mut p)
                 | migrate_removed_providers_with_secret_ids(&mut p.service_hub, &saved)
                 | sync_ocr_tier_and_route_model(&mut p, None);
             if p.service_hub.model_dir.trim().is_empty() {
@@ -739,9 +791,11 @@ pub(crate) async fn reload_http_proxy_from_settings(
 pub async fn save_settings(
     app: AppHandle,
     state: State<'_, AppState>,
-    settings: AppSettings,
+    mut settings: serde_json::Value,
 ) -> Result<AppSettings, String> {
-    let (saved, ocr_changed) = save_settings_inner(&state, settings).await?;
+    scrub_legacy_postprocess_json(&mut settings);
+    let parsed: AppSettings = serde_json::from_value(settings).map_err(to_err)?;
+    let (saved, ocr_changed) = save_settings_inner(&state, parsed).await?;
     refresh_ocr_library(app, ocr_changed);
     Ok(saved)
 }
@@ -772,7 +826,11 @@ async fn save_settings_locked(
         .await
         .ok()
         .flatten()
-        .and_then(|r| serde_json::from_str(&r).ok())
+        .and_then(|r| {
+            let mut v = serde_json::from_str::<serde_json::Value>(&r).ok()?;
+            scrub_legacy_postprocess_json(&mut v);
+            serde_json::from_value(v).ok()
+        })
         .unwrap_or_else(default_app_settings);
     let was_lock = st.http.is_offline_locked();
     let prev_proxy = st.http.proxy_config();
@@ -1700,11 +1758,8 @@ async fn run_tracked_download<F: Fn(ModelDownloadProgressEvent) + Send + Sync + 
     let _ = lock_unpoison(&st.download_tokens)
         .insert(key.clone(), Arc::clone(&token))
         .map(|p| p.cancel());
-    let _guard = DownloadTokenGuard {
-        tokens: Arc::clone(&st.download_tokens),
-        key,
-        token: Arc::clone(&token),
-    };
+    let _guard =
+        SlotGuard::map_remove_if_same(Arc::clone(&st.download_tokens), key, Arc::clone(&token));
     let mut last_emit: Option<Instant> = None;
     let out = download_verified_file_with_progress(
         &st.http,
@@ -2113,7 +2168,7 @@ async fn install_mineru_with_plan<F: Fn(MineruInstallProgressEvent) + Send + Syn
         )?;
         *slot = Some(ctrl.clone());
     }
-    let _ig = ClearInstallGuard(Arc::clone(&st.mineru_install_state));
+    let _ig = SlotGuard::option_clear(Arc::clone(&st.mineru_install_state));
     let Some(py) = plan.python_bin.clone().filter(|_| plan.python_ok) else {
         return fail("failed", "未找到受支持的宿主 Python（需要 3.11–3.14，推荐 3.12）。请先运行 brew install python@3.12 安装后重新检查。".into());
     };
@@ -2328,10 +2383,8 @@ async fn launch_mineru_and_wait(
     let _ = lock_unpoison(&st.mineru_start_cancel)
         .replace(Arc::clone(&cancel))
         .map(|p| p.cancel());
-    let _cg = StartCancelGuard {
-        slot: Arc::clone(&st.mineru_start_cancel),
-        token: Arc::clone(&cancel),
-    };
+    let _cg =
+        SlotGuard::option_clear_if_same(Arc::clone(&st.mineru_start_cancel), Arc::clone(&cancel));
     ensure(!stale(), CANCELED_START)?;
     stop_idle_local_vlm_for_16gb(st).await;
     let url = start_mineru_subprocess_blocking(st).await?;
@@ -2478,6 +2531,7 @@ mod tests {
             mcp_config: Arc::new(Mutex::new(McpServerConfig::default())),
             mcp_server: Arc::new(tokio::sync::Mutex::new(None)),
             download_tokens: Arc::new(Mutex::new(HashMap::new())),
+            companion_cancels: Arc::new(Mutex::new(HashMap::new())),
             model_ops_lock: Arc::new(Mutex::new(HashMap::new())),
             pack_sync: Arc::new(Mutex::new(())),
             book_paths: Arc::new(Mutex::new(HashMap::new())),
@@ -2539,10 +2593,7 @@ mod tests {
         let first = Arc::new(CancellationToken::new());
         *slot.lock().unwrap() = Some(Arc::clone(&first));
         {
-            let _guard = StartCancelGuard {
-                slot: Arc::clone(&slot),
-                token: Arc::clone(&first),
-            };
+            let _guard = SlotGuard::option_clear_if_same(Arc::clone(&slot), Arc::clone(&first));
             assert!(slot.lock().unwrap().is_some());
         }
         assert!(slot.lock().unwrap().is_none());
@@ -2552,10 +2603,7 @@ mod tests {
         let newer = Arc::new(CancellationToken::new());
         *slot.lock().unwrap() = Some(Arc::clone(&newer));
         {
-            let _old_guard = StartCancelGuard {
-                slot: Arc::clone(&slot),
-                token: older,
-            };
+            let _old_guard = SlotGuard::option_clear_if_same(Arc::clone(&slot), older);
         }
         assert!(slot
             .lock()
@@ -3194,11 +3242,7 @@ mod tests {
         let newer = Arc::new(CancellationToken::new());
         map.lock().unwrap().insert(key.clone(), Arc::clone(&newer));
         {
-            let _old_guard = DownloadTokenGuard {
-                tokens: Arc::clone(&map),
-                key: key.clone(),
-                token: older,
-            };
+            let _old_guard = SlotGuard::map_remove_if_same(Arc::clone(&map), key.clone(), older);
         }
         assert!(
             map.lock()
@@ -3208,11 +3252,7 @@ mod tests {
             "dropping stale guard must not remove newer concurrent download token (M2)"
         );
         {
-            let _new_guard = DownloadTokenGuard {
-                tokens: Arc::clone(&map),
-                key: key.clone(),
-                token: newer,
-            };
+            let _new_guard = SlotGuard::map_remove_if_same(Arc::clone(&map), key.clone(), newer);
         }
         assert!(map.lock().unwrap().is_empty());
     }
@@ -3967,6 +4007,88 @@ mod tests {
             state.secrets.get_key("openai").await.unwrap().as_deref(),
             Some("sk-real-openai-key")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v020_postprocess_settings_upgrade_losslessly_and_save_tolerates_legacy_payload() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/test_tmp")
+            .join(format!("v020_postprocess_{}", new_uuid()));
+        let state = build_isolated_test_state(&dir, Arc::new(FallbackPdfBackend));
+        let db = state.db_handle().await.unwrap();
+
+        let mut legacy_json = serde_json::to_value(default_app_settings()).unwrap();
+        legacy_json["locale"] = serde_json::json!("en");
+        legacy_json["theme"] = serde_json::json!("dark");
+        legacy_json["service_hub"]["model_dir"] = serde_json::json!("/custom/v020/models");
+        legacy_json["service_hub"]["offline_lock"] = serde_json::json!(true);
+        legacy_json["service_hub"]["routes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "capability": "postprocess",
+                "enabled": false,
+                "target": "disabled",
+                "provider_id": null,
+                "model_id": null,
+                "fallback_policy": "never_escalate_to_cloud"
+            }));
+        legacy_json["service_hub"]["custom_cloud_gateways"] = serde_json::json!([
+            {
+                "id": "custom_cloud_legacy",
+                "name": "Legacy GW",
+                "protocol": "openai_compat",
+                "base_url": "https://example.com/v1",
+                "capabilities": ["chat", "postprocess", "translation"],
+                "default_models": ["gpt-test"],
+                "notes": "kept",
+                "secret_key_id": "custom_cloud_legacy_api_key"
+            }
+        ]);
+
+        db.set_setting(
+            SETTINGS_DB_KEY.into(),
+            serde_json::to_string(&legacy_json).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        // 1) load_app_settings scrubs postprocess losslessly and preserves all non-default fields.
+        let loaded = load_app_settings(&state).await.unwrap();
+        assert_eq!(loaded.locale, "en");
+        assert_eq!(loaded.theme, ThemeMode::Dark);
+        assert_eq!(loaded.service_hub.model_dir, "/custom/v020/models");
+        assert!(loaded.service_hub.offline_lock);
+        assert_eq!(loaded.service_hub.routes.len(), 7);
+        assert_eq!(loaded.service_hub.custom_cloud_gateways.len(), 1);
+        assert_eq!(
+            loaded.service_hub.custom_cloud_gateways[0].capabilities,
+            vec![CapabilityId::Chat, CapabilityId::Translation]
+        );
+
+        // 2) Scrubbed JSON must be persisted back to SQLite.
+        let persisted_raw = db
+            .get_setting(SETTINGS_DB_KEY.into())
+            .await
+            .unwrap()
+            .expect("settings persisted");
+        assert!(
+            !persisted_raw.contains("\"postprocess\""),
+            "persisted settings still contained postprocess: {persisted_raw}"
+        );
+
+        // 3) save_settings compatibility path tolerates legacy frontend JSON with postprocess.
+        let mut incoming = legacy_json;
+        incoming["theme"] = serde_json::json!("light");
+        assert!(scrub_legacy_postprocess_json(&mut incoming));
+        let parsed: AppSettings = serde_json::from_value(incoming).unwrap();
+        let (saved, _) = save_settings_inner(&state, parsed).await.unwrap();
+        assert_eq!(saved.locale, "en");
+        assert_eq!(saved.theme, ThemeMode::Light);
+        assert_eq!(saved.service_hub.model_dir, "/custom/v020/models");
+        assert_eq!(saved.service_hub.routes.len(), 7);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

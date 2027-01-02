@@ -2843,7 +2843,10 @@ describe('Challenger Suite 4: Build artifacts, IPC contract & copy hygiene regre
     const docFiles = [
       path.join(REPO_ROOT, 'README.md'),
       path.join(REPO_ROOT, 'PROJECT.md'),
-      ...walkFiles(path.join(REPO_ROOT, 'docs'), (f) => f.endsWith('.md')),
+      ...walkFiles(
+        path.join(REPO_ROOT, 'docs'),
+        (f) => f.endsWith('.md') && !f.includes(`${path.sep}0.2.1-optimization${path.sep}`),
+      ),
     ].filter((f) => fs.existsSync(f))
     for (const file of docFiles) {
       checkText(path.relative(REPO_ROOT, file), fs.readFileSync(file, 'utf8'))

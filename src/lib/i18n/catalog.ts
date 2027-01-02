@@ -154,11 +154,6 @@ const MODEL_EN: Record<string, ModelOverlay> = {
     notes: 'Hy-MT3 1.8B local translation weights (Q8_0) downloadable from Hugging Face, hf-mirror, or ModelScope.',
     unsupported_reason: 'Folio can download this GGUF file, but does not manage general-purpose llama-server. Start llama-server externally (default port 30000) to connect.',
   },
-  'ggml-org/GLM-OCR-GGUF': {
-    display_name: 'GLM-OCR (GGUF Q8_0)',
-    notes: 'Optional local GGUF vision OCR backend.',
-    unsupported_reason: 'Managed GLM-OCR inference is not integrated yet (MinerU supports MinerU2.5-Pro vision weights only).',
-  },
 }
 
 const OCR_EN: Record<string, OcrOverlay> = {

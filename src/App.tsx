@@ -48,6 +48,7 @@ const loadSidebarCollapsed = (): boolean => {
 }
 const NAV_ORDER: ReadonlyArray<NavSection> = ['library', 'reader', 'excerpts', 'settings']
 const CLOUD_REQUEST_CANCELLED = '已取消本次请求'
+const isRequestCancelled = (message: string) => message === 'FOLIO_CANCELLED' || message === CLOUD_REQUEST_CANCELLED
 const isEpubBook = (book: Pick<BookRecord, 'file_format'> | null | undefined) => book?.file_format.toLowerCase() === 'epub'
 const isPdfBook = (book: Pick<BookRecord, 'file_format'> | null | undefined) => book?.file_format.toLowerCase() === 'pdf'
 
@@ -875,7 +876,7 @@ function AppShell({ onLocaleStateSync }: { onLocaleStateSync: (next: Locale) => 
     } catch (err: unknown) {
       const message = ipcErrorMessage(err, tRef.current.app.translateError)
       // Keep canceled visible blocks marked as requested to avoid prompting again immediately.
-      if (message === CLOUD_REQUEST_CANCELLED) return !force
+      if (isRequestCancelled(message)) return !force
       if (owner === bookBlocksRef.current) toast.error(message)
       return false
     } finally {
@@ -935,7 +936,7 @@ function AppShell({ onLocaleStateSync }: { onLocaleStateSync: (next: Locale) => 
       clearActiveStream()
       setCompanionMessages((prev) => prev.filter((m) => m.id !== streamMsgId))
       const message = ipcErrorMessage(err, a.companionError)
-      if (message !== CLOUD_REQUEST_CANCELLED) setCompanionError(message)
+      if (!isRequestCancelled(message)) setCompanionError(message)
     } finally {
       if (reqSeq === companionSeqRef.current) setCompanionLoading(false)
     }

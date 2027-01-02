@@ -4,14 +4,20 @@
 //! - Layer 3: Single-pass Swift render+crop+JPEG helper.
 
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
 use folio_core::{
     ensure_local_vlm_ready, expand_user_path, AppSettings, BlockType, BookRecord, DocumentBlock,
-    LocalVlmRuntimeManager, NativeLineRect, NormalizedRect, ParseMode, ParseTier, ParsedDocument,
-    ParsedPage, ProviderProtocol, TileRequest, VlmOcrDriver, VlmOcrProfile,
+    LocalVlmRuntimeManager, ParseMode, ParseTier, ParsedDocument, ParsedPage, ProviderProtocol,
+    TileRequest, VlmOcrDriver, VlmOcrProfile,
 };
-use tokio::task::{spawn_blocking, JoinSet};
+use folio_core::{NativeLineRect, NormalizedRect};
+use tokio::task::spawn_blocking;
+#[cfg(target_os = "macos")]
+use tokio::task::JoinSet;
+#[cfg(target_os = "macos")]
 use tokio_util::sync::CancellationToken;
 
 #[cfg(target_os = "macos")]
@@ -19,11 +25,16 @@ use crate::pdf_bridge::{InspectedLine, InspectedPdfPage, MacOsPdfBridge, VisionO
 #[cfg(target_os = "macos")]
 use folio_core::PdfNativeError;
 
-use super::workspace::{build_native_flash_document, ensure_pdf_open, is_two_column_prose_band};
-use super::{stop_idle_mineru_for_16gb, AppState};
+#[cfg(target_os = "macos")]
+use super::stop_idle_mineru_for_16gb;
+use super::workspace::ensure_pdf_open;
+#[cfg(target_os = "macos")]
+use super::workspace::{build_native_flash_document, is_two_column_prose_band};
+use super::AppState;
 
 type Rect = [f32; 4];
 
+#[cfg(target_os = "macos")]
 fn rect_arr(b: NormalizedRect) -> Rect {
     [b.x0, b.y0, b.x1, b.y1]
 }
@@ -40,6 +51,7 @@ pub(crate) struct PageInspectionBundle {
     pub native_lines: Vec<NativeLineRect>,
 }
 
+#[cfg(target_os = "macos")]
 fn to_native_line(text: &str, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<NativeLineRect> {
     NormalizedRect::clamped(x0, y0, x1, y1)
         .ok()
@@ -94,6 +106,7 @@ pub(crate) async fn inspect_pdf_page_once(
     }
 }
 
+#[cfg(target_os = "macos")]
 fn is_math_char(ch: char, include_greek: bool) -> bool {
     matches!(ch as u32, 0x2200..=0x22FF | 0x2A00..=0x2AFF | 0x1D400..=0x1D7FF)
         || matches!(
@@ -108,6 +121,7 @@ fn has_math_text(s: &str) -> bool {
     s.chars().any(|c| is_math_char(c, true))
 }
 
+#[cfg(target_os = "macos")]
 fn has_valid_unicode_text(lines: &[NativeLineRect]) -> bool {
     let (mut alnum, mut total, mut pua, mut ctrl) = (0usize, 0usize, 0usize, 0usize);
     for ch in lines.iter().flat_map(|l| l.text.chars()) {
@@ -125,22 +139,26 @@ fn has_valid_unicode_text(lines: &[NativeLineRect]) -> bool {
     alnum >= 40 && total > 0 && pua * 200 <= total && ctrl * 50 <= total
 }
 
+#[cfg(target_os = "macos")]
 #[inline]
 fn rect_norm(a: Rect) -> Option<Rect> {
     let r = a.map(|v| v.clamp(0.0, 1.0));
     (r[2] > r[0] && r[3] > r[1]).then_some(r)
 }
 
+#[cfg(target_os = "macos")]
 #[inline]
 fn rect_area(r: Rect) -> f32 {
     (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0)
 }
 
+#[cfg(target_os = "macos")]
 #[inline]
 fn rect_pad(r: Rect, px: f32, py: f32) -> Rect {
     [r[0] - px, r[1] - py, r[2] + px, r[3] + py].map(|v| v.clamp(0.0, 1.0))
 }
 
+#[cfg(target_os = "macos")]
 #[inline]
 fn rect_ioa(a: Rect, b: Rect) -> f32 {
     let area = rect_area(a);
@@ -153,6 +171,7 @@ fn rect_ioa(a: Rect, b: Rect) -> f32 {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn merge_items<K: Copy>(
     mut items: Vec<(K, Rect, usize)>,
     tol: f32,
@@ -190,6 +209,7 @@ fn merge_items<K: Copy>(
     items
 }
 
+#[cfg(target_os = "macos")]
 fn make_block(
     id: String,
     page_idx: u32,
@@ -213,6 +233,7 @@ fn make_block(
     }
 }
 
+#[cfg(target_os = "macos")]
 fn finish_doc(
     schema: &str,
     id: &str,
@@ -400,6 +421,7 @@ fn promote_native_headings(blocks: &mut [DocumentBlock], lines: &[InspectedLine]
     }
 }
 
+#[cfg(target_os = "macos")]
 fn sort_blocks_in_reading_order(blocks: &mut Vec<DocumentBlock>) {
     let to_lines: Vec<NativeLineRect> = blocks
         .iter()

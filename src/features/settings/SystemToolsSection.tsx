@@ -1,20 +1,18 @@
 import { open, save } from '@tauri-apps/plugin-dialog'
-import { ArchiveRestore, BarChart3, BookText, Download, ExternalLink, Gauge, Loader2, RefreshCw, Server, Trash2 } from 'lucide-react'
+import { ArchiveRestore, BookText, Download, ExternalLink, Loader2, RefreshCw, Server, Trash2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { Badge, StatusBadge, type StatusKind } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/dialog'
-import { Textarea } from '@/components/ui/input'
 import { ProgressBar } from '@/components/ui/progress-bar'
 import { SectionCard, SettingSwitchRow } from '@/components/ui/section'
 import { Switch } from '@/components/ui/switch'
 import { formatModelBytes } from '@/lib/format'
 import { useI18n } from '@/lib/i18n'
-import { cn } from '@/lib/utils'
 import {
   ipc, ipcErrorMessage, isTauriRuntime, runWithErrorToast,
-  type BackendBenchmarkReport, type BenchmarkComparison, type DictionaryRecord, type McpServerConfig,
-  type StageTiming, type UpdateCheckResult, type UpdatePreferences, type UpdateProgressEvent,
+  type DictionaryRecord, type McpServerConfig,
+  type UpdateCheckResult, type UpdatePreferences, type UpdateProgressEvent,
 } from '@/lib/ipc'
 
 const ACTIVE_UPDATE_STAGES = new Set<UpdateProgressEvent['stage']>(['downloading', 'verifying', 'extracting', 'installing', 'restarting'])
@@ -47,7 +45,7 @@ export interface SystemToolsSectionProps {
 }
 
 export function SystemToolsSection({
-  onNotice, safeLimitMb = 8704, onRestored, appVersion = '0.0.0', updates, updateInfo = null,
+  onNotice, onRestored, appVersion = '0.0.0', updates, updateInfo = null,
   updateProgress = null, updateChecking = false, updateInstalling = false, updateError = null, updateErrorStage = null,
   onCheckUpdate, onInstallUpdate, onOpenReleasePage, onUpdatePrefsChange,
 }: SystemToolsSectionProps) {
@@ -57,10 +55,6 @@ export function SystemToolsSection({
   const [dicts, setDicts] = useState<DictionaryRecord[]>([])
   const [mcp, setMcp] = useState<McpServerConfig>({ enabled: false, bind_addr: '127.0.0.1:47120', read_only: true })
   const [localUpdates, setLocalUpdates] = useState<UpdatePreferences>({ auto_check: true, auto_update: false })
-  const [benchRaw, setBenchRaw] = useState('')
-  const [stages, setStages] = useState<StageTiming[]>([])
-  const [reportsJson, setReportsJson] = useState('')
-  const [comparison, setComparison] = useState<BenchmarkComparison | null>(null)
   const [restoreConfirmOpen, setRestoreConfirmOpen] = useState(false)
 
   const effectiveUpdates: UpdatePreferences = updates ?? localUpdates
@@ -100,32 +94,6 @@ export function SystemToolsSection({
     try {
       setMcp(await ipc.setMcpConfig(next))
     } catch (err: unknown) { setMcp(prev); onNotice(ipcErrorMessage(err, st.errors.mcpUpdate), 'error') }
-  }
-
-  const handleParseBenchmark = () => benchRaw.trim()
-    ? runDesktopTask(st.errors.parseBenchmark, async () => {
-        const parsed = await ipc.parseBenchmarkLog(benchRaw)
-        setStages(parsed)
-      })
-    : undefined
-
-  async function handleCompareReports() {
-    if (!reportsJson.trim()) return
-    let parsed: BackendBenchmarkReport[]
-    try {
-      const v = JSON.parse(reportsJson)
-      if (!Array.isArray(v) || v.length === 0) { onNotice(st.errors.reportArrayRequired, 'error'); return }
-      parsed = v as BackendBenchmarkReport[]
-    } catch { onNotice(st.errors.reportJsonInvalid, 'error'); return }
-    if (!desktopConnected) {
-      const sorted = [...parsed].sort((a, b) => b.pages_per_minute - a.pages_per_minute)
-      setComparison({ baseline_device: 'M1 Pro 16GB', reports: sorted, recommended_backend_id: sorted[0]?.backend_id ?? null, reason: st.comparePreviewReason })
-      return
-    }
-    await runDesktopTask(st.errors.compareReports, async () => {
-      const res = await ipc.compareBenchmarkReports(parsed, safeLimitMb)
-      setComparison(res)
-    })
   }
 
   const handleAddDict = () => runDesktopTask(st.errors.addDict, async () => {
@@ -248,68 +216,6 @@ export function SystemToolsSection({
             <Button size="sm" variant="ghost" onClick={() => setRestoreConfirmOpen(true)}><ArchiveRestore className="h-3.5 w-3.5" aria-hidden="true" />{st.restoreBackup}</Button>
           </div>
         </SectionCard>
-
-        <details className="rounded-md border border-hairline bg-canvas/50 p-3">
-          <summary className="cursor-pointer select-none text-xs font-medium text-ink">
-            <Gauge className="mr-1.5 inline h-3.5 w-3.5 text-accent-blue" aria-hidden="true" /><span>{st.benchmarkTitle}</span>
-          </summary>
-          <div className="mt-3 space-y-2">
-            <p className="text-[11px] text-ink-muted">{st.benchmarkHint}</p>
-            <Textarea rows={3} value={benchRaw} onChange={(e) => setBenchRaw(e.target.value)} aria-label={st.benchmarkInputAria}
-              placeholder="MinerU stage: name=layout, elapsed_s=0.420500, pid=12345"
-              className="bg-surface font-mono text-[11px]" />
-            <Button size="sm" variant="secondary" onClick={() => void handleParseBenchmark()}>{st.parseLog}</Button>
-            {stages.length > 0 && (
-              <div className="grid grid-cols-2 gap-1.5 text-[11px] tabular-nums sm:grid-cols-3">
-                {stages.map((stItem, idx) => (
-                  <div key={`${stItem.stage}-${idx}`} className="flex justify-between rounded bg-surface px-2 py-1">
-                    <span className="text-ink-secondary">{stItem.stage}</span>
-                    <span className="font-medium text-ink">{stItem.duration_ms.toFixed(1)} ms</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        </details>
-
-        <details className="rounded-md border border-hairline bg-canvas/50 p-3">
-          <summary className="cursor-pointer select-none text-xs font-medium text-ink">
-            <BarChart3 className="mr-1.5 inline h-3.5 w-3.5 text-accent-blue" aria-hidden="true" /><span>{st.compareTitle}</span>
-          </summary>
-          <div className="mt-3 space-y-2.5">
-            <Textarea rows={4} value={reportsJson} onChange={(e) => setReportsJson(e.target.value)} aria-label={st.compareInputAria}
-              placeholder='[{"backend_id":"mineru_mps","model_label":"MinerU 4.5","quant":"Q8_0","pages_tested":10,"total_ms":12000,"pages_per_minute":50,"ttft_ms":380,"peak_unified_memory_mb":4200,"stages":[]}]'
-              className="bg-surface font-mono text-[11px]" />
-            <Button size="sm" variant="secondary" onClick={() => void handleCompareReports()}>{st.compareBtn}</Button>
-            {comparison && (
-              <div className="space-y-2">
-                <p className="text-[11px] text-ink-secondary">{comparison.recommended_backend_id ? st.recommendedPrefix(comparison.recommended_backend_id) : ''}{comparison.reason}</p>
-                <div className="overflow-x-auto">
-                  <table className="w-full border-collapse text-[11px] tabular-nums">
-                    <thead>
-                      <tr className="border-b border-hairline text-left text-ink-muted">
-                        {st.compareCols.map((h, i) => <th key={h} className={cn('py-1.5 font-medium', i < 4 && 'pr-3')}>{h}</th>)}
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-hairline/60">
-                      {comparison.reports.map((rep) => (
-                        <tr key={rep.backend_id}>
-                          <td className="py-1.5 pr-3 font-medium text-ink">
-                            {rep.backend_id}{comparison.recommended_backend_id === rep.backend_id && <Badge tone="blue" className="ml-1.5">{st.recommended}</Badge>}
-                          </td>
-                          <td className="py-1.5 pr-3 text-ink-secondary">{rep.quant}</td>
-                          <td className="py-1.5 pr-3 text-ink">{rep.pages_per_minute.toFixed(1)}</td>
-                          <td className="py-1.5 pr-3 text-ink-secondary">{rep.ttft_ms.toFixed(0)} ms</td>
-                          <td className="py-1.5 text-ink-secondary">{(rep.peak_unified_memory_mb / 1024).toFixed(2)} GB</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-          </div>
-        </details>
 
         <ConfirmDialog open={restoreConfirmOpen} onOpenChange={setRestoreConfirmOpen} title={st.restoreConfirmTitle}
           description={st.restoreConfirmDesc}

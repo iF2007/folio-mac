@@ -1,7 +1,11 @@
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, RwLock};
+#[cfg(target_os = "macos")]
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE,
@@ -203,6 +207,7 @@ pub fn parse_scutil_socks_proxy(output: &str) -> Option<(String, u16)> {
     (!http && !https && socks).then_some((host?, port?))
 }
 
+#[cfg(target_os = "macos")]
 fn has_env_proxy_configured() -> bool {
     PROXY_ENV_VARS
         .iter()

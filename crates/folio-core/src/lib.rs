@@ -3,10 +3,9 @@ pub mod engine;
 pub mod providers;
 
 pub use core::db::{
-    unix_now_ms, BookRecord, ConversationRecord, DbError, DbHandle, DbPragmaStatus,
-    DictionaryRecord, EmbeddingRecord, ExcerptRecord, MessageRecord, ParseSnapshotRecord,
-    ParsedBlockRow, SchemaMigration, SearchHit, SnapshotMeta, TranslationCacheRecord,
-    CURRENT_SCHEMA_VERSION, MAX_SNAPSHOT_BYTES,
+    unix_now_ms, BookRecord, ConversationRecord, DbError, DbHandle, DictionaryRecord,
+    ExcerptRecord, MessageRecord, ParseSnapshotRecord, ParsedBlockRow, SearchHit, SnapshotMeta,
+    TranslationCacheRecord, CURRENT_SCHEMA_VERSION, MAX_SNAPSHOT_BYTES,
 };
 pub use core::decode_html_entities;
 pub use core::engine_config::{
@@ -63,10 +62,6 @@ pub use engine::backup::{
     scrub_settings_json_for_backup, BackupError, BackupManifest, MAX_BACKUP_ENTRIES,
     MAX_BACKUP_ENTRY_BYTES, MAX_BACKUP_TOTAL_BYTES,
 };
-pub use engine::bench::{
-    compare_backends, pages_per_minute, parse_mineru_profile_stages, BackendBenchmarkReport,
-    BenchError, BenchmarkComparison, StageTiming,
-};
 pub use engine::dict::{adler32, DictEntry, DictError, MdxDictionary, MAX_LINK_DEPTH};
 pub use engine::epub::{
     extract_epub_chapter_at, extract_epub_chapters, extract_epub_toc_fast, EpubChapter, EpubError,
@@ -78,10 +73,9 @@ pub use engine::mcp::{
 };
 pub use engine::memory_guard::{
     classify_pressure, parse_vm_stat, recommended_app_safe_limit_mb, sample_process_tree_rss_mb,
-    sample_system_pressure, ActivationPlan, EvictionAction, LoadedModel, MemoryBudgetReport,
-    MemoryGuard, MemoryPressureLevel, ModelRole, VmStatSnapshot, DEFAULT_APP_SAFE_LIMIT_MB,
-    DEFAULT_TOTAL_UNIFIED_MEMORY_MB, DEFAULT_TRANSLATOR_IDLE_UNLOAD_SECS,
-    DEFAULT_VLM_IDLE_UNLOAD_SECS,
+    sample_system_pressure, MemoryBudgetReport, MemoryGuard, MemoryPressureLevel, VmStatSnapshot,
+    DEFAULT_APP_SAFE_LIMIT_MB, DEFAULT_TOTAL_UNIFIED_MEMORY_MB,
+    DEFAULT_TRANSLATOR_IDLE_UNLOAD_SECS, DEFAULT_VLM_IDLE_UNLOAD_SECS,
 };
 pub use engine::pdf_native::{
     dark_filter_preserve_images, encode_png_rgba, normalize_pdf_rect_to_top_left, parse_tile_query,
@@ -91,10 +85,8 @@ pub use engine::pdf_native::{
     MAX_TILE_EDGE_PX,
 };
 pub use engine::rag::{
-    binary_hamming_distance, cosine_f32_f16, encode_vector_f16_and_binary, f16_bits_to_f32,
-    f32_to_f16_bits, hybrid_retrieve, reciprocal_rank_fusion, search_vectors_two_stage,
-    tokenize_for_fts, validate_citations, CitationCandidate, CitationValidationResult,
-    EmbeddingSpace, RagError,
+    hybrid_retrieve, reciprocal_rank_fusion, tokenize_for_fts, validate_citations,
+    CitationCandidate, CitationValidationResult, RagError,
 };
 pub use engine::scheduler::{
     enqueue_flash_then_refine, enqueue_pages_smart, persist_parsed_document, JobHandle, JobKind,
@@ -159,8 +151,7 @@ pub use providers::ocr::{
     validate_textin_dpi, vlm_ocr_profile, BboxAligner, DocumentParser, ExtractedMinerUZip,
     MinerUV1Driver, NativeLineRect, OcrError, OcrRequest, StructuredDocApiDriver,
     StructuredOcrKind, VlmOcrDriver, VlmOcrProfile, VlmOutputFormat, GENERIC_VISION_PROFILE,
-    GLM_OCR_PROFILE, OVIS_OCR3_DOCUMENT_MARKDOWN_PROMPT, OVIS_OCR3_DOCUMENT_STRUCTURED_PROMPT,
-    OVIS_OCR3_PROFILE,
+    OVIS_OCR3_DOCUMENT_MARKDOWN_PROMPT, OVIS_OCR3_DOCUMENT_STRUCTURED_PROMPT, OVIS_OCR3_PROFILE,
 };
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

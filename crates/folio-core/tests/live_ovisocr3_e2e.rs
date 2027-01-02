@@ -205,7 +205,7 @@ async fn live_ovisocr3_local_metal_images_and_fts5_e2e() {
                 .as_array()
                 .and_then(|arr| arr.iter().find_map(|v| v.as_str()))
             {
-                let hits = hybrid_retrieve(&db, Some(doc_id.clone()), first_term, None, 5)
+                let hits = hybrid_retrieve(&db, Some(doc_id.clone()), first_term, 5)
                     .await
                     .map_err(|e| e.to_string())?;
                 assert!(

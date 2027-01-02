@@ -121,7 +121,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(googleTranslate?.capabilities).toEqual(['translation'])
     expect(googleTranslate?.default_models).toEqual(['google-translate-free'])
 
-    expect(FALLBACK_MODELS).toHaveLength(10)
+    expect(FALLBACK_MODELS).toHaveLength(9)
     expect(FALLBACK_MODELS.find((m) => m.entry.id === 'MinerU-4.5_models_torch')?.entry.default_files).toHaveLength(15)
     expect(FALLBACK_MODELS.find((m) => m.entry.id === 'MinerU-4.5_models_onnx')?.entry.default_files).toHaveLength(15)
     const ovisModel = FALLBACK_MODELS.find((m) => m.entry.id === 'OvisOCR3-GGUF')
@@ -151,7 +151,6 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(filterModelsForProvider('llama_cpp', FALLBACK_MODELS).map((m) => m.entry.id)).toEqual([
       'Qwen/Qwen3-Reranker-0.6B',
       'tencent/Hy-MT3-1.8B-GGUF',
-      'ggml-org/GLM-OCR-GGUF',
     ])
     expect(filterModelsForProvider('mdx_local', FALLBACK_MODELS)).toHaveLength(0)
     expect(filterModelsForProvider('ollama', FALLBACK_MODELS)).toHaveLength(0)
@@ -1046,7 +1045,7 @@ describe('Unified ServiceHub (5-tab Progressive Disclosure)', () => {
     expect(syncedCloud.routes.find((r) => r.capability === 'ocr')?.model_id).toBe('vlm')
 
     expect(isMineruModelId('MinerU-4.5_models_onnx')).toBe(true)
-    expect(isMineruModelId('ggml-org/GLM-OCR-GGUF')).toBe(false)
+    expect(isMineruModelId('OvisOCR3-GGUF')).toBe(false)
 
     const merged = applyPresetToConfig(
       {

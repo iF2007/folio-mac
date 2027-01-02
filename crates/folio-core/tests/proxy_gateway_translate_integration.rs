@@ -1586,10 +1586,10 @@ async fn model_download_strict_no_fallback_and_finder_reveal_resolution() {
     {
         let outside = tmp.0.join("outside_target");
         std::fs::create_dir_all(&outside).unwrap();
-        let sym_dir = model_dir.join("ggml-org--GLM-OCR-GGUF");
+        let sym_dir = model_dir.join("Qwen--Qwen3-Reranker-0.6B");
         std::os::unix::fs::symlink(&outside, &sym_dir).unwrap();
         assert!(matches!(
-            resolve_installed_model_dir(&model_dir, &mineru_models, "ggml-org/GLM-OCR-GGUF"),
+            resolve_installed_model_dir(&model_dir, &mineru_models, "Qwen/Qwen3-Reranker-0.6B"),
             Err(ModelHubError::PathEscape(_))
         ));
     }

@@ -1,10 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use folio_core::{
-    parse_docvortex_middle_json, parse_mineru_profile_stages, BlockType, InlineSpan, ParseTier,
-    ParsedDocument,
-};
+use folio_core::{parse_docvortex_middle_json, BlockType, InlineSpan, ParseTier, ParsedDocument};
 use serde_json::Value;
 
 const MODES: [(&str, &str, ParseTier); 3] = [
@@ -372,45 +369,4 @@ fn handles_real_mineru_edge_cases_without_panic() {
             }
         }
     }
-}
-
-#[test]
-fn parses_real_mineru_453_profile_stages_log() {
-    let path = ocr_cases_dir()
-        .join("golden")
-        .join("sample_profile_stages.log");
-    let raw = fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-
-    let stages = parse_mineru_profile_stages(&raw);
-    assert_eq!(
-        stages.len(),
-        16,
-        "expected 15 MinerU stage lines + 1 model_list infer summary, got {}: {stages:?}",
-        stages.len()
-    );
-
-    for timing in &stages {
-        assert!(!timing.stage.is_empty());
-        assert!(
-            timing.duration_ms.is_finite() && timing.duration_ms > 0.0,
-            "expected positive finite duration for {}, got {}",
-            timing.stage,
-            timing.duration_ms
-        );
-    }
-
-    let find_ms = |name: &str| -> f64 {
-        stages
-            .iter()
-            .find(|s| s.stage == name)
-            .unwrap_or_else(|| panic!("missing stage {name} in {stages:?}"))
-            .duration_ms
-    };
-
-    assert!((find_ms("pdf.prepare") - 16.312).abs() < 1e-3);
-    assert!((find_ms("pdf.layout") - 1_053.663).abs() < 1e-3);
-    assert!((find_ms("model.initialize") - 28_140.970).abs() < 1e-3);
-    assert!((find_ms("pdf.formulas") - 28_831.569).abs() < 1e-3);
-    assert!((find_ms("model_list_infer") - 30_617.949).abs() < 1e-3);
 }

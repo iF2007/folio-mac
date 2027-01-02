@@ -66,7 +66,7 @@ describe('Phase 5 CommandPalette and SystemToolsSection', () => {
     expect(screen.getByText('切换字体')).toBeInTheDocument()
   })
 
-  it('SystemToolsSection explains MCP access and backup scope and leaves connection and benchmark details closed', () => {
+  it('SystemToolsSection explains MCP access and backup scope and leaves connection details closed', () => {
     render(<SystemToolsSection onNotice={vi.fn()} />)
     const mcpSwitch = screen.getByRole('switch', { name: '切换本机只读 MCP 服务' })
     expect(mcpSwitch).toHaveAttribute('aria-checked', 'false')
@@ -84,11 +84,6 @@ describe('Phase 5 CommandPalette and SystemToolsSection', () => {
     expect(screen.getByText(/移除密钥栏保存的 API Key 和可识别的凭据/)).toBeInTheDocument()
     expect(screen.getByText(/恢复后可能需要重新填写凭据/)).toBeInTheDocument()
     expect(screen.getByText('离线 .mdx 词典')).toBeInTheDocument()
-    const benchmarkSummary = screen.getByText('性能基准')
-    expect(benchmarkSummary.closest('details')).not.toHaveAttribute('open')
-    fireEvent.click(benchmarkSummary)
-    expect(screen.getByRole('textbox', { name: '基准日志输入' })).toBeVisible()
-    expect(screen.getByRole('button', { name: '解析日志' })).toBeVisible()
 
     fireEvent.click(screen.getByRole('button', { name: '恢复备份' }))
     const restoreDialog = screen.getByRole('dialog', { name: '恢复备份？' })

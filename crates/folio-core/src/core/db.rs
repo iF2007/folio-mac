@@ -32,22 +32,6 @@ pub enum DbError {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SchemaMigration {
-    pub version: i64,
-    pub name: String,
-    pub applied_at: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DbPragmaStatus {
-    pub journal_mode: String,
-    pub mmap_size: i64,
-    pub cache_size: i64,
-    pub foreign_keys: i64,
-    pub busy_timeout: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParseSnapshotRecord {
     pub book_id: String,
     pub page_idx: u32,
@@ -75,16 +59,6 @@ pub struct ParsedBlockRow {
     pub level: Option<u8>,
     #[serde(default)]
     pub rotation_deg: f32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EmbeddingRecord {
-    pub block_id: String,
-    pub embedding_model_id: String,
-    pub dim: u32,
-    pub space_version: u32,
-    pub f16_blob: Vec<u8>,
-    pub bin_blob: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,26 +375,6 @@ impl DbHandle {
         })
         .await
     }
-    pub async fn pragma_status(&self) -> Result<DbPragmaStatus, DbError> {
-        self.call(|conn| {
-            Ok(DbPragmaStatus {
-                journal_mode: conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?,
-                mmap_size: conn.query_row("PRAGMA mmap_size", [], |r| r.get(0))?,
-                cache_size: conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?,
-                foreign_keys: conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?,
-                busy_timeout: conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?,
-            })
-        })
-        .await
-    }
-    pub async fn applied_migrations(&self) -> Result<Vec<SchemaMigration>, DbError> {
-        self.query_by_param(
-            "SELECT version, name, applied_at FROM schema_migrations ORDER BY version ASC",
-            [],
-            |r| map_row!(r, SchemaMigration { 0 => version, 1 => name, 2 => applied_at }),
-        )
-        .await
-    }
     pub async fn set_setting(&self, key: String, value_json: String) -> Result<(), DbError> {
         self.exec_cached("INSERT INTO settings (key, value_json, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at", (key, value_json, unix_now_ms())).await
     }
@@ -454,16 +408,6 @@ impl DbHandle {
             r.get(0)
         })
         .await
-    }
-    /// Store a `zstd`-compressed `middle_json` snapshot.
-    pub async fn put_parse_snapshot(&self, r: ParseSnapshotRecord) -> Result<usize, DbError> {
-        let compressed = compress_zstd(&r.payload_json)?;
-        let len = compressed.len();
-        self.exec_cached(
-            "INSERT INTO parse_snapshots (book_id, page_idx, tier, engine_id, schema_version, payload_zstd, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(book_id, page_idx, tier, engine_id) DO UPDATE SET schema_version = excluded.schema_version, payload_zstd = excluded.payload_zstd, updated_at = excluded.updated_at",
-            (r.book_id, r.page_idx, r.tier, r.engine_id, r.schema_version, compressed, r.updated_at),
-        ).await?;
-        Ok(len)
     }
     /// Load and decompress a `middle_json` snapshot (`"mistral"` falls back to `"mistral_ocr"`).
     pub async fn get_parse_snapshot(
@@ -522,35 +466,12 @@ impl DbHandle {
         )
         .await
     }
-    pub async fn update_book_parse_meta(
-        &self,
-        book_id: String,
-        parse_tier: String,
-        parse_mode: String,
-        engine_id: Option<String>,
-        page_count: Option<u32>,
-    ) -> Result<(), DbError> {
-        let now = unix_now_ms();
-        match page_count {
-            Some(pc) => self.exec_cached("UPDATE books SET parse_tier = ?2, parse_mode = ?3, engine_id = ?4, page_count = ?5, updated_at = ?6 WHERE id = ?1", (book_id, parse_tier, parse_mode, engine_id, pc, now)).await,
-            None => self.exec_cached("UPDATE books SET parse_tier = ?2, parse_mode = ?3, engine_id = ?4, updated_at = ?5 WHERE id = ?1", (book_id, parse_tier, parse_mode, engine_id, now)).await,
-        }
-    }
     pub async fn list_page_snapshots_for_page(
         &self,
         book_id: String,
         page_idx: u32,
     ) -> Result<Vec<SnapshotMeta>, DbError> {
         self.query_by_param("SELECT book_id, page_idx, tier, engine_id, schema_version, updated_at FROM parse_snapshots WHERE book_id = ?1 AND page_idx = ?2 ORDER BY updated_at DESC", (book_id, page_idx), |r| map_row!(r, SnapshotMeta { 0 => book_id, 1 => page_idx, 2 => tier, 3 => engine_id, 4 => schema_version, 5 => updated_at })).await
-    }
-    pub async fn replace_page_blocks(
-        &self,
-        book_id: String,
-        page_idx: u32,
-        blocks: Vec<ParsedBlockRow>,
-    ) -> Result<(), DbError> {
-        self.replace_book_blocks_batch(book_id, vec![(page_idx, blocks)])
-            .await
     }
     pub async fn replace_book_blocks_batch(
         &self,
@@ -615,49 +536,6 @@ impl DbHandle {
         page_idx: Option<u32>,
     ) -> Result<Vec<ParsedBlockRow>, DbError> {
         self.query_blocks(book_id, page_idx, true).await
-    }
-    pub async fn get_blocks_by_ids(
-        &self,
-        block_ids: Vec<String>,
-    ) -> Result<Vec<ParsedBlockRow>, DbError> {
-        if block_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.call_read(move |conn| get_blocks_by_ids_conn(conn, &block_ids))
-            .await
-    }
-    pub async fn search_blocks_fts(
-        &self,
-        book_id: Option<String>,
-        query: String,
-        limit: usize,
-    ) -> Result<Vec<SearchHit>, DbError> {
-        self.call_read(move |conn| query_fts_conn(conn, true, book_id.as_deref(), &query, limit))
-            .await
-    }
-    pub async fn search_blocks_trigram(
-        &self,
-        book_id: Option<String>,
-        query: String,
-        limit: usize,
-    ) -> Result<Vec<SearchHit>, DbError> {
-        self.call_read(move |conn| query_fts_conn(conn, false, book_id.as_deref(), &query, limit))
-            .await
-    }
-    pub async fn put_embeddings(&self, records: Vec<EmbeddingRecord>) -> Result<(), DbError> {
-        let now = unix_now_ms();
-        self.call(move |conn| {
-            let tx = conn.transaction()?;
-            {
-                let mut stmt = tx.prepare_cached("INSERT INTO embeddings (block_id, embedding_model_id, dim, space_version, f16_blob, bin_blob, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(block_id, embedding_model_id, dim, space_version) DO UPDATE SET f16_blob = excluded.f16_blob, bin_blob = excluded.bin_blob, created_at = excluded.created_at")?;
-                for r in records { stmt.execute(params![r.block_id, r.embedding_model_id, r.dim, r.space_version, r.f16_blob, r.bin_blob, now])?; }
-            }
-            tx.commit()?;
-            Ok(())
-        }).await
-    }
-    pub async fn list_embedding_spaces(&self) -> Result<Vec<(String, u32, u32, u64)>, DbError> {
-        self.query_by_param("SELECT embedding_model_id, dim, space_version, COUNT(*) FROM embeddings GROUP BY embedding_model_id, dim, space_version", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i64>(3)?.max(0) as u64))).await
     }
     exec_fn!(upsert_conversation(c: ConversationRecord), "INSERT INTO conversations (id, book_id, title, provider_id, model_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(id) DO UPDATE SET title = excluded.title, provider_id = excluded.provider_id, model_id = excluded.model_id, updated_at = excluded.updated_at", |c| (c.id, c.book_id, c.title, c.provider_id, c.model_id, c.created_at, c.updated_at));
     pub async fn list_conversations(
@@ -893,66 +771,6 @@ pub(crate) fn query_fts_conn(
         None => stmt.query_map(params![query, limit_i], map_hit)?,
     };
     rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
-}
-
-fn get_blocks_by_ids_conn(
-    conn: &Connection,
-    block_ids: &[String],
-) -> Result<Vec<ParsedBlockRow>, DbError> {
-    let refs: Vec<&str> = block_ids.iter().map(String::as_str).collect();
-    query_in_chunks(
-        conn,
-        "SELECT id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path, level, rotation_deg FROM blocks WHERE id IN (",
-        &refs,
-        &[],
-        map_block_row,
-    )
-}
-
-pub(crate) type EmbeddingBinRow = (String, Vec<u8>, String, u32);
-
-/// Stage-1 compact binary-only embedding scan (`bin_blob` is 16x smaller than `f16_blob`).
-pub(crate) fn list_embedding_bins_conn(
-    conn: &Connection,
-    book_id: Option<&str>,
-    embedding_model_id: &str,
-    dim: u32,
-    space_version: u32,
-) -> Result<Vec<EmbeddingBinRow>, DbError> {
-    let map_bin = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?));
-    let sql = if book_id.is_some() {
-        "SELECT e.block_id, e.bin_blob, b.book_id, b.page_idx FROM embeddings e JOIN blocks b ON b.id = e.block_id WHERE b.book_id = ?1 AND e.embedding_model_id = ?2 AND e.dim = ?3 AND e.space_version = ?4"
-    } else {
-        "SELECT e.block_id, e.bin_blob, b.book_id, b.page_idx FROM embeddings e JOIN blocks b ON b.id = e.block_id WHERE e.embedding_model_id = ?1 AND e.dim = ?2 AND e.space_version = ?3"
-    };
-    let mut stmt = conn.prepare_cached(sql)?;
-    let rows = match book_id {
-        Some(bid) => stmt.query_map(
-            params![bid, embedding_model_id, dim, space_version],
-            map_bin,
-        )?,
-        None => stmt.query_map(params![embedding_model_id, dim, space_version], map_bin)?,
-    };
-    rows.collect::<Result<Vec<_>, _>>().map_err(DbError::from)
-}
-
-/// Stage-2 on-demand `f16_blob` fetch for only the coarse top-K candidates.
-pub(crate) fn get_embedding_f16_by_ids_conn(
-    conn: &Connection,
-    block_ids: &[&str],
-    embedding_model_id: &str,
-    dim: u32,
-    space_version: u32,
-) -> Result<std::collections::HashMap<String, Vec<u8>>, DbError> {
-    Ok(query_in_chunks(
-        conn,
-        "SELECT block_id, f16_blob FROM embeddings WHERE embedding_model_id = ? AND dim = ? AND space_version = ? AND block_id IN (",
-        block_ids,
-        &[&embedding_model_id, &dim, &space_version],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?)),
-    )?
-    .into_iter()
-    .collect())
 }
 
 fn map_conversation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationRecord> {
@@ -1209,16 +1027,39 @@ mod tests {
         let db_path = dir.join("folio.db");
 
         let db = DbHandle::open(&db_path).unwrap();
-        let pragmas = db.pragma_status().await.unwrap();
-        assert_eq!(pragmas.journal_mode.to_lowercase(), "wal");
-        assert_eq!(pragmas.mmap_size, MMAP_SIZE_BYTES);
-        assert_eq!(pragmas.cache_size, CACHE_SIZE_KIB);
-        assert_eq!(pragmas.foreign_keys, 1);
-        assert_eq!(pragmas.busy_timeout, BUSY_TIMEOUT_MS);
-
-        let migrations = db.applied_migrations().await.unwrap();
-        assert_eq!(migrations.len(), 4);
-        assert_eq!(migrations.last().unwrap().version, CURRENT_SCHEMA_VERSION);
+        let (journal_mode, mmap_size, cache_size, foreign_keys, busy_timeout, mig_count, max_ver): (
+            String,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = db
+            .call(|conn| {
+                Ok((
+                    conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?,
+                    conn.query_row("PRAGMA mmap_size", [], |r| r.get(0))?,
+                    conn.query_row("PRAGMA cache_size", [], |r| r.get(0))?,
+                    conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?,
+                    conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?,
+                    conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))?,
+                    conn.query_row(
+                        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                        [],
+                        |r| r.get(0),
+                    )?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(journal_mode.to_lowercase(), "wal");
+        assert_eq!(mmap_size, MMAP_SIZE_BYTES);
+        assert_eq!(cache_size, CACHE_SIZE_KIB);
+        assert_eq!(foreign_keys, 1);
+        assert_eq!(busy_timeout, BUSY_TIMEOUT_MS);
+        assert_eq!(mig_count, 4);
+        assert_eq!(max_ver, CURRENT_SCHEMA_VERSION);
 
         let (temp_store, indexes): (i64, Vec<String>) = db
             .call(|conn| {
@@ -1341,18 +1182,17 @@ mod tests {
             }]
         });
         let raw_bytes = serde_json::to_vec(&payload).unwrap();
-        let comp_len = db
-            .put_parse_snapshot(ParseSnapshotRecord {
-                book_id: "bk1".into(),
-                page_idx: 0,
-                tier: "standard".into(),
-                engine_id: "mineru_local".into(),
-                schema_version: "2.0".into(),
-                payload_json: raw_bytes.clone(),
-                updated_at: now,
-            })
-            .await
-            .unwrap();
+        let compressed = compress_zstd(&raw_bytes).unwrap();
+        let comp_len = compressed.len();
+        db.call(move |conn| {
+            conn.execute(
+                "INSERT INTO parse_snapshots (book_id, page_idx, tier, engine_id, schema_version, payload_zstd, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params!["bk1", 0_u32, "standard", "mineru_local", "2.0", compressed, now],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
         assert!(
             comp_len < raw_bytes.len(),
             "expected zstd compression shrinkage"
@@ -1499,11 +1339,23 @@ mod tests {
             });
         }
         let ids: Vec<String> = blocks.iter().map(|b| b.id.clone()).collect();
-        db.replace_page_blocks("bk_meta".into(), 0, blocks)
+        db.replace_book_blocks_batch("bk_meta".into(), vec![(0, blocks)])
             .await
             .unwrap();
 
-        let fetched = db.get_blocks_by_ids(ids).await.unwrap();
+        let fetched = db
+            .call_read(move |conn| {
+                let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+                query_in_chunks(
+                    conn,
+                    "SELECT id, book_id, page_idx, block_index, block_type, bbox_json, text, tokenized_text, content_html, latex, image_path, level, rotation_deg FROM blocks WHERE id IN (",
+                    &refs,
+                    &[],
+                    map_block_row,
+                )
+            })
+            .await
+            .unwrap();
         assert_eq!(fetched.len(), 550);
         let first = fetched.iter().find(|b| b.block_index == 0).unwrap();
         assert_eq!(first.level, Some(2));
@@ -1942,7 +1794,7 @@ mod tests {
             3
         );
         let hits = db
-            .search_blocks_trigram(Some("bk_epub".into()), "反向传播".into(), 5)
+            .call_read(|conn| query_fts_conn(conn, false, Some("bk_epub"), "反向传播", 5))
             .await
             .unwrap();
         assert_eq!(hits.len(), 1);
@@ -1957,12 +1809,12 @@ mod tests {
         .unwrap();
 
         assert!(db
-            .search_blocks_trigram(Some("bk_epub".into()), "反向传播".into(), 5)
+            .call_read(|conn| query_fts_conn(conn, false, Some("bk_epub"), "反向传播", 5))
             .await
             .unwrap()
             .is_empty());
         let new_hits = db
-            .search_blocks_trigram(Some("bk_epub".into()), "残差连接".into(), 5)
+            .call_read(|conn| query_fts_conn(conn, false, Some("bk_epub"), "残差连接", 5))
             .await
             .unwrap();
         assert_eq!(new_hits.len(), 1);

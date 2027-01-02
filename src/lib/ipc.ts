@@ -204,9 +204,6 @@ export interface DictionaryRecord { id: string; name: string; file_path: string;
 export interface DictLookupHit { word: string; resolved_word: string; dict_name: string; html: string }
 export interface ChatReadinessStatus { configured: boolean; provider_id?: string | null; model_id?: string | null; has_cloud_key: boolean }
 export interface ReparsePageResult { blocks: ParsedBlockRow[]; snapshots: SnapshotMeta[]; engine_id: string; tier: ParseTier }
-export interface StageTiming { stage: string; duration_ms: number }
-export interface BackendBenchmarkReport { backend_id: string; model_label: string; quant: string; pages_tested: number; total_ms: number; pages_per_minute: number; ttft_ms: number; peak_unified_memory_mb: number; stages: StageTiming[] }
-export interface BenchmarkComparison { baseline_device: string; reports: BackendBenchmarkReport[]; recommended_backend_id?: string | null; reason: string }
 export interface BackupManifest { schema_version: number; app: string; created_at_ms: number; secrets_stripped: boolean; file_count: number }
 export interface McpServerConfig { enabled: boolean; bind_addr: string; read_only: boolean }
 
@@ -305,6 +302,7 @@ export const ipc = {
   listMessages: (conversationId: string) => invokeTauri<MessageRecord[]>('list_messages', { conversationId }),
   deleteConversation: (conversationId: string) => invokeTauri<boolean>('delete_conversation', { conversationId }),
   askCompanion: (args: AskCompanionArgs) => invokeTauri<CompanionReply>('ask_companion', { args }),
+  cancelCompanion: (requestId: string) => invokeTauri<boolean>('cancel_companion', { requestId }),
   translateBlocks: (bookId: string | null, blocks: TranslateBlockInput[], sourceLang: string, targetLang: string, glossaryHash?: string | null, force?: boolean) =>
     force ? invokeTauri<TranslateBlockResult[]>('translate_blocks', { bookId, blocks, sourceLang, targetLang, glossaryHash: glossaryHash ?? null, force })
       : invokeTauri<TranslateBlockResult[]>('translate_blocks', { bookId, blocks, sourceLang, targetLang, glossaryHash: glossaryHash ?? null }),
@@ -318,9 +316,6 @@ export const ipc = {
   lookupWord: (word: string) => invokeTauri<DictLookupHit | null>('lookup_word', { word }),
   reparsePage: (bookId: string, pageIdx: number, tier: ParseTier, parseMode?: ParseMode | null, providerId?: string | null) =>
     invokeTauri<ReparsePageResult>('reparse_page', { bookId, pageIdx, tier, parseMode: parseMode ?? null, providerId: providerId ?? null }),
-  parseBenchmarkLog: (rawLog: string) => invokeTauri<StageTiming[]>('parse_benchmark_log', { rawLog }),
-  compareBenchmarkReports: (reports: BackendBenchmarkReport[], safeLimitMb?: number | null) =>
-    invokeTauri<BenchmarkComparison>('compare_benchmark_reports', { reports, safeLimitMb: safeLimitMb ?? null }),
   exportBackup: (outputPath: string) => invokeTauri<BackupManifest>('export_backup', { outputPath }),
   restoreBackup: (zipPath: string) => invokeTauri<BackupManifest>('restore_backup', { zipPath }),
   getMcpConfig: () => invokeTauri<McpServerConfig>('get_mcp_config'),

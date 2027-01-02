@@ -108,6 +108,7 @@ pub fn run() {
             list_messages,
             delete_conversation,
             ask_companion,
+            cancel_companion,
             translate_blocks,
             list_excerpts,
             save_excerpt,
@@ -117,8 +118,6 @@ pub fn run() {
             add_dictionary,
             remove_dictionary,
             lookup_word,
-            parse_benchmark_log,
-            compare_benchmark_reports,
             export_backup,
             restore_backup,
             get_mcp_config,
@@ -152,7 +151,11 @@ fn build_app_state(data_dir: std::path::PathBuf) -> Result<AppState, Box<dyn std
             .await
             .ok()
             .flatten()
-            .and_then(|r| serde_json::from_str::<AppSettings>(&r).ok())
+            .and_then(|r| {
+                let mut v = serde_json::from_str::<serde_json::Value>(&r).ok()?;
+                commands::scrub_legacy_postprocess_json(&mut v);
+                serde_json::from_value::<AppSettings>(v).ok()
+            })
             .unwrap_or_else(default_app_settings)
     });
     let offline = init.service_hub.offline_lock;
@@ -228,6 +231,7 @@ fn build_app_state(data_dir: std::path::PathBuf) -> Result<AppState, Box<dyn std
         mcp_config: Arc::new(Mutex::new(McpServerConfig::default())),
         mcp_server: Arc::new(tokio::sync::Mutex::new(None)),
         download_tokens: Arc::new(Mutex::new(HashMap::new())),
+        companion_cancels: Arc::new(Mutex::new(HashMap::new())),
         model_ops_lock: Arc::new(Mutex::new(HashMap::new())),
         pack_sync: Arc::new(Mutex::new(())),
         book_paths: Arc::new(Mutex::new(HashMap::new())),

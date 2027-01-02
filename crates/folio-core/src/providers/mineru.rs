@@ -562,23 +562,6 @@ impl MinerUManager {
         Ok(())
     }
 
-    pub async fn wait_ready(
-        &mut self,
-        http: &HttpClient,
-        timeout: Duration,
-    ) -> Result<MinerUHealthStatus, MinerUError> {
-        let server = std::cell::RefCell::new(&mut self.server);
-        wait_mineru_ready_impl(
-            self.config.base_url(),
-            http.clone(),
-            || Box::pin(std::future::ready(server.borrow_mut().check_exited())),
-            || Box::pin(std::future::ready(server.borrow().last_stderr_tail())),
-            timeout,
-            CancellationToken::new(),
-        )
-        .await
-    }
-
     pub async fn stop(&mut self) {
         self.server.stop(None).await;
     }
@@ -1029,7 +1012,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn wait_ready_exits_early_on_crash_and_unlocked_wait_is_cancellable_and_non_blocking() {
+    async fn unlocked_wait_is_cancellable_and_non_blocking() {
         use std::os::unix::fs::PermissionsExt;
         use std::sync::atomic::AtomicBool;
         use std::sync::Arc;
@@ -1045,29 +1028,6 @@ mod tests {
             .unwrap()
             .port();
         let http = HttpClient::new(Arc::new(AtomicBool::new(false))).unwrap();
-
-        let crash = root.join("crash.sh");
-        std::fs::write(
-            &crash,
-            "#!/bin/sh\necho 'fatal boom in mineru' >&2\nexit 1\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&crash, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut cfg = MinerULaunchConfig::default_m1_pro_16gb(root.join("home1"), String::new());
-        cfg.model_dir = root.join("models1");
-        cfg.port = dead_port;
-        cfg.binary_path = crash;
-        let mut mgr = MinerUManager::new(cfg);
-        mgr.start().unwrap();
-        let started = Instant::now();
-        let err = mgr
-            .wait_ready(&http, Duration::from_secs(10))
-            .await
-            .unwrap_err();
-        assert!(
-            started.elapsed() < Duration::from_secs(2)
-                && matches!(err, MinerUError::Spawn(ref m) if m.contains("fatal boom in mineru"))
-        );
 
         let (slow, pid_file) = (root.join("slow_with_child.sh"), root.join("grandchild.pid"));
         std::fs::write(

@@ -179,7 +179,6 @@ Table/unet.onnx|8335007|0ea48d3a17e35ef5c2e498a5e799566073234d39b1079ca21d9f4faf
 const MINERU_GGUF_FILES: &str = "MinerU2.5-Pro-2605-1.2B-Q8_0.gguf|531066496|\nmmproj-MinerU2.5-Pro-2605-1.2B-Q8_0.gguf|709409600|";
 const OVIS_FILES: &str = "OvisOCR3.Q4_K_M.gguf|529297568|c7b0faf006f146883dedaf1e3c886088e3a36eb8abbbb21f95122ec5c0166e1e\nOvisOCR3.mmproj-bf16.gguf|207346432|b75172bce7c24944f02b8dd6cf434b3d027b7cd89f94cde73dfd07f863d281ec";
 const HYMT_FILES: &str = "Hy-MT3-1.8B-Q8_0.gguf|1908528448|03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8";
-const GLM_FILES: &str = "GLM-OCR-Q8_0.gguf||\nmmproj-GLM-OCR-Q8_0.gguf||";
 
 use LocalInferenceSupport::{
     ExternalRuntime as Ext, ManagedLocal as Managed, Unsupported as Unsup,
@@ -210,7 +209,6 @@ const CATALOG: &[CatalogRow] = &[
     ("Qwen/Qwen3-Embedding-0.6B", "Qwen3-Embedding-0.6B（1024d）", "embedding", "Qwen/Qwen3-Embedding-0.6B", Some("Qwen/Qwen3-Embedding-0.6B"), None, None, "", "32K 上下文，1024 维原生，支持多语言 MRL。", false, Unsup, Some(OMLX_REASON), &["omlx"]),
     ("Qwen/Qwen3-Reranker-0.6B", "Qwen3-Reranker-0.6B", "reranker", "Qwen/Qwen3-Reranker-0.6B", Some("Qwen/Qwen3-Reranker-0.6B"), None, None, "", "0.6B 可选重排模型，默认关闭（优先 RRF 融合）。", false, Unsup, Some("Folio 不托管外部 llama-server 重排进程（oMLX 无原生 /rerank 接口）；请在 llama.cpp 中加载 GGUF 重排权重后连接本机端点。"), &["llama_cpp"]),
     ("tencent/Hy-MT3-1.8B-GGUF", "Hy-MT3 1.8B 翻译（GGUF）", "translation", "tencent/Hy-MT3-1.8B-GGUF", Some("Tencent-Hunyuan/Hy-MT3-1.8B-GGUF"), Some(1), Some(1_908_528_448), HYMT_FILES, "Hy-MT3 最小规格，默认 Q8_0。其他参数量或量化可以从 Hugging Face 或 HF-Mirror 下载。", true, Ext, Some("Folio 可下载并校验该 GGUF 权重，但不托管通用 llama-server 进程；下载后请在外部启动 llama-server 并通过本机接口地址连接。"), &["llama_cpp"]),
-    ("ggml-org/GLM-OCR-GGUF", "GLM-OCR（GGUF Q8_0）", "ocr_vlm_alt", "ggml-org/GLM-OCR-GGUF", Some("ggml-org/GLM-OCR-GGUF"), Some(2), None, GLM_FILES, "可选本地 GGUF 视觉 OCR 后端。", false, Unsup, Some("当前后端尚未接入 GLM-OCR 自动托管推理（MinerU 仅支持 MinerU2.5-Pro 视觉权重），暂不开放应用内一键下载。"), &["llama_cpp"]),
 ];
 
 pub fn model_registry() -> Vec<ModelEntry> {
@@ -383,7 +381,7 @@ fn walk_bytes(w: WalkSummary) -> u64 {
         .fold(0_u64, |a, (_, _, l)| a.saturating_add(l))
 }
 fn is_vlm_gguf(p: &str) -> bool {
-    matches!(p, "ocr_vlm_ovis" | "ocr_vlm_alt") || p.starts_with("ocr_vlm_gguf")
+    p == "ocr_vlm_ovis" || p.starts_with("ocr_vlm_gguf")
 }
 fn roots_for<'a>(md: &'a Path, mm: &'a Path, id: &str) -> Vec<&'a Path> {
     if is_mineru_pack(id) && mm != md {
@@ -1513,7 +1511,7 @@ mod tests {
 
     #[test]
     fn registry_and_urls_match_survey_specs() {
-        assert_eq!(model_registry().len(), 10);
+        assert_eq!(model_registry().len(), 9);
         let torch = find_model_entry("MinerU-4.5_models_torch").unwrap();
         assert_eq!(torch.file_count, Some(15));
         assert_eq!(torch.total_size_bytes, Some(411_642_191));
@@ -2465,15 +2463,6 @@ mod tests {
             .unsupported_reason
             .as_deref()
             .is_some_and(|r| r.contains("llama-server")));
-
-        let glm = by_id("ggml-org/GLM-OCR-GGUF");
-        assert!(!glm.downloadable);
-        assert_eq!(
-            glm.local_inference_support,
-            LocalInferenceSupport::Unsupported
-        );
-        assert!(!glm.provider_ids.iter().any(|p| p == "mineru_local"));
-        assert!(glm.unsupported_reason.is_some());
 
         let mlx = by_id("MinerU2.5-Pro-2605-1.2B");
         assert!(!mlx.downloadable);
