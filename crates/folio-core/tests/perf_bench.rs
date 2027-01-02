@@ -5,21 +5,30 @@
 //! cargo test --release -p folio-core --test perf_bench -- --ignored --nocapture --test-threads=1
 //! ```
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::hint::black_box;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
+use folio_core::engine::translate::{translate_blocks_cached_with, TranslationBackend};
 use folio_core::{
     adler32, dark_filter_preserve_images, encode_png_rgba, encode_vector_f16_and_binary,
     extract_epub_chapter_at, extract_epub_chapters, hybrid_retrieve, parse_docvortex_middle_json,
-    persist_parsed_document, search_vectors_two_stage, BlockType, BookRecord, DbHandle,
-    DocumentBlock, EmbeddingRecord, EmbeddingSpace, MdxDictionary, NormalizedRect, ParseMode,
-    ParseTier, ParsedDocument, ParsedPage,
+    persist_parsed_document, repair_parsed_document_ocr_text, search_vectors_two_stage,
+    BboxAligner, BlockType, BookRecord, DbHandle, DocumentBlock, EmbeddingRecord, EmbeddingSpace,
+    HttpClient, InlineSpan, JobKind, JobPriority, JobSpec, MdxDictionary, NativeLineRect,
+    NormalizedRect, ParseMode, ParseTier, ParsedDocument, ParsedPage, PriorityScheduler,
+    TranslateBlockInput,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
@@ -607,5 +616,412 @@ fn bench_06_mdx_open_and_lookup() {
     println!(
         "[PERF] mdx_lookup | lookups={lookup_runs} hits={found} | elapsed_ms={lookup_ms:.2} | throughput={:.1} lookups/s",
         lookup_runs as f64 / (lookup_ms / 1_000.0).max(1e-9)
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn bench_07_translate_20_blocks_mock_http() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http_requests = Arc::new(AtomicUsize::new(0));
+    let http_bg = Arc::clone(&http_requests);
+    let simulated_rtt_ms = 5_u64;
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let req_counter = Arc::clone(&http_bg);
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(2048);
+                let mut chunk = [0u8; 1024];
+                let header_end = loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos;
+                            }
+                            if buf.len() > 64 * 1024 {
+                                return;
+                            }
+                        }
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]);
+                let target = head
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let parsed = match url::Url::parse(&format!("http://localhost{target}")) {
+                    Ok(u) => u,
+                    Err(_) => return,
+                };
+                let query_text = parsed
+                    .query_pairs()
+                    .find(|(k, _)| k == "q")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+
+                req_counter.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(simulated_rtt_ms)).await;
+
+                let body = serde_json::json!([
+                    [[format!("译:{query_text}"), query_text, null, null, 1]],
+                    null,
+                    "en"
+                ])
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut blocks = Vec::with_capacity(20);
+    for i in 0..20_u32 {
+        let text = match i {
+            // Two oversized blocks trigger multi-chunk Google query splitting with LaTeX intact.
+            4 | 14 => {
+                let mut long = format!(
+                    "Section {i}: 本地离线优先与注意力机制优化可以降低信息熵。Consider energy $E=mc^2$ and phase $\\alpha + \\beta = \\gamma$. "
+                );
+                for s in 0..16 {
+                    long.push_str(&format!(
+                        "Sentence {s} compares latency across unified memory buffers while preserving LaTeX symbols; "
+                    ));
+                }
+                long.push_str("Finally evaluate $$\\int_0^1 x^2\\,dx = \\frac{1}{3}$$.");
+                long
+            }
+            _ if i % 2 == 0 => format!(
+                "Paragraph {i}: Transformer attention reduces entropy under unified memory constraints, yielding $E=mc^2$ with error $\\epsilon_{{i}} < 0.01$ and 中文术语对齐。"
+            ),
+            _ => format!(
+                "第 {i} 段：该实验在 16GB 统一内存主机上验证局部重排与公式保护，$\\alpha + \\beta = \\gamma$，并与 baseline latency 对比。"
+            ),
+        };
+        blocks.push(TranslateBlockInput {
+            block_id: format!("tr-blk-{i:02}"),
+            page_idx: i / 10,
+            text,
+        });
+    }
+
+    let db = DbHandle::open_in_memory().unwrap();
+    let http = HttpClient::new(Arc::new(AtomicBool::new(false))).unwrap();
+    let base_url = format!("http://{addr}/translate_a/single");
+
+    let rss_before = current_rss_mb();
+    let t_cold = Instant::now();
+    let cold_res = translate_blocks_cached_with(
+        &db,
+        TranslationBackend::GoogleFree {
+            base_url: &base_url,
+        },
+        &http,
+        Some("perf-tr-book"),
+        "auto",
+        "zh-CN",
+        "",
+        true,
+        blocks.clone(),
+        CancellationToken::new(),
+        false,
+    )
+    .await
+    .unwrap();
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1_000.0;
+    let cold_http_reqs = http_requests.load(Ordering::SeqCst);
+
+    assert_eq!(cold_res.len(), 20);
+    assert!(cold_res.iter().all(|r| !r.from_cache));
+    assert!(cold_res.iter().all(|r| !r.shield_fallback));
+    assert!(cold_res[0].translated_text.contains("$E=mc^2$"));
+    assert!(cold_res[4]
+        .translated_text
+        .contains("$$\\int_0^1 x^2\\,dx = \\frac{1}{3}$$"));
+    assert!(cold_http_reqs >= 22);
+
+    let t_warm = Instant::now();
+    let warm_res = translate_blocks_cached_with(
+        &db,
+        TranslationBackend::GoogleFree {
+            base_url: &base_url,
+        },
+        &http,
+        Some("perf-tr-book"),
+        "auto",
+        "zh-CN",
+        "",
+        true,
+        blocks,
+        CancellationToken::new(),
+        false,
+    )
+    .await
+    .unwrap();
+    let warm_ms = t_warm.elapsed().as_secs_f64() * 1_000.0;
+    let warm_http_reqs = http_requests.load(Ordering::SeqCst) - cold_http_reqs;
+    let rss_after = current_rss_mb();
+    srv.abort();
+
+    assert_eq!(warm_res.len(), 20);
+    assert!(warm_res.iter().all(|r| r.from_cache));
+    assert_eq!(warm_http_reqs, 0);
+
+    println!(
+        "[PERF] translate_20_blocks_mock_http | blocks=20 simulated_rtt_ms={simulated_rtt_ms} cold_http_reqs={cold_http_reqs} warm_http_reqs={warm_http_reqs} | cold_ms={cold_ms:.2} warm_ms={warm_ms:.2} | cold_throughput={:.1} blk/s | rss_before_mb={rss_before:.2} rss_after_mb={rss_after:.2}",
+        20.0 / (cold_ms / 1_000.0).max(1e-9)
+    );
+}
+
+#[test]
+#[ignore]
+fn bench_08_postprocess_repair_and_align() {
+    let page_count = 10_u32;
+    let blocks_per_page = 20_u32;
+    let mut pages = Vec::with_capacity(page_count as usize);
+    let mut native_by_page = Vec::with_capacity(page_count as usize);
+
+    for p in 0..page_count {
+        let mut blocks = Vec::with_capacity(blocks_per_page as usize);
+        let mut native_lines = Vec::with_capacity((blocks_per_page * 3) as usize);
+        for b in 0..blocks_per_page {
+            let right_col = b >= 10;
+            let row = b % 10;
+            let x0 = if right_col { 0.53 } else { 0.06 };
+            let x1 = if right_col { 0.94 } else { 0.47 };
+            let y0 = 0.06 + (row as f32) * 0.085;
+
+            let (block_type, text, html, spans) = if b % 9 == 8 {
+                (
+                    BlockType::Equation,
+                    "$$\\sum_{i=1}^n x_i^2 = \\sigma^2$$".to_string(),
+                    None,
+                    Vec::new(),
+                )
+            } else if b % 2 == 0 {
+                let t = format!(
+                    "第 {} 页第 {} 段:研究表明,算法精度提升了 12.5%;然而 (test) 需要进一步优化. 详见 https://example.org/api/v1?a=1&b=2 与 `foo(bar);` 以及 $x_i = \\sum_{{j=1}}^n w_{{ij}} a_j$!",
+                    p + 1,
+                    b + 1
+                );
+                let h = format!(
+                    "<p>第 {} 页第 {} 段:研究表明,算法精度提升了 12.5%; <code>foo(bar);</code></p>",
+                    p + 1,
+                    b + 1
+                );
+                let sp = vec![
+                    InlineSpan::Text {
+                        content: format!("第 {} 页第 {} 段:研究表明,精度稳定;", p + 1, b + 1),
+                        styles: Vec::new(),
+                    },
+                    InlineSpan::EquationInline {
+                        content: "x_i = w_{ij} a_j".to_string(),
+                    },
+                    InlineSpan::Hyperlink {
+                        url: "https://example.org/doc".to_string(),
+                        content: vec![InlineSpan::Text {
+                            content: "参考链接(see ref).".to_string(),
+                            styles: Vec::new(),
+                        }],
+                    },
+                ];
+                (BlockType::Text, t, Some(h), sp)
+            } else {
+                let t = format!(
+                    "Section {}.{} reports bilingual alignment for Transformer attention: 中文术语与 Latin identifier foo_bar_baz, latency 18.4ms; formula $\\lambda_k > 0$ remains valid.",
+                    p + 1,
+                    b + 1
+                );
+                let h = format!("<p>{t}</p>");
+                (BlockType::Text, t, Some(h), Vec::new())
+            };
+
+            blocks.push(DocumentBlock {
+                id: format!("pp-p{p}-b{b}"),
+                page_idx: p,
+                index: b,
+                block_type,
+                // Start with intentionally perturbed bboxes so BboxAligner performs real alignment.
+                bbox: NormalizedRect::new(0.0, 0.0, 1.0, 1.0).unwrap(),
+                content_html: html,
+                text: text.clone(),
+                latex: None,
+                image_path: None,
+                level: None,
+                rotation_deg: 0.0,
+                spans,
+            });
+
+            // Split text into 3 synthetic native line rects per block.
+            let chars: Vec<char> = text.chars().collect();
+            let step = (chars.len() / 3).max(1);
+            for l in 0..3 {
+                let lo = (l * step).min(chars.len());
+                let hi = if l == 2 {
+                    chars.len()
+                } else {
+                    ((l + 1) * step).min(chars.len())
+                };
+                if lo >= hi {
+                    continue;
+                }
+                let ly0 = y0 + (l as f32) * 0.022;
+                native_lines.push(NativeLineRect {
+                    text: chars[lo..hi].iter().collect(),
+                    bbox: NormalizedRect::new(x0, ly0, x1, (ly0 + 0.02).min(0.99)).unwrap(),
+                });
+            }
+        }
+        pages.push(ParsedPage {
+            page_idx: p,
+            width_pt: Some(595.0),
+            height_pt: Some(842.0),
+            blocks,
+        });
+        native_by_page.push(native_lines);
+    }
+
+    let template = ParsedDocument {
+        schema_version: "docvortex.middle 2.0".into(),
+        doc_id: "perf-postprocess".into(),
+        tier: ParseTier::Standard,
+        parse_mode: ParseMode::Auto,
+        engine_id: "mineru_local".into(),
+        pages,
+    };
+
+    let iterations = 50_usize;
+    let rss_before = current_rss_mb();
+    let mut repair_ms_total = 0.0_f64;
+    let mut align_ms_total = 0.0_f64;
+    let mut total_aligned = 0_usize;
+
+    for _ in 0..iterations {
+        let mut doc = template.clone();
+
+        let t_repair = Instant::now();
+        repair_parsed_document_ocr_text(&mut doc);
+        repair_ms_total += t_repair.elapsed().as_secs_f64() * 1_000.0;
+
+        let t_align = Instant::now();
+        for (idx, page) in doc.pages.iter_mut().enumerate() {
+            total_aligned += BboxAligner::align_blocks(&mut page.blocks, &native_by_page[idx]);
+        }
+        align_ms_total += t_align.elapsed().as_secs_f64() * 1_000.0;
+
+        black_box(&doc);
+    }
+
+    let total_ms = repair_ms_total + align_ms_total;
+    let rss_after = current_rss_mb();
+    let total_pages = (iterations * page_count as usize) as f64;
+    assert!(total_aligned > 0);
+
+    println!(
+        "[PERF] postprocess_repair_and_align | iterations={iterations} pages={page_count} blocks_per_iter={} aligned={total_aligned} | total_ms={total_ms:.2} repair_ms={repair_ms_total:.2} align_ms={align_ms_total:.2} | throughput={:.1} pages/s | rss_before_mb={rss_before:.2} rss_after_mb={rss_after:.2}",
+        page_count * blocks_per_page,
+        total_pages / (total_ms / 1_000.0).max(1e-9)
+    );
+}
+
+#[test]
+#[ignore]
+fn bench_09_scheduler_500p_enqueue() {
+    let iterations = 20_usize;
+    let unique_pages = 500_u32;
+    let dup_submits = 100_u32;
+    let priorities = [
+        JobPriority::P0Interactive,
+        JobPriority::P1VisiblePage,
+        JobPriority::P2AdjacentPreload,
+        JobPriority::P3BackgroundIndex,
+    ];
+    let kinds = [
+        JobKind::FlashPreIndex,
+        JobKind::StandardRefine,
+        JobKind::AdvancedRefine,
+    ];
+
+    let rss_before = current_rss_mb();
+    let mut submit_ms_total = 0.0_f64;
+    let mut claim_ms_total = 0.0_f64;
+    let mut total_claimed = 0_usize;
+
+    for _ in 0..iterations {
+        let scheduler = PriorityScheduler::new(4);
+
+        let t_submit = Instant::now();
+        for p in 0..unique_pages {
+            let prio = priorities[(p as usize) % priorities.len()];
+            let kind = kinds[(p as usize) % kinds.len()];
+            scheduler.submit(JobSpec {
+                book_id: "perf-book-500p".into(),
+                page_idx: Some(p),
+                priority: prio,
+                kind,
+                tier: Some(ParseTier::Standard),
+                engine_id: "mineru_local".into(),
+                label: format!("page-{p}"),
+            });
+        }
+        // Submit 100 duplicate entries with upgraded priorities to exercise dedup + upgrade path.
+        for d in 0..dup_submits {
+            let p = (d * 5) % unique_pages;
+            let upgraded = if d % 2 == 0 {
+                JobPriority::P0Interactive
+            } else {
+                JobPriority::P1VisiblePage
+            };
+            scheduler.submit(JobSpec {
+                book_id: "perf-book-500p".into(),
+                page_idx: Some(p),
+                priority: upgraded,
+                kind: JobKind::StandardRefine,
+                tier: Some(ParseTier::Standard),
+                engine_id: "mineru_local".into(),
+                label: format!("dup-page-{p}"),
+            });
+        }
+        submit_ms_total += t_submit.elapsed().as_secs_f64() * 1_000.0;
+
+        let mut prev_prio = JobPriority::P0Interactive;
+        let mut seen_pages = HashSet::with_capacity(unique_pages as usize);
+        let t_claim = Instant::now();
+        while let Some(lease) = scheduler.try_claim_next_leased() {
+            assert!(
+                lease.snapshot.priority >= prev_prio,
+                "scheduler claimed out of priority order: {:?} after {:?}",
+                lease.snapshot.priority,
+                prev_prio
+            );
+            prev_prio = lease.snapshot.priority;
+            if let Some(p) = lease.snapshot.page_idx {
+                seen_pages.insert(p);
+            }
+            lease.mark_completed();
+            total_claimed += 1;
+        }
+        claim_ms_total += t_claim.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(seen_pages.len(), unique_pages as usize);
+    }
+
+    let total_ms = submit_ms_total + claim_ms_total;
+    let rss_after = current_rss_mb();
+    let total_submits = (iterations * (unique_pages + dup_submits) as usize) as f64;
+    assert_eq!(total_claimed, iterations * unique_pages as usize);
+
+    println!(
+        "[PERF] scheduler_500p_enqueue | iterations={iterations} unique_pages={unique_pages} dup_submits={dup_submits} claimed={total_claimed} | total_ms={total_ms:.2} submit_ms={submit_ms_total:.2} claim_ms={claim_ms_total:.2} | submit_throughput={:.1} submits/s | rss_before_mb={rss_before:.2} rss_after_mb={rss_after:.2}",
+        total_submits / (submit_ms_total / 1_000.0).max(1e-9)
     );
 }
